@@ -277,6 +277,12 @@ moqx_add_dual_stack_test(relay_pyramid
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+moqx_add_dual_stack_test(relay_goaway
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_goaway.py $<TARGET_FILE:moqx>
+  MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 moqx_add_dual_stack_test(relay_cluster_diamond
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_cluster_diamond.py $<TARGET_FILE:moqx>
   MOQT_VERSIONS 16 18 22
