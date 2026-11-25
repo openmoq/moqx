@@ -43,6 +43,7 @@ struct UpdateAuthorization {
   std::shared_ptr<const std::vector<auth::Grants>> grants;
   TrackNamespace trackNamespace;
   std::optional<std::string> trackName;
+  uint64_t connectionId{0};
 
   folly::Expected<folly::Unit, auth::AuthError> check(const RequestUpdate& update) const {
     return auth::authorize(
@@ -51,7 +52,8 @@ struct UpdateAuthorization {
         update.params,
         trackNamespace,
         *grants,
-        trackName ? std::optional<std::string_view>(*trackName) : std::nullopt
+        trackName ? std::optional<std::string_view>(*trackName) : std::nullopt,
+        connectionId
     );
   }
 };
@@ -164,7 +166,8 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
       sub.params,
       sub.fullTrackName.trackNamespace,
       *grants_,
-      sub.fullTrackName.trackName
+      sub.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(SubscribeError{
@@ -173,8 +176,13 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
         auth::toString(authResult.error())
     });
   }
-  UpdateAuthorization
-      target{verifier_, grants_, sub.fullTrackName.trackNamespace, sub.fullTrackName.trackName};
+  UpdateAuthorization target{
+      verifier_,
+      grants_,
+      sub.fullTrackName.trackNamespace,
+      sub.fullTrackName.trackName,
+      connectionId_
+  };
   auto result = co_await downstream_->subscribe(std::move(sub), std::move(consumer));
   if (result.hasValue()) {
     result.value() =
@@ -191,7 +199,8 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
       fetch.params,
       fetch.fullTrackName.trackNamespace,
       *grants_,
-      fetch.fullTrackName.trackName
+      fetch.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(FetchError{
@@ -200,8 +209,13 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
         auth::toString(authResult.error())
     });
   }
-  UpdateAuthorization
-      target{verifier_, grants_, fetch.fullTrackName.trackNamespace, fetch.fullTrackName.trackName};
+  UpdateAuthorization target{
+      verifier_,
+      grants_,
+      fetch.fullTrackName.trackNamespace,
+      fetch.fullTrackName.trackName,
+      connectionId_
+  };
   auto result = co_await downstream_->fetch(std::move(fetch), std::move(consumer));
   if (result.hasValue()) {
     result.value() =
@@ -223,7 +237,9 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
         auth::Action::SubscribeNamespace,
         subNs.params,
         subNs.trackNamespacePrefix,
-        *grants_
+        *grants_,
+        std::nullopt,
+        connectionId_
     );
     if (authResult.hasError()) {
       co_return folly::makeUnexpected(SubscribeNamespaceError{
@@ -233,7 +249,8 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
       });
     }
   }
-  UpdateAuthorization target{verifier_, grants_, subNs.trackNamespacePrefix, std::nullopt};
+  UpdateAuthorization
+      target{verifier_, grants_, subNs.trackNamespacePrefix, std::nullopt, connectionId_};
   auto result = co_await downstream_->subscribeNamespace(std::move(subNs), std::move(handle));
   if (result.hasValue() && !isPeer) {
     result.value() = std::make_shared<AuthSubscribeNamespaceHandle>(
@@ -261,7 +278,9 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
       auth::Action::SubscribeTracks,
       subTracks.params,
       subTracks.trackNamespacePrefix,
-      *grants_
+      *grants_,
+      std::nullopt,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(SubscribeTracksError{
@@ -270,7 +289,8 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
         auth::toString(authResult.error())
     });
   }
-  UpdateAuthorization target{verifier_, grants_, subTracks.trackNamespacePrefix, std::nullopt};
+  UpdateAuthorization
+      target{verifier_, grants_, subTracks.trackNamespacePrefix, std::nullopt, connectionId_};
   auto result =
       co_await downstream_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
   if (result.hasValue()) {
@@ -288,7 +308,8 @@ AuthPublisherFilter::trackStatus(const TrackStatus req) {
       req.params,
       req.fullTrackName.trackNamespace,
       *grants_,
-      req.fullTrackName.trackName
+      req.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     return folly::coro::makeTask<Publisher::TrackStatusResult>(
@@ -314,7 +335,8 @@ AuthSubscriberFilter::publish(PublishRequest pub, std::shared_ptr<SubscriptionHa
       pub.params,
       pub.fullTrackName.trackNamespace,
       *grants_,
-      pub.fullTrackName.trackName
+      pub.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     return folly::makeUnexpected(PublishError{
@@ -335,7 +357,9 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
       auth::Action::PublishNamespace,
       pubNs.params,
       pubNs.trackNamespace,
-      *grants_
+      *grants_,
+      std::nullopt,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(PublishNamespaceError{
@@ -344,7 +368,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
         auth::toString(authResult.error())
     });
   }
-  UpdateAuthorization target{verifier_, grants_, pubNs.trackNamespace, std::nullopt};
+  UpdateAuthorization target{verifier_, grants_, pubNs.trackNamespace, std::nullopt, connectionId_};
   auto result = co_await downstream_->publishNamespace(std::move(pubNs), std::move(callback));
   if (result.hasValue()) {
     result.value() =
