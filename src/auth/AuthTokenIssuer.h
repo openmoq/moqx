@@ -27,6 +27,8 @@ struct IssueTokenOptions {
   std::optional<std::string> trackName;
   std::chrono::seconds ttl{3600};
   std::chrono::system_clock::time_point now{std::chrono::system_clock::now()};
+  std::optional<std::string> issuer;  // CWT iss
+  std::vector<std::string> audiences; // CWT aud
 };
 
 struct IssuedToken {
