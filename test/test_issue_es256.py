@@ -78,6 +78,7 @@ services:
         + str(public)
         + """"}]
       audiences: ["relay-a"]
+      min_revalidation_interval_seconds: 1
       max_tokens_per_message: 4
 """
     )
@@ -191,6 +192,15 @@ services:
         True,
     )
     assert audiences(token) == ["relay-a"], audiences(token)
+    run(
+        "es256-config-with-revalidation",
+        [
+            *configured,
+            "--auth_private_key_file=" + str(private),
+            "--auth_revalidate_seconds=30",
+        ],
+        True,
+    )
     # A bad signature is still reported as a key mismatch when claims are present.
     run(
         "mismatched-key-with-audience",
