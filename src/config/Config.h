@@ -224,6 +224,7 @@ struct AuthConfig {
   bool requireSetupToken{true};
   bool allowRequestTokenOverride{true};
   bool strictClaims{false};
+  uint64_t dpopTokenType{17};          // AUTHORIZATION_TOKEN type carrying DPoP proofs
   uint32_t minRevalidationSeconds{10}; // smallest moqt-reval accepted; 0 rejects them all
   std::vector<std::string> audiences;  // CWT aud values this relay accepts; empty = reject aud
   std::vector<std::string> issuers;    // CWT iss values accepted; empty = iss not checked
