@@ -1,1 +1,1 @@
-- [`auth`](/docs/config.md#authentication-and-authorization) now supports ES256 public-key verification (`es256_keys`). `moqx-issuer` now accepts `--auth_private_key_file`.
+- [`auth`](/docs/config.md#authentication-and-authorization) now supports ES256 public-key verification (`es256_keys`) and `audiences` and `issuers` checks for the `aud` and `iss` claims. `moqx-issuer` now accepts `--auth_private_key_file`, `--auth_audience` and `--auth_issuer`.
