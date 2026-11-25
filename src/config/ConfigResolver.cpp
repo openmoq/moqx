@@ -1915,14 +1915,20 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   }
 
   // Resolve relayID: use configured value or generate a random hex string
-  std::string relayID = config.relay_id.value().value_or(generateRelayID());
+  const auto& configuredRelayID = config.relay_id.value();
+  const bool relayIdGenerated = !configuredRelayID.has_value();
+  std::string relayID = configuredRelayID.value_or(generateRelayID());
 
   std::optional<ClusterConfig> cluster;
+  bool hopIdGenerated = false;
   const auto& parsedCluster = config.cluster.value();
   if (!parsedCluster) {
+    hopIdGenerated = true;
     cluster = ClusterConfig{.hopID = generateHopID()};
   } else if (parsedCluster->enabled.value().value_or(true)) {
-    cluster = ClusterConfig{.hopID = parsedCluster->hop_id.value().value_or(generateHopID())};
+    const auto& configuredHopID = parsedCluster->hop_id.value();
+    hopIdGenerated = !configuredHopID.has_value();
+    cluster = ClusterConfig{.hopID = configuredHopID.value_or(generateHopID())};
   }
 
   // Resolve logging config
@@ -2003,6 +2009,8 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .cluster = cluster,
           },
       .warnings = std::move(warnings),
+      .relayIdGenerated = relayIdGenerated,
+      .hopIdGenerated = hopIdGenerated,
   };
 }
 
