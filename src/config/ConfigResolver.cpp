@@ -737,6 +737,7 @@ AuthConfig resolveAuth(const std::optional<ParsedAuthConfig>& parsed) {
   out.strictClaims = parsed->strict_claims.value().value_or(false);
   out.maxTokensPerMessage = parsed->max_tokens_per_message.value().value_or(0);
   out.replayCacheSize = parsed->replay_cache_size.value().value_or(out.replayCacheSize);
+  out.minRevalidationSeconds = parsed->min_revalidation_interval_seconds.value().value_or(5);
   if (parsed->audiences.value()) {
     out.audiences = *parsed->audiences.value();
   }
