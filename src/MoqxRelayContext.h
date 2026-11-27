@@ -21,6 +21,7 @@
 #include <moxygen/MoQSession.h>
 
 #include <folly/Expected.h>
+#include <folly/Synchronized.h>
 #include <folly/ThreadLocal.h>
 #include <folly/container/F14Map.h>
 #include <folly/coro/Task.h>
@@ -37,10 +38,6 @@ namespace logging {
 class AccessLog;
 class AccessLogSessionContext;
 } // namespace logging
-
-// Returns nullptr to use the system CAs. Throws if tls.ca_cert cannot be loaded.
-std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::UpstreamTlsConfig& tls
-);
 
 // Visitor interface for the top-level relay context state dump.
 // onServiceBegin returns the RelayStateVisitor to use for that service's relay.
@@ -72,6 +69,7 @@ public:
 class MoqxRelayContext {
 public:
   struct ServiceEntry {
+    std::string name;
     config::ServiceConfig config;
     // Declared before relay, so the relay is destroyed first.
     std::unique_ptr<PeeringBackend> peering;
@@ -81,21 +79,23 @@ public:
 
   // Matches services bound to one listener.
   // The context must outlive the matcher.
-  // Safe to use from any thread.
+  // Reads the calling thread's service view, so a thread that has not had a view
+  // installed matches nothing.
   class ListenerMatcher {
   public:
     const std::string& name() const { return name_; }
 
-    // Matches only the services bound to this listener.
-    std::optional<std::string_view> match(std::string_view authority, std::string_view path) const;
+    // Matches only the services bound to this listener. The entry stays valid until the context
+    // is destroyed, so it survives a suspension and a view swap; null when nothing matches.
+    ServiceEntry* match(std::string_view authority, std::string_view path) const;
 
   private:
     friend class MoqxRelayContext;
-    ListenerMatcher(std::string name, const ServiceMatcher* matcher)
-        : name_(std::move(name)), matcher_(matcher) {}
+    ListenerMatcher(std::string name, const MoqxRelayContext* ctx)
+        : name_(std::move(name)), ctx_(ctx) {}
 
     std::string name_;
-    const ServiceMatcher* matcher_; // null when no service is bound to this listener
+    const MoqxRelayContext* ctx_;
   };
 
   MoqxRelayContext(
@@ -135,7 +135,7 @@ public:
   // Walks every service, calling visitor methods as it goes. Each service's
   // walk is placed on the executor that owns that service's state; the visitor
   // is called from there for the walk itself and from the caller's executor for
-  // everything around it, one service at a time. Awaitable from any executor.
+  // everything around it, one service at a time. Any thread, once ready() is true.
   folly::coro::Task<void> dumpState(RelayContextVisitor& visitor) const;
 
   // Signals all relay upstreams to stop. Call before destroying servers so
@@ -155,7 +155,7 @@ public:
 
   // Force-evicts one service's tracks matching ftn or ns, or all of them when
   // both are empty, and returns the count. An empty serviceName selects the
-  // only service. Awaitable from any executor.
+  // only service. Any thread, once ready() is true.
   folly::coro::Task<folly::Expected<size_t, PurgeError>> purgeCache(
       std::string_view serviceName,
       std::optional<moxygen::FullTrackName> ftn = {},
@@ -176,7 +176,7 @@ public:
   };
 
   // serviceName empty matches every service; trackName null matches the whole
-  // namespace prefix.
+  // namespace prefix. Any thread, once ready() is true.
   folly::coro::Task<TrackMetricsResult> aggregateTrackMetrics(
       std::string serviceName,
       moxygen::TrackNamespace nsPrefix,
@@ -187,7 +187,9 @@ public:
   // --- Delegation targets for MoqxRelayServer virtual overrides ---
 
   void onNewSession(const ListenerMatcher& listener, std::shared_ptr<moxygen::MoQSession> session);
-  void onSessionEnd(const ListenerMatcher& listener, std::shared_ptr<moxygen::MoQSession> session);
+  // Ends the session on the relay it was bound to at SETUP, and releases that relay from the
+  // session. Call on the session's executor.
+  void onSessionEnd(std::shared_ptr<moxygen::MoQSession> session);
   // The server rejected the setup before validateAuthority ran.
   void onSetupRejected(
       const ListenerMatcher& listener,
@@ -212,36 +214,72 @@ public:
       std::shared_ptr<moxygen::MoQSession> session
   );
 
+  // Builds one service view and swaps it in on each target thread. Blocks;
+  // Targets are the I/O EventBases; do not include the constructing thread's.
+  void installServiceViews(const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& evbs);
+
 private:
   folly::Expected<folly::Unit, moxygen::SessionCloseErrorCode> authorizeSession(
       const ListenerMatcher& listener,
       const moxygen::ClientSetup& clientSetup,
       const std::shared_ptr<moxygen::MoQSession>& session,
-      std::optional<std::string_view> matchedName,
+      ServiceEntry& entry,
       std::shared_ptr<logging::AccessLogSessionContext> accessLogContext
   );
 
-  void addService(
-      const std::string& name,
-      const config::ServiceConfig& svc,
-      std::shared_ptr<MoqxRelay> relay
-  );
+  // Builds a service without inserting it or touching any thread's view; the entry's address
+  // is fixed from here on. Throws if the backend rejects the service, e.g. an upstream CA that
+  // cannot be loaded.
+  std::unique_ptr<ServiceEntry>
+  prepareService(const std::string& name, const config::ServiceConfig& svc, folly::EventBase* evb)
+      const;
+
+  using ServiceTable = folly::F14FastMap<std::string, std::unique_ptr<ServiceEntry>>;
+
+  // Immutable once built, so every I/O thread can share one.
+  struct ThreadServiceView {
+    folly::F14FastMap<std::string, ServiceMatcher> listenerMatchers;
+    folly::F14FastMap<std::string, ServiceEntry*> services;
+  };
+
+  // Reads the table through `table`, so a caller already holding services_'s lock does not
+  // lock it again.
+  std::shared_ptr<const ThreadServiceView> buildView(const ServiceTable& table) const;
+
+  // What the admin walks (dumpState, purgeCache, aggregateTrackMetrics) need from one service.
+  // peering points into the table: valid only because entries stay in services_ until the
+  // context is destroyed, and the admin server stops before that.
+  struct ServiceRef {
+    std::string name;
+    std::shared_ptr<MoqxRelay> relay;
+    const PeeringBackend* peering;
+    bool upstreamList; // the service configured an `upstreams` list
+  };
+
+  // Any thread. Copies every service, or only `name` when it is non-empty, under the read lock
+  // and releases it before returning, so the caller can hop executors with the result.
+  std::vector<ServiceRef> snapshotServices(std::string_view name = {}) const;
+
+  // Any thread. Copies every entry's address under the read lock and releases it before
+  // returning, so the caller may block or call back into the context while walking them.
+  // The addresses stay valid because entries are never removed before the context is destroyed.
+  std::vector<ServiceEntry*> entries() const;
 
   // When use_relay_thread=true: one dedicated thread per service, each with its
   // own executor, isolating relay state from I/O threads.  Null when disabled.
   // Each relay owns its MoQFollyExecutorImpl; the pool just keeps threads alive.
   std::unique_ptr<folly::IOThreadPoolExecutor> relayThreadPool_;
 
-  folly::F14FastMap<std::string, ServiceEntry> services_;
-  // Keyed by listener name; no entry when no service is bound to the listener.
-  // Node map: ListenerMatcher points into it.
-  folly::F14NodeMap<std::string, ServiceMatcher> listenerMatchers_;
+  // Every access takes the lock: main writes under wlock(), everyone else reads under rlock().
+  folly::Synchronized<ServiceTable> services_;
   std::string relayID_;
   std::optional<config::ClusterConfig> cluster_;
+  bool useLocalForwarders_;
   std::shared_ptr<stats::StatsRegistry> statsRegistry_;
   // One collector per io thread; tlStatsCollector_ binds each to its own thread.
   std::vector<std::shared_ptr<stats::MoQStatsCollector>> statsCollectors_;
   folly::ThreadLocal<std::shared_ptr<stats::MoQStatsCollector>> tlStatsCollector_;
+  folly::ThreadLocal<std::shared_ptr<const ThreadServiceView>> tlServiceView_;
   folly::EventBase* workerEvb_{nullptr};
   std::shared_ptr<logging::AccessLog> accessLog_;
 };

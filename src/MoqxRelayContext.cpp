@@ -9,22 +9,23 @@
 #include "logging/access/MoQSessionAccessLog.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/AuthFilters.h"
+#include "relay/ExecutorCheck.h"
 #include "relay/PublisherCrossExecFilter.h"
 #include "relay/RelayExecUtil.h"
 #include "relay/SessionParticipant.h"
 #include "relay/SubscriberCrossExecFilter.h"
 #include "stats/MoQStatsCollector.h"
-#include <fizz/protocol/DefaultCertificateVerifier.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 #include <moxygen/openmoq/extensions/TopTracksExtension.h>
-#include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
 
 #include <folly/coro/Collect.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/futures/Future.h>
 #include <folly/logging/xlog.h>
+
+#include <stdexcept>
 
 using namespace moxygen;
 
@@ -37,46 +38,31 @@ MoqxRelayContext::MoqxRelayContext(
     bool useLocalForwarders,
     std::optional<config::ClusterConfig> cluster
 )
-    : relayID_(relayID), cluster_(cluster) {
-  for (const auto& [name, svc] : services) {
-    for (const auto& listener : svc.listeners) {
-      listenerMatchers_.try_emplace(listener, services, listener);
-    }
-  }
+    : relayID_(relayID), cluster_(cluster), useLocalForwarders_(useLocalForwarders) {
+  std::vector<folly::Executor::KeepAlive<folly::EventBase>> evbs;
   if (useRelayThread && !services.empty()) {
     relayThreadPool_ = std::make_unique<folly::IOThreadPoolExecutor>(
         services.size(),
         std::make_shared<folly::NamedThreadFactory>("moqx-relay")
     );
-    auto evbs = relayThreadPool_->getAllEventBases();
+    evbs = relayThreadPool_->getAllEventBases();
     XCHECK_EQ(evbs.size(), services.size());
-    size_t i = 0;
-    for (const auto& [name, svc] : services) {
-      auto relay = std::make_shared<MoqxRelay>(
-          svc.cache,
-          relayID,
-          std::make_shared<moxygen::MoQFollyExecutorImpl>(evbs[i++].get()),
-          useLocalForwarders,
-          MoqxRelay::kDefaultMaxDeselected,
-          MoqxRelay::kDefaultIdleTimeout,
-          MoqxRelay::kDefaultActivityThreshold
-      );
-      addService(name, svc, std::move(relay));
-    }
-  } else {
-    for (const auto& [name, svc] : services) {
-      auto relay = std::make_shared<MoqxRelay>(
-          svc.cache,
-          relayID,
-          nullptr,
-          false,
-          MoqxRelay::kDefaultMaxDeselected,
-          MoqxRelay::kDefaultIdleTimeout,
-          MoqxRelay::kDefaultActivityThreshold
-      );
-      addService(name, svc, std::move(relay));
+  }
+  size_t i = 0;
+  for (const auto& [name, svc] : services) {
+    // A throw here unwinds the services built so far; none has been started.
+    try {
+      auto* evb = evbs.empty() ? nullptr : evbs[i++].get();
+      auto entry = prepareService(name, svc, evb);
+      services_.wlock()->emplace(name, std::move(entry));
+    } catch (const std::exception& e) {
+      throw std::runtime_error("service '" + name + "': " + e.what());
     }
   }
+
+  // Lets tests route on the constructing thread; the I/O threads get theirs from
+  // installServiceViews().
+  *tlServiceView_ = buildView(*services_.rlock());
 }
 
 std::vector<std::shared_ptr<MoQExtension>> MoqxRelayContext::makeServerExtensions() const {
@@ -95,22 +81,31 @@ std::string_view MoqxRelayContext::accessLogPeerClass(const ClientSetup& clientS
              : logging::kAccessLogParticipant;
 }
 
-void MoqxRelayContext::addService(
+std::unique_ptr<MoqxRelayContext::ServiceEntry> MoqxRelayContext::prepareService(
     const std::string& name,
     const config::ServiceConfig& svc,
-    std::shared_ptr<MoqxRelay> relay
-) {
+    folly::EventBase* evb
+) const {
+  // evb is the relay's own thread, or null in single-thread mode. Local forwarders need a
+  // relay EventBase; without one they stay off.
+  auto relay = std::make_shared<MoqxRelay>(
+      svc.cache,
+      relayID_,
+      evb ? std::make_shared<moxygen::MoQFollyExecutorImpl>(evb) : nullptr,
+      useLocalForwarders_ && evb != nullptr,
+      MoqxRelay::kDefaultMaxDeselected,
+      MoqxRelay::kDefaultIdleTimeout,
+      MoqxRelay::kDefaultActivityThreshold
+  );
   auto peering = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
   relay->setPeering(peering.get());
   relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
-  services_.emplace(
+  return std::make_unique<ServiceEntry>(
       name,
-      ServiceEntry{
-          svc,
-          std::move(peering),
-          std::move(relay),
-          std::make_shared<const auth::AuthTokenVerifier>(svc.auth)
-      }
+      svc,
+      std::move(peering),
+      std::move(relay),
+      std::make_shared<const auth::AuthTokenVerifier>(svc.auth)
   );
 }
 
@@ -118,53 +113,23 @@ void MoqxRelayContext::setStatsRegistry(std::shared_ptr<stats::StatsRegistry> re
   statsRegistry_ = std::move(registry);
 }
 
-// Relay chaining requires draft 16+ for wildcard subscribeNamespace and
-// NAMESPACE messages on the bidi stream. Connections negotiating an earlier
-// draft will not receive namespace announcements from the upstream relay.
-std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::UpstreamTlsConfig& tls
-) {
-  if (tls.insecure) {
-    return std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>();
-  }
-  if (!tls.caCertFile) {
-    return nullptr; // nullptr = fizz uses system CAs
-  }
-  std::unique_ptr<fizz::DefaultCertificateVerifier> verifier;
-  fizz::Error err;
-  auto status = fizz::Status::Fail;
-  try {
-    status = fizz::DefaultCertificateVerifier::createFromCAFile(
-        verifier,
-        err,
-        fizz::VerificationContext::Client,
-        *tls.caCertFile
-    );
-  } catch (const std::exception& e) {
-    XLOG(WARN) << "upstream.tls.ca_cert: " << e.what();
-  }
-  if (status != fizz::Status::Success) {
-    throw std::runtime_error("upstream.tls.ca_cert: cannot load " + *tls.caCertFile);
-  }
-  return verifier;
-}
-
 void MoqxRelayContext::initUpstreams(folly::EventBase* workerEvb) {
   XCHECK(workerEvb) << "initUpstreams: workerEvb must not be null";
   workerEvb_ = workerEvb;
-  for (auto& [name, entry] : services_) {
-    entry.peering->start(workerEvb);
+  for (auto* entry : entries()) {
+    entry->peering->start(workerEvb);
   }
 }
 
 void MoqxRelayContext::stop() {
-  for (auto& [name, entry] : services_) {
-    entry.peering->stop();
+  for (auto* entry : entries()) {
+    entry->peering->stop();
   }
 }
 
 void MoqxRelayContext::join() {
-  for (auto& [name, entry] : services_) {
-    entry.peering->join();
+  for (auto* entry : entries()) {
+    entry->peering->join();
   }
 }
 
@@ -177,17 +142,19 @@ constexpr int kShutdownDrainRounds = 10;
 void MoqxRelayContext::drainExecs(
     const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& ioEvbs
 ) {
+  // Copied out so the lock is not held across the blocking waits below.
+  const auto services = entries();
   std::vector<folly::Executor*> execs;
-  execs.reserve(ioEvbs.size() + services_.size());
+  execs.reserve(ioEvbs.size() + services.size());
   for (const auto& ka : ioEvbs) {
     execs.push_back(ka.get());
   }
-  for (auto& [name, entry] : services_) {
+  for (auto* entry : services) {
     // Null in single-thread mode, where relay state runs on the io threads.
-    if (auto* relayExec = entry.relay->getRelayExec()) {
+    if (auto* relayExec = entry->relay->getRelayExec()) {
       execs.push_back(relayExec);
     }
-    for (auto* exec : entry.peering->executors()) {
+    for (auto* exec : entry->peering->executors()) {
       execs.push_back(exec);
     }
   }
@@ -203,14 +170,14 @@ void MoqxRelayContext::drainExecs(
 
   // Once the IO threads stop, releasing a leftover handle would post to a freed executor.
   if constexpr (folly::kIsDebug) {
-    for (auto& [name, entry] : services_) {
-      auto* exec = entry.relay->getRelayExec();
+    for (auto* entry : services) {
+      auto* exec = entry->relay->getRelayExec();
       if (!exec && execs.empty()) {
         continue;
       }
       folly::via(
           exec ? exec : execs.front(),
-          [relay = entry.relay, peering = entry.peering.get(), name = name] {
+          [relay = entry->relay, peering = entry->peering.get(), name = entry->name] {
             XCHECK(!relay->holdsSessionHandles() && !peering->holdsSessionHandles())
                 << "relay " << name << " still holds session handles";
           }
@@ -226,18 +193,15 @@ MoqxRelayContext::purgeCache(
     std::optional<moxygen::TrackNamespace> ns
 ) {
   XCHECK(workerEvb_) << "purgeCache: initUpstreams must run first";
-  auto it = services_.end();
+  auto services = snapshotServices(serviceName);
   if (serviceName.empty()) {
-    if (services_.size() != 1) {
+    if (services.size() != 1) {
       co_return folly::makeUnexpected(PurgeError::ServiceRequired);
     }
-    it = services_.begin();
-  } else {
-    it = services_.find(std::string(serviceName));
-    if (it == services_.end()) {
-      co_return folly::makeUnexpected(PurgeError::UnknownService);
-    }
+  } else if (services.empty()) {
+    co_return folly::makeUnexpected(PurgeError::UnknownService);
   }
+  auto& service = services.front();
 
   auto purgeOn = [](std::shared_ptr<MoqxRelay> relay,
                     std::optional<moxygen::FullTrackName> ftn,
@@ -250,12 +214,12 @@ MoqxRelayContext::purgeCache(
     }
     co_return relay->purge();
   };
-  XLOG(DBG1) << "Purging service: " << it->first;
+  XLOG(DBG1) << "Purging service: " << service.name;
   // Config allows a null relay exec only with threads==1, where the worker EVB owns the cache.
-  auto* exec = it->second.relay->getRelayExec();
+  auto* exec = service.relay->getRelayExec();
   co_return co_await folly::coro::co_withExecutor(
       exec ? exec : static_cast<folly::Executor*>(workerEvb_),
-      purgeOn(it->second.relay, std::move(ftn), std::move(ns))
+      purgeOn(service.relay, std::move(ftn), std::move(ns))
   );
 }
 
@@ -278,12 +242,12 @@ void MoqxRelayContext::initThreadStatsCollectors(
   if (!initTrackStats) {
     return;
   }
-  for (auto& [name, entry] : services_) {
+  for (auto* entry : entries()) {
     auto execs = ioExecs;
-    if (auto* relayExec = entry.relay->getRelayExec()) {
+    if (auto* relayExec = entry->relay->getRelayExec()) {
       execs.push_back(relayExec);
     }
-    entry.relay->trackStatsRegistry().bindAll(execs);
+    entry->relay->trackStatsRegistry().bindAll(execs);
   }
 }
 
@@ -304,15 +268,15 @@ void MoqxRelayContext::onNewSession(
           logging::AccessLogOpenedBy::Peer
       );
       // Only a WebTransport session has a path before CLIENT_SETUP.
-      std::optional<std::string_view> matchedName;
+      const ServiceEntry* matched = nullptr;
       if (!clientSession->getPath().empty()) {
-        matchedName = listener.match(clientSession->getAuthority(), clientSession->getPath());
+        matched = listener.match(clientSession->getAuthority(), clientSession->getPath());
       }
       context->setup(
           logging::accessLogSource(clientSession, {}, session->localAddress()),
           logging::accessLogSetup(
               *clientSession,
-              std::string(matchedName.value_or("")),
+              matched ? matched->name : std::string(),
               std::string(logging::kAccessLogParticipant)
           )
       );
@@ -323,8 +287,8 @@ void MoqxRelayContext::onNewSession(
 
 void MoqxRelayContext::setAccessLog(std::shared_ptr<logging::AccessLog> accessLog) {
   accessLog_ = accessLog->enabled() ? std::move(accessLog) : nullptr;
-  for (auto& [name, entry] : services_) {
-    entry.peering->setAccessLog(accessLog_, name);
+  for (auto* entry : entries()) {
+    entry->peering->setAccessLog(accessLog_, entry->name);
   }
 }
 
@@ -334,10 +298,10 @@ void MoqxRelayContext::onSetupRejected(
     SessionCloseErrorCode error
 ) {
   if (auto accessLogContext = MoqxRelaySession::accessLogContextOf(*session)) {
-    auto matchedName = listener.match(session->getAuthority(), session->getPath());
+    const auto* matched = listener.match(session->getAuthority(), session->getPath());
     accessLogContext->update(logging::accessLogSetup(
         *session,
-        std::string(matchedName.value_or("")),
+        matched ? matched->name : std::string(),
         std::string(logging::kAccessLogParticipant)
     ));
     accessLogContext->writeSetup(logging::AccessLogStatus::Rejected, folly::to_underlying(error));
@@ -346,39 +310,42 @@ void MoqxRelayContext::onSetupRejected(
 
 MoqxRelayContext::ListenerMatcher MoqxRelayContext::listenerMatcher(std::string_view listenerName
 ) const {
-  auto it = listenerMatchers_.find(listenerName);
-  return ListenerMatcher(
-      std::string(listenerName),
-      it == listenerMatchers_.end() ? nullptr : &it->second
-  );
+  return ListenerMatcher(std::string(listenerName), this);
 }
 
-std::optional<std::string_view>
+MoqxRelayContext::ServiceEntry*
 MoqxRelayContext::ListenerMatcher::match(std::string_view authority, std::string_view path) const {
-  if (!matcher_) {
-    return std::nullopt;
+  const auto& view = *ctx_->tlServiceView_;
+  if (!view) {
+    return nullptr;
   }
-  return matcher_->match(authority, path);
+  auto matcher = view->listenerMatchers.find(name_);
+  if (matcher == view->listenerMatchers.end()) {
+    return nullptr;
+  }
+  auto name = matcher->second.match(authority, path);
+  if (!name) {
+    return nullptr;
+  }
+  // The matcher and the table come from one build, so a matched name is always in the table.
+  auto entry = view->services.find(*name);
+  XCHECK(entry != view->services.end()) << "Service '" << *name << "' matched but has no entry";
+  return entry->second;
 }
 
-void MoqxRelayContext::onSessionEnd(
-    const ListenerMatcher& listener,
-    std::shared_ptr<MoQSession> session
-) {
+void MoqxRelayContext::onSessionEnd(std::shared_ptr<MoQSession> session) {
   if (auto& collector = *tlStatsCollector_) {
     collector->onSessionEnd();
   }
   if (auto accessLogContext = MoqxRelaySession::accessLogContextOf(*session)) {
     accessLogContext->writeSessionEnd(logging::accessLogCloseCode(*session));
   }
-  // The session belongs to whichever service its authority+path matched at setup.
-  if (auto name = listener.match(session->getAuthority(), session->getPath())) {
-    if (auto it = services_.find(*name); it != services_.end()) {
-      auto relay = it->second.relay;
-      runOnExec(relay->getRelayExec(), [relay, sessionId = session->sessionId()] {
-        relay->onSessionEnd(sessionId);
-      });
-    }
+  XDCHECK(onExecutor(session->getExecutor())) << "teardown off the session's executor";
+  // The relay chosen at SETUP, not a fresh match: a service added since may match now.
+  if (auto relay = MoqxRelaySession::takeRelay(*session)) {
+    runOnExec(relay->getRelayExec(), [relay, sessionId = session->sessionId()] {
+      relay->onSessionEnd(sessionId);
+    });
   }
   // Per-session auth state lives on the session's AuthFilter and is released
   // when the session drops it.
@@ -391,16 +358,23 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::validateAu
     std::shared_ptr<MoQSession> session
 ) {
   // Match service by authority + path
-  auto matchedName = listener.match(session->getAuthority(), session->getPath());
+  auto* entry = listener.match(session->getAuthority(), session->getPath());
   auto accessLogContext = MoqxRelaySession::accessLogContextOf(*session);
   if (accessLogContext) {
     accessLogContext->update(logging::accessLogSetup(
         *session,
-        std::string(matchedName.value_or("")),
+        entry ? entry->name : std::string(),
         std::string(accessLogPeerClass(clientSetup))
     ));
   }
-  auto result = authorizeSession(listener, clientSetup, session, matchedName, accessLogContext);
+  folly::Expected<folly::Unit, SessionCloseErrorCode> result;
+  if (entry) {
+    result = authorizeSession(listener, clientSetup, session, *entry, accessLogContext);
+  } else {
+    XLOG(ERR) << "No service matched on listener '" << listener.name()
+              << "' authority=" << session->getAuthority() << " path=" << session->getPath();
+    result = folly::makeUnexpected(SessionCloseErrorCode::INVALID_AUTHORITY);
+  }
   if (accessLogContext) {
     if (result.hasValue()) {
       accessLogContext->writeSetup(logging::AccessLogStatus::Ok);
@@ -418,23 +392,15 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     const ListenerMatcher& listener,
     const ClientSetup& clientSetup,
     const std::shared_ptr<MoQSession>& session,
-    std::optional<std::string_view> matchedName,
+    ServiceEntry& entry,
     std::shared_ptr<logging::AccessLogSessionContext> accessLogContext
 ) {
   const auto& authority = session->getAuthority();
   const auto& path = session->getPath();
-  if (!matchedName) {
-    XLOG(ERR) << "No service matched on listener '" << listener.name()
-              << "' authority=" << authority << " path=" << path;
-    return folly::makeUnexpected(SessionCloseErrorCode::INVALID_AUTHORITY);
-  }
 
   // Route: verify the setup token, then install the session's filter handlers.
   // createPublisher/SubscriberFilter wraps the relay in cross-exec filters when
   // the service runs on a dedicated relay thread.
-  auto it = services_.find(*matchedName);
-  XCHECK(it != services_.end()) << "Service '" << *matchedName << "' matched but no entry found";
-  auto& entry = it->second;
   auto grants = auth::authenticateSetup(*entry.verifier, clientSetup.params);
   if (grants.hasError()) {
     XLOG(ERR) << "Authorization failed on listener '" << listener.name()
@@ -479,6 +445,11 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   auto settings = session->getMoqSettings();
   settings.bufferingThresholds.perSubscription = config::subscriptionBufferBytes(entry.config);
   session->setMoqSettings(settings);
+  XDCHECK(onExecutor(session->getExecutor())) << "SETUP off the session's executor";
+  // Last step before success, so a failed SETUP never records a service.
+  if (auto* accepted = dynamic_cast<MoqxRelaySession*>(session.get())) {
+    accepted->bindRelay(entry.relay);
+  }
   return folly::unit;
 }
 
@@ -488,18 +459,7 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
     std::optional<std::string> trackName,
     size_t limit
 ) const {
-  struct Service {
-    std::string name;
-    std::shared_ptr<MoqxRelay> relay;
-    MoqxRelay::TrackMatch match;
-  };
-
-  std::vector<Service> services;
-  for (const auto& [name, entry] : services_) {
-    if (serviceName.empty() || name == serviceName) {
-      services.push_back({name, entry.relay, {}});
-    }
-  }
+  const auto services = snapshotServices(serviceName);
 
   auto matchOn = [](std::shared_ptr<MoqxRelay> relay,
                     const TrackNamespace& ns,
@@ -521,10 +481,10 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
   }
 
   TrackMetricsResult result;
-  auto matches = co_await folly::coro::collectAllRange(std::move(matchTasks));
-  for (size_t i = 0; i < services.size(); ++i) {
-    result.matched += matches[i].matched;
-    services[i].match = std::move(matches[i]);
+  // matches[i] belongs to services[i].
+  const auto matches = co_await folly::coro::collectAllRange(std::move(matchTasks));
+  for (const auto& match : matches) {
+    result.matched += match.matched;
   }
 
   if (result.matched > limit) {
@@ -537,12 +497,12 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
   std::vector<folly::coro::Task<stats::TrackCountersMap>> countTasks;
   counted.reserve(services.size());
   countTasks.reserve(services.size());
-  for (const auto& service : services) {
-    if (service.match.keys.empty()) {
+  for (size_t i = 0; i < services.size(); ++i) {
+    if (matches[i].keys.empty()) {
       continue;
     }
-    counted.push_back(service.name);
-    countTasks.push_back(service.relay->trackStatsRegistry().aggregateAsync(service.match.keys));
+    counted.push_back(services[i].name);
+    countTasks.push_back(services[i].relay->trackStatsRegistry().aggregateAsync(matches[i].keys));
   }
 
   auto counters = co_await folly::coro::collectAllRange(std::move(countTasks));
@@ -621,21 +581,8 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
   }
   visitor.onRelayBegin(relayID_, activeSessions);
 
-  // Copied by value: services_ belongs to this executor and must not be read
-  // after the first hop below.
-  struct Service {
-    std::string name;
-    std::shared_ptr<MoqxRelay> relay;
-    const PeeringBackend* peering;
-    bool upstreamList; // the service configured an `upstreams` list
-  };
-  std::vector<Service> services;
-  services.reserve(services_.size());
-  for (const auto& [name, entry] : services_) {
-    services.push_back(
-        Service{name, entry.relay, entry.peering.get(), !entry.config.upstreams.empty()}
-    );
-  }
+  // Copied before the first hop below; the lock is not held across it.
+  auto services = snapshotServices();
 
   for (auto& service : services) {
     if (!visitor.alive()) {
@@ -653,6 +600,74 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
     visitor.onServiceEnd();
   }
   visitor.onRelayEnd();
+}
+
+std::vector<MoqxRelayContext::ServiceRef> MoqxRelayContext::snapshotServices(std::string_view name
+) const {
+  std::vector<ServiceRef> out;
+  auto table = services_.rlock();
+  auto add = [&](const std::string& serviceName, const ServiceEntry& entry) {
+    out.push_back({serviceName, entry.relay, entry.peering.get(), !entry.config.upstreams.empty()});
+  };
+  if (!name.empty()) {
+    if (auto it = table->find(name); it != table->end()) {
+      add(it->first, *it->second);
+    }
+    return out;
+  }
+  out.reserve(table->size());
+  for (const auto& [serviceName, entry] : *table) {
+    add(serviceName, *entry);
+  }
+  return out;
+}
+
+std::vector<MoqxRelayContext::ServiceEntry*> MoqxRelayContext::entries() const {
+  std::vector<ServiceEntry*> out;
+  auto table = services_.rlock();
+  out.reserve(table->size());
+  for (const auto& [name, entry] : *table) {
+    out.push_back(entry.get());
+  }
+  return out;
+}
+
+std::shared_ptr<const MoqxRelayContext::ThreadServiceView>
+MoqxRelayContext::buildView(const ServiceTable& table) const {
+  auto view = std::make_shared<ThreadServiceView>();
+  folly::F14FastMap<std::string, config::ServiceConfig> configs;
+  for (const auto& [name, entry] : table) {
+    configs.emplace(name, entry->config);
+    view->services.emplace(name, entry.get());
+  }
+  // try_emplace skips a listener that is already present, so each matcher is built once.
+  for (const auto& [name, entry] : table) {
+    for (const auto& listener : entry->config.listeners) {
+      view->listenerMatchers.try_emplace(listener, configs, listener);
+    }
+  }
+  return view;
+}
+
+void MoqxRelayContext::installServiceViews(
+    const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& evbs
+) {
+  // Waiting on the loop we are running on would deadlock. A loop that has not
+  // started yet is fine: the swap runs once it does.
+  for (const auto& ka : evbs) {
+    XCHECK(!ka->inRunningEventBaseThread())
+        << "installServiceViews: must not be called from a target EventBase's own thread";
+  }
+
+  // One view for every thread, built under the read lock and released before waiting on them.
+  auto view = buildView(*services_.rlock());
+
+  std::vector<folly::SemiFuture<folly::Unit>> pending;
+  pending.reserve(evbs.size());
+  for (size_t i = 0; i < evbs.size(); ++i) {
+    pending.push_back(folly::via(evbs[i].get(), [this, view] { *tlServiceView_ = view; }).semi());
+  }
+  folly::collectAll(std::move(pending)).get();
 }
 
 } // namespace openmoq::moqx
