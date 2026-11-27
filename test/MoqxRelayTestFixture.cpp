@@ -98,7 +98,8 @@ void MoQRelayTest::resetRelay(
   peering_ = std::make_unique<MoqtRelayBackend>(
       relay_,
       config::ServiceConfig{},
-      relayHopID ? std::optional(relayHopID) : std::nullopt
+      relayHopID ? std::optional(relayHopID) : std::nullopt,
+      UpstreamVerifiers{}
   );
   relay_->setPeering(peering_.get());
   relay_->setReciprocalPeerHandler(peering_->reciprocalMoqtPeerHandler());
