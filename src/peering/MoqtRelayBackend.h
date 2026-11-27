@@ -25,10 +25,15 @@ namespace openmoq::moqx {
 
 class MoqxRelay;
 
+// Returns nullptr to use the system CAs. Throws if tls.ca_cert cannot be loaded.
+std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::UpstreamTlsConfig& tls
+);
+
 // Relay peering over MoQT sessions: dials the service's configured upstream relays, and
 // reciprocates a peer relay's SUBSCRIBE_NAMESPACE.
 class MoqtRelayBackend : public PeeringBackend, public ReciprocalMoqtPeerHandler {
 public:
+  // Throws std::runtime_error naming the upstream if its TLS settings cannot be loaded.
   MoqtRelayBackend(
       std::shared_ptr<MoqxRelay> relay,
       const config::ServiceConfig& service,
@@ -75,6 +80,7 @@ public:
 private:
   void startUpstream(
       const config::UpstreamConfig& cfg,
+      std::shared_ptr<fizz::CertificateVerifier> verifier,
       const std::shared_ptr<moxygen::MoQFollyExecutorImpl>& workerExec
   );
 
@@ -86,6 +92,8 @@ private:
   // MoQ Cluster's codec, set when this relay has a Hop ID.
   std::shared_ptr<const RouteCodec> clusterCodec_;
   std::vector<config::UpstreamConfig> configs_;
+  // Parallel to configs_. A null element means "use the system CAs".
+  std::vector<std::shared_ptr<fizz::CertificateVerifier>> verifiers_;
   std::optional<uint64_t> hopID_;
   uint64_t subscriptionBufferBytes_;
   std::shared_ptr<logging::AccessLog> accessLog_;

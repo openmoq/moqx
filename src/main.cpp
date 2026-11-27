@@ -198,13 +198,20 @@ int main(int argc, char* argv[]) {
   // === 6. Initialize services ===
   // Construct and configure the application's own services
   // (MoqxRelayContext, MoqxRelayServer, etc.)
-  auto context = std::make_shared<MoqxRelayContext>(
-      config.services,
-      config.relayID,
-      config.useRelayThread,
-      config.useLocalForwarders,
-      config.cluster
-  );
+  std::shared_ptr<MoqxRelayContext> context;
+  try {
+    context = std::make_shared<MoqxRelayContext>(
+        config.services,
+        config.relayID,
+        config.useRelayThread,
+        config.useLocalForwarders,
+        config.cluster
+    );
+  } catch (const std::exception& e) {
+    // An unreadable upstream CA throws here, before any thread starts.
+    std::cerr << "Error: failed to initialize services: " << e.what() << "\n";
+    return 1;
+  }
   context->setAccessLog(accessLog);
 
   // === 6a. Stats registry ===
@@ -264,6 +271,7 @@ int main(int argc, char* argv[]) {
   int exitCode = 0;
   if (!servers.empty()) {
     try {
+      context->installServiceViews(ioExecutor->getAllEventBases());
       context->initUpstreams(ioExecutor->getAllEventBases()[0].get());
     } catch (const std::exception& e) {
       std::cerr << "Error: failed to initialize upstreams: " << e.what() << "\n";
