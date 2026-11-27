@@ -160,7 +160,7 @@ TEST_F(SessionParticipantTest, AttachesParticipantToEachRequest) {
 TEST_F(SessionParticipantTest, AttachedParticipantCarriesTheBackendsRouting) {
   auto session = makeSession();
   auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
-  MoqtRelayBackend backend(relay, config::ServiceConfig{}, /*hopID=*/900);
+  MoqtRelayBackend backend(relay, config::ServiceConfig{}, /*hopID=*/900, UpstreamVerifiers{});
   auto relayPublisher = std::make_shared<NiceMock<MockPublisher>>();
   auto participant = std::make_shared<SessionParticipant>(
       relayPublisher,

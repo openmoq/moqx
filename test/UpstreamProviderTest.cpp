@@ -1071,7 +1071,8 @@ protected:
     peering_ = std::make_unique<MoqtRelayBackend>(
         relay_,
         config::ServiceConfig{},
-        /*hopID=*/std::nullopt
+        /*hopID=*/std::nullopt,
+        UpstreamVerifiers{}
     );
     relay_->setPeering(peering_.get());
     relay_->setReciprocalPeerHandler(peering_->reciprocalMoqtPeerHandler());
@@ -1169,7 +1170,8 @@ TEST_F(RelayUpstreamSubscribeRaceTest, BackendReportsItsDialedUpstream) {
       );
   config::ServiceConfig service;
   service.upstream = config::UpstreamConfig{.url = serverUrl().getUrl(), .tls = {.insecure = true}};
-  MoqtRelayBackend backend(relay_, service, /*hopID=*/std::nullopt);
+  MoqtRelayBackend
+      backend(relay_, service, /*hopID=*/std::nullopt, *buildUpstreamVerifiers(service));
   backend.start(&clientEvb());
   EXPECT_TRUE(backend.peersPending());
   for (int i = 0; i < 2000 && backend.peersPending(); ++i) {
@@ -1226,7 +1228,8 @@ TEST_F(RelayUpstreamSubscribeRaceTest, SubscribeDuringTheHandshakeWaitsForItsRou
       );
   config::ServiceConfig service;
   service.upstream = config::UpstreamConfig{.url = serverUrl().getUrl(), .tls = {.insecure = true}};
-  MoqtRelayBackend backend(relay_, service, /*hopID=*/std::nullopt);
+  MoqtRelayBackend
+      backend(relay_, service, /*hopID=*/std::nullopt, *buildUpstreamVerifiers(service));
   relay_->setPeering(&backend);
   backend.start(&clientEvb());
   auto pump = [&](auto done, int loops = 2000) {
@@ -1437,6 +1440,23 @@ TEST_F(UpstreamCACertSignedServerTest, ConnectsWhenTheConfiguredCASignedTheServe
 
 TEST_F(UpstreamCACertTest, RejectsAServerCertOutsideTheConfiguredCA) {
   EXPECT_FALSE(connectTrustingTestCA());
+}
+
+// One verifier per upstream: a list from a different mapping than the backend's is a bug.
+TEST(MoqtRelayBackendDeathTest, VerifierCountMustMatchTheUpstreams) {
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  config::ServiceConfig service;
+  service.upstream = config::UpstreamConfig{.url = "moqt://origin.example.com:4433/"};
+  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  EXPECT_DEATH(
+      MoqtRelayBackend(
+          relay,
+          service,
+          /*hopID=*/std::nullopt,
+          UpstreamVerifiers{nullptr, nullptr}
+      ),
+      "one verifier per upstream"
+  );
 }
 
 } // namespace openmoq::moqx::test
