@@ -97,7 +97,12 @@ protected:
 // A peer relay's relay token skips the grant checks, so an empty grant list does not block it.
 TEST_F(AuthFiltersTest, PeerRelaySkipsGrantChecks) {
   auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{}, "sg-sin-2-1");
-  MoqtRelayBackend backend(relay, config::ServiceConfig{}, /*hopID=*/std::nullopt);
+  MoqtRelayBackend backend(
+      relay,
+      config::ServiceConfig{},
+      /*hopID=*/std::nullopt,
+      UpstreamVerifiers{}
+  );
   AuthPublisherFilter filter(
       publisherInner_,
       verifier_,
@@ -128,7 +133,12 @@ TEST_F(AuthFiltersTest, PeerRelaySkipsGrantChecks) {
 // enough.
 TEST_F(AuthFiltersTest, RelayWithoutAnIdChecksGrantsForRelayTokens) {
   auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{}, /*relayID=*/"");
-  MoqtRelayBackend backend(relay, config::ServiceConfig{}, /*hopID=*/std::nullopt);
+  MoqtRelayBackend backend(
+      relay,
+      config::ServiceConfig{},
+      /*hopID=*/std::nullopt,
+      UpstreamVerifiers{}
+  );
   AuthPublisherFilter filter(
       publisherInner_,
       verifier_,

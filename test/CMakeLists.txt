@@ -164,6 +164,7 @@ moqx_add_gtest(moqx_admin_stats_test
     CborReaderTest.cpp
     QLogCaptureTest.cpp
     admin/AdminRequestLogTest.cpp
+    admin/AdminServerTest.cpp
     admin/StateResponseTest.cpp
     admin/StateStreamTest.cpp
     admin/TrackMetricsFormatTest.cpp
