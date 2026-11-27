@@ -1439,4 +1439,34 @@ TEST_F(UpstreamCACertTest, RejectsAServerCertOutsideTheConfiguredCA) {
   EXPECT_FALSE(connectTrustingTestCA());
 }
 
+config::UpstreamConfig makeUpstream(std::string url, config::UpstreamTlsConfig tls = {}) {
+  return config::UpstreamConfig{.url = std::move(url), .tls = std::move(tls)};
+}
+
+TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstream) {
+  config::ServiceConfig service;
+  service.upstreams = {
+      makeUpstream("moqt://one.example.com:4433/", {.insecure = true}),
+      makeUpstream("moqt://two.example.com:4433/", {.caCertFile = "/nonexistent/ca.pem"}),
+  };
+  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  try {
+    MoqtRelayBackend backend(relay, service, /*hopID=*/std::nullopt);
+    FAIL() << "expected the constructor to throw";
+  } catch (const std::runtime_error& e) {
+    EXPECT_THAT(e.what(), testing::HasSubstr("upstreams[1]"));
+    EXPECT_THAT(e.what(), testing::HasSubstr("moqt://two.example.com:4433/"));
+    EXPECT_THAT(e.what(), testing::HasSubstr("cannot load /nonexistent/ca.pem"));
+  }
+}
+
+TEST(MoqtRelayBackendTest, ConstructorAcceptsTheLegacySingleUpstreamAndNone) {
+  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  config::ServiceConfig service;
+  EXPECT_NO_THROW(MoqtRelayBackend(relay, service, /*hopID=*/std::nullopt));
+
+  service.upstream = makeUpstream("moqt://origin.example.com:4433/", {.insecure = true});
+  EXPECT_NO_THROW(MoqtRelayBackend(relay, service, /*hopID=*/std::nullopt));
+}
+
 } // namespace openmoq::moqx::test

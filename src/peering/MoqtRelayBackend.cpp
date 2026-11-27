@@ -14,6 +14,8 @@
 #include "relay/RelayExecUtil.h"
 #include "relay/SessionParticipant.h"
 
+#include <fizz/protocol/DefaultCertificateVerifier.h>
+
 #include <folly/CancellationToken.h>
 #include <folly/ScopeGuard.h>
 #include <folly/coro/Collect.h>
@@ -21,6 +23,9 @@
 #include <folly/logging/xlog.h>
 #include <moxygen/MoQVersions.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
+#include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
+
+#include <stdexcept>
 
 using namespace moxygen;
 
@@ -30,6 +35,7 @@ namespace {
 
 constexpr std::chrono::seconds kUpstreamConnectWaitTimeout(5);
 
+// The legacy single upstream, else the list.
 std::vector<config::UpstreamConfig> upstreamConfigs(const config::ServiceConfig& svc) {
   if (svc.upstream) {
     return {*svc.upstream};
@@ -39,6 +45,36 @@ std::vector<config::UpstreamConfig> upstreamConfigs(const config::ServiceConfig&
 
 } // namespace
 
+// Relay chaining requires draft 16+ for wildcard subscribeNamespace and
+// NAMESPACE messages on the bidi stream. Connections negotiating an earlier
+// draft will not receive namespace announcements from the upstream relay.
+std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::UpstreamTlsConfig& tls
+) {
+  if (tls.insecure) {
+    return std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>();
+  }
+  if (!tls.caCertFile) {
+    return nullptr; // nullptr = fizz uses system CAs
+  }
+  std::unique_ptr<fizz::DefaultCertificateVerifier> verifier;
+  fizz::Error err;
+  auto status = fizz::Status::Fail;
+  try {
+    status = fizz::DefaultCertificateVerifier::createFromCAFile(
+        verifier,
+        err,
+        fizz::VerificationContext::Client,
+        *tls.caCertFile
+    );
+  } catch (const std::exception& e) {
+    XLOG(WARN) << "upstream.tls.ca_cert: " << e.what();
+  }
+  if (status != fizz::Status::Success) {
+    throw std::runtime_error("upstream.tls.ca_cert: cannot load " + *tls.caCertFile);
+  }
+  return verifier;
+}
+
 MoqtRelayBackend::MoqtRelayBackend(
     std::shared_ptr<MoqxRelay> relay,
     const config::ServiceConfig& service,
@@ -47,21 +83,33 @@ MoqtRelayBackend::MoqtRelayBackend(
     : relay_(relay), relayExec_(relay->getRelayExec()), relayID_(relay->getRelayID()),
       clusterCodec_(hopID ? std::make_shared<const MoqClusterRouteCodec>(*hopID) : nullptr),
       configs_(upstreamConfigs(service)), hopID_(hopID),
-      subscriptionBufferBytes_(config::subscriptionBufferBytes(service)) {}
+      subscriptionBufferBytes_(config::subscriptionBufferBytes(service)) {
+  verifiers_.reserve(configs_.size());
+  for (size_t i = 0; i < configs_.size(); ++i) {
+    try {
+      verifiers_.push_back(makeUpstreamVerifier(configs_[i].tls));
+    } catch (const std::exception& e) {
+      throw std::runtime_error(
+          "upstreams[" + std::to_string(i) + "] (" + configs_[i].url + "): " + e.what()
+      );
+    }
+  }
+}
 
 void MoqtRelayBackend::start(folly::EventBase* workerEvb) {
   workerEvb_ = workerEvb;
   auto workerExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(workerEvb);
-  for (const auto& cfg : configs_) {
-    startUpstream(cfg, workerExec);
+  for (size_t i = 0; i < configs_.size(); ++i) {
+    startUpstream(configs_[i], std::move(verifiers_[i]), workerExec);
   }
+  verifiers_.clear(); // the providers hold what they need
 }
 
 void MoqtRelayBackend::startUpstream(
     const config::UpstreamConfig& cfg,
+    std::shared_ptr<fizz::CertificateVerifier> verifier,
     const std::shared_ptr<moxygen::MoQFollyExecutorImpl>& workerExec
 ) {
-  auto verifier = makeUpstreamVerifier(cfg.tls);
   auto relay = relay_.lock();
   XCHECK(relay) << "start() runs while the context holds the relay";
   auto* relayExec = relayExec_;

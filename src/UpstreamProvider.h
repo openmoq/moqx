@@ -13,6 +13,7 @@
 #include <folly/coro/Sleep.h>
 #include <folly/coro/Task.h>
 #include <functional>
+#include <memory>
 #include <moxygen/MoQClient.h>
 #include <moxygen/MoQSession.h>
 #include <moxygen/MoQTypes.h>
@@ -22,6 +23,7 @@
 #include <optional>
 #include <proxygen/lib/utils/URL.h>
 #include <string>
+#include <vector>
 
 namespace openmoq::moqx {
 
