@@ -31,7 +31,7 @@ trap cleanup EXIT
 "$(dirname "$0")/make_test_config.sh" "$LISTEN_PORT" "$ADMIN_PORT" --tmpdir "$TMPDIR" > "$TMPDIR/config.yaml"
 
 # Start moqx with the generated config in the background.
-"$BINARY" --config="$TMPDIR/config.yaml" &
+"$BINARY" --config="$TMPDIR/config.yaml" 2> >(tee "$TMPDIR/moqx.log" >&2) &
 MOQX_PID=$!
 
 # Wait for the admin server to become ready (up to 5 s).
@@ -71,5 +71,17 @@ if ! grep -qE '"uptime_seconds":[0-9]+' <<<"$RESPONSE"; then
   echo "FAIL: missing \"uptime_seconds\" field in response" >&2
   exit 1
 fi
+
+# The relay writes the request's log line once the request completes, which can follow the response.
+for i in $(seq 1 20); do
+  if grep -qE 'admin GET /info status=200 peer=\S+ ms=[0-9]+ bytes_in=0 bytes_out=[1-9]' "$TMPDIR/moqx.log"; then
+    break
+  fi
+  sleep 0.1
+  if [[ $i -eq 20 ]]; then
+    echo "FAIL: missing admin request log line for /info" >&2
+    exit 1
+  fi
+done
 
 echo "PASS"
