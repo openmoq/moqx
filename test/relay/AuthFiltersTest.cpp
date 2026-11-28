@@ -767,6 +767,13 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
       });
   std::promise<void> unsubscribed;
   EXPECT_CALL(*handle, unsubscribe(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  // unsubscribe() silences the publisher, so the relay has to be told the track ended.
+  std::promise<void> ended;
+  EXPECT_CALL(*consumer, publishDone(_)).WillOnce([&](PublishDone done) {
+    EXPECT_EQ(done.statusCode, PublishDoneStatusCode::TRACK_ENDED);
+    ended.set_value();
+    return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+  });
 
   PublishRequest pub;
   pub.requestID = RequestID(9);
@@ -780,6 +787,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
   );
   ASSERT_TRUE(reply.hasValue());
   EXPECT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_EQ(ended.get_future().wait_for(kRevalWait), std::future_status::ready);
 }
 
 TEST_F(AuthFiltersTest, RevalidationIgnoresARefusedPublish) {
