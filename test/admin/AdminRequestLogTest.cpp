@@ -13,6 +13,9 @@
 #include <proxygen/lib/http/HTTPMessage.h>
 
 #include "admin/AdminRequestLog.h"
+#include "logging/access/LineSink.h"
+#include "logging/access/MoqxAccessLog.h"
+#include "logging/access/TemplateEncoder.h"
 
 namespace openmoq::moqx::admin {
 
@@ -115,6 +118,98 @@ TEST_F(AdminRequestLogTest, AnAbortAfterTheHeadersLogsTheStatusAndTheError) {
   EXPECT_EQ(log_->records[0].status, 200);
   EXPECT_EQ(log_->records[0].error, proxygen::kErrorStreamAbort);
   EXPECT_THAT(formatAdminRequest(log_->records[0]), HasSubstr("status=200 "));
+}
+
+class CapturingTransport : public logging::AccessLogTransport {
+public:
+  explicit CapturingTransport(std::shared_ptr<std::string> out) : out_(std::move(out)) {}
+
+  folly::coro::Task<logging::AccessLogWriteResult>
+  write(const folly::IOBuf& data, std::span<const size_t>) override {
+    out_->append(data.to<std::string>());
+    co_return logging::AccessLogWriteResult{};
+  }
+  folly::coro::Task<void> close() override { co_return; }
+
+private:
+  std::shared_ptr<std::string> out_;
+};
+
+std::shared_ptr<logging::MoqxAccessLog>
+adminAccessLog(std::shared_ptr<std::string> out, bool selectAdmin) {
+  auto relayInfo = std::make_shared<const logging::AccessLogRelayInfo>();
+  auto encoder = logging::makeTemplateEncoder(
+      {{"admin", "$event $peer $method $path $http_status $status $bytes_in $bytes_out $error_class"
+       },
+       {"session", "$event"},
+       {"request", "$event"}},
+      {},
+      {}
+  );
+  CHECK(encoder.hasValue()) << encoder.error();
+  std::vector<std::unique_ptr<logging::AccessLogSink>> sinks;
+  sinks.push_back(std::make_unique<logging::LineSink>(
+      logging::AccessLogSinkOptions{.name = "main", .batchRecords = 1},
+      relayInfo,
+      std::move(*encoder),
+      std::make_unique<CapturingTransport>(std::move(out))
+  ));
+  logging::AccessLogServices services;
+  if (selectAdmin) {
+    logging::AccessLogSinkSelection selection;
+    selection.events[size_t(logging::AccessLogEvent::ADMIN)] = true;
+    services.admin.sinks.push_back(selection);
+  }
+  return std::make_shared<logging::MoqxAccessLog>(
+      relayInfo,
+      std::move(sinks),
+      std::move(services),
+      1024
+  );
+}
+
+TEST_F(AdminRequestLogTest, TheAccessLogWritesAdminRequestsWhenASinkSelectsThem) {
+  auto out = std::make_shared<std::string>();
+  auto accessLog = adminAccessLog(out, true);
+  accessLog->start();
+  auto requestLog = makeAdminRequestLog(accessLog);
+  ASSERT_TRUE(std::dynamic_pointer_cast<AccessLogAdminRequestLog>(requestLog));
+  EXPECT_TRUE(std::dynamic_pointer_cast<XlogAdminRequestLog>(requestLog));
+
+  AdminRequestRecord ok{
+      .method = "GET",
+      .path = "/info",
+      .peer = folly::SocketAddress("::1", 4321),
+      .status = 200,
+      .bytesOut = 100,
+  };
+  requestLog->write(ok);
+  AdminRequestRecord failed{
+      .method = "POST",
+      .path = "/cache/purge",
+      .peer = folly::SocketAddress("::1", 4322),
+      .status = 400,
+      .bytesIn = 2,
+      .error = proxygen::kErrorRead,
+  };
+  requestLog->write(failed);
+  accessLog->stop(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+
+  EXPECT_EQ(
+      *out,
+      folly::to<std::string>(
+          "ADMIN [::1]:4321 GET /info 200 ok 0 100 -\n",
+          "ADMIN [::1]:4322 POST /cache/purge 400 error 2 0 ",
+          proxygen::getErrorString(proxygen::kErrorRead),
+          "\n"
+      )
+  );
+}
+
+TEST_F(AdminRequestLogTest, WithoutAnAdminSinkOnlyTheRelayLogTakesAdminRequests) {
+  auto accessLog = adminAccessLog(std::make_shared<std::string>(), false);
+  EXPECT_FALSE(std::dynamic_pointer_cast<AccessLogAdminRequestLog>(makeAdminRequestLog(accessLog)));
+  EXPECT_FALSE(std::dynamic_pointer_cast<AccessLogAdminRequestLog>(makeAdminRequestLog(nullptr)));
 }
 
 } // namespace

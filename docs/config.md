@@ -707,7 +707,7 @@ services:
 | `sinks[].name` | `string` | required | Unique sink name. |
 | `sinks[].file` | `string` | required | The sink's output: a file opened in append mode, or `-` for stdout. It is the only output type for now. |
 | `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
-| `sinks[].format.{session,request,periodic}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
+| `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
 | `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
 
 In a rendered line, `-` means the field does not apply to the record or is not known, and
@@ -760,16 +760,48 @@ takes every class of events. An empty `sinks` list turns off the access log for 
 | `access_log.sample.periodic` | `double` | `1.0` | Fraction of a sampled session's subscriptions with `SUB_STATS` records. The choice is a hash of the session and request IDs. |
 | `access_log.periodic_interval_ms` | `uint32` | `5000` | Interval between a subscription's `SUB_STATS` records. Intervals end on wall-clock multiples of the interval. |
 | `access_log.sinks[].name` | `string` | required | A sink from `logging.access_log.sinks`, listed at most once. |
-| `access_log.sinks[].events` | `[string]` | every class | Classes (`session`, `request`, `periodic`) and event names (`SETUP`, `SUBSCRIBE`, `FETCH`, ...). `NAMESPACE`, `NAMESPACE_DONE` and `PUBLISH_BLOCKED` are written only to sinks that list them by name or by `messages`. |
+| `access_log.sinks[].events` | `[string]` | every session class | Classes (`session`, `request`, `periodic`) and event names (`SETUP`, `SUBSCRIBE`, `FETCH`, ...). `NAMESPACE`, `NAMESPACE_DONE` and `PUBLISH_BLOCKED` are written only to sinks that list them by name or by `messages`. |
 | `access_log.sinks[].peer_classes` | `[string]` | all | Only sessions of these peer classes. A session is `relay-peer` when the relay opened it upstream, or when its CLIENT_SETUP carries a MoQ Cluster HOP_ID and [`cluster`](#cluster) is enabled. Every other session is `participant`. |
 | `access_log.sinks[].errors_only` | `bool` | `false` | Write only error records. |
 | `access_log.sinks[].unsampled_errors` | `bool` | `true` | Write error records from sessions that `sample.session` did not sample. With `false`, the sink does not write any record for those sessions. The relay does not install the access log filters on an unsampled session whose sinks all set `false`. |
+
+#### Admin requests
+
+`admin.access_log.sinks` writes one `ADMIN` line per [admin server](#admin-server) request
+to the listed sinks. A service cannot select the `admin` class. Admin requests are not
+sampled. A request that failed, or got a 4xx or 5xx status, is an error record. The relay's own
+log also gets one line per admin request.
+
+```yaml
+admin:
+  # address, port, ...
+  access_log:
+    sinks:
+      - { name: control }
+      - { name: errors, errors_only: true }
+```
+
+The default `admin` line is `$schema $time $event $peer $method $path $http_status $status
+$latency_ms $bytes_in $bytes_out $error_class`, with the sink's prefix up to `$event`.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `method`, `path` | admin | The HTTP method, and the path without its query. |
+| `http_status` | admin | The response status. proxygen answers a request that it could not read with 400, and one that timed out with 408. |
+| `status`, `latency_ms` | session, request, admin | On an `ADMIN` line, `ok` or `error`, and the time from the request headers to the end of the request. |
+| `bytes_in`, `bytes_out` | admin | Request and response body bytes. |
+| `error_class` | session, request, admin | On an `ADMIN` line, the proxygen error that ended the request, such as `Read` or `Timeout`. |
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `admin.access_log.sinks[].name` | `string` | required | A sink from `logging.access_log.sinks`, listed at most once. |
+| `admin.access_log.sinks[].errors_only` | `bool` | `false` | Write only error records. |
 
 #### Lifecycle
 
 | Field | Lifecycle |
 |---|---|
-| `logging.access_log`, `access_log` | Static — requires restart |
+| `logging.access_log`, `access_log`, `admin.access_log` | Static — requires restart |
 
 ---
 

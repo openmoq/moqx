@@ -374,6 +374,19 @@ struct ParsedCacheConfig {
       default_max_cache_duration_s;
 };
 
+struct ParsedAdminAccessLogSink {
+  rfl::Description<"Sink name, from logging.access_log.sinks", std::string> name;
+  rfl::Description<"Write only failed admin requests (default: false)", std::optional<bool>>
+      errors_only;
+};
+
+struct ParsedAdminAccessLogConfig {
+  rfl::Description<
+      "Access log sinks that admin requests go to",
+      std::vector<ParsedAdminAccessLogSink>>
+      sinks;
+};
+
 struct ParsedAdminConfig {
   rfl::Description<"HTTP admin server port, 1-65535", uint16_t> port;
   rfl::Description<"Bind address", std::string> address;
@@ -391,6 +404,10 @@ struct ParsedAdminConfig {
       "Ceiling on the limit parameter accepted by /metrics/track (default 1000)",
       std::optional<uint32_t>>
       track_metrics_endpoint_max_limit;
+  rfl::Description<
+      "Also write admin requests to access log sinks (default: only the relay's own log)",
+      std::optional<ParsedAdminAccessLogConfig>>
+      access_log;
 };
 
 struct ParsedUpstreamTlsConfig {
@@ -679,6 +696,7 @@ struct ParsedAccessLogFormatConfig {
   rfl::Description<"Template for session records", std::optional<std::string>> session;
   rfl::Description<"Template for request records", std::optional<std::string>> request;
   rfl::Description<"Template for periodic records", std::optional<std::string>> periodic;
+  rfl::Description<"Template for admin request records", std::optional<std::string>> admin;
   rfl::Description<
       "Per-event templates that replace the class template, keyed by event name",
       std::optional<std::map<std::string, std::string>>>

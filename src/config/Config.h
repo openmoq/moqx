@@ -282,6 +282,7 @@ struct AdminConfig {
   bool trackMetricsEnabled{false};
   uint32_t trackMetricsLimit{10};
   uint32_t trackMetricsMaxLimit{1000};
+  std::vector<AccessLogSinkSelectionConfig> accessLogSinks;
 };
 
 struct MLogConfig {

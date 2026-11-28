@@ -21,7 +21,8 @@ namespace openmoq::moqx::logging {
 folly::Expected<std::shared_ptr<MoqxAccessLog>, std::string>
 makeAccessLog(const config::Config& config);
 
-// Class names in the events list expand to their events, and an empty list takes every class.
+// Class names in the events list expand to their events. An empty list takes every class but
+// admin.
 // sink is the selected sink's index in logging.access_log.sinks.
 AccessLogSinkSelection
 makeAccessLogSinkSelection(const config::AccessLogSinkSelectionConfig& selection, size_t sink);

@@ -13,6 +13,9 @@ namespace openmoq::moqx::logging {
 
 namespace {
 
+constexpr std::string_view kAdminFields =
+    "$peer $method $path $http_status $status $latency_ms $bytes_in $bytes_out $error_class";
+
 AccessLogTemplate mustParse(std::string_view text, const AccessLogStaticVars& staticVars = {}) {
   auto tmpl = AccessLogTemplate::parse(text, staticVars);
   XCHECK(tmpl.hasValue()) << tmpl.error();
@@ -83,6 +86,10 @@ std::optional<std::string> TemplateEncoder::alignPrefixes(const AccessLogStaticV
                    "$d_bytes_acked $objects $bytes",
           staticVars
       );
+    }
+    auto& admin = classTemplates_[size_t(AccessLogClass::Admin)];
+    if (!admin) {
+      admin = mustParse(prefix + " " + std::string(kAdminFields), staticVars);
     }
     for (auto& tmpl : classTemplates_) {
       if (!tmpl) {

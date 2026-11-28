@@ -294,5 +294,45 @@ TEST(TemplateEncoderTest, AStaticVarInThePrefixReachesLogDropped) {
   EXPECT_EQ(out, "pop=iad3 LOG_DROPPED 4");
 }
 
+AccessLogRecord adminRecord() {
+  AccessLogRecord r;
+  r.event = AccessLogEvent::ADMIN;
+  r.time = kTime;
+  auto info = std::make_shared<AccessLogSessionInfo>();
+  info->peer = "[::1]:4321";
+  info->path = "/cache/purge";
+  r.session = std::move(info);
+  r.method = "POST";
+  r.httpStatus = 400;
+  r.status = AccessLogStatus::Error;
+  r.latencyMs = 3;
+  r.bytesIn = 5;
+  r.bytesOut = 0;
+  r.errorClass = "Read";
+  return r;
+}
+
+TEST(TemplateEncoderTest, TheDefaultAdminLineTakesTheSharedPrefix) {
+  auto encoder = makeTemplateEncoder({}, {}, {});
+  ASSERT_TRUE(encoder.hasValue()) << encoder.error();
+  AccessLogRelayInfo relayInfo;
+  std::string out;
+  encoder->encode(adminRecord(), AccessLogRenderContext{relayInfo, 0}, out);
+  EXPECT_EQ(
+      out,
+      "moqx.v1 2026-10-09T17:02:10.020Z ADMIN [::1]:4321 POST /cache/purge 400 error 3 5 0 Read"
+  );
+}
+
+TEST(TemplateEncoderTest, ASinkFormatsTheAdminClass) {
+  auto encoder =
+      makeTemplateEncoder({{"admin", "$schema $time $event $method $http_status $req"}}, {}, {});
+  ASSERT_TRUE(encoder.hasValue()) << encoder.error();
+  AccessLogRelayInfo relayInfo;
+  std::string out;
+  encoder->encode(adminRecord(), AccessLogRenderContext{relayInfo, 0}, out);
+  EXPECT_EQ(out, "moqx.v1 2026-10-09T17:02:10.020Z ADMIN POST 400 -");
+}
+
 } // namespace
 } // namespace openmoq::moqx::logging

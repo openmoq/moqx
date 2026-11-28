@@ -18,7 +18,7 @@ namespace openmoq::moqx::logging {
 
 namespace {
 
-constexpr std::array<std::string_view, 22> kEventNames = {
+constexpr std::array<std::string_view, 23> kEventNames = {
     "SETUP",
     "GOAWAY",
     "SESSION_END",
@@ -40,12 +40,13 @@ constexpr std::array<std::string_view, 22> kEventNames = {
     "NAMESPACE_DONE",
     "PUBLISH_BLOCKED",
     "SUB_STATS",
+    "ADMIN",
     "LOG_DROPPED",
 };
 static_assert(kEventNames.size() == size_t(AccessLogEvent::LOG_DROPPED) + 1);
 
-constexpr std::array<std::string_view, 4> kClassNames =
-    {"session", "request", "periodic", "internal"};
+constexpr std::array<std::string_view, 5> kClassNames =
+    {"session", "request", "periodic", "admin", "internal"};
 
 void appendUint(uint64_t value, std::string& out) {
   fmt::format_to(std::back_inserter(out), "{}", value);
@@ -229,6 +230,7 @@ bool renderValue(const Value& value, AccessLogTextForm form, std::string& out) {
 constexpr uint8_t kSession = accessLogClassBit(AccessLogClass::Session);
 constexpr uint8_t kRequest = accessLogClassBit(AccessLogClass::Request);
 constexpr uint8_t kPeriodic = accessLogClassBit(AccessLogClass::Periodic);
+constexpr uint8_t kAdmin = accessLogClassBit(AccessLogClass::Admin);
 constexpr uint8_t kInternal = accessLogClassBit(AccessLogClass::Internal);
 constexpr uint8_t kAll = kAllAccessLogClasses;
 
@@ -277,14 +279,14 @@ const auto kVars = std::to_array<AccessLogVar>({
 
     // Session and request
     {"status",
-     kSession | kRequest,
+     kSession | kRequest | kAdmin,
      kPlain,
      +[](const Rec& r, const Ctx&) -> Value {
        return r.status ? Value{statusName(*r.status)} : Value{};
      }},
-    {"latency_ms", kSession | kRequest, kPlain, MOQX_RECORD_OPT(latencyMs)},
+    {"latency_ms", kSession | kRequest | kAdmin, kPlain, MOQX_RECORD_OPT(latencyMs)},
     {"error_code", kSession | kRequest, kPlain, MOQX_RECORD_OPT(errorCode)},
-    {"error_class", kSession | kRequest, kEscaped, MOQX_RECORD_TEXT(errorClass)},
+    {"error_class", kSession | kRequest | kAdmin, kEscaped, MOQX_RECORD_TEXT(errorClass)},
     {"reason", kSession | kRequest, kEscaped, MOQX_RECORD_TEXT(reason)},
     {"dir", kSession | kRequest | kPeriodic, kPlain, valueDir},
 
@@ -373,6 +375,12 @@ const auto kVars = std::to_array<AccessLogVar>({
     {"d_status_objects", kPeriodic, kPlain, MOQX_RECORD_OPT(dStatusObjects)},
     {"d_resets", kPeriodic, kPlain, MOQX_RECORD_OPT(dResets)},
 
+    // Admin
+    {"method", kAdmin, kEscaped, MOQX_RECORD_TEXT(method)},
+    {"http_status", kAdmin, kPlain, MOQX_RECORD_OPT(httpStatus)},
+    {"bytes_in", kAdmin, kPlain, MOQX_RECORD_OPT(bytesIn)},
+    {"bytes_out", kAdmin, kPlain, MOQX_RECORD_OPT(bytesOut)},
+
     // Internal
     {"dropped", kInternal, kPlain, MOQX_RECORD_OPT(dropped)},
 });
@@ -397,6 +405,8 @@ AccessLogClass accessLogClass(AccessLogEvent event) {
     return AccessLogClass::Session;
   case AccessLogEvent::SUB_STATS:
     return AccessLogClass::Periodic;
+  case AccessLogEvent::ADMIN:
+    return AccessLogClass::Admin;
   case AccessLogEvent::LOG_DROPPED:
     return AccessLogClass::Internal;
   default:

@@ -16,6 +16,10 @@
 #include <proxygen/httpserver/RequestHandlerFactory.h>
 #include <proxygen/lib/http/ProxygenErrorEnum.h>
 
+namespace openmoq::moqx::logging {
+class MoqxAccessLog;
+}
+
 namespace openmoq::moqx::admin {
 
 // One admin HTTP request.
@@ -30,7 +34,7 @@ struct AdminRequestRecord {
   uint64_t latencyMs{0};
   uint64_t bytesIn{0};
   uint64_t bytesOut{0};
-  // Set when the request ended in an error instead of a complete response.
+  // Set when the request ended in an error.
   std::optional<proxygen::ProxygenError> error;
 };
 
@@ -48,6 +52,22 @@ public:
 };
 
 std::string formatAdminRequest(const AdminRequestRecord& record);
+
+// Writes the relay log line, and an ADMIN record to the access log sinks that admin.access_log
+// selects. A request that failed or got a 4xx or 5xx status is an error record.
+class AccessLogAdminRequestLog : public XlogAdminRequestLog {
+public:
+  explicit AccessLogAdminRequestLog(std::shared_ptr<logging::MoqxAccessLog> log)
+      : log_(std::move(log)) {}
+  void write(const AdminRequestRecord& record) override;
+
+private:
+  std::shared_ptr<logging::MoqxAccessLog> log_;
+};
+
+// Adds the access log when admin.access_log selects one of its sinks.
+std::shared_ptr<AdminRequestLog>
+makeAdminRequestLog(std::shared_ptr<logging::MoqxAccessLog> accessLog);
 
 // Wraps each admin request handler in a filter that writes the request's record when it ends.
 class AdminRequestLogFilterFactory : public proxygen::RequestHandlerFactory {
