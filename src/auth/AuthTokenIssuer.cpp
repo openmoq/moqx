@@ -10,7 +10,7 @@
 #include "auth/Es256Key.h"
 #include "auth/HmacKey.h"
 
-#include <openssl/rand.h>
+#include <folly/Random.h>
 
 #include <algorithm>
 #include <array>
@@ -126,9 +126,7 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
   grants.audiences = options.audiences;
   if (options.replayProtected) {
     std::array<unsigned char, 16> id{};
-    if (RAND_bytes(id.data(), static_cast<int>(id.size())) != 1) {
-      throw std::runtime_error("could not generate cti");
-    }
+    folly::Random::secureRandom(id.data(), id.size());
     grants.cti = std::string(reinterpret_cast<const char*>(id.data()), id.size());
     grants.replayProtected = true;
   }

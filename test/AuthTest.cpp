@@ -974,3 +974,34 @@ TEST(AuthTest, ReplayBindingIsPerConnectionInAuthenticateSetupAndAuthorize) {
   ASSERT_TRUE(stolen.hasError());
   EXPECT_EQ(stolen.error(), AuthError::Replayed);
 }
+
+// iss and cti may both hold NUL bytes, so the replay key must keep the two apart.
+TEST(AuthTest, ReplayBindingKeepsIssuerAndCtiApart) {
+  auto config = makeConfig();
+  config.issuers = {"a", std::string("a\0b", 3)};
+  AuthTokenVerifier verifier(config);
+  auto first = replayGrants(std::string("b\0c", 3));
+  first.issuer = "a";
+  auto second = replayGrants("c");
+  second.issuer = std::string("a\0b", 3);
+
+  EXPECT_TRUE(verifier.verify(makeToken(first), 1).hasValue());
+  EXPECT_TRUE(verifier.verify(makeToken(second), 2).hasValue());
+  EXPECT_TRUE(verifier.verify(makeToken(first), 2).hasError());
+}
+
+TEST(AuthTest, ReplayCacheForgetsTheLeastRecentlyUsedTokenWhenFull) {
+  auto config = makeConfig();
+  config.replayCacheSize = 2;
+  AuthTokenVerifier verifier(config);
+  const auto first = makeToken(replayGrants("id-a"));
+  const auto second = makeToken(replayGrants("id-b"));
+
+  EXPECT_TRUE(verifier.verify(first, 1).hasValue());
+  EXPECT_TRUE(verifier.verify(second, 1).hasValue());
+  EXPECT_TRUE(verifier.verify(first, 1).hasValue()); // second is now the least recently used
+  EXPECT_TRUE(verifier.verify(makeToken(replayGrants("id-c")), 1).hasValue()); // evicts second
+
+  EXPECT_TRUE(verifier.verify(first, 2).hasError());
+  EXPECT_TRUE(verifier.verify(second, 2).hasValue());
+}
