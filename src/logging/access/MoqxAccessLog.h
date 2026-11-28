@@ -62,6 +62,8 @@ struct AccessLogServices {
   // For a session whose service is not in byName, or that does not have one.
   AccessLogServiceOptions defaults;
   std::map<std::string, AccessLogServiceOptions, std::less<>> byName;
+  // For admin server requests, which are not sampled.
+  AccessLogServiceOptions admin;
 };
 
 // Every sink takes every event, for every service.
@@ -93,6 +95,7 @@ public:
   AccessLogSessionGate
   gateSession(std::string_view service, std::string_view peerClass, std::string_view sampleKey)
       const override;
+  AccessLogSessionGate gateAdmin() const;
   AccessLogSinkMask
   eventMask(const AccessLogSessionGate& gate, AccessLogEvent event, bool isError) const override;
   // Thread-safe. On an EventBase thread, records are queued together at the end of the
@@ -173,6 +176,7 @@ private:
   // services_[0] is the defaults.
   std::vector<ServiceSelection> services_;
   std::map<std::string, uint32_t, std::less<>> serviceIndex_;
+  uint32_t adminService_{0};
   std::vector<std::chrono::steady_clock::time_point> lastFlush_;
   size_t queueLimit_;
   std::atomic<size_t> depth_{0};

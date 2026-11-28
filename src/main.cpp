@@ -223,7 +223,7 @@ int main(int argc, char* argv[]) {
   }
 
   // === 7. Start health checks / admin endpoints ===
-  admin::AdminServer adminServer;
+  admin::AdminServer adminServer(admin::makeAdminRequestLog(accessLog));
   admin::registerBuiltinRoutes(adminServer);
   admin::registerMetricsRoute(adminServer, statsRegistry);
   admin::registerCachePurgeRoute(adminServer, context);

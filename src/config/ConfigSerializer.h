@@ -388,6 +388,16 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.boolField("track_metrics_enabled", cfg.admin->trackMetricsEnabled);
     s.uintField("track_metrics_endpoint_default_limit", cfg.admin->trackMetricsLimit);
     s.uintField("track_metrics_endpoint_max_limit", cfg.admin->trackMetricsMaxLimit);
+    s.beginObject("access_log");
+    s.beginArray("sinks");
+    for (const auto& sink : cfg.admin->accessLogSinks) {
+      s.beginObject("");
+      s.stringField("name", sink.name);
+      s.boolField("errors_only", sink.errorsOnly);
+      s.endObject();
+    }
+    s.endArray();
+    s.endObject();
     s.endObject();
   } else {
     s.nullField("admin");

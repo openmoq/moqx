@@ -48,7 +48,8 @@ makeAccessLogSinkSelection(const config::AccessLogSinkSelectionConfig& selection
       continue;
     }
     auto message = accessLogMessage(event);
-    bool take = selection.events.empty() && !message;
+    bool take =
+        selection.events.empty() && !message && accessLogClass(event) != AccessLogClass::Admin;
     for (const auto& name : selection.events) {
       if (parseAccessLogEvent(name) == event || (message && name == kAccessLogMessages) ||
           (!message && parseAccessLogClass(name) == accessLogClass(event))) {
@@ -70,23 +71,31 @@ AccessLogServices makeAccessLogServices(const config::Config& config) {
     return services;
   }
   const auto& sinks = config.logging->access->sinks;
+  auto select = [&](const config::AccessLogSinkSelectionConfig& selection) {
+    auto it = std::find_if(sinks.begin(), sinks.end(), [&](const auto& sink) {
+      return sink.name == selection.name;
+    });
+    XCHECK(it != sinks.end()) << "the resolver checks sink names";
+    return makeAccessLogSinkSelection(selection, size_t(it - sinks.begin()));
+  };
   auto convert = [&](const config::AccessLogServiceConfig& accessLog) {
     AccessLogServiceOptions options;
     options.sessionSample = accessLog.sessionSample;
     options.periodicSample = accessLog.periodicSample;
     options.periodicInterval = std::chrono::milliseconds(accessLog.periodicIntervalMs);
     for (const auto& selection : accessLog.sinks) {
-      auto it = std::find_if(sinks.begin(), sinks.end(), [&](const auto& sink) {
-        return sink.name == selection.name;
-      });
-      XCHECK(it != sinks.end()) << "the resolver checks sink names";
-      options.sinks.push_back(makeAccessLogSinkSelection(selection, size_t(it - sinks.begin())));
+      options.sinks.push_back(select(selection));
     }
     return options;
   };
   services.defaults = convert(config.logging->access->serviceDefaults);
   for (const auto& [name, service] : config.services) {
     services.byName.emplace(name, convert(service.accessLog));
+  }
+  if (config.admin) {
+    for (const auto& selection : config.admin->accessLogSinks) {
+      services.admin.sinks.push_back(select(selection));
+    }
   }
   return services;
 }

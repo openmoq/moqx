@@ -28,12 +28,12 @@ public:
   encode(const AccessLogRecord& record, const AccessLogRenderContext& ctx, std::string& out) const;
 
   // Fails if two templates differ up to and including $event. Otherwise gives that
-  // prefix to the LOG_DROPPED line, the default SUB_STATS line, and each class without a
-  // template. staticVars are the ones that the templates were parsed with.
+  // prefix to the LOG_DROPPED line, the default SUB_STATS and ADMIN lines, and each class
+  // without a template. staticVars are the ones that the templates were parsed with.
   std::optional<std::string> alignPrefixes(const AccessLogStaticVars& staticVars = {});
 
 private:
-  std::array<std::optional<AccessLogTemplate>, 4> classTemplates_;
+  std::array<std::optional<AccessLogTemplate>, 5> classTemplates_;
   std::array<std::optional<AccessLogTemplate>, size_t(AccessLogEvent::LOG_DROPPED) + 1>
       eventTemplates_;
 };

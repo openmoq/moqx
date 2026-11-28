@@ -207,6 +207,29 @@ TEST(MoqxAccessLogTest, EachServiceSelectsItsSinksEventsAndPeerClasses) {
   EXPECT_EQ(log->gateSession("quiet", "viewer", "d").matched, 0u);
 }
 
+TEST(MoqxAccessLogTest, TheAdminGateReachesOnlyTheAdminSinks) {
+  std::vector<std::unique_ptr<AccessLogSink>> sinks;
+  for (int i = 0; i < 3; ++i) {
+    sinks.push_back(callbackSink(std::make_shared<Captured>()));
+  }
+  AccessLogServices services;
+  services.defaults.sinks = {allEvents(0)};
+  auto errors = allEvents(2);
+  errors.errorsOnly = true;
+  services.admin.sinks = {allEvents(1), errors};
+  auto log = makeLog(std::move(sinks), 1024, std::move(services));
+
+  auto admin = log->gateAdmin();
+  EXPECT_EQ(log->eventMask(admin, AccessLogEvent::ADMIN, false), 0b010u);
+  EXPECT_EQ(log->eventMask(admin, AccessLogEvent::ADMIN, true), 0b110u);
+  auto session = log->gateSession("", kAccessLogParticipant, "s1");
+  EXPECT_EQ(log->eventMask(session, AccessLogEvent::SETUP, false), 0b001u);
+
+  std::vector<std::unique_ptr<AccessLogSink>> one;
+  one.push_back(callbackSink(std::make_shared<Captured>()));
+  EXPECT_EQ(makeLog(std::move(one))->gateAdmin().matched, 0u);
+}
+
 TEST(MoqxAccessLogTest, ErrorsBypassSamplingAndErrorsOnlySinksTakeOnlyErrors) {
   std::vector<std::unique_ptr<AccessLogSink>> sinks;
   sinks.push_back(callbackSink(std::make_shared<Captured>()));
