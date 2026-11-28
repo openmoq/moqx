@@ -1,0 +1,79 @@
+/*
+ * Copyright (c) OpenMOQ contributors.
+ * This source code is licensed under the Apache 2.0 license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#pragma once
+
+#include <chrono>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <folly/Expected.h>
+#include <proxygen/lib/utils/URL.h>
+
+#include "logging/access/AccessLogSink.h"
+
+namespace proxygen::coro {
+class HTTPCoroSessionPool;
+class HTTPSourceReader;
+} // namespace proxygen::coro
+
+namespace openmoq::moqx::logging {
+
+struct OtlpSinkOptions {
+  // An OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs.
+  std::string endpoint;
+  std::chrono::milliseconds timeout{5000};
+  // Variable names to send. Empty sends every variable that applies to the record's class.
+  std::vector<std::string> fields;
+};
+
+// Exports records as OpenTelemetry log records, in OTLP/HTTP JSON. Each POST carries up to
+// one batch. Variables become typed attributes, and the relay's identity and vars become
+// resource attributes.
+class OtlpSink : public AccessLogSink {
+public:
+  // Fails on an invalid endpoint or an unknown field.
+  static folly::Expected<std::unique_ptr<OtlpSink>, std::string> make(
+      AccessLogSinkOptions options,
+      std::shared_ptr<const AccessLogRelayInfo> relayInfo,
+      OtlpSinkOptions otlp
+  );
+  ~OtlpSink() override;
+
+protected:
+  void addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override;
+  folly::coro::Task<AccessLogSinkWriteResult> writePending() override;
+  void dropRecords(size_t first, size_t count) override;
+  folly::coro::Task<void> closeOutput() override;
+
+private:
+  struct Response;
+
+  OtlpSink(
+      AccessLogSinkOptions options,
+      std::shared_ptr<const AccessLogRelayInfo> relayInfo,
+      proxygen::URL url,
+      std::chrono::milliseconds timeout,
+      std::vector<const AccessLogVar*> vars
+  );
+  void makePool();
+  static proxygen::coro::HTTPSourceReader makeReader(Response& response);
+  folly::coro::Task<Response> post(std::string body);
+
+  proxygen::URL url_;
+  std::chrono::milliseconds timeout_;
+  std::vector<const AccessLogVar*> vars_;
+  // The request body up to the log records array.
+  std::string bodyPrefix_;
+  // One JSON LogRecord per pending record.
+  std::deque<std::string> records_;
+  // Made on the access log's executor at the first write.
+  std::unique_ptr<proxygen::coro::HTTPCoroSessionPool> pool_;
+};
+
+} // namespace openmoq::moqx::logging

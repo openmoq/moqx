@@ -105,13 +105,16 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
     co_yield folly::coro::co_error(std::move(written.exception()));
   }
   auto result = std::move(*written);
-  XDCHECK_LE(result.records, pending_.size());
-  XDCHECK(result.status != AccessLogWriteStatus::Ok || result.records > 0);
-  for (size_t i = 0; i < result.records; ++i) {
+  XDCHECK_LE(result.records + result.rejected, pending_.size());
+  XDCHECK(result.status != AccessLogWriteStatus::Ok || result.records + result.rejected > 0);
+  pending_.erase(pending_.begin(), pending_.begin() + result.records);
+  for (size_t i = 0; i < result.rejected; ++i) {
+    lostSinceReport_ += pending_.front() ? pending_.front() : 1;
     pending_.pop_front();
   }
   partial_ = result.partial;
   stats_.records += result.records;
+  stats_.dropped += result.rejected;
   switch (result.status) {
   case AccessLogWriteStatus::Ok:
     retryDelay_ = {};
