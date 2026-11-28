@@ -22,7 +22,6 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -108,14 +107,18 @@ public:
   ) const;
 
 private:
-  // True the first time a proof cti is seen within its window; false for a replay or when full.
+  // True the first time a proof cti is seen within its window. now must be the time the proof's
+  // freshness was checked against, so a stall between the two checks cannot let a replay through.
   bool noteProofCti(
       const Grants& grants,
       const std::string& cti,
-      std::chrono::system_clock::time_point expiresAt
+      std::chrono::system_clock::time_point expiresAt,
+      std::chrono::system_clock::time_point now
   ) const;
-  mutable std::mutex proofMutex_;
-  mutable std::unordered_map<std::string, std::chrono::system_clock::time_point> proofCtis_;
+  // Seen proofs: token hash and cti -> when the proof goes stale. Sized by replay_cache_size.
+  mutable folly::Synchronized<
+      folly::EvictingCacheMap<std::string, std::chrono::system_clock::time_point>>
+      proofCtis_;
   mutable folly::Synchronized<folly::EvictingCacheMap<ReplayKey, ReplayEntry, folly::Hash>> replay_;
 };
 
