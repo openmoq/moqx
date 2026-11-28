@@ -97,6 +97,8 @@ services:
     #   # es256_keys: [{id: "issuer-main", public_key_file: "/etc/moqx/issuer-public.pem"}]
     #   require_setup_token: true            # Require a client_setup token during CLIENT_SETUP
     #   allow_request_token_override: true   # Let a per-request token count as one more candidate grant, alongside setup-token grants and anonymous_claim
+    #   audiences: ["relay.example.com"]   # Accepted CWT aud values. Omitted: any token carrying aud is rejected
+    #   issuers: ["https://issuer.example.com"]  # Accepted CWT iss values. Omitted: iss is not checked
     #   strict_claims: false       # Reject unsupported restrictions always; true also rejects informational claims
     #   max_tokens_per_message: 4  # Required directly or via service_defaults.auth; caps AUTHORIZATION_TOKEN params verified per message
     #   anonymous_claim:           # Statically-granted scopes applied to every request, with or without a token
