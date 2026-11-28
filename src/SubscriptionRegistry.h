@@ -227,6 +227,22 @@ public:
   // a publisher-terminated entry's forwarder goes empty.
   void remove(const moxygen::FullTrackName& ftn);
 
+  // True while ftn's entry is the one whose filter chain counts into ingest. A replaced
+  // publisher's chain outlives its entry and must not end the one that took its place.
+  bool isCurrentChain(const moxygen::FullTrackName& ftn, const IngestCounters* ingest) const;
+
+  // === Revocation ===
+
+  // Records which publisher the entry's in-flight upstream SUBSCRIBE went to.
+  void setPendingUpstream(
+      const moxygen::FullTrackName& ftn,
+      std::shared_ptr<const ParticipantInfo> upstream
+  );
+
+  // Refuses the completion of every in-flight upstream SUBSCRIBE that sessionId has been sent for
+  // a track under trackNamespace.
+  void revokePending(const moxygen::TrackNamespace& trackNamespace, moxygen::SessionId sessionId);
+
   // === Iteration ===
 
   struct EntryView {
@@ -259,6 +275,9 @@ private:
     ForwarderRef forwarder;
     EntryEpoch epoch;
     std::shared_ptr<const ParticipantInfo> upstream;
+    // Set while the upstream SUBSCRIBE is in flight, before upstream is.
+    std::shared_ptr<const ParticipantInfo> pendingUpstream;
+    bool revoked{false};
     std::shared_ptr<moxygen::Publisher> publisher;
     moxygen::RequestID requestID{0};
     // Bound to upstream->executor: the handle keeps the publisher's session alive.
