@@ -151,11 +151,9 @@ folly::Expected<std::shared_ptr<const std::vector<Grants>>, AuthError> authentic
     uint64_t connectionId = 0
 );
 
-// How long an authorized action may continue (moqt-reval, draft-02 section 2.2). Present only
-// when every source that authorizes the action expires and asks to be revalidated: the action
-// must end once `deadline` (the latest expiry among them) has passed, and until then the relay
-// re-checks at least every `interval`. Absent when the action is authorized by anything that does
-// not expire or does not ask for revalidation (anonymous_claim, a plain token).
+// Present only when every source that authorizes an action expires and asks to be revalidated: the
+// action must end at `deadline`, the latest expiry among them. `interval` is the shortest one asked
+// for.
 struct Revalidation {
   std::chrono::system_clock::time_point deadline;
   std::chrono::seconds interval;

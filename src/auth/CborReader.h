@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -35,6 +37,11 @@ constexpr uint8_t kAddlInfo1Byte = 24;
 constexpr uint8_t kAddlInfo2Byte = 25;
 constexpr uint8_t kAddlInfo4Byte = 26;
 constexpr uint8_t kAddlInfo8Byte = 27;
+
+// Under kMajorSimple, these select the float widths.
+constexpr uint8_t kAddlInfoHalf = kAddlInfo2Byte;
+constexpr uint8_t kAddlInfoSingle = kAddlInfo4Byte;
+constexpr uint8_t kAddlInfoDouble = kAddlInfo8Byte;
 
 constexpr char kNull = '\xf6';
 constexpr char kEmptyMap = '\xa0';
@@ -96,6 +103,43 @@ public:
       return true;
     }
     return false;
+  }
+
+  // Reads an integer or a float of any width.
+  bool readNumber(double& out) {
+    if (pos_ >= data_.size()) {
+      return false;
+    }
+    const auto addl = static_cast<unsigned char>(data_[pos_]) & cbor::kAddlInfoMask;
+    uint8_t major = 0;
+    uint64_t value = 0;
+    if (!readType(major, value)) {
+      return false;
+    }
+    if (major == cbor::kMajorUnsigned) {
+      out = static_cast<double>(value);
+      return true;
+    }
+    if (major == cbor::kMajorNegative) {
+      out = -1.0 - static_cast<double>(value);
+      return true;
+    }
+    if (major != cbor::kMajorSimple) {
+      return false;
+    }
+    switch (addl) {
+    case cbor::kAddlInfoHalf:
+      out = decodeHalf(static_cast<uint16_t>(value));
+      return true;
+    case cbor::kAddlInfoSingle:
+      out = std::bit_cast<float>(static_cast<uint32_t>(value));
+      return true;
+    case cbor::kAddlInfoDouble:
+      out = std::bit_cast<double>(value);
+      return true;
+    default:
+      return false;
+    }
   }
 
   bool readBytes(std::string_view& out) {
@@ -171,6 +215,22 @@ public:
   }
 
 private:
+  // IEEE 754 binary16: 1 sign, 5 exponent and 10 mantissa bits.
+  static double decodeHalf(uint16_t bits) {
+    const int exponent = (bits >> 10) & 0x1f;
+    const int mantissa = bits & 0x3ff;
+    double value = 0;
+    if (exponent == 0) {
+      value = std::ldexp(mantissa, -24);
+    } else if (exponent != 0x1f) {
+      value = std::ldexp(mantissa + 1024, exponent - 25);
+    } else {
+      value = mantissa == 0 ? std::numeric_limits<double>::infinity()
+                            : std::numeric_limits<double>::quiet_NaN();
+    }
+    return (bits & 0x8000) ? -value : value;
+  }
+
   bool readString(uint8_t expectedMajor, std::string_view& out) {
     uint8_t major = 0;
     uint64_t len = 0;
