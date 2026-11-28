@@ -240,15 +240,31 @@ PublishReply expireAfterPublishOk(
     PublishReply reply,
     MoQExecutor* exec,
     std::weak_ptr<AuthSubscriptionHandle> weakHandle,
+    std::weak_ptr<TrackConsumer> weakConsumer,
     auth::Revalidation revalidation
 ) {
   auto result = co_await std::move(reply);
   if (result.hasValue()) {
     if (auto handle = weakHandle.lock()) {
-      handle->expireAt(exec, "publish", revalidation, [](SubscriptionHandle& inner) {
-        // The relay ends the publisher's track with an unsubscribe; other actions are untouched.
-        inner.unsubscribe();
-      });
+      handle->expireAt(
+          exec,
+          "publish",
+          revalidation,
+          [weakConsumer = std::move(weakConsumer)](SubscriptionHandle& inner) {
+            // The session holds the consumer until the unsubscribe, which also silences it, so
+            // the track has to be ended here. Other actions are untouched.
+            auto consumer = weakConsumer.lock();
+            inner.unsubscribe();
+            if (consumer) {
+              consumer->publishDone(PublishDone{
+                  RequestID(0),
+                  PublishDoneStatusCode::TRACK_ENDED,
+                  0, // filled in by session
+                  "publisher authorization ended"
+              });
+            }
+          }
+      );
     }
   }
   co_return result;
@@ -509,6 +525,7 @@ AuthSubscriberFilter::publish(PublishRequest pub, std::shared_ptr<SubscriptionHa
         std::move(result.value().reply),
         exec_,
         std::move(weakWrapped),
+        result.value().consumer,
         *authResult.value().revalidation
     );
   }
