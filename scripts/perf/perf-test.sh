@@ -366,7 +366,7 @@ echo "Starting relay (quic_stack=$QUIC_STACK, use_relay_thread=$USE_RELAY_THREAD
 RELAY_RUN_ARGS=(
   --no-cache --ignore-path-mtu
   --bin        "$BINARY"
-  --bind       "::"        # all interfaces: the perf client may run on another box
+  --bind       "0.0.0.0"   # all IPv4 interfaces: the clients use IPv4 and may run on another box
   --port       "$RELAY_PORT"
   --admin-port "$RELAY_ADMIN_PORT"
   --endpoint   "$ENDPOINT"
