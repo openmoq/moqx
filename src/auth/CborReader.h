@@ -207,6 +207,10 @@ private:
     for (size_t i = 0; i < bytes; ++i) {
       value = (value << 8) | static_cast<unsigned char>(data_[pos_++]);
     }
+    // Simple values below 32 must use the one-byte form (RFC 8949).
+    if (major == 7 && addl == cbor::kAddlInfo1Byte && value < 32) {
+      return false;
+    }
     return true;
   }
 

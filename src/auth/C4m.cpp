@@ -36,6 +36,8 @@ void require(bool condition) {
   }
 }
 
+// Writes a CBOR data item head (RFC 8949 section 3): the major type, then the argument in its
+// shortest big-endian form.
 void appendHead(std::string& out, uint8_t major, uint64_t value) {
   const auto prefix = static_cast<uint8_t>(major << 5);
   if (value < 24) {
@@ -307,6 +309,11 @@ Grants readClaims(
       std::string_view value;
       require(reader.readByteString(value));
       hasInformationalClaims = true;
+    } else if (key == 308) { // catreplay: 0 permits reuse, the same as leaving it out.
+      uint64_t value = 0;
+      if (!reader.readUInt(value) || value != 0) {
+        unsupported();
+      }
     } else {
       // In particular: cnf, catdpop, replay restrictions, and old moqt labels.
       // Skipping an unknown restriction can turn a scoped token into a broader grant.

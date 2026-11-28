@@ -331,9 +331,11 @@ foreach(version 16 18 22)
 endforeach()
 
 # Validates config files only; binds no port and runs no stack.
+find_program(OPENSSL_PROGRAM openssl REQUIRED)
 add_test(
   NAME issue_es256
-  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_issue_es256.py $<TARGET_FILE:moqx-issuer>
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_issue_es256.py
+    $<TARGET_FILE:moqx-issuer> ${OPENSSL_PROGRAM}
 )
 set_tests_properties(issue_es256 PROPERTIES TIMEOUT 30)
 

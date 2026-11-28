@@ -33,10 +33,10 @@ TEST(AuthTokenIssuerTest, C4mDraft02IssuesTaggedCoseMac0) {
 TEST(AuthTokenIssuerTest, Es256IssuerWorksWithPublicOnlyRelayConfiguration) {
   auto issued = issueToken(IssueTokenOptions{
       .keyID = "es-key",
+      .privateKeyFile = std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem",
       .actions = {Action::ClientSetup, Action::Publish},
       .trackNamespace = TrackNamespace{{"live", "event"}},
       .trackName = "video",
-      .privateKeyFile = std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem",
   });
   auto config = config::AuthConfig{
       .enabled = true,
@@ -72,8 +72,8 @@ TEST(AuthTokenIssuerTest, RejectsAmbiguousHmacAndEs256SigningOptions) {
       issueToken(IssueTokenOptions{
           .keyID = "es-key",
           .secret = "secret",
-          .actions = {Action::ClientSetup},
           .privateKeyFile = std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem",
+          .actions = {Action::ClientSetup},
       }),
       std::invalid_argument
   );
