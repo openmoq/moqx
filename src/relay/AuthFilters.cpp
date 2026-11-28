@@ -292,7 +292,7 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
     handle->expireAt(
         exec_,
         "subscription",
-        ok.value().revalidation,
+        authResult.value().revalidation,
         [weakConsumer, requestID](SubscriptionHandle& inner) {
           // Only this subscription ends; the session and its other actions are untouched.
           auto consumer = weakConsumer.lock();
@@ -346,7 +346,7 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
     handle->expireAt(
         exec_,
         "fetch",
-        ok.value().revalidation,
+        authResult.value().revalidation,
         [weakConsumer](Publisher::FetchHandle& inner) {
           auto consumer = weakConsumer.lock();
           inner.fetchCancel();
@@ -385,7 +385,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
           auth::toString(authResult.error())
       });
     }
-    revalidation = ok.value().revalidation;
+    revalidation = authResult.value().revalidation;
   }
   UpdateAuthorization
       target{verifier_, grants_, subNs.trackNamespacePrefix, std::nullopt, connectionId_};
@@ -447,7 +447,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
     wrapped->expireAt(
         exec_,
         "subscribe_tracks",
-        ok.value().revalidation,
+        authResult.value().revalidation,
         [](Publisher::SubscribeTracksHandle& inner) { inner.unsubscribeTracks(); }
     );
     result.value() = std::move(wrapped);
@@ -500,7 +500,7 @@ AuthSubscriberFilter::publish(PublishRequest pub, std::shared_ptr<SubscriptionHa
         auth::toString(authResult.error())
     });
   }
-  if (!ok.value().revalidation) {
+  if (!authResult.value().revalidation) {
     return downstream_->publish(std::move(pub), std::move(handle));
   }
   auto wrapped = std::make_shared<AuthSubscriptionHandle>(std::move(handle), std::nullopt);
@@ -511,7 +511,7 @@ AuthSubscriberFilter::publish(PublishRequest pub, std::shared_ptr<SubscriptionHa
         std::move(result.value().reply),
         exec_,
         std::move(weakWrapped),
-        *ok.value().revalidation
+        *authResult.value().revalidation
     );
   }
   return result;
@@ -546,7 +546,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
     wrapped->expireAt(
         exec_,
         "publish_namespace",
-        ok.value().revalidation,
+        authResult.value().revalidation,
         [weakCallback](Subscriber::PublishNamespaceHandle& inner) {
           // Drop the route first: publishNamespaceCancel makes the session erase its entry for
           // this namespace, which destroys the handle and would leave the relay's route behind.
