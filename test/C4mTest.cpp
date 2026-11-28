@@ -5,11 +5,14 @@
  */
 
 #include "auth/C4m.h"
+#include "auth/CborWriter.h"
+#include "auth/Dpop.h"
 #include "auth/Es256Key.h"
 #include "config/Pkcs12TestUtils.h"
 
 #include <catapult/crypto.hpp>
 #include <gtest/gtest.h>
+#include <openssl/ecdsa.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/pem.h>
@@ -830,15 +833,32 @@ TEST(DpopTest, OutOfRangeIssuedAtIsRejectedWithoutOverflow) {
   const DpopContext context{Action::ClientSetup, {}, std::nullopt};
   const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
   const auto binding = bindingFor(key, DpopBinding::Kind::Ckt);
-  for (auto seconds :
+  const auto proofAt = [&](int64_t seconds) {
+    return signDpopProofAtSeconds(keyFile("c4m_es256_private.pem"), token, context, "c", seconds);
+  };
+  using Clock = std::chrono::system_clock;
+  const auto max = std::chrono::duration_cast<std::chrono::seconds>(Clock::duration::max()).count();
+  const auto min = std::chrono::duration_cast<std::chrono::seconds>(Clock::duration::min()).count();
+
+  // Just past what the clock can hold is malformed, not merely stale.
+  for (int64_t seconds :
        {std::numeric_limits<int64_t>::max(),
         std::numeric_limits<int64_t>::min(),
-        std::numeric_limits<int64_t>::max() / 2,
-        int64_t{9223372036}}) {
-    const auto proof =
-        signDpopProofAtSeconds(keyFile("c4m_es256_private.pem"), token, context, "c", seconds);
-    EXPECT_THROW(verifyDpopProof(proof, sha256(token), binding, context, kNow), C4mError)
-        << seconds;
+        int64_t{max} + 1,
+        int64_t{min} - 1}) {
+    SCOPED_TRACE(seconds);
+    try {
+      verifyDpopProof(proofAt(seconds), sha256(token), binding, context, kNow);
+      ADD_FAILURE() << "accepted";
+    } catch (const C4mError& error) {
+      EXPECT_EQ(error.code(), AuthError::Malformed);
+    }
+  }
+  // The limits themselves are representable, and fresh at their own time.
+  for (int64_t seconds : {int64_t{max}, int64_t{min}}) {
+    SCOPED_TRACE(seconds);
+    const auto then = Clock::time_point(std::chrono::seconds(seconds));
+    EXPECT_NO_THROW(verifyDpopProof(proofAt(seconds), sha256(token), binding, context, then));
   }
 }
 
@@ -863,4 +883,141 @@ TEST(DpopTest, CompressedAndUncompressedPemKeysGiveTheSameCoordinates) {
       context,
       kNow
   ));
+}
+
+namespace {
+
+// Builds and signs an ES256 proof by hand, for the forms moqx's own signer does not produce.
+// A compressed COSE_Key carries only the sign of y; a nullopt namespace leaves actx key 2 out.
+std::string handBuiltProof(
+    std::string_view token,
+    Action action,
+    std::optional<std::vector<std::string>> trackNamespace,
+    bool compressedKey
+) {
+  using cbor::appendBytes;
+  using cbor::appendHead;
+  using cbor::appendInt;
+  const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
+
+  std::string header;
+  appendHead(header, cbor::kMajorMap, 3);
+  appendInt(header, 1); // alg
+  appendInt(header, kDpopAlgEs256);
+  appendInt(header, 16); // typ
+  appendBytes(header, "dpop-proof+cwt", cbor::kMajorTextString);
+  appendInt(header, 14); // kccs: {cnf: {COSE_Key: key}}
+  appendHead(header, cbor::kMajorMap, 1);
+  appendInt(header, 8);
+  appendHead(header, cbor::kMajorMap, 1);
+  appendInt(header, 1);
+  appendHead(header, cbor::kMajorMap, 4);
+  appendInt(header, 1); // kty EC2
+  appendInt(header, 2);
+  appendInt(header, -1); // crv P-256
+  appendInt(header, 1);
+  appendInt(header, -2);
+  appendBytes(header, key.x);
+  appendInt(header, -3);
+  if (compressedKey) {
+    header.push_back((key.y.back() & 1) ? '\xf5' : '\xf4');
+  } else {
+    appendBytes(header, key.y);
+  }
+
+  std::string payload;
+  appendHead(payload, cbor::kMajorMap, 4);
+  appendInt(payload, 6); // iat
+  appendInt(
+      payload,
+      std::chrono::duration_cast<std::chrono::seconds>(kNow.time_since_epoch()).count()
+  );
+  appendInt(payload, 7); // cti
+  appendBytes(payload, "hand");
+  appendInt(payload, kDpopActxClaim);
+  appendHead(payload, cbor::kMajorMap, trackNamespace ? 3 : 2);
+  appendInt(payload, 0);
+  appendBytes(payload, "moqt", cbor::kMajorTextString);
+  appendInt(payload, 1);
+  appendInt(payload, static_cast<int64_t>(action));
+  if (trackNamespace) {
+    appendInt(payload, 2);
+    appendHead(payload, cbor::kMajorArray, trackNamespace->size());
+    for (const auto& field : *trackNamespace) {
+      appendBytes(payload, field);
+    }
+  }
+  appendInt(payload, kDpopAthClaim);
+  appendBytes(payload, sha256(token));
+
+  std::string message;
+  appendHead(message, cbor::kMajorArray, 4);
+  appendBytes(message, "Signature1", cbor::kMajorTextString);
+  appendBytes(message, header);
+  appendBytes(message, {});
+  appendBytes(message, payload);
+
+  std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+      BIO_new_file(keyFile("c4m_es256_private.pem").c_str(), "r"),
+      BIO_free
+  );
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(
+      PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr),
+      EVP_PKEY_free
+  );
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  std::array<unsigned char, 128> der{};
+  size_t derLength = der.size();
+  const auto* input = reinterpret_cast<const unsigned char*>(message.data());
+  EXPECT_EQ(EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()), 1);
+  EXPECT_EQ(EVP_DigestSign(ctx.get(), der.data(), &derLength, input, message.size()), 1);
+  const unsigned char* cursor = der.data();
+  std::unique_ptr<ECDSA_SIG, decltype(&ECDSA_SIG_free)> signature(
+      d2i_ECDSA_SIG(nullptr, &cursor, static_cast<long>(derLength)),
+      ECDSA_SIG_free
+  );
+  std::array<unsigned char, 64> raw{};
+  BN_bn2binpad(ECDSA_SIG_get0_r(signature.get()), raw.data(), 32);
+  BN_bn2binpad(ECDSA_SIG_get0_s(signature.get()), raw.data() + 32, 32);
+
+  std::string proof;
+  appendHead(proof, cbor::kMajorTag, 18);
+  appendHead(proof, cbor::kMajorArray, 4);
+  appendBytes(proof, header);
+  appendHead(proof, cbor::kMajorMap, 0);
+  appendBytes(proof, payload);
+  appendBytes(proof, {reinterpret_cast<const char*>(raw.data()), raw.size()});
+  return proof;
+}
+
+} // namespace
+
+TEST(DpopTest, AcceptsACompressedEc2Key) {
+  const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
+  const DpopContext context{Action::ClientSetup, {}, std::nullopt};
+  const auto proof = handBuiltProof("t", Action::ClientSetup, std::nullopt, true);
+  for (auto kind : {DpopBinding::Kind::Ckt, DpopBinding::Kind::Jkt}) {
+    EXPECT_NO_THROW(verifyDpopProof(proof, sha256("t"), bindingFor(key, kind), context, kNow));
+  }
+}
+
+// The namespace field is present, even when empty, for every action that targets a namespace.
+TEST(DpopTest, NamespaceActionsRequireTheNamespaceField) {
+  const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
+  const auto binding = bindingFor(key, DpopBinding::Kind::Ckt);
+  const DpopContext context{Action::SubscribeNamespace, {}, std::nullopt};
+
+  const auto without = handBuiltProof("t", Action::SubscribeNamespace, std::nullopt, false);
+  EXPECT_THROW(verifyDpopProof(without, sha256("t"), binding, context, kNow), C4mError);
+
+  const auto empty =
+      handBuiltProof("t", Action::SubscribeNamespace, std::vector<std::string>{}, false);
+  EXPECT_NO_THROW(verifyDpopProof(empty, sha256("t"), binding, context, kNow));
+
+  const auto signedProof = signDpopProof(keyFile("c4m_es256_private.pem"), "t", context, "c", kNow);
+  EXPECT_NO_THROW(verifyDpopProof(signedProof, sha256("t"), binding, context, kNow));
+  std::string emptyNamespaceField;
+  cbor::appendInt(emptyNamespaceField, 2);
+  cbor::appendHead(emptyNamespaceField, cbor::kMajorArray, 0);
+  EXPECT_NE(signedProof.find(emptyNamespaceField), std::string::npos);
 }
