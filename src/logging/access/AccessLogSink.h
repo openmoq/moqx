@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 
+#include <folly/coro/Baton.h>
 #include <folly/coro/Task.h>
 #include <quic/common/CircularDeque.h>
 
@@ -58,29 +59,34 @@ public:
 
   // Assigns seq and stores the record. queueDropped is the access log's running count of
   // records it dropped. If anything was lost since this sink's last LOG_DROPPED record and
-  // the sink is not waiting to retry, it stores another first.
+  // the sink is not writing or waiting to retry, it stores another first.
   void append(const AccessLogRecord& record, uint64_t queueDropped);
 
   bool batchFull() const { return pending_.size() >= options_.batchRecords; }
   bool hasPending() const { return !pending_.empty(); }
+  // A flush() is waiting on writePending(). append() and reopen() can run meanwhile.
+  bool writing() const { return writing_; }
   // flush() does not write before this time.
   std::chrono::steady_clock::time_point retryAt() const { return retryAt_; }
   // A retrying sink flushes at retryAt(), whatever its batch size.
   bool retrying() const { return retryAt_ != std::chrono::steady_clock::time_point{}; }
 
+  // Returns at once if a write is already in progress.
   folly::coro::Task<AccessLogWriteStatus> flush();
   virtual void reopen() {}
-  // Stores a final LOG_DROPPED record if needed, flushes until the output drains or a write
-  // fails, counts what is left as dropped, and closes the output.
+  // Waits for a write in progress. Then stores a final LOG_DROPPED record if needed, flushes
+  // until the output drains or a write fails, counts what is left as dropped, and closes the
+  // output.
   folly::coro::Task<void> close(uint64_t queueDropped);
 
 protected:
   // Adds a record after the pending ones. A string_view value is valid only during the call.
   virtual void addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) = 0;
   // Writes pending records, oldest first. Ok with records left asks to be called again soon.
+  // While it is suspended, addRecord() and dropRecords() can run.
   virtual folly::coro::Task<AccessLogSinkWriteResult> writePending() = 0;
-  // Removes the oldest count records, skipping a partly written one.
-  virtual void dropOldest(size_t count) = 0;
+  // Removes count records after the oldest `first`, which are in a write or partly written.
+  virtual void dropRecords(size_t first, size_t count) = 0;
   // Discards the pending records and closes the output.
   virtual folly::coro::Task<void> closeOutput() = 0;
 
@@ -99,6 +105,10 @@ private:
   quic::CircularDeque<uint64_t> pending_;
   // From the last write: the oldest pending record is partly written.
   bool partial_{false};
+  bool writing_{false};
+  // While writing, the records pending when the write started.
+  size_t inFlight_{0};
+  folly::coro::Baton writeDone_{true};
   std::chrono::steady_clock::time_point retryAt_{};
   std::chrono::milliseconds retryDelay_{0};
 };

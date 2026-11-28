@@ -22,9 +22,11 @@
 
 #include <folly/ScopeGuard.h>
 #include <folly/String.h>
+#include <folly/coro/Baton.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Sleep.h>
 #include <folly/coro/Timeout.h>
+#include <folly/executors/ManualExecutor.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
@@ -936,6 +938,92 @@ TEST(MoqxAccessLogTest, ABacklogDropKeepsAPartlyWrittenLine) {
   folly::coro::blockingWait(sink->close(0));
   EXPECT_EQ(raw->out, "1 SUBSCRIBE\n4 SUBSCRIBE\n5 SUBSCRIBE\n6 SUBSCRIBE\nLOG_DROPPED\n");
   EXPECT_EQ(sink->stats().records, 5u);
+}
+
+// Holds its first write until the test opens the gate. Later writes go through.
+class GatedTransport : public AccessLogTransport {
+public:
+  folly::coro::Task<AccessLogWriteResult>
+  write(const folly::IOBuf& data, std::span<const size_t>) override {
+    if (writes_++ == 0) {
+      started.post();
+      co_await gate;
+    }
+    std::lock_guard g(mutex);
+    out += data.to<std::string>();
+    co_return AccessLogWriteResult{};
+  }
+  folly::coro::Task<void> close() override { co_return; }
+
+  std::string written() {
+    std::lock_guard g(mutex);
+    return out;
+  }
+
+  folly::Baton<> started;
+  folly::coro::Baton gate;
+  std::mutex mutex;
+  std::string out;
+
+private:
+  size_t writes_{0};
+};
+
+TEST(MoqxAccessLogTest, ASlowSinkDoesNotDelayTheOthers) {
+  auto captured = std::make_shared<Captured>();
+  auto transport = std::make_unique<GatedTransport>();
+  auto* gated = transport.get();
+  std::vector<std::unique_ptr<AccessLogSink>> sinks;
+  sinks.push_back(sinkWith(std::move(transport), /*batchRecords=*/1));
+  sinks.push_back(callbackSink(captured));
+  auto log = makeLog(std::move(sinks));
+  log->start();
+  auto gate = log->gateSession("live", "viewer", "s1");
+  auto submit = [&] {
+    log->submit(
+        record(AccessLogEvent::SUBSCRIBE),
+        log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false)
+    );
+  };
+  submit();
+  ASSERT_TRUE(gated->started.try_wait_for(5s));
+  submit();
+  auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (captured->get().size() < 2 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(captured->get().size(), 2u);
+  EXPECT_EQ(gated->written(), "");
+  gated->gate.post();
+  log->stop(std::chrono::steady_clock::now() + 5s);
+  EXPECT_EQ(gated->written(), "1 SUBSCRIBE\n2 SUBSCRIBE\n");
+}
+
+TEST(MoqxAccessLogTest, ABacklogDropDuringAWriteKeepsTheLinesInTheWrite) {
+  auto transport = std::make_unique<GatedTransport>();
+  auto* gated = transport.get();
+  AccessLogSinkOptions opts;
+  opts.name = "gated";
+  opts.batchRecords = 1;
+  LineSink sink(std::move(opts), testRelayInfo(), encoderFor("$seq $event"), std::move(transport));
+  sink.append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  folly::ManualExecutor executor;
+  auto flushed = folly::coro::co_withExecutor(&executor, sink.flush()).start();
+  executor.drain();
+  ASSERT_TRUE(sink.writing());
+  // The backlog limit is four lines. Line 1 is in the write, so lines 2 to 8 are dropped.
+  for (int i = 0; i < 10; ++i) {
+    sink.append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  }
+  EXPECT_EQ(sink.stats().dropped, 7u);
+  gated->gate.post();
+  executor.drain();
+  ASSERT_TRUE(flushed.isReady());
+  folly::coro::blockingWait(sink.close(0));
+  EXPECT_EQ(
+      gated->written(),
+      "1 SUBSCRIBE\n9 SUBSCRIBE\n10 SUBSCRIBE\n11 SUBSCRIBE\n12 LOG_DROPPED 7\n"
+  );
 }
 
 TEST(AccessLogSetupTest, SinkSelectionExpandsClassesAndDefaultsToEveryClass) {

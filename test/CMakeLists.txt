@@ -198,7 +198,7 @@ moqx_add_gtest(moqx_logging_test
     logging/access/MoqxAccessLogTest.cpp
     logging/access/FieldSinkTest.cpp
     logging/access/AccessLogRequestTest.cpp
-  LIBS moqx_core moqx_test_main GTest::gmock
+  LIBS moqx_core moqx_test_main GTest::gmock Folly::folly_executors_manual_executor
 )
 
 # Registers an integration test once per QUIC stack. The mvfst run keeps the
