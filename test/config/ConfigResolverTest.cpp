@@ -888,6 +888,26 @@ TEST(ResolveConfig, AuthReplayCacheSizeDefaultsAndRejectsZero) {
   EXPECT_THAT(result.error(), HasSubstr("auth.replay_cache_size must be >= 1"));
 }
 
+// A bearer-only service that already used 17 as its token_type keeps working: only a proof type
+// the operator wrote down can collide.
+TEST(ResolveConfig, AuthOnlyAnExplicitDpopTokenTypeCanCollide) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  auto auth = makeAuthConfig();
+  auth.token_type = std::optional<uint64_t>{17};
+  cfg.services.value().emplace("svc", makeAuthService(std::move(auth)));
+  EXPECT_TRUE(resolveConfig(cfg).hasValue());
+
+  cfg.services.value().clear();
+  auth = makeAuthConfig();
+  auth.token_type = std::optional<uint64_t>{17};
+  auth.dpop_token_type = std::optional<uint64_t>{17};
+  cfg.services.value().emplace("svc", makeAuthService(std::move(auth)));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("auth.dpop_token_type must differ from auth.token_type"));
+}
+
 TEST(ResolveConfig, AuthMaxTokensPerMessageRejectsZero) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.services.value().clear();

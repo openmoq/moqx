@@ -43,6 +43,8 @@ constexpr uint8_t kAddlInfoHalf = kAddlInfo2Byte;
 constexpr uint8_t kAddlInfoSingle = kAddlInfo4Byte;
 constexpr uint8_t kAddlInfoDouble = kAddlInfo8Byte;
 
+constexpr uint64_t kSimpleFalse = 20;
+constexpr uint64_t kSimpleTrue = 21;
 constexpr char kNull = '\xf6';
 constexpr char kEmptyMap = '\xa0';
 } // namespace cbor
@@ -140,6 +142,17 @@ public:
     default:
       return false;
     }
+  }
+
+  bool readBool(bool& out) {
+    uint8_t major = 0;
+    uint64_t value = 0;
+    if (!readType(major, value) || major != cbor::kMajorSimple ||
+        (value != cbor::kSimpleFalse && value != cbor::kSimpleTrue)) {
+      return false;
+    }
+    out = value == cbor::kSimpleTrue;
+    return true;
   }
 
   bool readBytes(std::string_view& out) {
