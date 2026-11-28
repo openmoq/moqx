@@ -8,12 +8,18 @@
 
 #include "auth/C4m.h"
 #include "auth/CborReader.h"
+#include "auth/CborWriter.h"
+#include "auth/CoseLabels.h"
+
+#include <folly/base64.h>
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/objects.h>
 #include <openssl/param_build.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>
@@ -27,8 +33,18 @@
 namespace openmoq::moqx::auth {
 namespace {
 
+using cbor::appendBytes;
+using cbor::appendHead;
+using cbor::appendInt;
+
 constexpr std::size_t kMaxProofBytes = 8192;
 constexpr std::string_view kProofType = "dpop-proof+cwt";
+
+// actx members.
+constexpr int64_t kActxType = 0;
+constexpr int64_t kActxAction = 1;
+constexpr int64_t kActxNamespace = 2;
+constexpr int64_t kActxTrackName = 3;
 
 // The proof algorithms and the key shape each requires (RFC 9053 / RFC 8037).
 struct KeyShape {
@@ -74,54 +90,8 @@ void require(bool condition, const char* why = "malformed DPoP proof") {
   }
 }
 
-void appendHead(std::string& out, uint8_t major, uint64_t value) {
-  const auto prefix = static_cast<uint8_t>(major << 5);
-  if (value < 24) {
-    out.push_back(static_cast<char>(prefix | value));
-    return;
-  }
-  const unsigned width = value <= 0xff ? 1 : value <= 0xffff ? 2 : value <= 0xffffffff ? 4 : 8;
-  const unsigned additional = width == 1 ? 24 : width == 2 ? 25 : width == 4 ? 26 : 27;
-  out.push_back(static_cast<char>(prefix | additional));
-  for (unsigned i = width; i > 0; --i) {
-    out.push_back(static_cast<char>(value >> ((i - 1) * 8)));
-  }
-}
-
-void appendInt(std::string& out, int64_t value) {
-  appendHead(
-      out,
-      value < 0 ? 1 : 0,
-      value < 0 ? static_cast<uint64_t>(-(value + 1)) : static_cast<uint64_t>(value)
-  );
-}
-
-void appendString(std::string& out, uint8_t major, std::string_view bytes) {
-  appendHead(out, major, bytes.size());
-  out.append(bytes);
-}
-
 std::string base64Url(std::string_view data) {
-  static constexpr char kAlphabet[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  std::string out;
-  std::size_t i = 0;
-  for (; i + 2 < data.size(); i += 3) {
-    const uint32_t v = (static_cast<uint8_t>(data[i]) << 16) |
-                       (static_cast<uint8_t>(data[i + 1]) << 8) | static_cast<uint8_t>(data[i + 2]);
-    out +=
-        {kAlphabet[v >> 18], kAlphabet[(v >> 12) & 63], kAlphabet[(v >> 6) & 63], kAlphabet[v & 63]
-        };
-  }
-  if (i + 1 == data.size()) {
-    const uint32_t v = static_cast<uint8_t>(data[i]) << 16;
-    out += {kAlphabet[v >> 18], kAlphabet[(v >> 12) & 63]};
-  } else if (i + 2 == data.size()) {
-    const uint32_t v =
-        (static_cast<uint8_t>(data[i]) << 16) | (static_cast<uint8_t>(data[i + 1]) << 8);
-    out += {kAlphabet[v >> 18], kAlphabet[(v >> 12) & 63], kAlphabet[(v >> 6) & 63]};
-  }
-  return out;
+  return folly::base64URLEncode(data); // unpadded, as JWK thumbprints need
 }
 
 using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
@@ -182,10 +152,10 @@ PkeyPtr publicKeyFromKey(const DpopKey& key) {
 
 std::string signatureInput(std::string_view protectedHeader, std::string_view payload) {
   std::string out(1, '\x84');
-  appendString(out, 3, "Signature1");
-  appendString(out, 2, protectedHeader);
-  appendString(out, 2, {}); // external_aad
-  appendString(out, 2, payload);
+  appendBytes(out, "Signature1", cbor::kMajorTextString);
+  appendBytes(out, protectedHeader, cbor::kMajorByteString);
+  appendBytes(out, {}, cbor::kMajorByteString); // external_aad
+  appendBytes(out, payload, cbor::kMajorByteString);
   return out;
 }
 
@@ -260,6 +230,7 @@ struct CoseKey {
   std::string x;
   std::string y;
   bool hasY{false};
+  std::optional<bool> ySign; // set when y is compressed to its sign
   bool hasAlg{false};
   int64_t alg{0};
 };
@@ -272,23 +243,28 @@ CoseKey readCoseKey(CborReader& reader) {
   for (uint64_t i = 0; i < count; ++i) {
     int64_t label = 0;
     require(reader.readInt(label) && seen.insert(label).second);
-    if (label == 1) {
+    if (label == kKeyType) {
       require(reader.readInt(key.kty));
-    } else if (label == -1) {
+    } else if (label == kKeyCurve) {
       require(reader.readInt(key.crv));
-    } else if (label == -2 || label == -3) {
+    } else if (label == kKeyY && reader.peekMajor() == cbor::kMajorSimple) {
+      bool sign = false;
+      require(reader.readBool(sign));
+      key.ySign = sign;
+      key.hasY = true;
+    } else if (label == kKeyX || label == kKeyY) {
       std::string_view coordinate;
       require(reader.readByteString(coordinate) && coordinate.size() <= 66);
-      (label == -2 ? key.x : key.y) = std::string(coordinate);
-      key.hasY = key.hasY || label == -3;
-    } else if (label == 3) {
+      (label == kKeyX ? key.x : key.y) = std::string(coordinate);
+      key.hasY = key.hasY || label == kKeyY;
+    } else if (label == kKeyAlg) {
       require(reader.readInt(key.alg));
       key.hasAlg = true;
     } else {
       require(false);
     }
   }
-  require(seen.contains(1) && seen.contains(-1) && seen.contains(-2));
+  require(seen.contains(kKeyType) && seen.contains(kKeyCurve) && seen.contains(kKeyX));
   return key;
 }
 
@@ -297,10 +273,44 @@ CoseKey readKccs(CborReader& reader) {
   uint64_t count = 0;
   require(reader.readMapLen(count) && count == 1);
   int64_t label = 0;
-  require(reader.readInt(label) && label == 8);
+  require(reader.readInt(label) && label == kClaimCnf);
   require(reader.readMapLen(count) && count == 1);
-  require(reader.readInt(label) && label == 1);
+  require(reader.readInt(label) && label == kCnfCoseKey);
   return readCoseKey(reader);
+}
+
+// Recovers y from x and the sign of y. Rejects an x that is not on the curve.
+std::string decompressY(const KeyShape& shape, const std::string& x, bool sign) {
+  std::unique_ptr<EC_GROUP, decltype(&EC_GROUP_free)> group(
+      EC_GROUP_new_by_curve_name(OBJ_sn2nid(shape.group)),
+      EC_GROUP_free
+  );
+  require(group != nullptr);
+  std::unique_ptr<EC_POINT, decltype(&EC_POINT_free)> point(
+      EC_POINT_new(group.get()),
+      EC_POINT_free
+  );
+  std::unique_ptr<BIGNUM, decltype(&BN_free)> y(BN_new(), BN_free);
+  std::string octets(1, sign ? '\x03' : '\x02');
+  octets += x;
+  std::string out(shape.size, '\0');
+  require(
+      point && y &&
+      EC_POINT_oct2point(
+          group.get(),
+          point.get(),
+          reinterpret_cast<const unsigned char*>(octets.data()),
+          octets.size(),
+          nullptr
+      ) == 1 &&
+      EC_POINT_get_affine_coordinates(group.get(), point.get(), nullptr, y.get(), nullptr) == 1 &&
+      BN_bn2binpad(
+          y.get(),
+          reinterpret_cast<unsigned char*>(out.data()),
+          static_cast<int>(out.size())
+      ) == static_cast<int>(out.size())
+  );
+  return out;
 }
 
 // The key the proof's algorithm needs, or a rejection when the key is of another type.
@@ -310,29 +320,31 @@ DpopKey keyForAlgorithm(int64_t algorithm, const CoseKey& key) {
     reject("unsupported DPoP proof algorithm"); // Symmetric and other algorithms are not allowed.
   }
   if (key.kty != shape->kty || key.crv != shape->crv || key.x.size() != shape->size ||
-      (shape->group != nullptr ? (!key.hasY || key.y.size() != shape->size) : key.hasY)) {
+      (shape->group != nullptr ? (!key.hasY || (!key.ySign && key.y.size() != shape->size))
+                               : key.hasY)) {
     reject("DPoP key does not match the proof algorithm");
   }
   if (key.hasAlg && key.alg != algorithm) {
     reject("DPoP key alg does not match the proof algorithm");
   }
-  return DpopKey{algorithm, key.x, key.y};
+  // Thumbprints and verification both use the uncompressed coordinates.
+  return DpopKey{algorithm, key.x, key.ySign ? decompressY(*shape, key.x, *key.ySign) : key.y};
 }
 
 // Deterministic CBOR of the required members, in bytewise key order (RFC 9679 section 3).
 std::string encodeCoseKey(const DpopKey& key) {
   const auto& shape = requireShape(key.algorithm);
   std::string out;
-  appendHead(out, 5, shape.group != nullptr ? 4 : 3);
-  appendInt(out, 1);
+  appendHead(out, cbor::kMajorMap, shape.group != nullptr ? 4 : 3);
+  appendInt(out, kKeyType);
   appendInt(out, shape.kty);
-  appendInt(out, -1);
+  appendInt(out, kKeyCurve);
   appendInt(out, shape.crv);
-  appendInt(out, -2);
-  appendString(out, 2, key.x);
+  appendInt(out, kKeyX);
+  appendBytes(out, key.x, cbor::kMajorByteString);
   if (shape.group != nullptr) {
-    appendInt(out, -3);
-    appendString(out, 2, key.y);
+    appendInt(out, kKeyY);
+    appendBytes(out, key.y, cbor::kMajorByteString);
   }
   return out;
 }
@@ -344,6 +356,7 @@ struct ProofClaims {
   std::string athHash;
   std::string actionType;
   uint64_t action{0};
+  bool hasTrackNamespace{false};
   std::vector<std::string> trackNamespace;
   std::optional<std::string> trackName;
 };
@@ -357,7 +370,7 @@ ProofClaims readProofClaims(std::string_view payload) {
   for (uint64_t i = 0; i < count; ++i) {
     int64_t label = 0;
     require(reader.readInt(label) && seen.insert(label).second);
-    if (label == 6) {
+    if (label == kClaimIat) {
       int64_t seconds = 0;
       require(reader.readInt(seconds));
       // Reject what the clock cannot represent before converting (as C4m.cpp readTime does).
@@ -369,7 +382,7 @@ ProofClaims readProofClaims(std::string_view payload) {
       );
       claims.issuedAtSeconds = seconds;
       claims.issuedAt = Clock::time_point(Seconds(seconds));
-    } else if (label == 7) {
+    } else if (label == kClaimCti) {
       std::string_view cti;
       require(reader.readByteString(cti) && !cti.empty() && cti.size() <= kMaxProofCtiBytes);
       claims.cti = std::string(cti);
@@ -384,13 +397,14 @@ ProofClaims readProofClaims(std::string_view payload) {
       for (uint64_t j = 0; j < fields; ++j) {
         int64_t key = 0;
         require(reader.readInt(key) && actxSeen.insert(key).second);
-        if (key == 0) {
+        if (key == kActxType) {
           std::string_view type;
           require(reader.readTextString(type));
           claims.actionType = std::string(type);
-        } else if (key == 1) {
+        } else if (key == kActxAction) {
           require(reader.readUInt(claims.action));
-        } else if (key == 2) {
+        } else if (key == kActxNamespace) {
+          claims.hasTrackNamespace = true;
           uint64_t n = 0;
           require(reader.readArrayLen(n) && n <= 32 && n <= reader.remaining());
           for (uint64_t k = 0; k < n; ++k) {
@@ -398,7 +412,7 @@ ProofClaims readProofClaims(std::string_view payload) {
             require(reader.readByteString(field));
             claims.trackNamespace.emplace_back(field);
           }
-        } else if (key == 3) {
+        } else if (key == kActxTrackName) {
           std::string_view track;
           require(reader.readByteString(track));
           claims.trackName = std::string(track);
@@ -406,14 +420,14 @@ ProofClaims readProofClaims(std::string_view payload) {
           require(false);
         }
       }
-      require(actxSeen.contains(0) && actxSeen.contains(1));
+      require(actxSeen.contains(kActxType) && actxSeen.contains(kActxAction));
     } else {
       require(false);
     }
   }
   require(
-      reader.eof() && seen.contains(6) && seen.contains(7) && seen.contains(kDpopAthClaim) &&
-      seen.contains(kDpopActxClaim)
+      reader.eof() && seen.contains(kClaimIat) && seen.contains(kClaimCti) &&
+      seen.contains(kDpopAthClaim) && seen.contains(kDpopActxClaim)
   );
   return claims;
 }
@@ -487,19 +501,19 @@ VerifiedDpopProof verifyDpopProof(
   for (uint64_t i = 0; i < entries; ++i) {
     int64_t label = 0;
     require(header.readInt(label) && seen.insert(label).second);
-    if (label == 1) {
+    if (label == kHeaderAlg) {
       require(header.readInt(algorithm));
       // ES256 (MUST), ES384 and EdDSA (SHOULD). Symmetric algorithms are forbidden.
       if (shapeForAlgorithm(algorithm) == nullptr) {
         reject("unsupported DPoP proof algorithm");
       }
-    } else if (label == 16) {
+    } else if (label == kHeaderType) {
       std::string_view type;
       require(header.readTextString(type));
       if (type != kProofType) {
         reject("DPoP proof has the wrong typ");
       }
-    } else if (label == 14) {
+    } else if (label == kHeaderKccs) {
       coseKey = readKccs(header);
     } else {
       require(false);
@@ -540,6 +554,7 @@ VerifiedDpopProof verifyDpopProof(
     reject("DPoP proof is outside the freshness window");
   }
   if (claims.actionType != "moqt" || claims.action != static_cast<uint64_t>(context.action) ||
+      (context.action != Action::ClientSetup && !claims.hasTrackNamespace) ||
       claims.trackNamespace != context.trackNamespace || claims.trackName != context.trackName) {
     reject("DPoP proof does not match the requested action");
   }
@@ -655,47 +670,50 @@ std::string signDpopProofAtSeconds(
   const auto& shape = requireShape(key.algorithm);
 
   std::string protectedHeader;
-  appendHead(protectedHeader, 5, 3);
-  appendInt(protectedHeader, 1);
+  appendHead(protectedHeader, cbor::kMajorMap, 3);
+  appendInt(protectedHeader, kHeaderAlg);
   appendInt(protectedHeader, key.algorithm);
-  appendInt(protectedHeader, 16);
-  appendString(protectedHeader, 3, kProofType);
-  appendInt(protectedHeader, 14);
-  appendHead(protectedHeader, 5, 1);
-  appendInt(protectedHeader, 8);
-  appendHead(protectedHeader, 5, 1);
-  appendInt(protectedHeader, 1);
+  appendInt(protectedHeader, kHeaderType);
+  appendBytes(protectedHeader, kProofType, cbor::kMajorTextString);
+  appendInt(protectedHeader, kHeaderKccs);
+  appendHead(protectedHeader, cbor::kMajorMap, 1);
+  appendInt(protectedHeader, kClaimCnf);
+  appendHead(protectedHeader, cbor::kMajorMap, 1);
+  appendInt(protectedHeader, kCnfCoseKey);
   protectedHeader += encodeCoseKey(key);
 
   std::string payload;
-  appendHead(payload, 5, 4);
-  appendInt(payload, 6);
+  appendHead(payload, cbor::kMajorMap, 4);
+  appendInt(payload, kClaimIat);
   appendInt(payload, issuedAtSeconds);
-  appendInt(payload, 7);
-  appendString(payload, 2, cti);
+  appendInt(payload, kClaimCti);
+  appendBytes(payload, cti, cbor::kMajorByteString);
   appendInt(payload, kDpopActxClaim);
+  // SETUP targets no namespace; every other action does, even when its prefix has no fields.
+  const bool targetsNamespace =
+      context.action != Action::ClientSetup || !context.trackNamespace.empty();
   appendHead(
       payload,
-      5,
-      2 + (context.trackNamespace.empty() ? 0 : 1) + (context.trackName ? 1 : 0)
+      cbor::kMajorMap,
+      2 + (targetsNamespace ? 1 : 0) + (context.trackName ? 1 : 0)
   );
-  appendInt(payload, 0);
-  appendString(payload, 3, "moqt");
-  appendInt(payload, 1);
+  appendInt(payload, kActxType);
+  appendBytes(payload, "moqt", cbor::kMajorTextString);
+  appendInt(payload, kActxAction);
   appendInt(payload, static_cast<int64_t>(context.action));
-  if (!context.trackNamespace.empty()) {
-    appendInt(payload, 2);
-    appendHead(payload, 4, context.trackNamespace.size());
+  if (targetsNamespace) {
+    appendInt(payload, kActxNamespace);
+    appendHead(payload, cbor::kMajorArray, context.trackNamespace.size());
     for (const auto& field : context.trackNamespace) {
-      appendString(payload, 2, field);
+      appendBytes(payload, field, cbor::kMajorByteString);
     }
   }
   if (context.trackName) {
-    appendInt(payload, 3);
-    appendString(payload, 2, *context.trackName);
+    appendInt(payload, kActxTrackName);
+    appendBytes(payload, *context.trackName, cbor::kMajorByteString);
   }
   appendInt(payload, kDpopAthClaim);
-  appendString(payload, 2, sha256(token));
+  appendBytes(payload, sha256(token), cbor::kMajorByteString);
 
   const auto message = signatureInput(protectedHeader, payload);
   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
@@ -746,12 +764,12 @@ std::string signDpopProofAtSeconds(
   }
 
   std::string out;
-  appendHead(out, 6, 18);
-  appendHead(out, 4, 4);
-  appendString(out, 2, protectedHeader);
-  appendHead(out, 5, 0);
-  appendString(out, 2, payload);
-  appendString(out, 2, raw);
+  appendHead(out, cbor::kMajorTag, kTagSign1);
+  appendHead(out, cbor::kMajorArray, kEnvelopeElements);
+  appendBytes(out, protectedHeader, cbor::kMajorByteString);
+  appendHead(out, cbor::kMajorMap, 0);
+  appendBytes(out, payload, cbor::kMajorByteString);
+  appendBytes(out, raw, cbor::kMajorByteString);
   return out;
 }
 

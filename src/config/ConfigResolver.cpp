@@ -617,7 +617,9 @@ void validateAuth(
           "Service '" + serviceName + "': auth.dpop_token_type must fit in a QUIC varint"
       );
     }
-    if (dpopType == auth.token_type.value().value_or(1)) {
+    // Only a written-down proof type can collide: a bearer-only service that already uses 17 as its
+    // token_type stays valid, and cannot use DPoP until it sets a distinct proof type.
+    if (auth.dpop_token_type.value() == auth.token_type.value().value_or(1)) {
       errors.push_back(
           "Service '" + serviceName + "': auth.dpop_token_type must differ from auth.token_type"
       );
