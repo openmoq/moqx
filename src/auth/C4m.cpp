@@ -354,15 +354,16 @@ Grants readClaims(
       }
       grants.replayProtected = value == 1;
     } else if (key == kC4mRevalidationClaim) {
-      uint64_t value = 0;
-      require(reader.readUInt(value));
+      double value = 0;
+      require(reader.readNumber(value) && value >= 0); // also refuses NaN
       if (value != 0) {
-        // Shorter than the relay can honor, or revalidation disabled: reject (section 2.2).
+        // Shorter than the relay can honor, or revalidation disabled.
         if (policy.minRevalidation.count() <= 0 ||
-            value < static_cast<uint64_t>(policy.minRevalidation.count()) || value > 31536000) {
+            value < static_cast<double>(policy.minRevalidation.count()) ||
+            value > static_cast<double>(kMaxRevalidationInterval.count())) {
           unsupported();
         }
-        grants.revalidateEvery = std::chrono::seconds(value);
+        grants.revalidateEvery = std::chrono::seconds(static_cast<int64_t>(value));
       }
     } else if (key == kClaimCatVersion) {
       uint64_t version = 0;
