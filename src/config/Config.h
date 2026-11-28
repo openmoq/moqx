@@ -232,10 +232,9 @@ struct AuthConfig {
   bool requireSetupToken{true};
   bool allowRequestTokenOverride{true};
   bool strictClaims{false};
-  // Smallest moqt-reval interval accepted; 0 rejects every token carrying moqt-reval.
-  uint32_t minRevalidationSeconds{5};
-  std::vector<std::string> audiences; // CWT aud values this relay accepts; empty = reject aud
-  std::vector<std::string> issuers;   // CWT iss values accepted; empty = iss not checked
+  uint32_t minRevalidationSeconds{10}; // smallest moqt-reval accepted; 0 rejects them all
+  std::vector<std::string> audiences;  // CWT aud values this relay accepts; empty = reject aud
+  std::vector<std::string> issuers;    // CWT iss values accepted; empty = iss not checked
   std::vector<AnonymousScope> anonymousClaim; // empty = no anonymous access (default)
   uint32_t maxTokensPerMessage{0};
   uint32_t replayCacheSize{1u << 17}; // catreplay 1 tokens remembered; >= 1

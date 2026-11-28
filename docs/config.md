@@ -342,7 +342,7 @@ services:
 | `allow_request_token_override` | `true` | Lets a token on a request count as one more candidate grant for that request, alongside the session's setup-token grants and `anonymous_claim`. If `false`, request tokens are ignored and authorization uses only the setup token grants and `anonymous_claim`. |
 | `audiences` | none | CWT `aud` values this relay accepts. When set, a token must carry `aud` (a string or array of strings) and at least one value must equal an entry, otherwise it is rejected. When omitted, any token carrying `aud` is rejected. Entries must be non-empty. |
 | `issuers` | none | CWT `iss` values this relay accepts. When set, a token must carry a matching `iss`. When omitted, `iss` is informational. Entries must be non-empty. |
-| `min_revalidation_interval_seconds` | `5` | Smallest `moqt-reval` interval, in seconds, that tokens may request. A token with a shorter interval is rejected, and `0` rejects every token carrying a nonzero `moqt-reval` (the draft's "unable to revalidate" case). See [Revalidation](#revalidation-moqt-reval). |
+| `min_revalidation_interval_seconds` | `10` | Smallest `moqt-reval` interval, in seconds, that tokens may request. A token with a shorter interval is rejected, and `0` rejects every token carrying a nonzero `moqt-reval` (the draft's "unable to revalidate" case). See [Revalidation](#revalidation-moqt-reval). |
 | `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims (a `cti` required by `catreplay` 1 is not informational and is accepted). Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
 | `replay_cache_size` | `131072` | How many `catreplay` 1 tokens this service remembers. Must be at least 1. See the note on replay state below the table. |
 | `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
@@ -385,10 +385,11 @@ cache for the number of such tokens that can be live at once.
 
 ### Revalidation (`moqt-reval`)
 
-A token with `moqt-reval` N (integer seconds, N at least
-`min_revalidation_interval_seconds`) and an `exp` stays good for an ongoing
-action only while it is acceptable. The relay re-checks the authorizing token
-at least every N seconds and, once it has expired, ends only that action:
+A token with `moqt-reval` N (seconds, at least
+`min_revalidation_interval_seconds` and at most 365 days) and an `exp` stays good
+for an ongoing action only until it expires. Nothing else the relay validates can
+change while a token is live, so it does not poll: it arms one timer for the
+expiry and then ends only that action:
 
 | Action | What happens |
 |---|---|
@@ -409,12 +410,10 @@ The relay logs each ending at INFO (`revalidation: the token authorizing a ... i
 longer acceptable; ending it`).
 
 Limits: `setup` is not revalidated. A `setup` token that expires does not close
-the session, but the grants it supplied stop authorizing new requests. A
-`publish` is watched from the moment the session awaits the PUBLISH reply (which
-it does on receipt); a refused PUBLISH is never watched, and the watch stops on
-its own once the relay releases the publisher's handle and track consumer. A token that carries `moqt-reval`
-without `exp` never changes, so there is nothing to end. Intervals must be
-integers; floating-point values are rejected.
+the session, but the grants it supplied stop authorizing new requests. The timer
+for a `publish` starts when PUBLISH_OK arrives, so a refused PUBLISH never gets
+one. A token that carries `moqt-reval` without `exp` never changes, so there is
+nothing to end. N may be an integer or a float; a fraction is dropped.
 
 DPoP (draft section 4) is not supported: tokens carrying `cnf` or `catdpop` are
 rejected.

@@ -534,8 +534,8 @@ struct ParsedAuthConfig {
       strict_claims;
   rfl::Description<
       "Smallest moqt-reval interval in seconds that tokens may request. Tokens at or above it are "
-      "honored by re-checking the token and ending the affected action; 0 rejects every token "
-      "carrying moqt-reval (default: 5)",
+      "honored by ending the affected action when the token expires; 0 rejects every token "
+      "carrying moqt-reval (default: 10)",
       std::optional<uint32_t>>
       min_revalidation_interval_seconds;
   rfl::Description<
