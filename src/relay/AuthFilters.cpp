@@ -17,11 +17,8 @@ using namespace moxygen;
 namespace openmoq::moqx {
 namespace {
 
-// Draft 18, section 10.2.2: a message that carries an expired token fails with
-// EXPIRED_AUTH_TOKEN, and one whose token cannot be decoded fails with MALFORMED_AUTH_TOKEN. Every
-// other denial (no token, a bad signature, an unsupported claim, a token that does not cover the
-// action) stays UNAUTHORIZED. Request error codes go out on the wire unchanged in every draft, so
-// these are also the codes for drafts 16 and 22.
+// Expired and undecodable tokens have their own codes; every other refusal is UNAUTHORIZED. The
+// codes go on the wire unchanged in every draft version.
 RequestErrorCode requestErrorFor(auth::AuthError error) {
   switch (error) {
   case auth::AuthError::Expired:
@@ -155,7 +152,7 @@ public:
 
 folly::coro::Task<Publisher::SubscribeResult>
 AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) {
-  auto ok = auth::authorize(
+  auto authResult = auth::authorize(
       *verifier_,
       auth::Action::Subscribe,
       sub.params,
@@ -163,10 +160,12 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
       *grants_,
       sub.fullTrackName.trackName
   );
-  if (ok.hasError()) {
-    co_return folly::makeUnexpected(
-        SubscribeError{sub.requestID, requestErrorFor(ok.error()), auth::toString(ok.error())}
-    );
+  if (authResult.hasError()) {
+    co_return folly::makeUnexpected(SubscribeError{
+        sub.requestID,
+        requestErrorFor(authResult.error()),
+        auth::toString(authResult.error())
+    });
   }
   UpdateAuthorization
       target{verifier_, grants_, sub.fullTrackName.trackNamespace, sub.fullTrackName.trackName};
@@ -180,7 +179,7 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
 
 folly::coro::Task<Publisher::FetchResult>
 AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
-  auto ok = auth::authorize(
+  auto authResult = auth::authorize(
       *verifier_,
       auth::Action::Fetch,
       fetch.params,
@@ -188,10 +187,12 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
       *grants_,
       fetch.fullTrackName.trackName
   );
-  if (ok.hasError()) {
-    co_return folly::makeUnexpected(
-        FetchError{fetch.requestID, requestErrorFor(ok.error()), auth::toString(ok.error())}
-    );
+  if (authResult.hasError()) {
+    co_return folly::makeUnexpected(FetchError{
+        fetch.requestID,
+        requestErrorFor(authResult.error()),
+        auth::toString(authResult.error())
+    });
   }
   UpdateAuthorization
       target{verifier_, grants_, fetch.fullTrackName.trackNamespace, fetch.fullTrackName.trackName};
@@ -211,18 +212,18 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
   // only non-peer subscribers go through grant-based auth here.
   bool isPeer = reciprocal_ && reciprocal_->authorizePeer(subNs.params).has_value();
   if (!isPeer) {
-    auto ok = auth::authorize(
+    auto authResult = auth::authorize(
         *verifier_,
         auth::Action::SubscribeNamespace,
         subNs.params,
         subNs.trackNamespacePrefix,
         *grants_
     );
-    if (ok.hasError()) {
+    if (authResult.hasError()) {
       co_return folly::makeUnexpected(SubscribeNamespaceError{
           subNs.requestID,
-          requestErrorFor(ok.error()),
-          auth::toString(ok.error())
+          requestErrorFor(authResult.error()),
+          auth::toString(authResult.error())
       });
     }
   }
@@ -249,18 +250,18 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
         std::move(publishBlockedHandle)
     );
   }
-  auto ok = auth::authorize(
+  auto authResult = auth::authorize(
       *verifier_,
       auth::Action::SubscribeTracks,
       subTracks.params,
       subTracks.trackNamespacePrefix,
       *grants_
   );
-  if (ok.hasError()) {
+  if (authResult.hasError()) {
     co_return folly::makeUnexpected(SubscribeTracksError{
         subTracks.requestID,
-        requestErrorFor(ok.error()),
-        auth::toString(ok.error())
+        requestErrorFor(authResult.error()),
+        auth::toString(authResult.error())
     });
   }
   UpdateAuthorization target{verifier_, grants_, subTracks.trackNamespacePrefix, std::nullopt};
@@ -275,7 +276,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
 
 folly::coro::Task<Publisher::TrackStatusResult>
 AuthPublisherFilter::trackStatus(const TrackStatus req) {
-  auto ok = auth::authorize(
+  auto authResult = auth::authorize(
       *verifier_,
       auth::Action::TrackStatus,
       req.params,
@@ -283,10 +284,14 @@ AuthPublisherFilter::trackStatus(const TrackStatus req) {
       *grants_,
       req.fullTrackName.trackName
   );
-  if (ok.hasError()) {
-    return folly::coro::makeTask<Publisher::TrackStatusResult>(folly::makeUnexpected(
-        TrackStatusError{req.requestID, requestErrorFor(ok.error()), auth::toString(ok.error())}
-    ));
+  if (authResult.hasError()) {
+    return folly::coro::makeTask<Publisher::TrackStatusResult>(
+        folly::makeUnexpected(TrackStatusError{
+            req.requestID,
+            requestErrorFor(authResult.error()),
+            auth::toString(authResult.error())
+        })
+    );
   }
   return downstream_->trackStatus(req);
 }
@@ -297,7 +302,7 @@ void AuthPublisherFilter::goaway(Goaway g) {
 
 Subscriber::PublishResult
 AuthSubscriberFilter::publish(PublishRequest pub, std::shared_ptr<SubscriptionHandle> handle) {
-  auto ok = auth::authorize(
+  auto authResult = auth::authorize(
       *verifier_,
       auth::Action::Publish,
       pub.params,
@@ -305,10 +310,12 @@ AuthSubscriberFilter::publish(PublishRequest pub, std::shared_ptr<SubscriptionHa
       *grants_,
       pub.fullTrackName.trackName
   );
-  if (ok.hasError()) {
-    return folly::makeUnexpected(
-        PublishError{pub.requestID, requestErrorFor(ok.error()), auth::toString(ok.error())}
-    );
+  if (authResult.hasError()) {
+    return folly::makeUnexpected(PublishError{
+        pub.requestID,
+        requestErrorFor(authResult.error()),
+        auth::toString(authResult.error())
+    });
   }
   return downstream_->publish(std::move(pub), std::move(handle));
 }
@@ -317,18 +324,18 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
     PublishNamespace pubNs,
     std::shared_ptr<PublishNamespaceCallback> callback
 ) {
-  auto ok = auth::authorize(
+  auto authResult = auth::authorize(
       *verifier_,
       auth::Action::PublishNamespace,
       pubNs.params,
       pubNs.trackNamespace,
       *grants_
   );
-  if (ok.hasError()) {
+  if (authResult.hasError()) {
     co_return folly::makeUnexpected(PublishNamespaceError{
         pubNs.requestID,
-        requestErrorFor(ok.error()),
-        auth::toString(ok.error())
+        requestErrorFor(authResult.error()),
+        auth::toString(authResult.error())
     });
   }
   UpdateAuthorization target{verifier_, grants_, pubNs.trackNamespace, std::nullopt};
