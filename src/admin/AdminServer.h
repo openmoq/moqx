@@ -14,6 +14,7 @@
 #include <folly/CancellationToken.h>
 #include <folly/io/IOBuf.h>
 
+#include "admin/AdminRequestLog.h"
 #include "config/Config.h"
 
 // Forward declarations
@@ -60,7 +61,9 @@ struct Route {
 // Future routes: GET /sessions for live session inspection.
 class AdminServer {
 public:
-  AdminServer();
+  explicit AdminServer(
+      std::shared_ptr<AdminRequestLog> requestLog = std::make_shared<XlogAdminRequestLog>()
+  );
   ~AdminServer();
 
   // Register a route. Must be called before start(); CHECKs if called after.
@@ -75,6 +78,7 @@ public:
 
 private:
   std::vector<Route> routes_;
+  std::shared_ptr<AdminRequestLog> requestLog_;
   std::unique_ptr<proxygen::ScopedHTTPServer> httpServer_;
 };
 
