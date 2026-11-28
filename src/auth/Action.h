@@ -8,6 +8,8 @@
 
 #include "util/ExhaustiveSwitch.h"
 
+#include <folly/String.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -61,13 +63,8 @@ ENFORCE_EXHAUSTIVE_SWITCH_END
 // Canonicalizes an action name (aliases, numeric IDs, case/dash-insensitive)
 // to its Action, or nullopt if unrecognized.
 inline std::optional<Action> canonicalAction(std::string_view name) {
-  while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) {
-    name.remove_prefix(1);
-  }
-  while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) {
-    name.remove_suffix(1);
-  }
-  std::string normalized(name);
+  std::string normalized =
+      folly::trimWhitespace(folly::StringPiece(name.data(), name.size())).str();
   std::replace(normalized.begin(), normalized.end(), '-', '_');
   std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));

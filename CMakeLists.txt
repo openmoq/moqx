@@ -414,7 +414,10 @@ target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
 
 add_library(moqx_c4m STATIC src/auth/C4m.cpp src/auth/Es256Key.cpp)
 target_include_directories(moqx_c4m PUBLIC ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(moqx_c4m PUBLIC OpenSSL::Crypto catapult PRIVATE moqx_warnings)
+target_link_libraries(moqx_c4m
+  PUBLIC OpenSSL::Crypto catapult Folly::folly_string
+  PRIVATE moqx_warnings
+)
 
 # --- Core library ---
 
