@@ -114,7 +114,7 @@ struct ParsedQuicConfig {
   rfl::Description<
       "Congestion control algorithm (default: bbr). "
       "picoquic: bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno. "
-      "mvfst: bbr, bbr2, bbr2modular, copa, cubic, newreno, none.",
+      "mvfst: bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none.",
       std::optional<std::string>>
       cc_algo;
 };
@@ -131,7 +131,7 @@ struct ParsedMvfstConfig {
       max_cwnd_in_mss;
   rfl::Description<
       "Enable pacing (default: true). "
-      "Required for bbr and bbr2; optional for copa and cubic; "
+      "Required for bbr, bbr2, bbr2modular and bbr3; optional for copa and cubic; "
       "ignored (always off) for newreno and none.",
       std::optional<bool>>
       pacing_enabled;

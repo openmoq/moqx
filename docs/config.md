@@ -136,7 +136,7 @@ Set under `listener_defaults.quic` (global defaults) or `listeners.<name>.quic`
 | `cc_algo` | `bbr` | Congestion control algorithm (see below). |
 
 **Congestion control algorithms by stack:**
-- `mvfst`: `bbr`, `bbr2`, `bbr2modular`, `copa`, `cubic`, `newreno`
+- `mvfst`: `bbr`, `bbr2`, `bbr2modular`, `bbr3`, `copa`, `cubic`, `newreno`
 - `picoquic`: `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`, `fast`, `newreno`,
 `prague`, `reno`
 
@@ -156,7 +156,7 @@ listeners use them; picoquic listeners ignore the block.
 | `ignore_path_mtu` | `false` | Send full-size packets without path MTU discovery. Only for networks with a known MTU. |
 | `adaptive_loss_time_threshold` | `false` | After a spurious loss, raise the loss time threshold past that packet's lateness. Helps on paths with delay jitter. |
 | `max_cwnd_in_mss` | 860000 | Congestion window cap, in MSS. |
-| `pacing_enabled` | `true` | Required for `bbr` and `bbr2`. |
+| `pacing_enabled` | `true` | Required for `bbr`, `bbr2`, `bbr2modular` and `bbr3`. |
 
 Congestion control tunables nest under `bbr`, `bbr2`, `cubic`, `copa` and `l4s`;
 `moqx dump-config-schema` lists them with descriptions.
