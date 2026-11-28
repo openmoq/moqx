@@ -140,6 +140,43 @@
             },
             "required": []
         },
+        "openmoq__moqx__config__ParsedAccessLogOtlpConfig": {
+            "type": "object",
+            "properties": {
+                "endpoint": {
+                    "type": "string",
+                    "description": "OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs"
+                },
+                "timeout_ms": {
+                    "description": "Request timeout in ms (default 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "fields": {
+                    "description": "Variables to send as attributes (default: every variable that applies)",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "endpoint"
+            ]
+        },
         "openmoq__moqx__config__ParsedAccessLogSampleConfig": {
             "type": "object",
             "properties": {
@@ -222,6 +259,17 @@
                     "anyOf": [
                         {
                             "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "otlp": {
+                    "description": "Export to an OpenTelemetry collector over OTLP/HTTP",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedAccessLogOtlpConfig"
                         },
                         {
                             "type": "null"

@@ -2987,6 +2987,49 @@ TEST(ResolveConfig, AccessLogRequiresAFile) {
   EXPECT_THAT(result.error(), HasSubstr("an output is required"));
 }
 
+ParsedAccessLogSinkConfig makeOtlpSink(
+    std::string endpoint = "http://collector:4318/v1/logs",
+    std::optional<std::vector<std::string>> fields = std::nullopt
+) {
+  auto sink = makeAccessSink();
+  sink.file = std::nullopt;
+  ParsedAccessLogOtlpConfig otlp;
+  otlp.endpoint = std::move(endpoint);
+  otlp.fields = std::move(fields);
+  sink.otlp = std::move(otlp);
+  return sink;
+}
+
+TEST(ResolveConfig, AccessLogResolvesAnOtlpSink) {
+  auto sink =
+      makeOtlpSink("http://collector:4318/v1/logs", std::vector<std::string>{"bytes", "status"});
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& output =
+      std::get<AccessLogOtlpOutput>(result.value().config.logging->access->sinks[0].output);
+  EXPECT_EQ(output.endpoint, "http://collector:4318/v1/logs");
+  EXPECT_EQ(output.timeoutMs, 5000u);
+  EXPECT_EQ(output.fields, (std::vector<std::string>{"bytes", "status"}));
+}
+
+TEST(ResolveConfig, AccessLogRejectsABadOtlpSink) {
+  auto both = makeOtlpSink();
+  both.file = std::string("-");
+  auto result = resolveConfig(withAccessSinks({std::move(both)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("set one output"));
+
+  auto sink = makeOtlpSink("collector:4318", std::vector<std::string>{"nope"});
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$event");
+  sink.format = std::move(format);
+  result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("otlp.endpoint must be"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown variable 'nope'"));
+  EXPECT_THAT(result.error(), HasSubstr("does not take a format"));
+}
+
 TEST(ResolveConfig, AccessLogRejectsANanSampleRate) {
   auto cfg = withAccessSinks({makeAccessSink()});
   ParsedAccessLogServiceConfig serviceLog;
