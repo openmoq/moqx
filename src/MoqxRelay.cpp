@@ -587,7 +587,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> MoqxRelay::publishNamespac
   co_return result;
 }
 
-void MoqxRelay::doPublishNamespaceDone(
+bool MoqxRelay::doPublishNamespaceDone(
     const TrackNamespace& trackNamespace,
     SessionId sessionId,
     std::optional<RequestID> requestID
@@ -602,12 +602,13 @@ void MoqxRelay::doPublishNamespaceDone(
       XLOG(DBG1) << "Ignoring publishNamespaceDone for ns=" << trackNamespace
                  << " (no owner or non-owner session)";
     }
-    return;
+    return result.error() != NamespaceTree::Error::NotOwner;
   }
   auto& node = *result.value().node;
   for (auto& [subscriber, info] : result.value().subscribers) {
     reconcileAdvertisement(node, *subscriber.info, info);
   }
+  return true;
 }
 
 void MoqxRelay::doRevokeNamespace(
@@ -623,7 +624,11 @@ void MoqxRelay::doRevokeNamespace(
       tracks.push_back(e.ftn);
     }
   });
-  doPublishNamespaceDone(trackNamespace, sessionId, requestID);
+  // A request this session has since replaced withdraws nothing and ends nothing.
+  if (!doPublishNamespaceDone(trackNamespace, sessionId, requestID)) {
+    return;
+  }
+  registry_.revokePending(trackNamespace, sessionId);
   for (const auto& ftn : tracks) {
     auto view = registry_.getUpstreamView(ftn);
     if (!view || !view->upstreamLive) {
@@ -1671,7 +1676,7 @@ public:
     // Notify relay that publisher is done - this will:
     // 1. Remove from nodePtr->publishes
     // 2. Clear subscription.handle
-    if (auto relay = relay_.lock()) {
+    if (auto relay = relay_.lock(); relay && relay->registry_.isCurrentChain(ftn_, ingest_.get())) {
       relay->onPublishDone(ftn_);
     }
     // Change the downstream code to something like "upstream ended"?
@@ -2193,11 +2198,11 @@ std::optional<SubscribeError> MoqxRelay::completeUpstreamSubscription(
           std::move(upstream),
           std::move(upstreamPublisher)
       )) {
-    XLOG(ERR) << "Subscription replaced by reconnecting publisher: " << ftn;
+    XLOG(ERR) << "Subscription replaced or revoked during upstream subscribe: " << ftn;
     return SubscribeError{
         clientRequestID,
         SubscribeErrorCode::INTERNAL_ERROR,
-        "publisher reconnected during subscribe"
+        "publisher reconnected or lost authorization during subscribe"
     };
   }
   // After complete(): the cache does not lower a replaced subscription's Largest.
@@ -2434,6 +2439,7 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
   }
 
   if (auto* first = std::get_if<SubscriptionRegistry::FirstSubscriber>(&firstOrSubsequent)) {
+    registry_.setPendingUpstream(ftn, upstream->info);
     const auto clientRequestID = subReq.requestID;
     // forward updated to its real value in attachNewLocalForwarderOnRelayExec.
     SubscribeRequest upstreamSubReq =
@@ -2711,6 +2717,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
   }
 
   if (auto* first = std::get_if<SubscriptionRegistry::FirstSubscriber>(&firstOrSubsequent)) {
+    registry_.setPendingUpstream(ftn, upstream->info);
     auto upstreamPublisher = upstream->publisher;
 
     // Add subscriber first (with the client's original request) in case objects
