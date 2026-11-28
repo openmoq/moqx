@@ -136,8 +136,9 @@ case "$QUIC_STACK" in
   *) echo "ERROR: --quic-stack must be 'mvfst' or 'picoquic'" >&2; exit 1 ;;
 esac
 
-RELAY_BIND_ADDR="::"
-[[ "$QUIC_STACK" == "picoquic" ]] && RELAY_BIND_ADDR="0.0.0.0"
+# Same bind for every stack. The publisher and the client reach the relay over
+# IPv4, and a :: listener would send to them through IPv4-mapped addresses.
+RELAY_BIND_ADDR="0.0.0.0"
 
 # Each stack spells BBR differently and the relay rejects the other's name.
 if [[ -z "$CC" ]]; then
