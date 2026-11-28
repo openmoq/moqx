@@ -435,7 +435,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   auto it = services_.find(*matchedName);
   XCHECK(it != services_.end()) << "Service '" << *matchedName << "' matched but no entry found";
   auto& entry = it->second;
-  const uint64_t connectionId = auth::newConnectionId();
+  const uint64_t connectionId = makeSessionId().value;
   auto grants = auth::authenticateSetup(*entry.verifier, clientSetup.params, connectionId);
   if (grants.hasError()) {
     XLOG(ERR) << "Authorization failed on listener '" << listener.name()

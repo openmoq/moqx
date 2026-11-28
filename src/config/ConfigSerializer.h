@@ -212,6 +212,7 @@ inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
   s.boolField("allow_request_token_override", a.allowRequestTokenOverride);
   s.boolField("strict_claims", a.strictClaims);
   s.uintField("max_tokens_per_message", a.maxTokensPerMessage);
+  s.uintField("replay_cache_size", a.replayCacheSize);
   s.beginArray("audiences");
   for (const auto& aud : a.audiences) {
     s.stringField("", aud);

@@ -342,7 +342,8 @@ services:
 | `allow_request_token_override` | `true` | Lets a token on a request count as one more candidate grant for that request, alongside the session's setup-token grants and `anonymous_claim`. If `false`, request tokens are ignored and authorization uses only the setup token grants and `anonymous_claim`. |
 | `audiences` | none | CWT `aud` values this relay accepts. When set, a token must carry `aud` (a string or array of strings) and at least one value must equal an entry, otherwise it is rejected. When omitted, any token carrying `aud` is rejected. Entries must be non-empty. |
 | `issuers` | none | CWT `iss` values this relay accepts. When set, a token must carry a matching `iss`. When omitted, `iss` is informational. Entries must be non-empty. |
-| `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims (a `cti` that `catreplay` 1 requires is not informational and is accepted). Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
+| `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims (a `cti` required by `catreplay` 1 is not informational and is accepted). Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
+| `replay_cache_size` | `131072` | How many `catreplay` 1 tokens this service remembers. Must be at least 1. See the note on replay state below the table. |
 | `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
 | `anonymous_claim` | empty | Statically-granted scopes applied to every request on this service, regardless of what token (if any) authenticated it. See [Anonymous Claim](#anonymous-claim) below. |
 
@@ -374,8 +375,10 @@ NumericDates are supported; floating-point time values are rejected. Optional
 `catv` must be `1`. `catreplay` 1 (single connection) is enforced: the token must carry `cti` and
 `exp`, and is bound to the connection that first presents a validly signed copy;
 any other connection is refused until the token expires. State is held in
-memory per service (bounded at 131072 live tokens, after which new `catreplay`
-tokens are refused), is lost on restart, and is not shared between relays.
+memory per service, is lost on restart, and is not shared between relays, so
+behind a load balancer a token is only refused by the relay process that first
+saw it. The relay remembers `replay_cache_size` tokens; when that is full it
+forgets the least recently used one, which can then be bound again.
 `catreplay` 2 is rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
 
 DPoP (draft section 4) is not supported: tokens carrying `cnf` or `catdpop` are

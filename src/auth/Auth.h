@@ -12,18 +12,21 @@
 #include <catapult/crypto.hpp>
 
 #include <folly/Expected.h>
+#include <folly/Synchronized.h>
 #include <folly/Unit.h>
+#include <folly/container/EvictingCacheMap.h>
+#include <folly/hash/Hash.h>
 #include <folly/lang/Bits.h>
 #include <moxygen/MoQTypes.h>
 
 #include <chrono>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace openmoq::moqx::auth {
@@ -62,7 +65,7 @@ public:
       std::optional<std::string_view> trackName
   ) const;
 
-  // connectionId identifies the accepting connection (see newConnectionId()). It binds tokens
+  // connectionId identifies the accepting connection, uniquely within this process. It binds tokens
   // carrying catreplay 1 to that connection; 0 means unknown, which such tokens cannot use.
   folly::Expected<Grants, AuthError>
   verify(const moxygen::AuthToken& token, uint64_t connectionId = 0) const;
@@ -82,23 +85,18 @@ private:
   std::vector<VerificationKey> keys_;
   std::unordered_map<std::string, std::size_t> keyIdIndex_;
 
-  // Replay state for catreplay 1: token identity -> {connection, expiry}. Retained after the
-  // connection closes until the token expires, so reuse stays blocked. Bounded; when full of
-  // live entries new replay-protected tokens are refused rather than left unprotected.
+  // Replay state for catreplay 1: {iss, cti} -> the first connection and the token's expiry. It
+  // outlives the connection, so reuse stays blocked until the token expires or, once the cache
+  // holds replay_cache_size tokens, until it is the least recently used. Local to this process.
   struct ReplayEntry {
     uint64_t connectionId;
     std::chrono::system_clock::time_point expiresAt;
   };
-  static constexpr std::size_t kMaxReplayEntries = 1u << 17;
+  using ReplayKey = std::pair<std::string, std::string>;
   bool bindReplay(const Grants& grants, uint64_t connectionId) const;
 
-private:
-  mutable std::mutex replayMutex_;
-  mutable std::unordered_map<std::string, ReplayEntry> replay_;
+  mutable folly::Synchronized<folly::EvictingCacheMap<ReplayKey, ReplayEntry, folly::Hash>> replay_;
 };
-
-// Process-unique, non-zero id for one accepted connection.
-uint64_t newConnectionId();
 
 // Returns every AUTHORIZATION_TOKEN parameter matching tokenType, not just the
 // first — a message may carry more than one, and a request is authorized if

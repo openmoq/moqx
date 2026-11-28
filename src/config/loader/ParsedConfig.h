@@ -552,6 +552,11 @@ struct ParsedAuthConfig {
       "service_defaults.auth) when enabled: true -- bounds per-message verification cost.",
       std::optional<uint32_t>>
       max_tokens_per_message;
+  rfl::Description<
+      "How many catreplay 1 tokens the relay remembers. When full, the least recently used one is "
+      "forgotten and could be replayed (default: 131072)",
+      std::optional<uint32_t>>
+      replay_cache_size;
 };
 
 struct ParsedAccessLogSampleConfig {

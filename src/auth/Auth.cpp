@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <limits>
 #include <memory>
 #include <span>
@@ -67,7 +66,8 @@ VerifiedTokens verifyTokens(
 
 } // namespace
 
-AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config) : config_(std::move(config)) {
+AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config)
+    : config_(std::move(config)), replay_(std::in_place, config_.replayCacheSize) {
   claimPolicy_ = ClaimPolicy{
       .strict = config_.strictClaims,
       .audiences = config_.audiences,
@@ -92,11 +92,6 @@ AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config) : config_(std::m
   }
 }
 
-uint64_t newConnectionId() {
-  static std::atomic<uint64_t> next{1};
-  return next.fetch_add(1, std::memory_order_relaxed);
-}
-
 folly::Expected<Grants, AuthError>
 AuthTokenVerifier::verify(const AuthToken& token, uint64_t connectionId) const {
   auto result = verifySignature(token);
@@ -113,23 +108,13 @@ bool AuthTokenVerifier::bindReplay(const Grants& grants, uint64_t connectionId) 
   if (connectionId == 0 || !grants.cti) {
     return false;
   }
-  std::string key = grants.issuer.value_or(std::string()) + '\0' + *grants.cti;
+  const ReplayKey key{grants.issuer.value_or(std::string()), *grants.cti};
   const auto now = std::chrono::system_clock::now();
-  std::lock_guard lock(replayMutex_);
-  if (auto it = replay_.find(key); it != replay_.end()) {
-    if (it->second.expiresAt > now) {
-      return it->second.connectionId == connectionId;
-    }
-    replay_.erase(it);
+  auto replay = replay_.wlock();
+  if (auto it = replay->find(key); it != replay->end() && it->second.expiresAt > now) {
+    return it->second.connectionId == connectionId;
   }
-  if (replay_.size() >= kMaxReplayEntries) {
-    std::erase_if(replay_, [&](const auto& e) { return e.second.expiresAt <= now; });
-    if (replay_.size() >= kMaxReplayEntries) {
-      XLOG(WARN) << "replay state full; refusing catreplay token";
-      return false;
-    }
-  }
-  replay_.emplace(std::move(key), ReplayEntry{connectionId, grants.expiresAt});
+  replay->set(key, ReplayEntry{connectionId, grants.expiresAt});
   return true;
 }
 
