@@ -111,9 +111,9 @@ auth::IssueTokenOptions makeIssueTokenOptions(const cfg::ResolvedConfig* resolve
   auth::IssueTokenOptions options{
       .keyID = std::move(keyID),
       .secret = std::move(secret),
+      .privateKeyFile = FLAGS_auth_private_key_file,
       .actions = auth::parseActions(FLAGS_auth_actions),
       .ttl = std::chrono::seconds(FLAGS_auth_ttl_seconds),
-      .privateKeyFile = FLAGS_auth_private_key_file,
   };
   if (!FLAGS_auth_namespace.empty()) {
     options.trackNamespace = auth::parseTrackNamespace(FLAGS_auth_namespace);

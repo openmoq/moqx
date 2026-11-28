@@ -243,6 +243,13 @@ TEST(C4mTest, RejectsUnsupportedRestrictionsEvenWithoutStrictClaims) {
   }
 }
 
+TEST(C4mTest, AcceptsZeroCatreplayAsAbsent) {
+  EXPECT_NO_THROW(verifyC4mToken(rawToken("a119013400"), kKey, kNow));
+  expectError(rawToken("a119013402"), AuthError::UnsupportedClaim);   // nonzero
+  expectError(rawToken("a11901346130"), AuthError::UnsupportedClaim); // not an integer
+  expectError(rawToken("a21901340019013400"), AuthError::Malformed);  // repeated
+}
+
 TEST(C4mTest, ValidatesTimeClaimsAndDuplicateKeys) {
   expectError(rawToken("a1041a6553f100"), AuthError::Expired);
   expectError(rawToken("a1051a6553f101"), AuthError::NotYetValid);

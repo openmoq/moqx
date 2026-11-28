@@ -214,3 +214,10 @@ TEST(CborReaderTest, SkipRejectsMapCountOverflowAndExcessiveNesting) {
   const std::string nested = std::string(128, '\x81') + '\x00';
   EXPECT_FALSE(CborReader(nested).skip());
 }
+
+TEST(CborReaderTest, SkipRejectsExtendedSimpleValuesBelow32) {
+  EXPECT_FALSE(CborReader(std::string("\xf8\x00", 2)).skip());
+  EXPECT_FALSE(CborReader(std::string("\xf8\x1f", 2)).skip());
+  EXPECT_TRUE(CborReader(std::string("\xf8\x20", 2)).skip());
+  EXPECT_TRUE(CborReader(std::string("\xf9\x00\x00", 3)).skip()); // half-precision float
+}

@@ -51,13 +51,15 @@ public:
   ) override {
     const auto authorized = authorization_.check(update);
     if (authorized.hasError()) {
-      co_return folly::makeUnexpected(RequestError{
-          update.requestID,
-          RequestErrorCode::UNAUTHORIZED,
-          auth::toString(authorized.error())
-      });
+      return folly::coro::makeTask<typename Handle::RequestUpdateResult>(
+          folly::makeUnexpected(RequestError{
+              update.requestID,
+              RequestErrorCode::UNAUTHORIZED,
+              auth::toString(authorized.error())
+          })
+      );
     }
-    co_return co_await inner_->requestUpdate(std::move(update));
+    return inner_->requestUpdate(std::move(update));
   }
 
 protected:
