@@ -97,6 +97,10 @@ its meaning there and make validation reject an explicit `[]`. The auth claim li
 work this way: with `audiences` empty the relay rejects any token carrying `aud`,
 while with `issuers` empty it does not check `iss`.
 
+A numeric setting where `0` means "off" takes its default only when the field is
+omitted, so resolve it with `value_or(<default>)` and let an explicit `0` through.
+`auth.min_revalidation_interval_seconds` works this way (default 10).
+
 ### 4. Serialize it (`src/config/ConfigSerializer.h`)
 
 Add the field to the matching `serialize*()` helper. This walk is the single

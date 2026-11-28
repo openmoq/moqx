@@ -65,12 +65,13 @@ struct Grants {
   // (draft-02 section 3). Enforcement needs connection identity and lives in the verifier.
   std::optional<std::string> cti;
   bool replayProtected{false};
-  // moqt-reval: while an action this token authorizes is ongoing, the relay re-checks the token at
-  // least this often and ends the action once the token is no longer acceptable. Zero = never.
-  std::chrono::seconds revalidateEvery{0};
+  std::chrono::seconds revalidateEvery{0}; // moqt-reval; 0 = none
 };
 
-// Relay-side validation of standard CWT claims (draft-02 section 8.2.1).
+// Longest moqt-reval interval the relay accepts and moqx-issuer mints.
+constexpr std::chrono::seconds kMaxRevalidationInterval = std::chrono::days(365);
+
+// Relay-side validation of standard CWT claims.
 struct ClaimPolicy {
   // Also reject informational claims that the relay does not validate.
   bool strict{false};
@@ -80,7 +81,7 @@ struct ClaimPolicy {
   // When non-empty, iss is required and must equal one entry.
   std::vector<std::string> issuers;
   // Smallest moqt-reval interval the relay will honor. Tokens asking for a shorter interval are
-  // rejected, as are all tokens with moqt-reval when this is zero (draft-02 section 2.2).
+  // rejected, as are all tokens with moqt-reval when this is zero.
   std::chrono::seconds minRevalidation{0};
 };
 

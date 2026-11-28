@@ -100,6 +100,7 @@ services:
     #   audiences: ["relay.example.com"]   # Accepted CWT aud values. Omitted: any token carrying aud is rejected
     #   issuers: ["https://issuer.example.com"]  # Accepted CWT iss values. Omitted: iss is not checked
     #   replay_cache_size: 131072  # catreplay 1 tokens remembered; new ones are refused when full of unexpired ones
+    #   min_revalidation_interval_seconds: 10  # Smallest moqt-reval accepted; 0 rejects tokens asking for revalidation
     #   strict_claims: false       # Reject unsupported restrictions always; true also rejects informational claims
     #   max_tokens_per_message: 4  # Required directly or via service_defaults.auth; caps AUTHORIZATION_TOKEN params verified per message
     #   anonymous_claim:           # Statically-granted scopes applied to every request, with or without a token
