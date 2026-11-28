@@ -67,7 +67,8 @@ VerifiedTokens verifyTokens(
 } // namespace
 
 AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config)
-    : config_(std::move(config)), replay_(std::in_place, config_.replayCacheSize) {
+    : config_(std::move(config)), proofCtis_(std::in_place, config_.replayCacheSize),
+      replay_(std::in_place, config_.replayCacheSize) {
   claimPolicy_ = ClaimPolicy{
       .strict = config_.strictClaims,
       .audiences = config_.audiences,
@@ -134,26 +135,15 @@ bool AuthTokenVerifier::reclaimReplayEntry(
 bool AuthTokenVerifier::noteProofCti(
     const Grants& grants,
     const std::string& cti,
-    std::chrono::system_clock::time_point expiresAt
+    std::chrono::system_clock::time_point expiresAt,
+    std::chrono::system_clock::time_point now
 ) const {
-  std::string key = grants.tokenHash + cti;
-  const auto now = std::chrono::system_clock::now();
-  std::lock_guard lock(proofMutex_);
-  if (auto it = proofCtis_.find(key); it != proofCtis_.end()) {
-    if (it->second > now) {
-      return false;
-    }
-    it->second = expiresAt;
-    return true;
+  const std::string key = grants.tokenHash + cti; // the hash has a fixed length
+  auto seen = proofCtis_.wlock();
+  if (auto it = seen->find(key); it != seen->end() && it->second > now) {
+    return false;
   }
-  if (proofCtis_.size() >= kMaxReplayEntries) {
-    std::erase_if(proofCtis_, [&](const auto& e) { return e.second <= now; });
-    if (proofCtis_.size() >= kMaxReplayEntries) {
-      XLOG(WARN) << "DPoP replay state full; refusing proof";
-      return false;
-    }
-  }
-  proofCtis_.emplace(std::move(key), expiresAt);
+  seen->set(key, expiresAt);
   return true;
 }
 
@@ -185,7 +175,7 @@ std::vector<Grants> AuthTokenVerifier::applyDpop(
         const auto verified =
             verifyDpopProof(proof.tokenValue, grant.tokenHash, *grant.dpop, context, now);
         if (grant.dpop->detectReplay &&
-            !noteProofCti(grant, verified.cti, verified.issuedAt + grant.dpop->window * 2)) {
+            !noteProofCti(grant, verified.cti, verified.issuedAt + grant.dpop->window * 2, now)) {
           continue;
         }
         if (grant.replayProtected && !bindReplay(grant, connectionId)) {
