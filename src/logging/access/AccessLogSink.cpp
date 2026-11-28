@@ -7,8 +7,7 @@
 #include "logging/access/AccessLogSink.h"
 
 #include <algorithm>
-#include <optional>
-
+#include <folly/coro/Result.h>
 #include <folly/coro/Sleep.h>
 #include <folly/logging/xlog.h>
 
@@ -21,8 +20,8 @@ namespace {
 constexpr std::chrono::milliseconds kMinRetry{1000};
 constexpr std::chrono::milliseconds kMaxRetry{30000};
 constexpr std::chrono::milliseconds kDrainRetry{10};
-// A sink in retry keeps at most this many batches. Older lines are dropped and show up
-// as seq gaps.
+// A sink that is writing or waiting to retry keeps at most this many batches. Older records
+// are dropped and show up as seq gaps.
 constexpr size_t kMaxRetainedBatches = 4;
 
 } // namespace
@@ -36,11 +35,12 @@ AccessLogSink::AccessLogSink(
 }
 
 void AccessLogSink::append(const AccessLogRecord& record, uint64_t queueDropped) {
-  // While the sink waits to retry, the drop count grows. The first line after a successful
-  // write reports it.
-  bool waiting = retryAt_ != std::chrono::steady_clock::time_point{};
+  queueDropped_ = queueDropped;
+  // While the sink writes or waits to retry, the drop count grows. The next successful write
+  // reports it.
+  bool waiting = writing_ || retrying();
   if (!waiting) {
-    reportDrops(queueDropped);
+    reportDrops();
   }
   store(record);
   if (waiting) {
@@ -48,14 +48,14 @@ void AccessLogSink::append(const AccessLogRecord& record, uint64_t queueDropped)
   }
 }
 
-void AccessLogSink::reportDrops(uint64_t queueDropped) {
+void AccessLogSink::reportDrops() {
   // Every sink reports the queue's drops, because the queue does not keep the masks of the
   // records that it dropped.
-  auto lost = queueDropped - queueDropsReported_ + lostSinceReport_;
+  auto lost = queueDropped_ - queueDropsReported_ + lostSinceReport_;
   if (!lost) {
     return;
   }
-  queueDropsReported_ = queueDropped;
+  queueDropsReported_ = queueDropped_;
   lostSinceReport_ = 0;
   AccessLogRecord drop;
   drop.event = AccessLogEvent::LOG_DROPPED;
@@ -74,30 +74,38 @@ void AccessLogSink::dropBacklog() {
   if (pending_.size() <= limit) {
     return;
   }
-  auto excess = pending_.size() - limit;
-  // The sink keeps a partly written record, so its entry stays too.
-  std::optional<uint64_t> kept;
-  if (partial_) {
-    kept = pending_.front();
-    pending_.pop_front();
+  // Records in a write or partly written stay pending.
+  size_t first = writing_ ? inFlight_ : (partial_ ? 1 : 0);
+  auto excess = std::min(pending_.size() - limit, pending_.size() - first);
+  if (!excess) {
+    return;
   }
-  for (size_t i = 0; i < excess; ++i) {
+  auto begin = pending_.begin() + first;
+  auto end = begin + excess;
+  for (auto it = begin; it != end; ++it) {
     // The next LOG_DROPPED line includes the count of a dropped one.
-    lostSinceReport_ += pending_.front() ? pending_.front() : 1;
-    pending_.pop_front();
+    lostSinceReport_ += *it ? *it : 1;
   }
-  if (kept) {
-    pending_.push_front(*kept);
-  }
-  dropOldest(excess);
+  pending_.erase(begin, end);
+  dropRecords(first, excess);
   stats_.dropped += excess;
 }
 
 folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
-  if (pending_.empty() || std::chrono::steady_clock::now() < retryAt_) {
+  if (writing_ || pending_.empty() || std::chrono::steady_clock::now() < retryAt_) {
     co_return AccessLogWriteStatus::Ok;
   }
-  auto result = co_await writePending();
+  writing_ = true;
+  inFlight_ = pending_.size();
+  writeDone_.reset();
+  auto written = co_await folly::coro::co_awaitTry(writePending());
+  writing_ = false;
+  inFlight_ = 0;
+  writeDone_.post();
+  if (written.hasException()) {
+    co_yield folly::coro::co_error(std::move(written.exception()));
+  }
+  auto result = std::move(*written);
   XDCHECK_LE(result.records, pending_.size());
   XDCHECK(result.status != AccessLogWriteStatus::Ok || result.records > 0);
   for (size_t i = 0; i < result.records; ++i) {
@@ -108,6 +116,7 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
   switch (result.status) {
   case AccessLogWriteStatus::Ok:
     retryDelay_ = {};
+    reportDrops();
     // A sink that sends part of its records per write is due again at once.
     retryAt_ = pending_.empty() ? std::chrono::steady_clock::time_point{}
                                 : std::chrono::steady_clock::now();
@@ -130,7 +139,9 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
 }
 
 folly::coro::Task<void> AccessLogSink::close(uint64_t queueDropped) {
-  reportDrops(queueDropped);
+  co_await writeDone_;
+  queueDropped_ = queueDropped;
+  reportDrops();
   // Retry a full output until it drains or the stop deadline cancels the loop. A
   // cancelled flush leaves its lines pending, and they count as dropped below.
   while (!pending_.empty()) {
