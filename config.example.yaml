@@ -121,6 +121,9 @@ admin:
   #   # Or a PKCS#12 bundle (mutually exclusive with cert_file/key_file; decrypted in memory):
   #   # pkcs12_file: /path/to/bundle.p12
   #   # pkcs12_password_file: /path/to/password.txt
+  # access_log:               # ADMIN lines to access log sinks (default: only the relay's own log)
+  #   sinks:
+  #     - { name: main }
 
 logging:                    # Logging configuration (optional)
   mlog:                     # MoQ-level structured logging

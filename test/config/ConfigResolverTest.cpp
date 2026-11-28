@@ -2871,6 +2871,63 @@ TEST(ResolveConfig, AccessLogRejectsBadServiceSelections) {
   );
 }
 
+ParsedAdminAccessLogSink adminSink(std::string name, std::optional<bool> errorsOnly = {}) {
+  ParsedAdminAccessLogSink sink;
+  sink.name = std::move(name);
+  sink.errors_only = errorsOnly;
+  return sink;
+}
+
+TEST(ResolveConfig, AccessLogAdminSelectsSinksForTheAdminClass) {
+  auto cfg = withAccessSinks({makeAccessSink("main"), makeAccessSink("audit")});
+  ParsedAdminAccessLogConfig adminLog;
+  adminLog.sinks =
+      std::vector<ParsedAdminAccessLogSink>{adminSink("main"), adminSink("audit", true)};
+  cfg.admin.value()->access_log = std::move(adminLog);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& sinks = result.value().config.admin->accessLogSinks;
+  ASSERT_EQ(sinks.size(), 2u);
+  EXPECT_EQ(sinks[0].name, "main");
+  EXPECT_EQ(sinks[0].events, (std::vector<std::string>{"admin"}));
+  EXPECT_FALSE(sinks[0].errorsOnly);
+  EXPECT_EQ(sinks[1].name, "audit");
+  EXPECT_TRUE(sinks[1].errorsOnly);
+}
+
+TEST(ResolveConfig, AccessLogAdminSinksAreOffByDefault) {
+  auto result = resolveConfig(withAccessSinks({makeAccessSink()}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.admin->accessLogSinks.empty());
+}
+
+TEST(ResolveConfig, AccessLogRejectsBadAdminSelections) {
+  auto cfg = withAccessSinks({makeAccessSink()});
+  ParsedAdminAccessLogConfig adminLog;
+  adminLog.sinks = std::vector<ParsedAdminAccessLogSink>{
+      adminSink("main"),
+      adminSink("main"),
+      adminSink("mian")
+  };
+  cfg.admin.value()->access_log = std::move(adminLog);
+  ParsedAccessLogServiceConfig defaults;
+  auto selection = selectSink("main");
+  selection.events = std::vector<std::string>{"admin", "ADMIN"};
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{selection};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("admin.access_log sink 'main': listed more than once"));
+  EXPECT_THAT(
+      result.error(),
+      HasSubstr("admin.access_log sink 'mian': not defined in logging.access_log.sinks")
+  );
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'admin'"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'ADMIN'"));
+}
+
 TEST(ResolveConfig, AccessLogWarnsWithoutRelayId) {
   auto result = resolveConfig(withAccessSinks({makeAccessSink()}));
   ASSERT_TRUE(result.hasValue()) << result.error();

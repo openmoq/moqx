@@ -29,7 +29,7 @@ struct AccessLogRenderContext {
 constexpr uint8_t accessLogClassBit(AccessLogClass cls) {
   return uint8_t(1u << uint8_t(cls));
 }
-inline constexpr uint8_t kAllAccessLogClasses = 0x0f;
+inline constexpr uint8_t kAllAccessLogClasses = 0x1f;
 
 // A variable's value, or monostate where it does not apply or is not known. Text is not
 // escaped, except that names take their safeName() form. A string_view points into the record

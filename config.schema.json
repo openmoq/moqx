@@ -112,6 +112,17 @@
                         }
                     ]
                 },
+                "admin": {
+                    "description": "Template for admin request records",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "event": {
                     "description": "Per-event templates that replace the class template, keyed by event name",
                     "anyOf": [
@@ -306,6 +317,44 @@
                 "name"
             ]
         },
+        "openmoq__moqx__config__ParsedAdminAccessLogConfig": {
+            "type": "object",
+            "properties": {
+                "sinks": {
+                    "type": "array",
+                    "description": "Access log sinks that admin requests go to",
+                    "items": {
+                        "$ref": "#/$defs/openmoq__moqx__config__ParsedAdminAccessLogSink"
+                    }
+                }
+            },
+            "required": [
+                "sinks"
+            ]
+        },
+        "openmoq__moqx__config__ParsedAdminAccessLogSink": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Sink name, from logging.access_log.sinks"
+                },
+                "errors_only": {
+                    "description": "Write only failed admin requests (default: false)",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "name"
+            ]
+        },
         "openmoq__moqx__config__ParsedAdminConfig": {
             "type": "object",
             "properties": {
@@ -359,6 +408,17 @@
                     "anyOf": [
                         {
                             "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "access_log": {
+                    "description": "Also write admin requests to access log sinks (default: only the relay's own log)",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedAdminAccessLogConfig"
                         },
                         {
                             "type": "null"

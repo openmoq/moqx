@@ -97,7 +97,7 @@ static_assert(
     "UpstreamTlsConfig changed — update serializeUpstream()"
 );
 static_assert(
-    rfl::internal::num_fields<AdminConfig> == 5,
+    rfl::internal::num_fields<AdminConfig> == 6,
     "AdminConfig changed — update serializeConfig()"
 );
 static_assert(

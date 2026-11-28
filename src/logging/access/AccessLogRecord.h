@@ -18,7 +18,7 @@
 
 namespace openmoq::moqx::logging {
 
-enum class AccessLogClass : uint8_t { Session, Request, Periodic, Internal };
+enum class AccessLogClass : uint8_t { Session, Request, Periodic, Admin, Internal };
 
 // Event names are unique across classes, so an event identifies its class.
 enum class AccessLogEvent : uint8_t {
@@ -49,6 +49,8 @@ enum class AccessLogEvent : uint8_t {
   PUBLISH_BLOCKED,
   // periodic
   SUB_STATS,
+  // admin
+  ADMIN,
   // internal
   LOG_DROPPED,
 };
@@ -220,6 +222,12 @@ struct AccessLogRecord {
   std::optional<uint64_t> dAckUsAvg;
   std::optional<uint64_t> dStatusObjects;
   std::optional<uint64_t> dResets;
+
+  // ADMIN. latencyMs, status and errorClass apply too.
+  std::string method;
+  std::optional<uint64_t> httpStatus;
+  std::optional<uint64_t> bytesIn;
+  std::optional<uint64_t> bytesOut;
 
   // LOG_DROPPED
   std::optional<uint64_t> dropped;

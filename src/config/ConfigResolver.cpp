@@ -889,15 +889,19 @@ void validateService(
   validateServiceAuth(name, svc, config, mergedAuths, errors, warnings);
 }
 
+// A service's sessions do not write the admin or internal classes.
 bool isAccessLogEventOrClass(const std::string& name) {
   if (name == logging::kAccessLogMessages) {
     return true;
   }
+  auto sessionClass = [](logging::AccessLogClass cls) {
+    return cls != logging::AccessLogClass::Admin && cls != logging::AccessLogClass::Internal;
+  };
   if (auto event = logging::parseAccessLogEvent(name)) {
-    return logging::accessLogClass(*event) != logging::AccessLogClass::Internal;
+    return sessionClass(logging::accessLogClass(*event));
   }
   auto cls = logging::parseAccessLogClass(name);
-  return cls && *cls != logging::AccessLogClass::Internal;
+  return cls && sessionClass(*cls);
 }
 
 void validateAccessLogTemplate(
@@ -991,6 +995,7 @@ void validateAccessLog(
           {"session", format->session.value()},
           {"request", format->request.value()},
           {"periodic", format->periodic.value()},
+          {"admin", format->admin.value()},
       };
       for (const auto& [cls, text] : classes) {
         if (text) {
@@ -1158,6 +1163,9 @@ std::optional<AccessLogConfig> resolveAccessLog(
       }
       if (auto t = format->periodic.value()) {
         sink.classFormats["periodic"] = *t;
+      }
+      if (auto t = format->admin.value()) {
+        sink.classFormats["admin"] = *t;
       }
       sink.eventFormats = format->event.value().value_or(std::map<std::string, std::string>{});
     }
@@ -1753,6 +1761,18 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       );
     }
   }
+  if (const auto& admin = config.admin.value(); admin && admin->access_log.value()) {
+    std::unordered_set<std::string> seen;
+    for (const auto& sink : admin->access_log.value()->sinks.value()) {
+      const auto& name = sink.name.value();
+      const std::string label = "admin.access_log sink '" + name + "'";
+      if (std::find(accessLogSinks.begin(), accessLogSinks.end(), name) == accessLogSinks.end()) {
+        errors.push_back(label + ": not defined in logging.access_log.sinks");
+      } else if (!seen.insert(name).second) {
+        errors.push_back(label + ": listed more than once");
+      }
+    }
+  }
 
   if (!errors.empty()) {
     return folly::makeUnexpected("Config validation failed:\n  - " + folly::join("\n  - ", errors));
@@ -1815,6 +1835,15 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         ));
       }
       resolved.trackMetricsMaxLimit = *maxLimit;
+    }
+    if (const auto& accessLog = adminOptional->access_log.value()) {
+      for (const auto& sink : accessLog->sinks.value()) {
+        resolved.accessLogSinks.push_back(AccessLogSinkSelectionConfig{
+            .name = sink.name.value(),
+            .events = {std::string(logging::accessLogClassName(logging::AccessLogClass::Admin))},
+            .errorsOnly = sink.errors_only.value().value_or(false),
+        });
+      }
     }
     if (resolved.trackMetricsLimit > resolved.trackMetricsMaxLimit) {
       return folly::makeUnexpected(folly::to<std::string>(

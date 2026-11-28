@@ -75,6 +75,8 @@ MoqxAccessLog::MoqxAccessLog(
     serviceIndex_.emplace(name, uint32_t(services_.size()));
     services_.push_back(makeServiceSelection(options));
   }
+  adminService_ = uint32_t(services_.size());
+  services_.push_back(makeServiceSelection(services.admin));
 }
 
 MoqxAccessLog::ServiceSelection
@@ -160,6 +162,16 @@ AccessLogSessionGate MoqxAccessLog::gateSession(
   if (!gate.sampled) {
     gate.matched &= ~selected.sampledOnly;
   }
+  return gate;
+}
+
+AccessLogSessionGate MoqxAccessLog::gateAdmin() const {
+  AccessLogSessionGate gate;
+  gate.service = adminService_;
+  for (const auto& [bit, peerClasses] : services_[adminService_].peerClasses) {
+    gate.matched |= bit;
+  }
+  gate.sampled = true;
   return gate;
 }
 

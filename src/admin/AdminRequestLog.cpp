@@ -11,6 +11,9 @@
 #include <proxygen/httpserver/Filters.h>
 #include <proxygen/lib/http/HTTPMessage.h>
 
+#include "logging/access/AccessLogSessionContext.h"
+#include "logging/access/MoqxAccessLog.h"
+
 namespace openmoq::moqx::admin {
 
 namespace {
@@ -110,6 +113,46 @@ void XlogAdminRequestLog::write(const AdminRequestRecord& record) {
   } else {
     XLOG(INFO) << formatAdminRequest(record);
   }
+}
+
+void AccessLogAdminRequestLog::write(const AdminRequestRecord& record) {
+  XlogAdminRequestLog::write(record);
+  using logging::AccessLogEvent;
+  auto isError = record.error || !record.status || *record.status >= 400;
+  auto mask = log_->eventMask(log_->gateAdmin(), AccessLogEvent::ADMIN, isError);
+  if (mask == 0) {
+    return;
+  }
+  auto info = std::make_shared<logging::AccessLogSessionInfo>();
+  if (record.peer.isInitialized()) {
+    info->peer = record.peer.describe();
+    info->peerTrunc = logging::truncatePeerAddress(record.peer);
+  }
+  info->path = record.path;
+  auto out = std::make_unique<logging::AccessLogRecord>();
+  out->event = AccessLogEvent::ADMIN;
+  out->time = record.time;
+  out->session = std::move(info);
+  out->status = isError ? logging::AccessLogStatus::Error : logging::AccessLogStatus::Ok;
+  out->latencyMs = record.latencyMs;
+  out->method = record.method;
+  if (record.status) {
+    out->httpStatus = *record.status;
+  }
+  out->bytesIn = record.bytesIn;
+  out->bytesOut = record.bytesOut;
+  if (record.error) {
+    out->errorClass = proxygen::getErrorString(*record.error);
+  }
+  log_->submit(std::move(out), mask);
+}
+
+std::shared_ptr<AdminRequestLog>
+makeAdminRequestLog(std::shared_ptr<logging::MoqxAccessLog> accessLog) {
+  if (accessLog && accessLog->enabled() && accessLog->gateAdmin().matched != 0) {
+    return std::make_shared<AccessLogAdminRequestLog>(std::move(accessLog));
+  }
+  return std::make_shared<XlogAdminRequestLog>();
 }
 
 proxygen::RequestHandler* AdminRequestLogFilterFactory::onRequest(
