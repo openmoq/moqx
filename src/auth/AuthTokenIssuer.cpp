@@ -122,8 +122,11 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
   }
   // The relay rejects tokens outside these ranges, so refuse to mint them.
   if (options.revalidateEvery < std::chrono::seconds::zero() ||
-      options.revalidateEvery > std::chrono::seconds(31536000)) {
-    throw std::invalid_argument("revalidation interval must be 0 to 31536000 seconds");
+      options.revalidateEvery > kMaxRevalidationInterval) {
+    throw std::invalid_argument(
+        "revalidation interval must be 0 to " + std::to_string(kMaxRevalidationInterval.count()) +
+        " seconds"
+    );
   }
 
   Grants grants;
