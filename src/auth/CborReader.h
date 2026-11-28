@@ -27,12 +27,17 @@ constexpr uint8_t kMajorByteString = 2; // byte string
 constexpr uint8_t kMajorTextString = 3; // text string
 constexpr uint8_t kMajorArray = 4;      // array
 constexpr uint8_t kMajorMap = 5;        // map
+constexpr uint8_t kMajorTag = 6;        // tag
+constexpr uint8_t kMajorSimple = 7;     // simple value or float
 
 constexpr uint8_t kAddlInfoDirectMax = 24; // additional info < this is the value itself
 constexpr uint8_t kAddlInfo1Byte = 24;
 constexpr uint8_t kAddlInfo2Byte = 25;
 constexpr uint8_t kAddlInfo4Byte = 26;
 constexpr uint8_t kAddlInfo8Byte = 27;
+
+constexpr char kNull = '\xf6';
+constexpr char kEmptyMap = '\xa0';
 } // namespace cbor
 
 // Minimal CBOR (RFC 8949) decoder used to parse CAT token claims.
@@ -55,7 +60,7 @@ public:
   }
   bool readTag(uint64_t& tag) {
     uint8_t major = 0;
-    return readType(major, tag) && major == 6;
+    return readType(major, tag) && major == cbor::kMajorTag;
   }
   bool readByteString(std::string_view& out) { return readString(cbor::kMajorByteString, out); }
   bool readTextString(std::string_view& out) { return readString(cbor::kMajorTextString, out); }
@@ -156,9 +161,9 @@ public:
         }
       }
       return true;
-    case 6:
+    case cbor::kMajorTag:
       return skip(depth + 1);
-    case 7:
+    case cbor::kMajorSimple:
       return true;
     default:
       return false;
@@ -208,7 +213,7 @@ private:
       value = (value << 8) | static_cast<unsigned char>(data_[pos_++]);
     }
     // Simple values below 32 must use the one-byte form (RFC 8949).
-    if (major == 7 && addl == cbor::kAddlInfo1Byte && value < 32) {
+    if (major == cbor::kMajorSimple && addl == cbor::kAddlInfo1Byte && value < 32) {
       return false;
     }
     return true;
