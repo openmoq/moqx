@@ -644,7 +644,10 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
     );
     EXPECT_FALSE(result.hasValue()) << "subscribe should fail (publisher reconnected)";
     if (result.hasError()) {
-      EXPECT_EQ(result.error().reasonPhrase, "publisher reconnected during subscribe");
+      EXPECT_EQ(
+          result.error().reasonPhrase,
+          "publisher reconnected or lost authorization during subscribe"
+      );
     }
   });
 
@@ -1029,6 +1032,127 @@ TEST_P(MoQRelayTest, RevokingANamespaceEndsTheTracksItsPublisherSends) {
 
   removeSession(publisherSession);
   removeSession(otherPublisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
+// A handle kept from a publish_namespace that the same session has since replaced must not end
+// anything when its authorization lapses.
+TEST_P(MoQRelayTest, RevokingAReplacedNamespaceRequestLeavesItsTracksAlone) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  PublishNamespace first;
+  first.requestID = RequestID(2);
+  first.trackNamespace = kTestNamespace;
+  auto firstHandle = doPublishNamespaceMsg(publisherSession, std::move(first));
+  PublishNamespace second;
+  second.requestID = RequestID(4);
+  second.trackNamespace = kTestNamespace;
+  doPublishNamespaceMsg(publisherSession, std::move(second));
+  auto publisherHandle = makePublishHandle();
+  doPublishWithHandle(publisherSession, kTestTrackName, publisherHandle);
+  auto consumer = createMockConsumer();
+  ASSERT_NE(subscribeToTrack(subSession, kTestTrackName, consumer, RequestID(0)), nullptr);
+
+  EXPECT_CALL(*publisherHandle, unsubscribe()).Times(0);
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
+  auto* revocable = dynamic_cast<NamespaceRevocable*>(firstHandle.get());
+  ASSERT_NE(revocable, nullptr);
+  revocable->revokeNamespace();
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  testing::Mock::VerifyAndClearExpectations(publisherHandle.get());
+  testing::Mock::VerifyAndClearExpectations(consumer.get());
+
+  removeSession(publisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
+// An upstream SUBSCRIBE still in flight when the authorization lapses must not come to life when
+// the publisher answers it.
+TEST_P(MoQRelayTest, RevokingANamespaceRefusesItsInFlightSubscribe) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  auto namespaceHandle = doPublishNamespace(publisherSession, kTestNamespace);
+
+  auto gate = std::make_shared<folly::coro::Baton>();
+  std::atomic<bool> upstreamCalled{false};
+  std::atomic<bool> upstreamStopped{false};
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  ok.trackAlias = TrackAlias(1);
+  ok.expires = std::chrono::milliseconds(0);
+  ok.groupOrder = GroupOrder::OldestFirst;
+  auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  EXPECT_CALL(*upstreamHandle, unsubscribe()).Times(1).WillOnce([&] { upstreamStopped = true; });
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce(
+          [&](const SubscribeRequest&,
+              std::shared_ptr<TrackConsumer>) -> folly::coro::Task<Publisher::SubscribeResult> {
+            upstreamCalled = true;
+            co_await *gate;
+            co_return upstreamHandle;
+          }
+      );
+
+  std::optional<Publisher::SubscribeResult> result;
+  std::atomic<bool> done{false};
+  withSessionContext(subSession, [&]() {
+    auto task =
+        publisherInterface()->subscribe(makeSubscribeRequest(RequestID(0)), createMockConsumer());
+    co_withExecutor(
+        static_cast<folly::DrivableExecutor*>(exec_.get()),
+        folly::coro::co_invoke(
+            [t = std::move(task), &result, &done]() mutable -> folly::coro::Task<void> {
+              result = co_await std::move(t);
+              done = true;
+            }
+        )
+    ).start();
+  });
+  ASSERT_TRUE(driveUntil([&] { return upstreamCalled.load(); }));
+
+  auto* revocable = dynamic_cast<NamespaceRevocable*>(namespaceHandle.get());
+  ASSERT_NE(revocable, nullptr);
+  revocable->revokeNamespace();
+  driveIfMultiThread();
+  gate->post();
+
+  ASSERT_TRUE(driveUntil([&] { return done.load(); }));
+  EXPECT_TRUE(result->hasError());
+  EXPECT_TRUE(driveUntil([&] { return upstreamStopped.load(); }));
+  testing::Mock::VerifyAndClearExpectations(upstreamHandle.get());
+
+  removeSession(publisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
+// The replaced publisher finishing late must not take the track from its replacement.
+TEST_P(MoQRelayTest, LatePublishDoneFromAReplacedPublisherLeavesTheReplacement) {
+  auto oldPublisher = createMockSession();
+  auto newPublisher = createMockSession();
+  auto subSession = createMockSession();
+  auto oldConsumer = doPublish(oldPublisher, kTestTrackName);
+  doPublish(newPublisher, kTestTrackName);
+
+  oldConsumer->publishDone(PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+
+  EXPECT_NE(
+      subscribeToTrack(subSession, kTestTrackName, createMockConsumer(), RequestID(0)),
+      nullptr
+  );
+
+  removeSession(oldPublisher);
+  removeSession(newPublisher);
   removeSession(subSession);
   driveIfMultiThread();
 }

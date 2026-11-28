@@ -111,6 +111,13 @@ bool SubscriptionRegistry::completeSubscription(
     return false;
   }
   auto& rsub = it->second;
+  if (rsub.revoked) {
+    // The publisher accepted a subscription it may no longer serve.
+    handle.post([](const auto& upstreamHandle) { upstreamHandle->unsubscribe(); });
+    failAndRemove(ftn, epoch);
+    return false;
+  }
+  rsub.pendingUpstream.reset();
   rsub.handle = std::move(handle);
   rsub.requestID = requestID;
   rsub.upstream = std::move(upstream);
@@ -255,6 +262,35 @@ ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrac
 
 void SubscriptionRegistry::remove(const moxygen::FullTrackName& ftn) {
   subscriptions_.erase(ftn);
+}
+
+bool SubscriptionRegistry::isCurrentChain(
+    const moxygen::FullTrackName& ftn,
+    const IngestCounters* ingest
+) const {
+  auto it = subscriptions_.find(ftn);
+  return it != subscriptions_.end() && it->second.ingest.get() == ingest;
+}
+
+void SubscriptionRegistry::setPendingUpstream(
+    const moxygen::FullTrackName& ftn,
+    std::shared_ptr<const ParticipantInfo> upstream
+) {
+  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
+    it->second.pendingUpstream = std::move(upstream);
+  }
+}
+
+void SubscriptionRegistry::revokePending(
+    const moxygen::TrackNamespace& trackNamespace,
+    moxygen::SessionId sessionId
+) {
+  for (auto& [ftn, rsub] : subscriptions_) {
+    if (rsub.pendingUpstream && rsub.pendingUpstream->sessionId == sessionId &&
+        ftn.trackNamespace.startsWith(trackNamespace)) {
+      rsub.revoked = true;
+    }
+  }
 }
 
 namespace {
