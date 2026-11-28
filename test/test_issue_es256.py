@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 issuer = str(Path(sys.argv[1]).resolve())
+openssl = sys.argv[2]
 fixtures = Path(__file__).resolve().parent
 public = fixtures / "c4m_es256_public.pem"
 private = fixtures / "c4m_es256_private.pem"
@@ -94,7 +95,7 @@ services:
     wrong = root / "wrong-private.pem"
     subprocess.run(
         [
-            "openssl",
+            openssl,
             "genpkey",
             "-algorithm",
             "EC",
@@ -114,7 +115,7 @@ services:
     encrypted = root / "encrypted-private.pem"
     subprocess.run(
         [
-            "openssl",
+            openssl,
             "pkey",
             "-in",
             str(private),

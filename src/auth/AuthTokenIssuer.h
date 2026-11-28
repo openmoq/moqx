@@ -21,12 +21,12 @@ namespace openmoq::moqx::auth {
 struct IssueTokenOptions {
   std::string keyID;
   std::string secret;
+  std::string privateKeyFile; // PEM P-256; set this or secret, not both.
   std::vector<Action> actions;
   moxygen::TrackNamespace trackNamespace;
   std::optional<std::string> trackName;
   std::chrono::seconds ttl{3600};
   std::chrono::system_clock::time_point now{std::chrono::system_clock::now()};
-  std::string privateKeyFile; // PEM P-256 private key; mutually exclusive with secret.
 };
 
 struct IssuedToken {
