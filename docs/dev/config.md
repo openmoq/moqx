@@ -94,6 +94,11 @@ CacheConfig cacheConfig{
 };
 ```
 
+A resolved list can be empty only because the field was omitted, so give "omitted"
+its meaning there and make validation reject an explicit `[]`. The auth claim lists
+work this way: with `audiences` empty the relay rejects any token carrying `aud`,
+while with `issuers` empty it does not check `iss`.
+
 ### 4. Serialize it (`src/config/ConfigSerializer.h`)
 
 Add the field to the matching `serialize*()` helper. This walk is the single
