@@ -266,7 +266,8 @@ public:
   );
 
   // Ends sessionId's route, if requestID is unset or names it.
-  void doPublishNamespaceDone(
+  // False when sessionId does not own the route, so nothing was withdrawn.
+  bool doPublishNamespaceDone(
       const moxygen::TrackNamespace& trackNamespace,
       moxygen::SessionId sessionId,
       std::optional<moxygen::RequestID> requestID = std::nullopt
