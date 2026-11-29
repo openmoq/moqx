@@ -412,11 +412,15 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
         exec_,
         "fetch",
         authResult.value().revalidation,
-        [weakConsumer](Publisher::FetchHandle& inner) {
+        // Before draft 18 there is no reset code for an expired token.
+        [weakConsumer,
+         code = getDraftMajorVersion(draftVersion_) >= 18
+                    ? ResetStreamErrorCode::EXPIRED_AUTH_TOKEN
+                    : ResetStreamErrorCode::CANCELLED](Publisher::FetchHandle& inner) {
           auto consumer = weakConsumer.lock();
           inner.fetchCancel();
           if (consumer) {
-            consumer->reset(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN);
+            consumer->reset(code);
           }
         }
     );

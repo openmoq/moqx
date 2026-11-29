@@ -360,7 +360,7 @@ expiry and then ends only that action:
 | Action | What happens |
 |---|---|
 | `subscribe` | The relay unsubscribes and sends PUBLISH_DONE with status `UNAUTHORIZED` ("no longer authorized") for that subscription. |
-| `fetch` | The fetch is cancelled and its stream is reset with `EXPIRED_AUTH_TOKEN`. |
+| `fetch` | The fetch is cancelled and its stream is reset with `EXPIRED_AUTH_TOKEN`, or with `CANCELLED` before draft 18, which has no code for an expired token. |
 | `subscribe_namespace` | The relay stops sending NAMESPACE updates for that subscription. The subscriber gets no explicit end message. |
 | `subscribe_tracks` | The relay ends that SUBSCRIBE_TRACKS. |
 | `publish_namespace` | The namespace is withdrawn from the relay, then the publisher is told: on draft 18 and later by resetting the request stream (`CANCELLED`, since the draft removed PUBLISH_NAMESPACE_CANCEL), before that by PUBLISH_NAMESPACE_CANCEL with `EXPIRED_AUTH_TOKEN`. The tracks that publisher session is sending under the namespace are ended too: the relay unsubscribes from the publisher and sends the tracks' subscribers PUBLISH_DONE `TRACK_ENDED`, so a publisher that ignores the cancel cannot keep feeding open subscriptions. |
