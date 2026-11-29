@@ -703,9 +703,23 @@ struct ParsedAccessLogFormatConfig {
       event;
 };
 
+struct ParsedAccessLogOtlpConfig {
+  rfl::Description<"OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs", std::string>
+      endpoint;
+  rfl::Description<"Request timeout in ms (default 5000)", std::optional<uint32_t>> timeout_ms;
+  rfl::Description<
+      "Variables to send as attributes (default: every variable that applies)",
+      std::optional<std::vector<std::string>>>
+      fields;
+};
+
 struct ParsedAccessLogSinkConfig {
   rfl::Description<"Sink name, unique across access log sinks", std::string> name;
   rfl::Description<"Output file; \"-\" writes to stdout", std::optional<std::string>> file;
+  rfl::Description<
+      "Export to an OpenTelemetry collector over OTLP/HTTP",
+      std::optional<ParsedAccessLogOtlpConfig>>
+      otlp;
   rfl::Description<"Write batching", std::optional<ParsedAccessLogBatchConfig>> batch;
   rfl::Description<
       "Line templates (default: one per class)",
