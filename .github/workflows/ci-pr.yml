@@ -71,6 +71,17 @@ jobs:
             # -j16 and 34 GB at -j14, both of which OOM-kill the compiler.
             # -j10 lands at ~25 GB, leaving headroom for the co-resident relay.
             build_jobs: 10
+          # The optional mvfstr QUIC stack (Rust, built by cargo). setup-build
+          # installs the Rust toolchain only for an entry that names one. The
+          # tests labelled mvfstr_timing need an idle machine, or take a minute
+          # of cargo checks, so a shared runner skips them.
+          - name: linux mvfstr
+            key: mvfstr
+            preset: default
+            extra_cmake: -DMOQX_WITH_MVFSTR=ON
+            rust_toolchain: "1.98.1"
+            runner: ubuntu-22.04
+            test_args: --label-exclude mvfstr_timing
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     # Ceiling for the from-source fallback, not the normal runtime (~28 min).
@@ -84,6 +95,14 @@ jobs:
       - uses: ./.github/actions/setup-build
         with:
           ccache-key: ${{ matrix.key }}
+          rust-toolchain: ${{ matrix.rust_toolchain || '' }}
+
+      # The Rust crate's format check, before the long build: it needs no
+      # dependency.
+      - name: Check Rust formatting
+        if: matrix.rust_toolchain
+        working-directory: rust/moqx-mvfstr
+        run: cargo fmt --check
 
       # The trilogy, not raw cmake: configure.sh picks the moxygen and build.sh
       # resolves a job count, where Ninja's own nproc + 2 default OOMs the
@@ -96,6 +115,16 @@ jobs:
           scripts/configure.sh ${{ matrix.preset }} --moxygen prebuilt-with-fallback ${{ matrix.extra_cmake }}
           scripts/build.sh ${{ matrix.preset }}
 
+      # Clippy on the crate as the build compiled it: release, with the test
+      # probes a tests-on build adds, in the build's cargo target directory, so
+      # it reuses the dependencies the build compiled.
+      - name: Clippy
+        if: matrix.rust_toolchain
+        working-directory: rust/moqx-mvfstr
+        run: >-
+          cargo clippy --all-targets --locked --release --features host-probe
+          --target-dir ../../build/${{ matrix.preset }}/cargo-target -- -D warnings
+
       # test.sh, not raw ctest: it resolves the --parallel the suite needs (the
       # shell integration tests carry unique ports so they can share a run).
       # Hit rate is the only way to tell a warm cache from a restored one.
@@ -106,7 +135,7 @@ jobs:
       - name: Test
         env:
           ASAN_OPTIONS: ${{ matrix.leak_check && 'detect_leaks=1:abort_on_error=1' || '' }}
-        run: scripts/test.sh ${{ matrix.preset }} --output-junit test-results.xml
+        run: scripts/test.sh ${{ matrix.preset }} --output-junit test-results.xml ${{ matrix.test_args }}
 
       - name: Upload harness logs
         if: failure()
