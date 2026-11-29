@@ -57,7 +57,9 @@ struct DpopRequirement {
 // The MOQT action a proof must name.
 struct DpopContext {
   Action action{Action::ClientSetup};
-  std::vector<std::string> trackNamespace; // empty = no namespace field
+  // Namespace fields. SETUP leaves the proof's field out when this is empty; every other action
+  // sends it, so empty means a namespace with no fields.
+  std::vector<std::string> trackNamespace;
   std::optional<std::string> trackName;
 };
 

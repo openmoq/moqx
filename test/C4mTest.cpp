@@ -804,11 +804,15 @@ TEST(DpopTest, UnsupportedProofAlgorithmsAreRejected) {
   // alg -35 is "38 22"; -36 ("38 23") is not a supported algorithm.
   const auto at = proof.find("\x01\x38\x22");
   ASSERT_NE(at, std::string::npos);
+  const auto binding = bindingFor(key, DpopBinding::Kind::Ckt);
+  EXPECT_NO_THROW(verifyDpopProof(proof, sha256(token), binding, context, kNow));
   proof[at + 2] = '\x23';
-  EXPECT_THROW(
-      verifyDpopProof(proof, sha256(token), bindingFor(key, DpopBinding::Kind::Ckt), context, kNow),
-      C4mError
-  );
+  try {
+    verifyDpopProof(proof, sha256(token), binding, context, kNow);
+    ADD_FAILURE() << "accepted";
+  } catch (const C4mError& error) {
+    EXPECT_STREQ(error.what(), "unsupported DPoP proof algorithm");
+  }
 }
 
 // ---- review fixes: strict claims, iat range ----
@@ -893,7 +897,8 @@ std::string handBuiltProof(
     std::string_view token,
     Action action,
     std::optional<std::vector<std::string>> trackNamespace,
-    bool compressedKey
+    bool compressedKey,
+    bool withKeyId = false
 ) {
   using cbor::appendBytes;
   using cbor::appendHead;
@@ -911,9 +916,13 @@ std::string handBuiltProof(
   appendInt(header, 8);
   appendHead(header, cbor::kMajorMap, 1);
   appendInt(header, 1);
-  appendHead(header, cbor::kMajorMap, 4);
+  appendHead(header, cbor::kMajorMap, withKeyId ? 5 : 4);
   appendInt(header, 1); // kty EC2
   appendInt(header, 2);
+  if (withKeyId) {
+    appendInt(header, 2); // kid
+    appendBytes(header, "client-1");
+  }
   appendInt(header, -1); // crv P-256
   appendInt(header, 1);
   appendInt(header, -2);
@@ -969,13 +978,19 @@ std::string handBuiltProof(
   std::array<unsigned char, 128> der{};
   size_t derLength = der.size();
   const auto* input = reinterpret_cast<const unsigned char*>(message.data());
-  EXPECT_EQ(EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()), 1);
-  EXPECT_EQ(EVP_DigestSign(ctx.get(), der.data(), &derLength, input, message.size()), 1);
+  if (!ctx || !pkey ||
+      EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()) != 1 ||
+      EVP_DigestSign(ctx.get(), der.data(), &derLength, input, message.size()) != 1) {
+    throw std::runtime_error("test proof: ES256 signing failed");
+  }
   const unsigned char* cursor = der.data();
   std::unique_ptr<ECDSA_SIG, decltype(&ECDSA_SIG_free)> signature(
       d2i_ECDSA_SIG(nullptr, &cursor, static_cast<long>(derLength)),
       ECDSA_SIG_free
   );
+  if (!signature) {
+    throw std::runtime_error("test proof: cannot parse the ES256 signature");
+  }
   std::array<unsigned char, 64> raw{};
   BN_bn2binpad(ECDSA_SIG_get0_r(signature.get()), raw.data(), 32);
   BN_bn2binpad(ECDSA_SIG_get0_s(signature.get()), raw.data() + 32, 32);
@@ -996,6 +1011,16 @@ TEST(DpopTest, AcceptsACompressedEc2Key) {
   const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
   const DpopContext context{Action::ClientSetup, {}, std::nullopt};
   const auto proof = handBuiltProof("t", Action::ClientSetup, std::nullopt, true);
+  for (auto kind : {DpopBinding::Kind::Ckt, DpopBinding::Kind::Jkt}) {
+    EXPECT_NO_THROW(verifyDpopProof(proof, sha256("t"), bindingFor(key, kind), context, kNow));
+  }
+}
+
+// kid is metadata: it is allowed in the key and changes neither thumbprint.
+TEST(DpopTest, AcceptsAKeyIdInTheProofKey) {
+  const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
+  const DpopContext context{Action::ClientSetup, {}, std::nullopt};
+  const auto proof = handBuiltProof("t", Action::ClientSetup, std::nullopt, false, true);
   for (auto kind : {DpopBinding::Kind::Ckt, DpopBinding::Kind::Jkt}) {
     EXPECT_NO_THROW(verifyDpopProof(proof, sha256("t"), bindingFor(key, kind), context, kNow));
   }
