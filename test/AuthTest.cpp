@@ -1074,7 +1074,10 @@ TEST(AuthTest, AuthorizeReportsRevalidationForAnExpiringRevalidatedGrant) {
 
 TEST(AuthTest, AuthorizeReportsNoRevalidationWhenAnyPermittingSourceDoesNotExpire) {
   AuthTokenVerifier verifier(makeConfig());
+  // Asks for revalidation, but never expires, so there is nothing to revalidate against.
   auto plain = makeGrants({Action::Subscribe}, {}, {});
+  plain.revalidateEvery = std::chrono::seconds(10);
+  plain.expiresAt = std::chrono::system_clock::time_point::max();
   auto decision = authorize(
       verifier,
       Action::Subscribe,
@@ -1103,8 +1106,8 @@ TEST(AuthTest, AuthorizeReportsNoRevalidationWhenAnyPermittingSourceDoesNotExpir
 
 TEST(AuthTest, AuthorizeCombinesRevalidatedGrantsByLatestExpiryAndShortestInterval) {
   AuthTokenVerifier verifier(makeConfig());
-  const auto a = revalGrants(std::chrono::seconds(100), std::chrono::seconds(30));
-  const auto b = revalGrants(std::chrono::seconds(500), std::chrono::seconds(10));
+  const auto a = revalGrants(std::chrono::seconds(100), std::chrono::seconds(10));
+  const auto b = revalGrants(std::chrono::seconds(500), std::chrono::seconds(30));
   auto decision = authorize(
       verifier,
       Action::Subscribe,
