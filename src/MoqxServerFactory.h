@@ -7,6 +7,7 @@
 #pragma once
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "MoqxPicoRelayServer.h"
@@ -18,6 +19,10 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <moxygen/MoQServerBase.h>
 #include <moxygen/mlog/MLoggerFactory.h>
+
+#if MOQX_WITH_MVFSTR
+#include "MoqxMvfstrRelayServer.h"
+#endif
 
 namespace openmoq::moqx {
 
@@ -41,6 +46,22 @@ inline std::shared_ptr<moxygen::MoQServerBase> makeRelayServer(
       server->setMLoggerFactory(std::move(mlogFactory));
     }
     return server;
+  }
+  if (listenerCfg.quicStack == config::QuicStack::Mvfstr) {
+#if MOQX_WITH_MVFSTR
+    auto server =
+        std::make_shared<MoqxMvfstrRelayServer>(listenerCfg, std::move(context), ioExecutor);
+    server->setStatsRegistry(std::move(statsRegistry));
+    if (mlogFactory) {
+      server->setMLoggerFactory(std::move(mlogFactory));
+    }
+    return server;
+#else
+    throw std::runtime_error(
+        "listener '" + listenerCfg.name +
+        "': quic_stack mvfstr: this moqx does not include the mvfstr server"
+    );
+#endif
   }
   if (listenerCfg.quicStack == config::QuicStack::ProxygenQmux) {
     auto server =

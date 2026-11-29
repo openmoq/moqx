@@ -29,8 +29,12 @@ static_assert(
     "ClusterConfig changed — update serializeConfig()"
 );
 static_assert(
-    rfl::internal::num_fields<ListenerConfig> == 8,
+    rfl::internal::num_fields<ListenerConfig> == 9,
     "ListenerConfig changed — update serializeConfig()"
+);
+static_assert(
+    rfl::internal::num_fields<MvfstrConfig> == 16,
+    "MvfstrConfig changed — update serializeMvfstr()"
 );
 static_assert(
     rfl::internal::num_fields<TlsConfig> == 4,
@@ -285,6 +289,16 @@ TEST(ConfigSerializerTest, VisitsAllSections) {
   EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.batch.flush_ms"], "1000");
   EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.format.session"], "$event $session");
   EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.format.event.FETCH"], "$event $req");
+}
+
+// The mvfstr block's release_hold_us is serialized with the listener's other mvfstr fields.
+TEST(ConfigSerializerTest, SerializesMvfstrReleaseHold) {
+  Config cfg = makeFullConfig();
+  cfg.listeners[0].mvfstr.releaseHoldUs = 75;
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+  EXPECT_EQ(sink.scalars["listeners.*.mvfstr.build_horizon_us"], "2000");
+  EXPECT_EQ(sink.scalars["listeners.*.mvfstr.release_hold_us"], "75");
 }
 
 TEST(ConfigSerializerTest, DisabledClusterOmitsHopID) {

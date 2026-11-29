@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -29,5 +30,10 @@ folly::Expected<ResolvedConfig, int> handleConfigSubcommand(
     bool strictConfig,
     const char* programName
 );
+
+/// The error for the first listener of `config` whose resolved quic_stack this build cannot serve:
+/// mvfstr when `withMvfstr` is false (a moqx built without -DMOQX_WITH_MVFSTR=ON), in the server
+/// factory's words. Empty when every listener's stack is built.
+std::optional<std::string> checkListenerStacks(const Config& config, bool withMvfstr);
 
 } // namespace openmoq::moqx::config

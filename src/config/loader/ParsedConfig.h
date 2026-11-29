@@ -112,9 +112,10 @@ struct ParsedQuicConfig {
   rfl::Description<"Default datagram priority (default: 1)", std::optional<uint8_t>>
       default_datagram_priority;
   rfl::Description<
-      "Congestion control algorithm (default: bbr). "
+      "Congestion control algorithm (default: bbr; bbr3 on mvfstr). "
       "picoquic: bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno. "
-      "mvfst: bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none.",
+      "mvfst: bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none. "
+      "mvfstr: bbr3, cubic, newreno.",
       std::optional<std::string>>
       cc_algo;
 };
@@ -287,8 +288,76 @@ struct ParsedMvfstConfig {
       h3_txn_timeout_ms;
 };
 
+// mvfstr stack tunables (quic_stack: mvfstr). All fields are optional; absent = use MvfstrConfig
+// defaults.
+struct ParsedMvfstrConfig {
+  rfl::Description<
+      "Kernel release pacing through SO_TXTIME and fq (default: auto). auto: on when every routed "
+      "egress device has fq; on: required, the listener fails to start without it; off: userspace "
+      "pacing.",
+      std::optional<rfl::Literal<"auto", "on", "off">>>
+      txtime;
+  rfl::Description<
+      "How far ahead of its release time a packet may be built under kernel release, in "
+      "microseconds (default: 2000; at most 1000000).",
+      std::optional<uint32_t>>
+      build_horizon_us;
+  rfl::Description<
+      "How long the socket may hold built packets under kernel release so that one sendmmsg "
+      "carries those of many connections, in microseconds (default: 0 = off; at most 1000000).",
+      std::optional<uint32_t>>
+      release_hold_us;
+  rfl::Description<"Pace sends (default: true; required with cc_algo bbr3).", std::optional<bool>>
+      pacing;
+  rfl::Description<
+      "How datagrams reach the worker that holds their connection (default: cid). cid: steer by "
+      "connection ID, migration allowed; tuple: the kernel's reuseport hash, migration off.",
+      std::optional<rfl::Literal<"cid", "tuple">>>
+      steering;
+  rfl::Description<
+      "Time the mvfstr listeners of an IO thread may run per event-loop iteration of that "
+      "thread, in microseconds (default: 250). The listeners of a thread share one budget, sized "
+      "by the first of them with a nonzero value that starts there. 0 = none of the listener's "
+      "own: its work is not counted, but once the thread's budget is spent it waits for the next "
+      "iteration with the rest; with 0 on every mvfstr listener, no limit. At most 1000000.",
+      std::optional<uint32_t>>
+      work_budget_us;
+  rfl::Description<
+      "UDP socket send and receive buffer size in bytes, read back and logged "
+      "(default: 16777216; 0 = the default; at most 2147483647).",
+      std::optional<uint64_t>>
+      udp_socket_buffer_bytes;
+  rfl::Description<
+      "Send datagrams at the peer's maximum UDP payload, at most 1452 bytes, once its transport "
+      "parameters are processed, instead of 1232 (default: false).",
+      std::optional<bool>>
+      ignore_path_mtu;
+  rfl::Description<
+      "Messages per sendmmsg call (default: 64, at most 65535).",
+      std::optional<uint32_t>>
+      tx_batch;
+  rfl::Description<"Transmit slots per worker (default: 2048).", std::optional<uint32_t>> tx_slots;
+  rfl::Description<
+      "Unsent bytes a connection may queue on its socket, in KiB (default: 128).",
+      std::optional<uint32_t>>
+      max_unsent_kb;
+  rfl::Description<
+      "Messages per recvmmsg call (default: 32, at most 65535).",
+      std::optional<uint32_t>>
+      rx_batch;
+  rfl::Description<"UDP GSO (default: true).", std::optional<bool>> gso;
+  rfl::Description<"UDP GRO (default: false).", std::optional<bool>> gro;
+  rfl::Description<"Maximum congestion window in MSS (default: 860000).", std::optional<uint64_t>>
+      max_cwnd_in_mss;
+  rfl::Description<
+      "Unshared write segments shorter than this many bytes are copied instead of referenced "
+      "(default: 256; at most 65527).",
+      std::optional<uint32_t>>
+      inline_copy_threshold;
+};
+
 // Named proxygen_qmux (not bare "qmux") so a second qmux impl can be added later.
-using ParsedQuicStack = rfl::Literal<"mvfst", "picoquic", "proxygen_qmux">;
+using ParsedQuicStack = rfl::Literal<"mvfst", "picoquic", "proxygen_qmux", "mvfstr">;
 
 // A listener as written under its name in `listeners`.
 struct ParsedListenerEntry {
@@ -308,6 +377,10 @@ struct ParsedListenerEntry {
       "mvfst-specific CC tunables (overrides listener_defaults.mvfst; mvfst stack only)",
       std::optional<ParsedMvfstConfig>>
       mvfst;
+  rfl::Description<
+      "mvfstr-specific tunables (overrides listener_defaults.mvfstr; mvfstr stack only)",
+      std::optional<ParsedMvfstrConfig>>
+      mvfstr;
 };
 
 // A listener with its name. Not read from the file as is: see ParsedListeners.
@@ -645,6 +718,10 @@ struct ParsedListenerDefaultsConfig {
       quic;
   rfl::Description<"Default mvfst CC tunables for all listeners", std::optional<ParsedMvfstConfig>>
       mvfst;
+  rfl::Description<
+      "Default mvfstr stack tunables for all listeners",
+      std::optional<ParsedMvfstrConfig>>
+      mvfstr;
 };
 
 struct ParsedServiceDefaultsConfig {

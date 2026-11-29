@@ -52,6 +52,8 @@ inline std::string_view quicStackName(QuicStack s) {
     return "picoquic";
   case QuicStack::ProxygenQmux:
     return "proxygen_qmux";
+  case QuicStack::Mvfstr:
+    return "mvfstr";
   }
   return "unknown";
 }
@@ -159,6 +161,32 @@ inline void serializeMvfst(ConfigSink& s, const MvfstConfig& m) {
   s.doubleField("ce_target", m.l4s.ceTarget);
   s.endObject();
 
+  s.endObject();
+}
+
+inline void serializeMvfstr(ConfigSink& s, const MvfstrConfig& m) {
+  s.beginObject("mvfstr");
+  s.stringField(
+      "txtime",
+      m.txtime == MvfstrTxtime::On    ? "on"
+      : m.txtime == MvfstrTxtime::Off ? "off"
+                                      : "auto"
+  );
+  s.uintField("build_horizon_us", m.buildHorizonUs);
+  s.uintField("release_hold_us", m.releaseHoldUs);
+  s.boolField("pacing", m.pacing);
+  s.stringField("steering", m.steering == MvfstrSteering::Tuple ? "tuple" : "cid");
+  s.uintField("work_budget_us", m.workBudgetUs);
+  s.uintField("udp_socket_buffer_bytes", m.udpSocketBufferBytes);
+  s.boolField("ignore_path_mtu", m.ignorePathMtu);
+  s.uintField("tx_batch", m.txBatch);
+  s.uintField("tx_slots", m.txSlots);
+  s.uintField("max_unsent_kb", m.maxUnsentKb);
+  s.uintField("rx_batch", m.rxBatch);
+  s.boolField("gso", m.gso);
+  s.boolField("gro", m.gro);
+  s.uintField("max_cwnd_in_mss", m.maxCwndInMss);
+  s.uintField("inline_copy_threshold", m.inlineCopyThreshold);
   s.endObject();
 }
 
@@ -414,6 +442,7 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     serializeListenerTls(s, l.tlsMode);
     serializeQuic(s, l.quic);
     serializeMvfst(s, l.mvfst);
+    serializeMvfstr(s, l.mvfstr);
     s.endObject();
   }
   s.endArray();
