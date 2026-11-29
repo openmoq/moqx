@@ -12,6 +12,51 @@ openssl = sys.argv[2]
 fixtures = Path(__file__).resolve().parent
 public = fixtures / "c4m_es256_public.pem"
 private = fixtures / "c4m_es256_private.pem"
+
+
+def decode_cbor(data, pos=0):
+    """Decode the definite-length subset of CBOR that an issued token uses."""
+    major, info = data[pos] >> 5, data[pos] & 0x1F
+    pos += 1
+    value = info
+    if info >= 24:
+        size = 1 << (info - 24)
+        value = int.from_bytes(data[pos : pos + size], "big")
+        pos += size
+    if major == 0:
+        return value, pos
+    if major == 1:
+        return -1 - value, pos
+    if major in (2, 3):
+        raw = data[pos : pos + value]
+        return (raw if major == 2 else raw.decode()), pos + value
+    if major == 4:
+        items = []
+        for _ in range(value):
+            item, pos = decode_cbor(data, pos)
+            items.append(item)
+        return items, pos
+    if major == 5:
+        entries = {}
+        for _ in range(value):
+            key, pos = decode_cbor(data, pos)
+            item, pos = decode_cbor(data, pos)
+            # The moqt claim nests arrays as values only, so keys are always hashable.
+            entries[key] = item
+        return entries, pos
+    if major == 6:
+        return decode_cbor(data, pos)
+    return value, pos
+
+
+def audiences(token):
+    """Return the aud claim of a COSE_Sign1/Mac0 token as a list."""
+    envelope, _ = decode_cbor(token)
+    claims, _ = decode_cbor(envelope[2])
+    aud = claims.get(3, [])
+    return [aud] if isinstance(aud, str) else aud
+
+
 with tempfile.TemporaryDirectory(prefix="moqx-971-cli-") as work:
     root = Path(work)
     config = root / "relay.yaml"
@@ -66,6 +111,7 @@ services:
                 "secret leaked",
             )
         print(name + ": PASS")
+        return data if good else None
 
     run(
         "es256-direct",
@@ -135,7 +181,7 @@ services:
         False,
     )
     # The key-consistency check must accept the claims the token was issued with.
-    run(
+    token = run(
         "es256-config-with-audience",
         [
             *configured,
@@ -144,6 +190,7 @@ services:
         ],
         True,
     )
+    assert audiences(token) == ["relay-a"], audiences(token)
     # A bad signature is still reported as a key mismatch when claims are present.
     run(
         "mismatched-key-with-audience",
