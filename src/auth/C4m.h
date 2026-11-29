@@ -81,7 +81,7 @@ struct ClaimPolicy {
   // When non-empty, iss is required and must equal one entry.
   std::vector<std::string> issuers;
   // Smallest moqt-reval interval the relay will honor. Tokens asking for a shorter interval are
-  // rejected, as are all tokens with moqt-reval when this is zero.
+  // rejected, as are all tokens with a nonzero moqt-reval when this is zero.
   std::chrono::seconds minRevalidation{0};
 };
 
