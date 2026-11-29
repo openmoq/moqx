@@ -2861,6 +2861,18 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
         FetchError({fetch.requestID, FetchErrorCode::DOES_NOT_EXIST, "no upstream for fetch"})
     );
   }
+  // A live track's Largest Object is the forwarder's; the cache can lag behind it.
+  if (standalone && fetchView && fetchView->isReady && fetchView->forwarder &&
+      !excludedFromSubscription(exclusion, fetch.fullTrackName)) {
+    auto largest = co_await fetchView->forwarder.co_with([](MoQForwarder& forwarder) {
+      return forwarder.largest();
+    });
+    if (largest && *largest && **largest < standalone->start) {
+      co_return folly::makeUnexpected(FetchError(
+          {fetch.requestID, FetchErrorCode::INVALID_RANGE, "Fetch starts after the Largest Object"}
+      ));
+    }
+  }
   fetch.priority = kDefaultUpstreamPriority;
 
   if (!cache_ || joining) {

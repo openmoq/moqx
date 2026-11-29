@@ -940,6 +940,19 @@ CO_TEST_F(MoqxCacheTest, TestFetchEndBeyondEndOfTrack) {
   EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 6}));
 }
 
+// A fetch that starts after the end of track is refused without serving
+// anything or going upstream.
+CO_TEST_F(MoqxCacheTest, TestFetchStartsAfterEndOfTrack) {
+  populateCacheRange({0, 0}, {0, 5});
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(0, 0, 5, 0, ObjectStatus::END_OF_TRACK), nullptr);
+  writeback.reset();
+
+  auto res = co_await cache_.fetch(getFetch({1, 0}, {2, 0}), trackingConsumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().errorCode, FetchErrorCode::INVALID_RANGE);
+}
+
 // An end object of 0 asks for all of the end group, and End Location is an
 // exclusive range end, so it stays at the group boundary. Everything is
 // cached here, so FETCH_OK goes out before any object is served.
