@@ -414,6 +414,34 @@ target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
 
 include(cmake/MvfstrRust.cmake)
 
+# The mvfstr stack's C++ (src/transport/mvfstr): the EventBase host over the Rust staticlib, and the
+# WebTransport sessions and workers over it.
+if(MOQX_WITH_MVFSTR)
+  add_library(moqx_mvfstr_transport STATIC
+    src/transport/mvfstr/MvfstrEvbHost.cpp
+    src/transport/mvfstr/MvfstrWorker.cpp
+    src/transport/mvfstr/MvfstrWtSession.cpp
+  )
+  target_include_directories(moqx_mvfstr_transport
+    PUBLIC
+      ${PROJECT_SOURCE_DIR}/src
+  )
+  target_link_libraries(moqx_mvfstr_transport
+    PUBLIC
+      ${MOQX_MVFSTR_LINK}
+      Folly::folly_io_async_async_base
+      proxygen::proxygen_http_webtransport_wt_util
+      proxygen::proxygen_http_webtransport_wt_stream_manager
+      mvfst::mvfst_priority_http_priority_queue
+      moxygen::moxygen_moq_server_base
+      moxygen::moxygen_events_moq_folly_executor_impl
+    PRIVATE
+      Folly::folly_io_iobuf
+      moxygen::moxygen_moq_versions
+  )
+  target_link_libraries(moqx_mvfstr_transport PRIVATE moqx_warnings)
+endif()
+
 # --- Core library ---
 
 add_library(moqx_core STATIC

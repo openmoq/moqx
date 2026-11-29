@@ -181,9 +181,67 @@ add_test(
     ${_symbols} exports --nm "${CMAKE_NM}" --archive "$<TARGET_FILE:moqx_mvfstr>"
     --cargo-archive "${MOQX_MVFSTR_CARGO_ARCHIVE}"
 )
+add_test(
+  NAME mvfstr_probe_exports
+  COMMAND
+    ${_symbols} exports --nm "${CMAKE_NM}" --archive "$<TARGET_FILE:moqx_mvfstr_probes>"
+    --cargo-archive "${MOQX_MVFSTR_PROBE_CARGO_ARCHIVE}"
+)
 # The moqx executable of a build with tests on carries no test probe: only the test executables
 # link the probes.
 add_test(
   NAME mvfstr_moqx_has_no_probes
   COMMAND ${_symbols} probes --nm "${CMAKE_NM}" --binary "$<TARGET_FILE:moqx>"
 )
+
+# EventBase host: gtest on a real folly::EventBase, with the crate's test-only host probes
+# (HostProbe.h; the archive built with the cargo feature host-probe). The tests run one
+# at a time: one measures timer lateness on a pinned core (MOQX_MVFSTR_TEST_CPU), one counts the
+# process's threads, one wakes a million tasks from four threads.
+add_executable(mvfstr_evb_host_test EvbHostTest.cpp)
+target_include_directories(mvfstr_evb_host_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(
+  mvfstr_evb_host_test
+  PRIVATE moqx_mvfstr_transport Folly::folly_io_async_scoped_event_base_thread moqx_test_main
+          moqx_warnings
+)
+set_target_properties(mvfstr_evb_host_test PROPERTIES MOQX_MVFSTR_HOST_PROBE ON)
+# The p99 lateness test bounds wall-clock timer lateness, and the wake test bounds how long a wake
+# from another thread takes to end the blocked epoll wait, so they carry the ctest label
+# mvfstr_timing, which a run on a shared machine can leave out (-LE mvfstr_timing).
+set(_evb_timing_tests MvfstrEvbHost.SleepUntilNeverFiresEarlyAndItsP99LatenessIsAtMost50us
+                      MvfstrEvbHost.WakeFromAnotherThreadEndsTheBlockedEpollWaitWithin1s
+)
+string(JOIN ":" _evb_timing ${_evb_timing_tests})
+set(_evb_props RUN_SERIAL TRUE TIMEOUT 600)
+gtest_discover_tests(
+  mvfstr_evb_host_test
+  TEST_FILTER ${_evb_timing}
+  TEST_LIST mvfstr_evb_host_timing_tests
+  PROPERTIES ${_evb_props} LABELS mvfstr_timing
+)
+gtest_discover_tests(mvfstr_evb_host_test TEST_FILTER -${_evb_timing} PROPERTIES ${_evb_props})
+
+# WebTransport contract and byte-event diff: each case runs on QuicWtSession over an mvfst loopback
+# pair (the mvfst reference) and on MvfstrWtSession over mvfstr, with an mvfst client as the peer.
+foreach(_wt_test IN ITEMS WtContractTest ByteEventDiffTest)
+  string(REGEX REPLACE "([a-z])([A-Z])" "\\1_\\2" _wt_target "${_wt_test}")
+  string(TOLOWER "mvfstr_${_wt_target}" _wt_target)
+  add_executable(${_wt_target} ${_wt_test}.cpp)
+  target_include_directories(${_wt_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_definitions(${_wt_target} PRIVATE MOQX_TEST_DIR="${PROJECT_SOURCE_DIR}/test")
+  target_link_libraries(
+    ${_wt_target}
+    PRIVATE moqx_mvfstr_transport
+            moxygen::moxygen_moq_server
+            proxygen::proxygen_hq_server
+            moxygen::moxygen_moqclient
+            proxygen::proxygen_http_webtransport_quic_wt_session
+            mvfst::mvfst_server
+            mvfst::mvfst_client
+            moqx_test_main
+            moqx_warnings
+  )
+  set_target_properties(${_wt_target} PROPERTIES MOQX_MVFSTR_HOST_PROBE ON)
+  gtest_discover_tests(${_wt_target} PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+endforeach()
