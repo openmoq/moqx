@@ -278,7 +278,8 @@ folly::Expected<AuthDecision, AuthError> authorize(
     const TrackNamespace& ns,
     const std::vector<Grants>& sessionGrants,
     std::optional<std::string_view> trackName,
-    uint64_t connectionId
+    uint64_t connectionId,
+    std::optional<Action> heldAction
 ) {
   if (!verifier.enabled()) {
     return AuthDecision{};
@@ -324,15 +325,17 @@ folly::Expected<AuthDecision, AuthError> authorize(
 
   // moqt-reval: the action stays authorized only while some permitting source does. Any source
   // that never expires or never asks for revalidation keeps it authorized indefinitely.
-  bool unconditional = trackName ? verifier.allowsAnonymous(action, ns, trackName)
-                                 : verifier.allowsAnonymous(action, ns, std::nullopt);
+  const Action governed = heldAction.value_or(action);
+  bool unconditional = trackName ? verifier.allowsAnonymous(governed, ns, trackName)
+                                 : verifier.allowsAnonymous(governed, ns, std::nullopt);
   std::optional<Revalidation> revalidation;
+  const auto covers = [&](const Grants& grants) {
+    return trackName ? allows(grants, governed, FullTrackName{ns, std::string(*trackName)}, now)
+                     : allows(grants, governed, ns, now);
+  };
   const auto consider = [&](const std::vector<Grants>& list) {
     for (const auto& grants : list) {
-      const bool permits =
-          trackName ? allows(grants, action, FullTrackName{ns, std::string(*trackName)}, now)
-                    : allows(grants, action, ns, now);
-      if (!permits) {
+      if (!covers(grants)) {
         continue;
       }
       if (grants.revalidateEvery.count() <= 0 ||
@@ -351,7 +354,8 @@ folly::Expected<AuthDecision, AuthError> authorize(
   if (unconditional) {
     revalidation.reset();
   }
-  return AuthDecision{revalidation};
+  const bool renews = heldAction && std::any_of(requestGrants.begin(), requestGrants.end(), covers);
+  return AuthDecision{revalidation, renews};
 }
 
 std::vector<AuthToken> findAuthTokens(const Parameters& params, uint64_t tokenType) {
