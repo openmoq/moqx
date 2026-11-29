@@ -291,15 +291,32 @@ CoseKey readCoseKey(CborReader& reader) {
   return key;
 }
 
-// kccs (14): CWT claims set {8 /cnf/: {1 /COSE_Key/: key}}.
+// kccs (14): a CWT claims set holding {8 /cnf/: {1 /COSE_Key/: key}}. Other claims may be present
+// (RFC 9528 section 3.5.3.1); their values are skipped unread.
 CoseKey readKccs(CborReader& reader) {
   uint64_t count = 0;
-  require(reader.readMapLen(count) && count == 1);
-  int64_t label = 0;
-  require(reader.readInt(label) && label == kClaimCnf);
-  require(reader.readMapLen(count) && count == 1);
-  require(reader.readInt(label) && label == kCnfCoseKey);
-  return readCoseKey(reader);
+  require(reader.readMapLen(count) && count >= 1 && count <= 16);
+  std::optional<CoseKey> key;
+  for (uint64_t i = 0; i < count; ++i) {
+    if (reader.peekMajor() == cbor::kMajorTextString) {
+      std::string_view name;
+      require(reader.readTextString(name) && reader.skip());
+      continue;
+    }
+    int64_t label = 0;
+    require(reader.readInt(label));
+    if (label != kClaimCnf) {
+      require(reader.skip());
+      continue;
+    }
+    uint64_t members = 0;
+    int64_t member = 0;
+    require(!key.has_value() && reader.readMapLen(members) && members == 1);
+    require(reader.readInt(member) && member == kCnfCoseKey);
+    key = readCoseKey(reader);
+  }
+  require(key.has_value());
+  return *std::move(key);
 }
 
 // Recovers y from x and the sign of y. Rejects an x that is not on the curve.

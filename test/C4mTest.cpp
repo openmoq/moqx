@@ -895,6 +895,9 @@ namespace {
 struct ProofExtras {
   std::optional<std::vector<int64_t>> keyOps;
   std::string unprotectedHeader{'\xa0'}; // the CBOR bytes, an empty map by default
+  // Claims in kccs besides cnf: how many, and their encoded label and value pairs.
+  size_t extraClaimCount{0};
+  std::string extraClaims;
 };
 
 // Builds and signs an ES256 proof by hand, for the forms moqx's own signer does not produce.
@@ -919,7 +922,8 @@ std::string handBuiltProof(
   appendInt(header, 16); // typ
   appendBytes(header, "dpop-proof+cwt", cbor::kMajorTextString);
   appendInt(header, 14); // kccs: {cnf: {COSE_Key: key}}
-  appendHead(header, cbor::kMajorMap, 1);
+  appendHead(header, cbor::kMajorMap, 1 + extras.extraClaimCount);
+  header += extras.extraClaims;
   appendInt(header, 8);
   appendHead(header, cbor::kMajorMap, 1);
   appendInt(header, 1);
@@ -1082,6 +1086,38 @@ TEST(DpopTest, AcceptsOnlyAByteStringKeyIdInTheUnprotectedHeader) {
       verifyDpopProof(proofWith(1, cbor::kMajorByteString), sha256("t"), binding, context, kNow),
       C4mError
   );
+}
+
+// kccs is a claims set that has to hold cnf and may hold more (RFC 9528 section 3.5.3.1).
+TEST(DpopTest, IgnoresOtherClaimsBesideCnfInKccs) {
+  const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
+  const auto binding = bindingFor(key, DpopBinding::Kind::Ckt);
+  const DpopContext context{Action::ClientSetup, {}, std::nullopt};
+  const auto proofWith = [](const std::function<void(std::string&)>& claim) {
+    ProofExtras extras;
+    extras.extraClaimCount = 1;
+    claim(extras.extraClaims);
+    return handBuiltProof("t", Action::ClientSetup, std::nullopt, false, false, extras);
+  };
+
+  const auto subject = proofWith([](std::string& out) {
+    cbor::appendInt(out, 2); // sub
+    cbor::appendBytes(out, "client-1", cbor::kMajorTextString);
+  });
+  EXPECT_NO_THROW(verifyDpopProof(subject, sha256("t"), binding, context, kNow));
+
+  const auto textLabelled = proofWith([](std::string& out) {
+    cbor::appendBytes(out, "note", cbor::kMajorTextString);
+    cbor::appendHead(out, cbor::kMajorArray, 1);
+    cbor::appendInt(out, 7);
+  });
+  EXPECT_NO_THROW(verifyDpopProof(textLabelled, sha256("t"), binding, context, kNow));
+
+  const auto secondCnf = proofWith([](std::string& out) {
+    cbor::appendInt(out, 8);
+    cbor::appendInt(out, 0);
+  });
+  EXPECT_THROW(verifyDpopProof(secondCnf, sha256("t"), binding, context, kNow), C4mError);
 }
 
 // The namespace field is present, even when empty, for every action that targets a namespace.
