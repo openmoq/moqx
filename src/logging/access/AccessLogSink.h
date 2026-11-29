@@ -7,6 +7,7 @@
 #pragma once
 
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -19,10 +20,14 @@
 
 namespace openmoq::moqx::logging {
 
+// A sink that is writing or waiting to retry keeps at most this many bytes of pending records.
+inline constexpr size_t kMaxAccessLogBacklogBytes = 64 << 20;
+
 struct AccessLogSinkOptions {
   std::string name;
   size_t batchRecords{256};
   std::chrono::milliseconds flushInterval{1000};
+  size_t maxBacklogBytes{kMaxAccessLogBacklogBytes};
 };
 
 // Written and read on the access log's executor only.
@@ -83,11 +88,15 @@ public:
   folly::coro::Task<void> close(uint64_t queueDropped);
 
 protected:
-  // Adds a record after the pending ones. A string_view value is valid only during the call.
-  virtual void addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) = 0;
+  // Adds a record after the pending ones and returns the bytes that it stored. A string_view
+  // value is valid only during the call.
+  virtual size_t addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) = 0;
   // Writes pending records, oldest first. Ok with records left asks to be called again soon.
   // While it is suspended, addRecord() and dropRecords() can run.
   virtual folly::coro::Task<AccessLogSinkWriteResult> writePending() = 0;
+  // The most records that one writePending() takes. The backlog limit can drop the records after
+  // them while it runs.
+  virtual size_t maxRecordsPerWrite() const { return std::numeric_limits<size_t>::max(); }
   // Removes count records after the oldest `first`, which are in a write or partly written.
   virtual void dropRecords(size_t first, size_t count) = 0;
   // Discards the pending records and closes the output.
@@ -97,6 +106,7 @@ private:
   void reportDrops();
   void store(const AccessLogRecord& record);
   void dropBacklog();
+  void erasePending(size_t first, size_t count);
 
   AccessLogSinkOptions options_;
   std::shared_ptr<const AccessLogRelayInfo> relayInfo_;
@@ -106,12 +116,17 @@ private:
   uint64_t queueDropsReported_{0};
   uint64_t lostSinceReport_{0};
   uint64_t nextSeq_{1};
-  // One entry per pending record: the count that a LOG_DROPPED record carries, else 0.
-  quic::CircularDeque<uint64_t> pending_;
+  struct Pending {
+    // The number of dropped records reported in a LOG_DROPPED record, or 0 for other records.
+    uint64_t dropped;
+    size_t bytes;
+  };
+  quic::CircularDeque<Pending> pending_;
+  size_t pendingBytes_{0};
   // From the last write: the oldest pending record is partly written.
   bool partial_{false};
   bool writing_{false};
-  // While writing, the records pending when the write started.
+  // The number of oldest pending records that the current write can take.
   size_t inFlight_{0};
   folly::coro::Baton writeDone_{true};
   std::chrono::steady_clock::time_point retryAt_{};

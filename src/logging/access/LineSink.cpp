@@ -22,12 +22,13 @@ LineSink::LineSink(
     : AccessLogSink(std::move(options), std::move(relayInfo)), encoder_(std::move(encoder)),
       transport_(std::move(transport)) {}
 
-void LineSink::addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) {
+size_t LineSink::addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) {
   scratch_.clear();
   encoder_.encode(record, ctx, scratch_);
   scratch_.push_back('\n');
   pendingLines_.append(scratch_);
   lengths_.push_back(scratch_.size());
+  return scratch_.size();
 }
 
 size_t

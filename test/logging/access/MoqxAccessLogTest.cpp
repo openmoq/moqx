@@ -633,11 +633,18 @@ private:
   size_t failures_;
 };
 
-std::unique_ptr<AccessLogSink>
-sinkWith(std::unique_ptr<AccessLogTransport> transport, size_t batchRecords = 256) {
+// A backlog of 52 bytes holds four "$seq $event" lines of 12 or 13 bytes.
+constexpr size_t kFourLines = 52;
+
+std::unique_ptr<AccessLogSink> sinkWith(
+    std::unique_ptr<AccessLogTransport> transport,
+    size_t batchRecords = 256,
+    size_t maxBacklogBytes = kMaxAccessLogBacklogBytes
+) {
   AccessLogSinkOptions opts;
   opts.name = "scripted";
   opts.batchRecords = batchRecords;
+  opts.maxBacklogBytes = maxBacklogBytes;
   TemplateEncoder encoder;
   encoder.setClassTemplate(AccessLogClass::Request, *AccessLogTemplate::parse("$seq $event"));
   return std::make_unique<LineSink>(
@@ -649,13 +656,14 @@ sinkWith(std::unique_ptr<AccessLogTransport> transport, size_t batchRecords = 25
 }
 
 TEST(MoqxAccessLogTest, RetryKeepsABoundedBacklog) {
-  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/2);
+  // Lines 3 to 10 take 97 bytes.
+  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/2, 100);
   for (int i = 0; i < 10; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   }
   folly::coro::blockingWait(sink->flush());
   EXPECT_EQ(sink->stats().writeErrors, 1u);
-  // Four batches of two are kept. The two oldest lines are dropped and leave a seq gap.
+  // The two oldest lines are dropped and leave a seq gap.
   EXPECT_EQ(sink->stats().dropped, 2u);
   EXPECT_TRUE(sink->hasPending());
 }
@@ -663,7 +671,8 @@ TEST(MoqxAccessLogTest, RetryKeepsABoundedBacklog) {
 TEST(MoqxAccessLogTest, LinesLostToTheBacklogAreReportedAtClose) {
   auto sink = sinkWith(
       std::make_unique<RetryTransport>(AccessLogWriteStatus::Failed),
-      /*batchRecords=*/1
+      /*batchRecords=*/1,
+      kFourLines
   );
   for (int i = 0; i < 6; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
@@ -823,14 +832,25 @@ private:
 };
 
 TEST(MoqxAccessLogTest, BacklogStaysBoundedWhileWaitingToRetry) {
-  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/1);
+  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/1, kFourLines);
   sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   folly::coro::blockingWait(sink->flush());
-  // The sink waits to retry, and new lines still respect the four-line limit.
+  // The sink waits to retry, and new lines still stay within four lines.
   for (int i = 0; i < 10; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   }
   EXPECT_EQ(sink->stats().dropped, 7u);
+}
+
+TEST(MoqxAccessLogTest, TheBacklogLimitCountsBytes) {
+  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/1);
+  sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  folly::coro::blockingWait(sink->flush());
+  // A thousand short lines fit in the default backlog, whatever the batch size.
+  for (int i = 0; i < 1000; ++i) {
+    sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  }
+  EXPECT_EQ(sink->stats().dropped, 0u);
 }
 
 TEST(MoqxAccessLogTest, ATrimmedLogDroppedLineKeepsItsCount) {
@@ -839,6 +859,7 @@ TEST(MoqxAccessLogTest, ATrimmedLogDroppedLineKeepsItsCount) {
   AccessLogSinkOptions opts;
   opts.name = "trimmed";
   opts.batchRecords = 1;
+  opts.maxBacklogBytes = kFourLines;
   LineSink sink(std::move(opts), testRelayInfo(), encoderFor("$seq $event"), std::move(transport));
   // Five queue drops put a LOG_DROPPED line first. The failed write starts a retry wait.
   sink.append(*record(AccessLogEvent::SUBSCRIBE), 5);
@@ -928,7 +949,7 @@ TEST(MoqxAccessLogTest, AReopenWaitsForAPartlyWrittenLine) {
 TEST(MoqxAccessLogTest, ABacklogDropKeepsAPartlyWrittenLine) {
   auto transport = std::make_unique<PartialTransport>(/*limit=*/3);
   auto* raw = transport.get();
-  auto sink = sinkWith(std::move(transport), /*batchRecords=*/1);
+  auto sink = sinkWith(std::move(transport), /*batchRecords=*/1, kFourLines);
   for (int i = 0; i < 6; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   }
@@ -1009,13 +1030,14 @@ TEST(MoqxAccessLogTest, ABacklogDropDuringAWriteKeepsTheLinesInTheWrite) {
   AccessLogSinkOptions opts;
   opts.name = "gated";
   opts.batchRecords = 1;
+  opts.maxBacklogBytes = kFourLines;
   LineSink sink(std::move(opts), testRelayInfo(), encoderFor("$seq $event"), std::move(transport));
   sink.append(*record(AccessLogEvent::SUBSCRIBE), 0);
   folly::ManualExecutor executor;
   auto flushed = folly::coro::co_withExecutor(&executor, sink.flush()).start();
   executor.drain();
   ASSERT_TRUE(sink.writing());
-  // The backlog limit is four lines. Line 1 is in the write, so lines 2 to 8 are dropped.
+  // The backlog holds four lines. Line 1 is in the write, so lines 2 to 8 are dropped.
   for (int i = 0; i < 10; ++i) {
     sink.append(*record(AccessLogEvent::SUBSCRIBE), 0);
   }
