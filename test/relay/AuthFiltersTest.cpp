@@ -249,7 +249,8 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateAcceptsRequestTokenForOriginalTrack) {
                   .hasValue());
   auto changedNamespace = folly::coro::blockingWait(subscribed.value()->requestUpdate(update));
   ASSERT_TRUE(changedNamespace.hasError());
-  EXPECT_EQ(changedNamespace.error().errorCode, RequestErrorCode::UNAUTHORIZED);
+  // The token is not the problem: the relay cannot check both the old and new targets.
+  EXPECT_EQ(changedNamespace.error().errorCode, RequestErrorCode::NOT_SUPPORTED);
 }
 
 // Coalescing can split a fill from the parameters that authorized it, so no REQUEST_UPDATE may
