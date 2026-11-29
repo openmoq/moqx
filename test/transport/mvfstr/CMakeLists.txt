@@ -150,6 +150,19 @@ add_test(
 set_tests_properties(
   mvfstr_cargo_host_timing_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 600 LABELS mvfstr_timing
 )
+# The integration tests' wall-clock test, which `cargo test` ignores: the release hold must batch
+# connections within a real 1 ms hold. It carries the ctest label mvfstr_timing too.
+add_test(
+  NAME mvfstr_cargo_timing_test
+  COMMAND
+    "${_cargo}" test --release --features host-probe --manifest-path "${_crate}/Cargo.toml"
+    --target-dir "${MOQX_MVFSTR_CARGO_TARGET_DIR}" ${_cargo_args} --test release_hold -- --ignored
+    --exact a_release_hold_batches_paced_connections_due_together
+  WORKING_DIRECTORY "${_crate}"
+)
+set_tests_properties(
+  mvfstr_cargo_timing_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 600 LABELS mvfstr_timing
+)
 
 # Symbol checks of the archives: cargo's carries no unprefixed SSL_/EVP_/CRYPTO_ symbol, which would
 # clash with the OpenSSL that folly and fizz link, and does carry aws-lc's prefixed ones; the
