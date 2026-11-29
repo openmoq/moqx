@@ -377,8 +377,9 @@ NumericDates are supported; floating-point time values are rejected. Optional
 any other connection is refused until the token expires. State is held in
 memory per service, is lost on restart, and is not shared between relays, so
 behind a load balancer a token is only refused by the relay process that first
-saw it. The relay remembers `replay_cache_size` tokens; when that is full it
-forgets the least recently used one, which can then be bound again.
+saw it. The relay remembers `replay_cache_size` tokens. When all of them are still
+unexpired, a new `catreplay` 1 token is refused until space frees up, so size the
+cache for the number of such tokens that can be live at once.
 `catreplay` 2 is rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
 
 DPoP (draft section 4) is not supported: tokens carrying `cnf` or `catdpop` are
