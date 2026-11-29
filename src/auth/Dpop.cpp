@@ -237,7 +237,7 @@ struct CoseKey {
 
 CoseKey readCoseKey(CborReader& reader) {
   uint64_t count = 0;
-  require(reader.readMapLen(count) && count >= 3 && count <= 5);
+  require(reader.readMapLen(count) && count >= 3 && count <= 6);
   CoseKey key;
   std::unordered_set<int64_t> seen;
   for (uint64_t i = 0; i < count; ++i) {
@@ -257,6 +257,9 @@ CoseKey readCoseKey(CborReader& reader) {
       require(reader.readByteString(coordinate) && coordinate.size() <= 66);
       (label == kKeyX ? key.x : key.y) = std::string(coordinate);
       key.hasY = key.hasY || label == kKeyY;
+    } else if (label == kKeyId) {
+      std::string_view keyId; // metadata only; neither thumbprint covers it
+      require(reader.readByteString(keyId));
     } else if (label == kKeyAlg) {
       require(reader.readInt(key.alg));
       key.hasAlg = true;

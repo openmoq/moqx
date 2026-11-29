@@ -48,6 +48,17 @@ std::string uint64Cbor(uint64_t value) {
   return out;
 }
 
+// A float shares the major type and can carry the same payload bits as a boolean.
+TEST(CborReaderTest, ReadBoolRejectsFloats) {
+  bool value = false;
+  EXPECT_TRUE(CborReader(std::string("\xf5", 1)).readBool(value));
+  EXPECT_TRUE(value);
+  EXPECT_TRUE(CborReader(std::string("\xf4", 1)).readBool(value));
+  EXPECT_FALSE(value);
+  EXPECT_FALSE(CborReader(std::string("\xf9\x00\x14", 3)).readBool(value));
+  EXPECT_FALSE(CborReader(std::string("\xf9\x00\x15", 3)).readBool(value));
+}
+
 } // namespace
 
 TEST(CborReaderTest, ReadUIntDecodesAllArgumentWidths) {
