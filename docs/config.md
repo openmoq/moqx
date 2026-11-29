@@ -532,6 +532,12 @@ its own grant; `subscribe_namespace` does not cover it. REQUEST_UPDATE requires
 an independent grant for the original request target. Namespace-changing
 REQUEST_UPDATE parameters are rejected by this initial core.
 
+With authorization enabled, a REQUEST_UPDATE that carries a fill
+(`FILL_PARAMETERS`) is refused with `NOT_SUPPORTED`. A refused update ends the
+subscription with PUBLISH_DONE `UPDATE_FAILED`. When the fill came from one of
+several updates that were coalesced, only that fill's stream may be reset. Fills
+requested on the SUBSCRIBE itself are not affected.
+
 ### Client Integration
 
 Clients must send the binary CWT in `AUTHORIZATION_TOKEN` with token type `1`
