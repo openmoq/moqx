@@ -11,6 +11,7 @@
 #include <atomic>
 
 #include <folly/coro/Baton.h>
+#include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
 namespace openmoq::moqx::test {
 
@@ -1210,6 +1211,125 @@ TEST_P(MoQRelayTest, RevokingAReplacedNamespaceRequestLeavesItsTracksAlone) {
 
   removeSession(publisherSession);
   removeSession(subSession);
+  driveIfMultiThread();
+}
+
+namespace {
+
+Subscriber::PublishResult
+acceptPublish(const PublishRequest& pub, std::shared_ptr<TrackConsumer> consumer) {
+  PublishOk ok{pub.requestID, true, 128, GroupOrder::OldestFirst, LocationFilter::nextObject()};
+  return Subscriber::PublishConsumerAndReplyTask{
+      std::move(consumer),
+      folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok))
+  };
+}
+
+// SUBSCRIBE_NAMESPACE for the single highest-ranked track under "test".
+SubscribeNamespace topOneSubscription() {
+  SubscribeNamespace subNs;
+  subNs.trackNamespacePrefix = TrackNamespace{{"test"}};
+  subNs.options = SubscribeNamespaceOptions::PUBLISH;
+  subNs.forward = true;
+  subNs.params.insertParam(TopTracksExtension::encode(
+      TrackFilter{/*propertyType=*/0x100, /*maxSelected=*/1},
+      kVersionDraft16
+  ));
+  return subNs;
+}
+
+} // namespace
+
+// A revoked track leaves the top-N rankings, so a TRACK_FILTER subscriber is offered the next one.
+TEST_P(MoQRelayTest, RevokingANamespaceRemovesItsTracksFromTopNRankings) {
+  auto publisherSession = createMockSession();
+  auto otherPublisherSession = createMockSession();
+  auto viewer = createMockSession();
+  const TrackNamespace otherNamespace{{"test", "other"}};
+  const FullTrackName otherTrack{otherNamespace, "track1"};
+
+  std::atomic<bool> offeredRevoked{false};
+  std::atomic<bool> offeredOther{false};
+  ON_CALL(*viewer, publish(testing::_, testing::_))
+      .WillByDefault([&](const PublishRequest& pub, auto) {
+        (pub.fullTrackName == otherTrack ? offeredOther : offeredRevoked) = true;
+        return acceptPublish(pub, createMockConsumer());
+      });
+  auto viewerHandle = withSessionContext(viewer, [&]() {
+    return folly::coro::blockingWait(
+        publisherInterface()->subscribeNamespace(topOneSubscription(), nullptr),
+        exec_.get()
+    );
+  });
+  ASSERT_TRUE(viewerHandle.hasValue());
+
+  auto namespaceHandle = doPublishNamespace(publisherSession, kTestNamespace);
+  doPublish(publisherSession, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return offeredRevoked.load(); }));
+  doPublish(otherPublisherSession, otherTrack);
+  driveIfMultiThread();
+  ASSERT_FALSE(offeredOther.load()) << "only the first track is in the top 1";
+
+  auto* revocable = dynamic_cast<NamespaceRevocable*>(namespaceHandle.get());
+  ASSERT_NE(revocable, nullptr);
+  revocable->revokeNamespace();
+  EXPECT_TRUE(driveUntil([&] { return offeredOther.load(); }));
+
+  (*viewerHandle)->unsubscribeNamespace();
+  removeSession(publisherSession);
+  removeSession(otherPublisherSession);
+  removeSession(viewer);
+  driveIfMultiThread();
+}
+
+// The revoked publisher's late publishDone must not take a replacement out of the rankings.
+TEST_P(MoQRelayTest, LatePublishDoneFromARevokedPublisherLeavesTheReplacementRanked) {
+  auto publisherSession = createMockSession();
+  auto replacementSession = createMockSession();
+  auto otherPublisherSession = createMockSession();
+  auto viewer = createMockSession();
+  const FullTrackName otherTrack{TrackNamespace{{"test", "other"}}, "track1"};
+
+  std::atomic<int> offeredFirst{0};
+  std::atomic<int> offeredOther{0};
+  ON_CALL(*viewer, publish(testing::_, testing::_))
+      .WillByDefault([&](const PublishRequest& pub, auto) {
+        ++(pub.fullTrackName == otherTrack ? offeredOther : offeredFirst);
+        return acceptPublish(pub, createMockConsumer());
+      });
+  auto viewerHandle = withSessionContext(viewer, [&]() {
+    return folly::coro::blockingWait(
+        publisherInterface()->subscribeNamespace(topOneSubscription(), nullptr),
+        exec_.get()
+    );
+  });
+  ASSERT_TRUE(viewerHandle.hasValue());
+
+  auto namespaceHandle = doPublishNamespace(publisherSession, kTestNamespace);
+  auto revokedConsumer = doPublish(publisherSession, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return offeredFirst == 1; }));
+  auto* revocable = dynamic_cast<NamespaceRevocable*>(namespaceHandle.get());
+  ASSERT_NE(revocable, nullptr);
+  revocable->revokeNamespace();
+  driveIfMultiThread();
+  doPublish(replacementSession, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return offeredFirst == 2; }));
+  doPublish(otherPublisherSession, otherTrack);
+
+  revokedConsumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(offeredOther, 0) << "the replacement still holds the only top-1 place";
+
+  (*viewerHandle)->unsubscribeNamespace();
+  removeSession(publisherSession);
+  removeSession(replacementSession);
+  removeSession(otherPublisherSession);
+  removeSession(viewer);
   driveIfMultiThread();
 }
 
