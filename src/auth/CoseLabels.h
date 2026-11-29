@@ -48,6 +48,7 @@ constexpr uint64_t kEnvelopeElements = 4; // protected, unprotected, payload, ta
 
 // COSE_Key labels.
 constexpr int64_t kKeyType = 1;
+constexpr int64_t kKeyId = 2;
 constexpr int64_t kKeyAlg = 3;
 constexpr int64_t kKeyCurve = -1;
 constexpr int64_t kKeyX = -2;
