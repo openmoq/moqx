@@ -501,6 +501,8 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     case auth::AuthError::Missing:
     case auth::AuthError::WrongTokenType:
     case auth::AuthError::TooManyTokens:
+    case auth::AuthError::NotYetValid:
+    case auth::AuthError::UnsupportedClaim:
       return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
     }
     return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
