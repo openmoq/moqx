@@ -11,6 +11,7 @@
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <thread>
 
 #include <array>
 #include <folly/String.h>
@@ -990,18 +991,41 @@ TEST(AuthTest, ReplayBindingKeepsIssuerAndCtiApart) {
   EXPECT_TRUE(verifier.verify(makeToken(first), 2).hasError());
 }
 
-TEST(AuthTest, ReplayCacheForgetsTheLeastRecentlyUsedTokenWhenFull) {
+// Forgetting an unexpired binding would let the token be replayed, so a full cache refuses new
+// tokens instead.
+TEST(AuthTest, FullReplayCacheRefusesNewTokensAndKeepsBindings) {
   auto config = makeConfig();
   config.replayCacheSize = 2;
   AuthTokenVerifier verifier(config);
   const auto first = makeToken(replayGrants("id-a"));
   const auto second = makeToken(replayGrants("id-b"));
+  const auto third = makeToken(replayGrants("id-c"));
 
   EXPECT_TRUE(verifier.verify(first, 1).hasValue());
   EXPECT_TRUE(verifier.verify(second, 1).hasValue());
-  EXPECT_TRUE(verifier.verify(first, 1).hasValue()); // second is now the least recently used
-  EXPECT_TRUE(verifier.verify(makeToken(replayGrants("id-c")), 1).hasValue()); // evicts second
+  auto refused = verifier.verify(third, 1);
+  ASSERT_TRUE(refused.hasError());
+  EXPECT_EQ(refused.error(), AuthError::Replayed);
 
   EXPECT_TRUE(verifier.verify(first, 2).hasError());
-  EXPECT_TRUE(verifier.verify(second, 2).hasValue());
+  EXPECT_TRUE(verifier.verify(second, 2).hasError());
+  EXPECT_TRUE(verifier.verify(first, 1).hasValue());
+  EXPECT_TRUE(verifier.verify(second, 1).hasValue());
+}
+
+// An expired binding gives up its place, even when an older unexpired one is ahead of it.
+TEST(AuthTest, FullReplayCacheReusesExpiredBindings) {
+  auto config = makeConfig();
+  config.replayCacheSize = 2;
+  AuthTokenVerifier verifier(config);
+  const auto longLived = makeToken(replayGrants("id-long"));
+  auto shortGrants = replayGrants("id-short");
+  shortGrants.expiresAt = std::chrono::system_clock::now() + std::chrono::seconds(2);
+
+  EXPECT_TRUE(verifier.verify(longLived, 1).hasValue());
+  EXPECT_TRUE(verifier.verify(makeToken(shortGrants), 1).hasValue());
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+
+  EXPECT_TRUE(verifier.verify(makeToken(replayGrants("id-new")), 1).hasValue());
+  EXPECT_TRUE(verifier.verify(longLived, 2).hasError());
 }
