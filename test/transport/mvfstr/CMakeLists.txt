@@ -245,3 +245,41 @@ foreach(_wt_test IN ITEMS WtContractTest ByteEventDiffTest)
   set_target_properties(${_wt_target} PROPERTIES MOQX_MVFSTR_HOST_PROBE ON)
   gtest_discover_tests(${_wt_target} PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
 endforeach()
+
+# The sharded server and the relay's mvfstr listener. The relay tests start moxygen's moqtest_server
+# and moqperf_test_client from MOQBIN in the build's moqx-tools.env.
+add_executable(mvfstr_server_test ServerTest.cpp)
+target_compile_definitions(
+  mvfstr_server_test PRIVATE MOQX_TEST_DIR="${PROJECT_SOURCE_DIR}/test"
+                             MOQX_TOOLS_ENV="${CMAKE_BINARY_DIR}/moqx-tools.env"
+)
+target_link_libraries(
+  mvfstr_server_test
+  PRIVATE moqx_core
+          moqx_mvfstr_transport
+          moqx_config_loader
+          moxygen::moxygen_moqclient
+          moxygen::moxygen_events_moq_folly_executor_impl
+          Folly::folly_subprocess
+          Folly::folly_io_async_scoped_event_base_thread
+          moqx_test_main
+          moqx_warnings
+)
+set_target_properties(mvfstr_server_test PROPERTIES MOQX_MVFSTR_HOST_PROBE ON)
+# The ramp opens 2,096 connections from 8 client threads, a load a shared machine can starve, and
+# the stop bounds are wall-clock bounds, so they carry the ctest label mvfstr_timing too.
+set(_server_timing_tests
+    MvfstrRelayServerTest.Ramp2096ConnectionsIn704BatchesDropsNoInitials
+    MvfstrShardedServerTest.StopWithLiveClientsReturnsWithinTheDrainBound
+    MvfstrRelayServerTest.StopWith400LiveSessionsReturnsWithinTheDrainBound
+    MvfstrRelayServerTest.TwoBusyListenersStopWellInsideMainsWatchdog
+)
+string(JOIN ":" _server_timing ${_server_timing_tests})
+set(_server_props RUN_SERIAL TRUE TIMEOUT 300)
+gtest_discover_tests(
+  mvfstr_server_test
+  TEST_FILTER ${_server_timing}
+  TEST_LIST mvfstr_server_timing_tests
+  PROPERTIES ${_server_props} LABELS mvfstr_timing
+)
+gtest_discover_tests(mvfstr_server_test TEST_FILTER -${_server_timing} PROPERTIES ${_server_props})

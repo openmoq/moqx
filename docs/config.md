@@ -235,7 +235,8 @@ mvfstr does not use them. From the `quic:` block, mvfstr listeners use
 takes: `max_data`, `max_stream_data` and `idle_timeout_ms` below 2^62,
 `max_uni_streams` and `max_bidi_streams` at most 2^60, and `max_ack_delay_us`
 at most 16383000, past which a value is a config
-error.
+error. Their transport statistics are on `/metrics`; see
+[docs/metrics.md](metrics.md#mvfstr-transport).
 
 ---
 

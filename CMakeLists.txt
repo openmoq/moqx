@@ -421,6 +421,7 @@ if(MOQX_WITH_MVFSTR)
     src/transport/mvfstr/MvfstrEvbHost.cpp
     src/transport/mvfstr/MvfstrWorker.cpp
     src/transport/mvfstr/MvfstrWtSession.cpp
+    src/transport/mvfstr/MoQMvfstrShardedServer.cpp
   )
   target_include_directories(moqx_mvfstr_transport
     PUBLIC
@@ -538,6 +539,15 @@ target_link_libraries(moqx_core PRIVATE moqx_warnings)
 # PUBLIC so dependents can include moqx/Version.h.
 target_link_libraries(moqx_core PUBLIC moqx_version)
 
+if(MOQX_WITH_MVFSTR)
+  target_sources(moqx_core PRIVATE src/MoqxMvfstrRelayServer.cpp)
+  target_link_libraries(moqx_core PUBLIC moqx_mvfstr_transport)
+  # MoqxServerFactory.h builds the mvfstr branch only in builds with the mvfstr stack.
+  target_compile_definitions(moqx_core PUBLIC MOQX_WITH_MVFSTR=1)
+  # Next to PicoQuicStatsCollector.cpp in the list above when MOQX_WITH_MVFSTR is on.
+  target_sources(moqx_core PRIVATE src/stats/MvfstrStatsCollector.cpp)
+endif()
+
 # --- Config types (resolved Config structs, header-only, no rfl dependency) ---
 # Library consumers that only need the Config API link this.
 
@@ -586,6 +596,11 @@ target_link_libraries(moqx_config_loader PRIVATE
 )
 
 target_link_libraries(moqx_config_loader PRIVATE moqx_warnings)
+
+if(MOQX_WITH_MVFSTR)
+  # The config subcommands refuse mvfstr listeners only in builds without the mvfstr stack.
+  target_compile_definitions(moqx_config_loader PRIVATE MOQX_WITH_MVFSTR=1)
+endif()
 
 # --- Main executable ---
 

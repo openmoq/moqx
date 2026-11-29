@@ -178,6 +178,10 @@ moqx_add_gtest(moqx_admin_stats_test
     Folly::folly_executors_manual_executor
 )
 target_include_directories(moqx_admin_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+# The mvfstr stack's collector, only in a build with MOQX_WITH_MVFSTR=ON.
+if(MOQX_WITH_MVFSTR)
+  target_sources(moqx_admin_stats_test PRIVATE stats/MvfstrStatsCollectorTest.cpp)
+endif()
 
 moqx_add_gtest(moqx_config_test
   SRCS

@@ -195,6 +195,58 @@ Counters with per-code breakdowns:
 | `moqx_quicActiveConnections` | Active QUIC connections |
 | `moqx_quicActiveStreams` | Active QUIC streams across all connections |
 
+## mvfstr Transport
+
+These series are present only while the relay runs an mvfstr listener
+(`quic_stack: mvfstr`, in a moqx built with `-DMOQX_WITH_MVFSTR=ON`; see
+[docs/config.md](config.md#mvfstr-settings)). mvfstr listeners also feed the
+shared QUIC transport series above: bytes read and written, packets sent and
+received, packet loss, connections and streams created and closed, stream
+resets, and the two active gauges. They also feed two shared QUIC histograms,
+with one sample per live connection each second, taken only when the value is
+above 0: `moqx_quicRttSample_milliseconds`, the connection's smoothed RTT in
+milliseconds, and `moqx_quicInflightBytesSample_bytes`, its bytes in flight.
+They add nothing to the other shared QUIC counters and histograms.
+
+An mvfstr listener runs one worker on each IO thread. The relay reads each
+worker's counters once a second, so the counters, the waiting-queue gauges and
+`moqx_mvfstr_cwnd_bytes` advance in one-second steps.
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `moqx_mvfstr_sendmmsg_calls_total` | counter | `sendmmsg` calls on the listeners' sockets, failed ones included |
+| `moqx_mvfstr_sendmmsg_messages_total` | counter | Messages of those calls that the kernel accepted, each a GSO send or a single datagram |
+| `moqx_mvfstr_multi_connection_calls_total` | counter | `sendmmsg` calls whose accepted messages carried the packets of more than one connection |
+| `moqx_mvfstr_tx_enobufs_total` | counter | `sendmmsg` calls whose first message the kernel refused with ENOBUFS, which is how a qdisc drop shows; that message's datagrams are reported to their connection as dropped |
+| `moqx_mvfstr_tx_partial_total` | counter | `sendmmsg` calls that sent fewer messages than they were given because a later message failed; the socket sends again from that message |
+| `moqx_mvfstr_dropped_initials_total` | counter | Initial packets of new connections dropped because they did not fit the queue of those waiting for a later turn, or the inbox of the worker they were steered to |
+| `moqx_mvfstr_steered_out_total` | counter | Datagrams of new connections that a worker handed to another worker of its listener |
+| `moqx_mvfstr_steered_in_total` | counter | Datagrams that a worker took from the other workers of its listener |
+| `moqx_mvfstr_datagram_size_short_total` | counter | Connections whose DATAGRAM room is 1200 bytes or less |
+| `moqx_mvfstr_id_mismatch_total` | counter | Connections closed because a stream ID that moqx predicted did not match the stream mvfstr opened (an internal error) |
+| `moqx_mvfstr_malformed_ops_total` | counter | Write and datagram operations with a part outside the pump's buffers, of an unknown kind or longer than its payload (an internal error); each closes its connection with INTERNAL_ERROR |
+| `moqx_mvfstr_pumps_total` | counter | Pumps: calls from an IO thread's event loop into mvfstr, each handing over the operations staged since the last one and taking back mvfstr's events |
+| `moqx_mvfstr_ops_total` | counter | Operations staged into pumps: stream writes, datagrams, and stream and connection control |
+| `moqx_mvfstr_write_ops_total` | counter | Stream write operations among them |
+| `moqx_mvfstr_payload_parts_total` | counter | Parts of write and datagram operations that reference a payload buffer instead of a copy |
+| `moqx_mvfstr_payloads_total` | counter | Payload buffers mvfstr took over; a buffer that several operations of one pump reference counts once |
+| `moqx_mvfstr_hold_flushes_age_total` | counter | With a release hold (`release_hold_us`), socket flushes because a held run of packets had waited the hold's bound |
+| `moqx_mvfstr_hold_flushes_stamp_total` | counter | With a release hold, socket flushes because half the lead of a held run, its release time minus the time it was held, passed before the hold's bound |
+| `moqx_mvfstr_hold_stop_flushes_total` | counter | With a release hold, socket flushes after send attempts that held their runs but filled their batch or were refused by the socket |
+| `moqx_mvfstr_hold_late_total` | counter | Flushes counted in the two bound series above (age and lead) that ended after the bound they flushed for |
+| `moqx_mvfstr_hold_blocked_total` | counter | Bounds of held runs that passed while an EAGAIN on the socket had stopped its flushes |
+| `moqx_mvfstr_hold_carried_flushes_total` | counter | With a release hold, socket flushes after the send attempts of paced connections that do not build ahead, which also carried runs that other attempts held |
+| `moqx_mvfstr_workers` | gauge | mvfstr workers whose counters the relay reads: one per mvfstr listener and IO thread |
+| `moqx_mvfstr_txtime_enabled` | gauge | 1 when every mvfstr worker runs kernel release (see [docs/config.md](config.md#mvfstr-settings)), else 0 |
+| `moqx_mvfstr_datagram_room_min` | gauge | Smallest DATAGRAM room of any mvfstr connection since the start, in bytes; absent before the first connection |
+| `moqx_mvfstr_waiting_peak_bytes` | gauge | Most bytes that a worker's queue of new-connection datagrams waiting for a later turn held at once during its last second, largest over the workers |
+| `moqx_mvfstr_waiting_peak_datagrams` | gauge | The same peak, in datagrams |
+| `moqx_mvfstr_waiting_longest_microseconds` | gauge | Longest time a datagram waited in that queue during the same second, largest over the workers |
+| `moqx_mvfstr_cwnd_bytes` | histogram | Congestion window of each live mvfstr connection, one sample per connection each second; `le` 4096, 65536, 262144, 1048576, 4194304, 16777216 and 67108864 bytes, with `_sum` and `_count` |
+| `moqx_mvfstr_pump_duration_nanoseconds` | histogram | Pump duration: bucket `i` holds the pumps of 2^i to 2^(i+1) - 1 ns, so its `le` is 2^(i+1) - 1; `_bucket` and `_count` only, no `_sum` |
+| `moqx_mvfstr_release_lateness_microseconds` | histogram | Messages with a release time that the kernel accepted, by how late they reached it: `le` 0, 10, 25, 50, 100, 250 and 1000 μs; `_bucket` and `_count` only, no `_sum` |
+| `moqx_mvfstr_messages_per_call` | histogram | `sendmmsg` calls that sent at least one message, by the messages the kernel accepted: `le` 1, 3, 7, 15, 31, 63 and 127; `_bucket` and `_count` only, no `_sum` |
+
 ## Per-Track Metrics
 
 ```
