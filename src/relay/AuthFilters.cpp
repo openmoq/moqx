@@ -10,10 +10,20 @@
 
 #include <moxygen/MoQConsumers.h>
 
+#include <algorithm>
+
 using namespace moxygen;
 
 namespace openmoq::moqx {
 namespace {
+
+// The core authorizes a fixed target. A prefix-changing update needs checks on both the old and
+// new targets before it can be supported.
+bool changesNamespacePrefix(const RequestUpdate& update) {
+  return std::any_of(update.params.begin(), update.params.end(), [](const auto& param) {
+    return param.key == static_cast<uint64_t>(TrackRequestParamKey::TRACK_NAMESPACE_PREFIX);
+  });
+}
 
 struct UpdateAuthorization {
   std::shared_ptr<const auth::AuthTokenVerifier> verifier;
@@ -22,15 +32,6 @@ struct UpdateAuthorization {
   std::optional<std::string> trackName;
 
   folly::Expected<folly::Unit, auth::AuthError> check(const RequestUpdate& update) const {
-    if (verifier->enabled()) {
-      for (const auto& param : update.params) {
-        // The core currently authorizes a fixed target. A prefix-changing update
-        // needs checks on both old and new targets before it can be supported.
-        if (param.key == static_cast<uint64_t>(TrackRequestParamKey::TRACK_NAMESPACE_PREFIX)) {
-          return folly::makeUnexpected(auth::AuthError::UnsupportedClaim);
-        }
-      }
-    }
     return auth::authorize(
         *verifier,
         auth::Action::RequestUpdate,
@@ -49,16 +50,18 @@ public:
 
   folly::coro::Task<typename Handle::RequestUpdateResult> requestUpdate(RequestUpdate update
   ) override {
-    // Coalescing can split a fill from the parameters that authorized it, and the split-off fill
-    // cannot be told apart from a fill-only update, so every update carrying one is refused.
-    if (authorization_.verifier->enabled() && update.fill) {
-      return folly::coro::makeTask<typename Handle::RequestUpdateResult>(
-          folly::makeUnexpected(RequestError{
-              update.requestID,
-              RequestErrorCode::NOT_SUPPORTED,
-              "fill in REQUEST_UPDATE is not supported with authorization"
-          })
-      );
+    if (authorization_.verifier->enabled()) {
+      // Coalescing can split a fill from the parameters that authorized it, and the split-off fill
+      // cannot be told apart from a fill-only update, so every update carrying one is refused.
+      if (update.fill) {
+        return notSupported(update, "fill in REQUEST_UPDATE is not supported with authorization");
+      }
+      if (changesNamespacePrefix(update)) {
+        return notSupported(
+            update,
+            "changing the namespace prefix is not supported with authorization"
+        );
+      }
     }
     const auto authorized = authorization_.check(update);
     if (authorized.hasError()) {
@@ -77,6 +80,13 @@ protected:
   std::shared_ptr<Handle> inner_;
 
 private:
+  static folly::coro::Task<typename Handle::RequestUpdateResult>
+  notSupported(const RequestUpdate& update, const char* reason) {
+    return folly::coro::makeTask<typename Handle::RequestUpdateResult>(folly::makeUnexpected(
+        RequestError{update.requestID, RequestErrorCode::NOT_SUPPORTED, reason}
+    ));
+  }
+
   UpdateAuthorization authorization_;
 };
 
