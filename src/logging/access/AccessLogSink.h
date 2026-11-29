@@ -28,7 +28,7 @@ struct AccessLogSinkOptions {
 // Written and read on the access log's executor only.
 struct AccessLogSinkStats {
   uint64_t records{0};
-  // Lines this sink encoded and then lost: retry backlog or shutdown.
+  // Records this sink encoded and then lost: retry backlog, refused by the output, or shutdown.
   uint64_t dropped{0};
   uint64_t writeErrors{0};
 };
@@ -37,8 +37,10 @@ struct AccessLogSinkStats {
 struct AccessLogSinkWriteResult {
   AccessLogWriteStatus status{AccessLogWriteStatus::Ok};
   std::chrono::milliseconds retryAfter{0};
-  // The oldest pending records written in full, which the sink has removed.
+  // The oldest pending records that the write took, which the sink has removed.
   size_t records{0};
+  // How many of those the output dropped. The sink adds them to its next LOG_DROPPED record.
+  size_t lost{0};
   // The oldest record still pending is partly written.
   bool partial{false};
   // The write sent something, so the output is draining.
