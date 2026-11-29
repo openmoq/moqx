@@ -15,14 +15,14 @@ void WeakRelayForwarderCallback::onEmpty(moxygen::MoQForwarder* forwarder) {
 }
 
 void WeakRelayForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
-  forwardChanged(forwarder->fullTrackName(), forward);
+  forwardChanged(forwarder->fullTrackName(), forwarder, forward);
 }
 
 void WeakRelayForwarderCallback::newGroupRequested(
     moxygen::MoQForwarder* forwarder,
     uint64_t group
 ) {
-  newGroupRequested(forwarder->fullTrackName(), group);
+  newGroupRequested(forwarder->fullTrackName(), forwarder, group);
 }
 
 void WeakRelayForwarderCallback::fillRequested(
@@ -44,18 +44,23 @@ void WeakRelayForwarderCallback::onEmpty(
   }
 }
 
-void WeakRelayForwarderCallback::forwardChanged(const moxygen::FullTrackName& ftn, bool forward) {
+void WeakRelayForwarderCallback::forwardChanged(
+    const moxygen::FullTrackName& ftn,
+    const moxygen::MoQForwarder* source,
+    bool forward
+) {
   if (auto r = relay_.lock()) {
-    r->forwardChangedImpl(ftn, forward);
+    r->forwardChangedImpl(ftn, source, forward);
   }
 }
 
 void WeakRelayForwarderCallback::newGroupRequested(
     const moxygen::FullTrackName& ftn,
+    const moxygen::MoQForwarder* source,
     uint64_t group
 ) {
   if (auto r = relay_.lock()) {
-    r->newGroupRequestedImpl(ftn, group);
+    r->newGroupRequestedImpl(ftn, source, group);
   }
 }
 

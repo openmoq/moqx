@@ -16,11 +16,19 @@ class TrackEventCallback {
 public:
   virtual ~TrackEventCallback() = default;
 
-  // `source` identifies the forwarder that emptied. It may be gone by now: compare it, never
-  // dereference it.
+  // `source` identifies the forwarder that raised the event, which may no longer be the one
+  // registered for `ftn`. It may be gone by now: compare it, never dereference it.
   virtual void onEmpty(const moxygen::FullTrackName& ftn, const moxygen::MoQForwarder* source) = 0;
-  virtual void forwardChanged(const moxygen::FullTrackName& ftn, bool forward) = 0;
-  virtual void newGroupRequested(const moxygen::FullTrackName& ftn, uint64_t group) = 0;
+  virtual void forwardChanged(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      bool forward
+  ) = 0;
+  virtual void newGroupRequested(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      uint64_t group
+  ) = 0;
   virtual void onPublishDone(const moxygen::FullTrackName& ftn) = 0;
 };
 

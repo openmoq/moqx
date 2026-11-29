@@ -455,6 +455,83 @@ TEST_P(MoQRelayTest, LateOnEmptyFromAReplacedForwarderLeavesTheReplacementForwar
   driveIfMultiThread();
 }
 
+// Draining a replaced forwarder can drop its forwarding count to zero while others remain, which
+// is not about the replacement either.
+TEST_P(MoQRelayTest, ForwardChangeFromADrainedForwarderLeavesTheReplacementForwarding) {
+  auto oldSession = createMockSession();
+  auto newSession = createMockSession();
+  auto forwardingSubscriber = createMockSession();
+  doPublishNamespace(oldSession, kTestNamespace);
+  ASSERT_NE(doPublishWithHandle(oldSession, kTestTrackName, makePublishHandle()), nullptr);
+  std::vector<std::shared_ptr<MockMoQSession>> paused;
+  for (uint64_t i = 0; i < 4; ++i) {
+    auto session = paused.emplace_back(createMockSession());
+    SubscribeRequest sub;
+    sub.fullTrackName = kTestTrackName;
+    sub.requestID = RequestID(i + 1);
+    sub.filter = LocationFilter::nextObject();
+    sub.forward = false;
+    auto consumer = createMockConsumer();
+    withSessionContext(session, [&]() {
+      auto res = folly::coro::blockingWait(
+          publisherInterface()->subscribe(std::move(sub), consumer),
+          exec_.get()
+      );
+      ASSERT_TRUE(res.hasValue());
+      getOrCreateMockState(session)->subscribeHandles.push_back(*res);
+    });
+  }
+  // Last in, so that it is drained while the paused ones remain.
+  ASSERT_NE(subscribeToTrack(forwardingSubscriber, kTestTrackName, createMockConsumer()), nullptr);
+  driveIfMultiThread();
+
+  std::atomic<int> stops{0};
+  auto newHandle = makePublishHandle();
+  expectNeverToldToStopForwarding(newHandle, stops);
+  ASSERT_NE(doPublishWithHandle(newSession, kTestTrackName, newHandle), nullptr);
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(stops.load(), 0);
+
+  removeSession(oldSession);
+  removeSession(newSession);
+  removeSession(forwardingSubscriber);
+  for (auto& session : paused) {
+    removeSession(session);
+  }
+  driveIfMultiThread();
+}
+
+// Events from a forwarder that is not the one registered for the name are not sent upstream.
+TEST_P(MoQRelayTest, UpstreamUpdatesFromAReplacedForwarderAreDropped) {
+  auto publisherSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  auto handle = makePublishHandle();
+  ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, handle), nullptr);
+  driveIfMultiThread();
+
+  std::atomic<int> updates{0};
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&](const RequestUpdate&) {
+    updates.fetch_add(1);
+  });
+  MoQForwarder stale(kTestTrackName);
+  verifyOnRelayExec([&] {
+    MoQForwarder::Callback& callback = *relay_;
+    callback.forwardChanged(&stale, false);
+    callback.newGroupRequested(&stale, 7);
+  });
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(updates.load(), 0);
+
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
 // ============================================================
 // Publish Replaces Subscribe Tests
 // ============================================================
