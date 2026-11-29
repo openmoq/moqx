@@ -22,6 +22,7 @@
 #include <folly/String.h>
 
 #include <openssl/crypto.h>
+#include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
 #include "config/Pkcs12.h"
@@ -969,10 +970,29 @@ void validateAccessLog(
     } else if (!names.insert(name).second) {
       errors.push_back(label + ": duplicate sink name");
     }
-    // The one output key; syslog and otlp will be the others.
     const auto& file = sink.file.value();
-    if (!file || file->empty()) {
-      errors.push_back(label + ": an output is required (file)");
+    const auto& otlp = sink.otlp.value();
+    if (file && otlp) {
+      errors.push_back(label + ": set one output (file or otlp)");
+    } else if (otlp) {
+      proxygen::URL url(otlp->endpoint.value());
+      if (!url.isValid() || !url.hasHost() ||
+          (url.getScheme() != "http" && url.getScheme() != "https")) {
+        errors.push_back(label + ": otlp.endpoint must be an http:// or https:// URL with a host");
+      }
+      if (otlp->timeout_ms.value().value_or(1) == 0) {
+        errors.push_back(label + ": otlp.timeout_ms must be >= 1");
+      }
+      for (const auto& field : otlp->fields.value().value_or(std::vector<std::string>{})) {
+        if (!logging::findAccessLogVar(field)) {
+          errors.push_back(label + ": otlp.fields: unknown variable '" + field + "'");
+        }
+      }
+      if (sink.format.value()) {
+        errors.push_back(label + ": an otlp sink does not take a format");
+      }
+    } else if (!file || file->empty()) {
+      errors.push_back(label + ": an output is required (file or otlp)");
     } else if (*file != "-") {
       auto parent = std::filesystem::path(*file).parent_path();
       std::error_code ec;
@@ -1149,7 +1169,15 @@ std::optional<AccessLogConfig> resolveAccessLog(
   for (const auto& parsed : sinks.value_or(std::vector<ParsedAccessLogSinkConfig>{})) {
     AccessLogSinkConfig sink;
     sink.name = parsed.name.value();
-    sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};
+    if (auto otlp = parsed.otlp.value()) {
+      AccessLogOtlpOutput output;
+      output.endpoint = otlp->endpoint.value();
+      output.timeoutMs = otlp->timeout_ms.value().value_or(output.timeoutMs);
+      output.fields = otlp->fields.value().value_or(std::vector<std::string>{});
+      sink.output = std::move(output);
+    } else {
+      sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};
+    }
     if (auto batch = parsed.batch.value()) {
       sink.batchRecords = batch->records.value().value_or(sink.batchRecords);
       sink.flushMs = batch->flush_ms.value().value_or(sink.flushMs);

@@ -295,11 +295,16 @@ struct QLogConfig {
   float sampleRate{1.0f}; // fraction of connections to log (0.0–1.0); mvfst only
 };
 
-// Each output type is its own config key, so syslog and OTLP outputs can join the variant.
+// Each output type is its own config key.
 struct AccessLogFileOutput {
   std::string path; // "-" = stdout
 };
-using AccessLogOutput = std::variant<AccessLogFileOutput>;
+struct AccessLogOtlpOutput {
+  std::string endpoint;
+  uint32_t timeoutMs{5000};
+  std::vector<std::string> fields; // empty = every variable that applies
+};
+using AccessLogOutput = std::variant<AccessLogFileOutput, AccessLogOtlpOutput>;
 
 // Template texts are validated by the resolver and parsed again when the sinks are built.
 struct AccessLogSinkConfig {

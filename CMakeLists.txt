@@ -554,10 +554,12 @@ target_link_libraries(moqx_config_loader PUBLIC
 
 # PKCS#12 transcode (Pkcs12.cpp) + OPENSSL_cleanse in ConfigResolver.cpp;
 # folly cert utils supplies OpenSSLCertUtils::pemEncode.
+# proxygen's URL parser checks OTLP endpoints.
 target_link_libraries(moqx_config_loader PRIVATE
   moqx_access_log_format
   OpenSSL::Crypto
   Folly::folly_ssl_openssl_cert_utils
+  proxygen::proxygen_utils_parse_url
 )
 
 target_link_libraries(moqx_config_loader PRIVATE moqx_warnings)
