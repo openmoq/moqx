@@ -1,0 +1,51 @@
+[package]
+name = "moqx_mvfstr"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+description = "The mvfstr QUIC stack for the moqx relay, a staticlib behind include/moqx_mvfstr.h"
+
+[lib]
+# The rlib is for the crate's own integration tests (tests/*.rs); moqx links the staticlib.
+crate-type = ["staticlib", "rlib"]
+
+# The crate is its own workspace; cmake/MvfstrRust.cmake builds it with --locked unless
+# MOQX_MVFSTR_SOURCE is set.
+[workspace]
+
+# mvfstr by git from github.com/meta/mvfst (its mvfstr/ directory) at a pinned commit; Cargo.lock
+# pins it and every other dependency. The rev follows the mvfst commit that moxygen pins: the
+# moxygen sync moves it there through scripts/dev/bump-mvfstr.py whenever that commit is newer, and
+# the script regenerates Cargo.lock from mvfstr's own lock with each move. The rev is newer than
+# moxygen's only when raised by hand with `bump-mvfstr.py --to`. For development,
+# MOQX_MVFSTR_SOURCE may name a local mvfst checkout whose mvfstr crates replace these four
+# (cmake/MvfstrRust.cmake).
+[dependencies]
+bytes = "1.12.1"
+# Roxygen's source string here matches mvfstr's own byte for byte (a branch, not a rev), so cargo
+# links one Roxygen runtime for the crate and mvfstr's driver. Cargo.lock pins its commit, and
+# bump-mvfstr.py moves that commit with the mvfst rev. It becomes a rev when mvfstr's does.
+ferroxygen_runtime = { version = "0.1.0", git = "https://github.com/facebookincubator/roxygen.git", branch = "main" }
+libc = "0.2.186"
+mvfstr_driver = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
+mvfstr_io = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
+mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
+mvfstr_tls = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
+rustls = { version = "0.23.46", features = ["aws-lc-rs", "std"], default-features = false }
+
+[features]
+# Test-only probes of the EventBase host (src/host/probe.rs and their moqx_mvfstr_probe_* entries
+# in src/ffi.rs), which the gtests in test/transport/mvfstr drive. With MOQX_BUILD_TESTS on, CMake
+# builds a second archive with it, which only those test executables link. Adds no dependency.
+host-probe = []
+
+# Release profile matched to moqx's RelWithDebInfo build (no LTO or PGO). Unwinding is kept for
+# catch_unwind at the FFI entries.
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+debug = "line-tables-only"
+panic = "unwind"

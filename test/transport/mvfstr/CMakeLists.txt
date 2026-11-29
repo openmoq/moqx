@@ -1,0 +1,176 @@
+# Tests of the mvfstr stack (rust/moqx-mvfstr, cmake/MvfstrRust.cmake). Added from
+# test/CMakeLists.txt only when MOQX_WITH_MVFSTR is on, so an option-off build registers none.
+#
+# What these tests read from cmake/MvfstrRust.cmake:
+#   moqx_mvfstr         the IMPORTED staticlib target, without test code
+#   MOQX_MVFSTR_HOST_PROBE   the target property that gives an executable linking
+#                            moqx_mvfstr_transport the archive with the host's test probes
+#   MOQX_MVFSTR_SOURCE       the mvfst checkout whose mvfstr crates replace the git source, for
+#                            development; empty for a build from the git source
+#   MOQX_MVFSTR_ROXYGEN_SOURCE  the Roxygen checkout that replaces Roxygen's git source; empty
+#                               otherwise
+#   MOQX_MVFSTR_CARGO_LOCK_FLAG  --locked without a source override, empty with one
+#   MOQX_MVFSTR_CARGO_ARGS   every other cargo argument a source override needs (`--config ...`):
+#                            empty without one; the same ones the cargo build target passes
+#   CARGO                    the cargo executable (found here if MvfstrRust.cmake did not set it)
+# and MOQX_MVFSTR_REFERENCE_LOCK, the mvfstr lock that the build target mvfstr_lock_sync compares
+# the crate's lock with (when empty: the one in MOQX_MVFSTR_SOURCE, or without an override the one
+# at the pinned commit, which the check finds through cargo metadata in the build's CARGO_HOME).
+
+set(_crate "${PROJECT_SOURCE_DIR}/rust/moqx-mvfstr")
+
+# C++ mirror of the C ABI record layouts: a layout drift fails this object's compile, which is part
+# of the ordinary build.
+add_library(mvfstr_abi_layout OBJECT AbiLayout.cpp)
+target_include_directories(mvfstr_abi_layout PRIVATE "${_crate}/include")
+target_link_libraries(mvfstr_abi_layout PRIVATE moqx_warnings)
+
+# On the header side, a reordering of record fields that keeps sizes fails the ordinary build:
+# every swap of two adjacent fields of a header record fails to compile as C and as C++.
+set(_drift "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/abi_drift.py")
+add_test(
+  NAME mvfstr_abi_drift_header
+  COMMAND
+    ${_drift} header --header "${_crate}/include/moqx_mvfstr.h" --cxx "${CMAKE_CXX_COMPILER}"
+    --cc "${CMAKE_C_COMPILER}" --work "${CMAKE_CURRENT_BINARY_DIR}/abi-drift-header"
+)
+
+# The staticlib links into a C++ executable and its version function answers.
+add_executable(mvfstr_link LinkTest.cpp)
+target_include_directories(mvfstr_link PRIVATE "${_crate}/include")
+target_link_libraries(mvfstr_link PRIVATE moqx_mvfstr moqx_warnings)
+add_test(NAME mvfstr_link COMMAND mvfstr_link)
+
+# Cargo graph and lock checks. The ctest is the one that guards the build: the graph links a single
+# Roxygen runtime. mvfstr_lock_sync, a build target that neither `all` nor ctest runs, checks that
+# the crate's lock follows mvfstr's own: moqx may bump a dependency that mvfst has not, and the
+# other way round. scripts/dev/bump-mvfstr.py, which moves the mvfst pin, writes a lock that keeps
+# to it; the target is for checking a lock edited by hand.
+if(NOT CARGO)
+  find_program(MOQX_MVFSTR_TEST_CARGO cargo)
+  set(_cargo "${MOQX_MVFSTR_TEST_CARGO}")
+else()
+  set(_cargo "${CARGO}")
+endif()
+set(MOQX_MVFSTR_REFERENCE_LOCK
+    ""
+    CACHE FILEPATH "mvfstr lock to check the crate's lock against (empty: default)"
+)
+# The default, the lock in MOQX_MVFSTR_SOURCE, is derived at every configure, so it follows a new
+# MOQX_MVFSTR_SOURCE. Without either, the check finds the pinned commit's lock itself.
+if(MOQX_MVFSTR_REFERENCE_LOCK)
+  set(_reference_arg --reference "${MOQX_MVFSTR_REFERENCE_LOCK}")
+elseif(MOQX_MVFSTR_SOURCE)
+  set(_reference_arg --reference "${MOQX_MVFSTR_SOURCE}/mvfstr/Cargo.lock")
+else()
+  set(_reference_arg "")
+endif()
+set(_checks "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/cargo_checks.py")
+set(_mvfst_arg "")
+if(MOQX_MVFSTR_SOURCE)
+  set(_mvfst_arg --mvfstr-source "${MOQX_MVFSTR_SOURCE}")
+endif()
+set(_roxygen_arg "")
+if(MOQX_MVFSTR_ROXYGEN_SOURCE)
+  set(_roxygen_arg --roxygen-path "${MOQX_MVFSTR_ROXYGEN_SOURCE}")
+endif()
+# The cargo arguments of the build's cargo commands.
+set(_cargo_args ${MOQX_MVFSTR_CARGO_LOCK_FLAG} ${MOQX_MVFSTR_CARGO_ARGS})
+
+add_test(
+  NAME mvfstr_single_roxygen
+  COMMAND
+    ${_checks} single-roxygen --cargo "${_cargo}" --manifest "${_crate}/Cargo.toml" ${_mvfst_arg}
+    ${_roxygen_arg} -- ${_cargo_args}
+)
+# The Rust check pairs the mirror's fields with the header's by name, in order: a mirror reordered
+# or renamed together with its const asserts passes cargo, so the pairing must catch it.
+add_test(
+  NAME mvfstr_abi_drift_rust_names
+  COMMAND
+    "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/abi_drift_names_test.py" --drift
+    "${CMAKE_CURRENT_SOURCE_DIR}/abi_drift.py" --header "${_crate}/include/moqx_mvfstr.h"
+    --crate "${_crate}" --work "${CMAKE_CURRENT_BINARY_DIR}/abi-drift-rust-names"
+)
+# On the Rust side, every swap of two adjacent fields of a record's mirror in src/ffi.rs fails the
+# crate's cargo check. That takes about a minute of cargo checks in a target directory of its own,
+# so it carries the ctest label mvfstr_timing, which a run on a shared machine can leave out
+# (-LE mvfstr_timing).
+add_test(
+  NAME mvfstr_abi_drift_rust
+  COMMAND
+    ${_drift} rust --header "${_crate}/include/moqx_mvfstr.h" --crate "${_crate}" --cargo
+    "${_cargo}" --work "${CMAKE_CURRENT_BINARY_DIR}/abi-drift-rust" --jobs ${MOQX_CARGO_JOBS} --
+    ${_cargo_args}
+)
+set_tests_properties(
+  mvfstr_abi_drift_rust PROPERTIES RUN_SERIAL TRUE TIMEOUT 900 LABELS mvfstr_timing
+)
+add_custom_target(
+  mvfstr_lock_sync
+  COMMAND ${_checks} roxygen-pin --lock "${_crate}/Cargo.lock" ${_roxygen_arg}
+  COMMAND
+    ${_checks} compare-lock --lock "${_crate}/Cargo.lock" --manifest "${_crate}/Cargo.toml"
+    --cargo "${_cargo}" ${_reference_arg} ${_roxygen_arg} -- ${_cargo_args}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  COMMENT "Checking that the mvfstr crate's Cargo.lock follows mvfstr's"
+  VERBATIM
+)
+# The crate's own tests, unit and integration, with the host probes, in the archives' cargo target
+# directory. Their binaries build with the rest of the build, after the archives, so cargo test in
+# the ctests finds them current and only runs them.
+add_custom_target(
+  mvfstr_cargo_tests ALL
+  COMMAND
+    "${_cargo}" test --no-run --release --features host-probe -j ${MOQX_CARGO_JOBS} --manifest-path
+    "${_crate}/Cargo.toml" --target-dir "${MOQX_MVFSTR_CARGO_TARGET_DIR}" ${_cargo_args}
+  WORKING_DIRECTORY "${_crate}"
+  COMMENT "cargo test --no-run of the mvfstr crate"
+  VERBATIM
+)
+add_dependencies(mvfstr_cargo_tests moqx_mvfstr_probe_cargo)
+add_test(
+  NAME mvfstr_cargo_test
+  COMMAND
+    "${_cargo}" test --release --features host-probe --manifest-path "${_crate}/Cargo.toml"
+    --target-dir "${MOQX_MVFSTR_CARGO_TARGET_DIR}" ${_cargo_args}
+  WORKING_DIRECTORY "${_crate}"
+)
+set_tests_properties(mvfstr_cargo_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+# The host's wall-clock test, which `cargo test` ignores: a wake from another thread must end the
+# host's blocked epoll wait within 1 s. It carries the ctest label mvfstr_timing.
+add_test(
+  NAME mvfstr_cargo_host_timing_test
+  COMMAND
+    "${_cargo}" test --release --features host-probe --manifest-path "${_crate}/Cargo.toml"
+    --target-dir "${MOQX_MVFSTR_CARGO_TARGET_DIR}" ${_cargo_args} --lib -- --ignored --exact
+    host::local::tests::a_wake_from_another_thread_ends_the_blocked_epoll_wait_within_1s
+  WORKING_DIRECTORY "${_crate}"
+)
+set_tests_properties(
+  mvfstr_cargo_host_timing_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 600 LABELS mvfstr_timing
+)
+
+# Symbol checks of the archives: cargo's carries no unprefixed SSL_/EVP_/CRYPTO_ symbol, which would
+# clash with the OpenSSL that folly and fizz link, and does carry aws-lc's prefixed ones; the
+# archives moqx and the tests link define nothing global outside the C ABI.
+if(NOT CMAKE_NM)
+  find_program(CMAKE_NM nm)
+endif()
+set(_symbols "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/symbols.py")
+add_test(
+  NAME mvfstr_symbols
+  COMMAND ${_symbols} openssl --nm "${CMAKE_NM}" --archive "${MOQX_MVFSTR_CARGO_ARCHIVE}"
+)
+add_test(
+  NAME mvfstr_exports
+  COMMAND
+    ${_symbols} exports --nm "${CMAKE_NM}" --archive "$<TARGET_FILE:moqx_mvfstr>"
+    --cargo-archive "${MOQX_MVFSTR_CARGO_ARCHIVE}"
+)
+# The moqx executable of a build with tests on carries no test probe: only the test executables
+# link the probes.
+add_test(
+  NAME mvfstr_moqx_has_no_probes
+  COMMAND ${_symbols} probes --nm "${CMAKE_NM}" --binary "$<TARGET_FILE:moqx>"
+)

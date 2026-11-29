@@ -410,6 +410,10 @@ target_link_libraries(moqx_access_log_format PUBLIC
 
 target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
 
+# --- mvfstr stack (MOQX_WITH_MVFSTR, off by default) ---
+
+include(cmake/MvfstrRust.cmake)
+
 # --- Core library ---
 
 add_library(moqx_core STATIC

@@ -112,7 +112,7 @@ verification. This is incompatible with `quic_stack: picoquic` and
 
 **quic_stack: mvfstr** runs the listener on mvfstr (see
 [mvfstr Settings](#mvfstr-settings)) and needs a moqx built with
-`-DMOQX_WITH_MVFSTR=ON`; a build
+`-DMOQX_WITH_MVFSTR=ON` ([BUILD.md](/BUILD.md#mvfstr-stack-optional)); a build
 without it rejects such a listener, at startup and in `validate-config`. The
 listener serves MOQT over native QUIC only, with the `moqt-*` ALPNs of its
 `moqt_versions`: it has no HTTP/3 WebTransport, so WebTransport clients cannot
