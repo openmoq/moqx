@@ -32,7 +32,7 @@ public:
   void reopen() override;
 
 protected:
-  void addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override;
+  size_t addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override;
   folly::coro::Task<AccessLogSinkWriteResult> writePending() override;
   void dropRecords(size_t first, size_t count) override;
   folly::coro::Task<void> closeOutput() override;

@@ -83,7 +83,8 @@ public:
   }
 
 protected:
-  void addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override {
+  // Counts each record as one byte.
+  size_t addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override {
     Fields fields;
     for (const auto* var : vars_) {
       auto value = accessLogVarValue(*var, record, ctx);
@@ -92,6 +93,7 @@ protected:
       }
     }
     batch_.push_back(std::move(fields));
+    return 1;
   }
 
   folly::coro::Task<AccessLogSinkWriteResult> writePending() override {
@@ -138,6 +140,7 @@ fieldSink(std::shared_ptr<Exporter> exporter, size_t batchRecords = 256) {
   AccessLogSinkOptions opts;
   opts.name = "fields";
   opts.batchRecords = batchRecords;
+  opts.maxBacklogBytes = 4;
   return std::make_unique<FieldSink>(
       std::move(opts),
       testRelayInfo(),

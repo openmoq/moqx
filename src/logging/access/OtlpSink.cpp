@@ -244,7 +244,7 @@ OtlpSink::OtlpSink(
 
 OtlpSink::~OtlpSink() = default;
 
-void OtlpSink::addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) {
+size_t OtlpSink::addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) {
   folly::IOBufQueue queue;
   folly::io::QueueAppender app(&queue, 1024);
   admin::JsonWriter w(app);
@@ -266,6 +266,7 @@ void OtlpSink::addRecord(const AccessLogRecord& record, const AccessLogRenderCon
   w.endArray();
   w.endObject();
   records_.push_back(toString(queue));
+  return records_.back().size();
 }
 
 folly::coro::Task<AccessLogSinkWriteResult> OtlpSink::writePending() {
