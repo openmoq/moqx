@@ -1232,14 +1232,22 @@ public:
     }
   }
 
-  void forwardChanged(const moxygen::FullTrackName&, bool forward) override {
+  void forwardChanged(
+      const moxygen::FullTrackName&,
+      const moxygen::MoQForwarder* /*source*/,
+      bool forward
+  ) override {
     if (!handle_) {
       return;
     }
     launchUpdate(channelSub_.exec(), doSubscribeUpdate(handle_, forward));
   }
 
-  void newGroupRequested(const moxygen::FullTrackName&, uint64_t group) override {
+  void newGroupRequested(
+      const moxygen::FullTrackName&,
+      const moxygen::MoQForwarder* /*source*/,
+      uint64_t group
+  ) override {
     if (!handle_) {
       return;
     }
@@ -3053,13 +3061,17 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source
 }
 
 void MoqxRelay::forwardChanged(MoQForwarder* forwarder, bool forward) {
-  forwardChangedImpl(forwarder->fullTrackName(), forward);
+  forwardChangedImpl(forwarder->fullTrackName(), forwarder, forward);
 }
 
-void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
+void MoqxRelay::forwardChangedImpl(
+    const FullTrackName& ftn,
+    const MoQForwarder* source,
+    bool forward
+) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  if (!upstreamView) {
+  if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
   if (!upstreamView->isReady) {
@@ -3078,7 +3090,7 @@ void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
 }
 
 void MoqxRelay::newGroupRequested(MoQForwarder* forwarder, uint64_t group) {
-  newGroupRequestedImpl(forwarder->fullTrackName(), group);
+  newGroupRequestedImpl(forwarder->fullTrackName(), forwarder, group);
 }
 
 // beginFill must run on the session's executor. Posting there keeps the fill stream
@@ -3118,11 +3130,15 @@ void MoqxRelay::serveFill(std::shared_ptr<TrackConsumer> consumer, Fetch fetch) 
   );
 }
 
-void MoqxRelay::newGroupRequestedImpl(const FullTrackName& ftn, uint64_t group) {
+void MoqxRelay::newGroupRequestedImpl(
+    const FullTrackName& ftn,
+    const MoQForwarder* source,
+    uint64_t group
+) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  // Check if handle is still valid (publisher may have terminated)
-  if (!upstreamView || !upstreamView->upstreamLive) {
+  // The publisher may have terminated, or another may have taken its name.
+  if (!upstreamView || !upstreamView->upstreamLive || !upstreamView->forwarder.refersTo(source)) {
     XLOG(DBG4) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - publisher terminated";
     return;
   }
