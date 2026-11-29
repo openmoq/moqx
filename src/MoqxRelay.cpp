@@ -638,6 +638,10 @@ void MoqxRelay::doRevokeNamespace(
     // Stop the publisher, then end the track for its subscribers, as when a new publisher
     // replaces this one. Both are posted to the executors that own them.
     registry_.postToHandle(ftn, [](const auto& handle) { handle->unsubscribe(); });
+    // The publishDone below goes to the forwarder, past the filter that feeds the rankings.
+    if (auto topN = registry_.getTopNView(ftn); topN && topN->topNFilter) {
+      topN->topNFilter->retire();
+    }
     view->forwarder.post([](MoQForwarder& f) {
       f.publishDone(PublishDone{
           RequestID(0),
