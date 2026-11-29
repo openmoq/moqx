@@ -235,9 +235,27 @@ struct CoseKey {
   int64_t alg{0};
 };
 
+// key_ops: the operations, as integers or text names, that the key may be used for.
+bool permitsVerification(CborReader& reader) {
+  uint64_t count = 0;
+  require(reader.readArrayLen(count) && count <= 16);
+  bool verify = false;
+  for (uint64_t i = 0; i < count; ++i) {
+    if (reader.peekMajor() == cbor::kMajorTextString) {
+      std::string_view name;
+      require(reader.readTextString(name));
+      continue;
+    }
+    int64_t operation = 0;
+    require(reader.readInt(operation));
+    verify = verify || operation == kKeyOpVerify;
+  }
+  return verify;
+}
+
 CoseKey readCoseKey(CborReader& reader) {
   uint64_t count = 0;
-  require(reader.readMapLen(count) && count >= 3 && count <= 6);
+  require(reader.readMapLen(count) && count >= 3 && count <= 7);
   CoseKey key;
   std::unordered_set<int64_t> seen;
   for (uint64_t i = 0; i < count; ++i) {
@@ -260,6 +278,8 @@ CoseKey readCoseKey(CborReader& reader) {
     } else if (label == kKeyId) {
       std::string_view keyId; // metadata only; neither thumbprint covers it
       require(reader.readByteString(keyId));
+    } else if (label == kKeyOps) {
+      require(permitsVerification(reader));
     } else if (label == kKeyAlg) {
       require(reader.readInt(key.alg));
       key.hasAlg = true;
@@ -488,8 +508,14 @@ VerifiedDpopProof verifyDpopProof(
   uint64_t length = 0;
   std::string_view protectedHeader;
   require(reader.readArrayLen(length) && length == 4 && reader.readByteString(protectedHeader));
+  // The unprotected header may name a key id. It is unsigned, and the key comes from kccs.
   uint64_t unprotectedCount = 0;
-  require(reader.readMapLen(unprotectedCount) && unprotectedCount == 0);
+  require(reader.readMapLen(unprotectedCount) && unprotectedCount <= 1);
+  if (unprotectedCount == 1) {
+    int64_t label = 0;
+    std::string_view keyId;
+    require(reader.readInt(label) && label == kHeaderKid && reader.readByteString(keyId));
+  }
   std::string_view payload;
   std::string_view signature;
   require(reader.readByteString(payload) && reader.readByteString(signature) && reader.eof());
