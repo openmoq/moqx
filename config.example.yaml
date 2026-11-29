@@ -145,6 +145,11 @@ logging:                    # Logging configuration (optional)
   #       file: "/tmp/moqx-access.log"   # "-" writes to stdout
   #     - name: errors
   #       file: "/tmp/moqx-access-errors.log"
+  #     - name: otel
+  #       otlp:                # OTLP/HTTP export to an OpenTelemetry collector, in place of file
+  #         endpoint: "http://localhost:4318/v1/logs"
+  #         timeout_ms: 5000   # Time limit for one POST
+  #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 

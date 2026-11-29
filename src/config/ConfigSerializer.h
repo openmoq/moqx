@@ -10,6 +10,8 @@
 #include <string_view>
 #include <variant>
 
+#include <folly/Overload.h>
+
 #include "auth/Action.h"
 #include "config/Config.h"
 
@@ -311,7 +313,20 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
       s.beginObject("");
       s.stringField("name", sink.name);
       std::visit(
-          [&s](const AccessLogFileOutput& file) { s.stringField("file", file.path); },
+          folly::overload(
+              [&s](const AccessLogFileOutput& file) { s.stringField("file", file.path); },
+              [&s](const AccessLogOtlpOutput& otlp) {
+                s.beginObject("otlp");
+                s.stringField("endpoint", otlp.endpoint);
+                s.uintField("timeout_ms", otlp.timeoutMs);
+                s.beginArray("fields");
+                for (const auto& field : otlp.fields) {
+                  s.stringField("", field);
+                }
+                s.endArray();
+                s.endObject();
+              }
+          ),
           sink.output
       );
       s.beginObject("batch");
