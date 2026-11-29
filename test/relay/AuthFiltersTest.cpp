@@ -252,6 +252,43 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateAcceptsRequestTokenForOriginalTrack) {
   EXPECT_EQ(changedNamespace.error().errorCode, RequestErrorCode::UNAUTHORIZED);
 }
 
+// Coalescing can split a fill from the parameters that authorized it, so no REQUEST_UPDATE may
+// carry one, however well authorized the update is.
+TEST_F(AuthFiltersTest, C4mRequestUpdateRefusesFills) {
+  auto filter = makePublisherFilter({makeGrants({Action::Subscribe, Action::RequestUpdate})});
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        std::shared_ptr<SubscriptionHandle>(inner)
+    );
+  });
+  SubscribeRequest request;
+  request.requestID = RequestID(1);
+  request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto subscribed = folly::coro::blockingWait(filter->subscribe(request, nullptr));
+  ASSERT_TRUE(subscribed.hasValue());
+
+  EXPECT_CALL(*inner, requestUpdateCalled(_)).Times(0);
+  RequestUpdate update;
+  update.requestID = RequestID(2);
+  update.fill = FillParameters{};
+  auto refused = folly::coro::blockingWait(subscribed.value()->requestUpdate(update));
+  ASSERT_TRUE(refused.hasError());
+  EXPECT_EQ(refused.error().errorCode, RequestErrorCode::NOT_SUPPORTED);
+  EXPECT_EQ(refused.error().requestID, update.requestID);
+  testing::Mock::VerifyAndClearExpectations(inner.get());
+
+  EXPECT_CALL(*inner, requestUpdateCalled(_)).Times(1);
+  EXPECT_CALL(*inner, requestUpdateResult()).WillOnce([] {
+    return folly::Expected<RequestOk, RequestError>(RequestOk{RequestID(3)});
+  });
+  update.requestID = RequestID(3);
+  update.fill.reset();
+  EXPECT_TRUE(folly::coro::blockingWait(subscribed.value()->requestUpdate(update)).hasValue());
+}
+
 TEST_F(AuthFiltersTest, C4mAllReturnedHandleKindsGateRequestUpdates) {
   auto filter = makePublisherFilter(
       {makeGrants({Action::Fetch, Action::SubscribeNamespace, Action::SubscribeTracks})}
