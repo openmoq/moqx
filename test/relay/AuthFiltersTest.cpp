@@ -76,13 +76,16 @@ protected:
     subscriberInner_ = std::make_shared<NiceMock<MockSubscriber>>();
   }
 
-  std::shared_ptr<AuthPublisherFilter> makePublisherFilter(std::vector<Grants> sessionGrants) {
+  std::shared_ptr<AuthPublisherFilter>
+  makePublisherFilter(std::vector<Grants> sessionGrants, uint64_t draftVersion = kVersionDraft18) {
     return std::make_shared<AuthPublisherFilter>(
         publisherInner_,
         verifier_,
         std::make_shared<const std::vector<Grants>>(std::move(sessionGrants)),
         /*peering=*/nullptr,
-        &exec_
+        &exec_,
+        /*connectionId=*/0,
+        draftVersion
     );
   }
 
@@ -733,6 +736,37 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredFetch) {
   std::promise<void> reset;
   EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([&] { cancelled.set_value(); });
   EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)).WillOnce([&](auto) {
+    reset.set_value();
+  });
+
+  auto& eventBase = eventBase_;
+  Fetch fetch;
+  fetch.requestID = RequestID(2);
+  fetch.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto fetched = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase.getEventBase(), filter->fetch(fetch, consumer))
+  );
+  ASSERT_TRUE(fetched.hasValue());
+  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_EQ(reset.get_future().wait_for(kRevalWait), std::future_status::ready);
+}
+
+// Draft 16 has no reset code for an expired token, and would carry it as INTERNAL_ERROR.
+TEST_F(AuthFiltersTest, RevalidationResetsAnExpiredDraft16FetchAsCancelled) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Fetch})}, kVersionDraft16);
+  FetchOk ok;
+  ok.requestID = RequestID(2);
+  auto inner = std::make_shared<NiceMock<MockFetchHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  EXPECT_CALL(*publisherInner_, fetch(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::FetchResult>(
+        std::shared_ptr<Publisher::FetchHandle>(inner)
+    );
+  });
+  std::promise<void> cancelled;
+  std::promise<void> reset;
+  EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([&] { cancelled.set_value(); });
+  EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::CANCELLED)).WillOnce([&](auto) {
     reset.set_value();
   });
 

@@ -469,7 +469,8 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
         grants.value(),
         entry.peering->reciprocalMoqtPeerHandler(),
         session->getExecutor(),
-        connectionId
+        connectionId,
+        session->getNegotiatedVersion()
     );
     sub = std::make_shared<AuthSubscriberFilter>(
         std::move(sub),
