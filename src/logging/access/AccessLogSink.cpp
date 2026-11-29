@@ -107,16 +107,32 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
   }
   auto result = std::move(*written);
   XDCHECK_LE(result.records, pending_.size());
+  XDCHECK_LE(result.lost, result.records);
   XDCHECK(result.status != AccessLogWriteStatus::Ok || result.records > 0);
-  for (size_t i = 0; i < result.records; ++i) {
-    pending_.pop_front();
+  bool lostOnlySummaries = false;
+  if (result.lost == result.records) {
+    // The next LOG_DROPPED record also counts the losses that a lost one reported.
+    size_t lostSummaries = 0;
+    for (size_t i = 0; i < result.records; ++i) {
+      lostSinceReport_ += pending_[i] ? pending_[i] : 1;
+      lostSummaries += pending_[i] ? 1 : 0;
+    }
+    // The output can lose a LOG_DROPPED record again and again, so the sink does not replace a
+    // lost one until an ordinary record follows.
+    lostOnlySummaries = lostSummaries == result.records;
+  } else {
+    lostSinceReport_ += result.lost;
   }
+  pending_.erase(pending_.begin(), pending_.begin() + result.records);
   partial_ = result.partial;
-  stats_.records += result.records;
+  stats_.records += result.records - result.lost;
+  stats_.dropped += result.lost;
   switch (result.status) {
   case AccessLogWriteStatus::Ok:
     retryDelay_ = {};
-    reportDrops();
+    if (!lostOnlySummaries) {
+      reportDrops();
+    }
     // A sink that sends part of its records per write is due again at once.
     retryAt_ = pending_.empty() ? std::chrono::steady_clock::time_point{}
                                 : std::chrono::steady_clock::now();

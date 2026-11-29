@@ -60,12 +60,13 @@ accessLogPrometheusText(logging::MoqxAccessLog& accessLog, bool omitMetadata) {
     w.num(v);
     w.append("\n");
   };
-  perSink("moqx_access_log_records_total", "Lines the sink wrote.", [](const auto& s) {
+  perSink("moqx_access_log_records_total", "Records the sink wrote.", [](const auto& s) {
     return s.records;
   });
   perSink(
       "moqx_access_log_dropped_total",
-      "Lines the sink encoded and then lost to its retry backlog or shutdown.",
+      "Records the sink encoded and then lost: its retry backlog, refused by the output, or "
+      "shutdown.",
       [](const auto& s) { return s.dropped; }
   );
   perSink("moqx_access_log_write_errors_total", "Failed writes.", [](const auto& s) {
