@@ -390,6 +390,71 @@ TEST_P(MoQRelayTest, PublishDoneBeforeSubgroupTailDeliversTail) {
   driveIfMultiThread();
 }
 
+namespace {
+// Counts the REQUEST_UPDATEs that tell a publisher to stop forwarding.
+void expectNeverToldToStopForwarding(
+    const std::shared_ptr<NiceMock<MockSubscriptionHandle>>& handle,
+    std::atomic<int>& stops
+) {
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&stops](const RequestUpdate& update) {
+    if (update.forward.has_value() && !*update.forward) {
+      stops.fetch_add(1);
+    }
+  });
+}
+} // namespace
+
+// A replaced publisher's forwarder can empty long after its replacement registered, here because
+// a subscriber still has a subgroup open on it. That onEmpty is not about the replacement.
+TEST_P(MoQRelayTest, LateOnEmptyFromAReplacedForwarderLeavesTheReplacementForwarding) {
+  auto oldSession = createMockSession();
+  auto newSession = createMockSession();
+  auto oldSubscriber = createMockSession();
+  auto newSubscriber = createMockSession();
+  doPublishNamespace(oldSession, kTestNamespace);
+  auto oldConsumer = doPublishWithHandle(oldSession, kTestTrackName, makePublishHandle());
+  ASSERT_NE(oldConsumer, nullptr);
+
+  auto mockSg = createMockSubgroupConsumer();
+  auto oldDownstream = createMockConsumer();
+  ON_CALL(*oldDownstream, beginSubgroup(_, _, _, _))
+      .WillByDefault(Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(mockSg))
+      ));
+  ASSERT_NE(subscribeToTrack(oldSubscriber, kTestTrackName, oldDownstream), nullptr);
+  std::shared_ptr<SubgroupConsumer> sg;
+  withSessionContext(oldSession, [&]() {
+    auto sgRes = oldConsumer->beginSubgroup(0, 0, 0, moxygen::BeginSubgroupOptions{});
+    ASSERT_TRUE(sgRes.hasValue());
+    sg = *sgRes;
+  });
+  driveIfMultiThread();
+
+  std::atomic<int> stops{0};
+  auto newHandle = makePublishHandle();
+  expectNeverToldToStopForwarding(newHandle, stops);
+  ASSERT_NE(doPublishWithHandle(newSession, kTestTrackName, newHandle), nullptr);
+  ASSERT_NE(
+      subscribeToTrack(newSubscriber, kTestTrackName, createMockConsumer(), RequestID(1)),
+      nullptr
+  );
+
+  // The old subgroup ends, so the old forwarder loses its last subscriber now.
+  EXPECT_TRUE(sg->endOfSubgroup().hasValue());
+  sg.reset();
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(stops.load(), 0);
+
+  removeSession(oldSession);
+  removeSession(newSession);
+  removeSession(oldSubscriber);
+  removeSession(newSubscriber);
+  driveIfMultiThread();
+}
+
 // ============================================================
 // Publish Replaces Subscribe Tests
 // ============================================================
