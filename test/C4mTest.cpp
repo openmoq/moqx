@@ -891,6 +891,12 @@ TEST(DpopTest, CompressedAndUncompressedPemKeysGiveTheSameCoordinates) {
 
 namespace {
 
+// Optional parts of a hand-built proof. The unprotected header is not signed.
+struct ProofExtras {
+  std::optional<std::vector<int64_t>> keyOps;
+  std::string unprotectedHeader{'\xa0'}; // the CBOR bytes, an empty map by default
+};
+
 // Builds and signs an ES256 proof by hand, for the forms moqx's own signer does not produce.
 // A compressed COSE_Key carries only the sign of y; a nullopt namespace leaves actx key 2 out.
 std::string handBuiltProof(
@@ -898,7 +904,8 @@ std::string handBuiltProof(
     Action action,
     std::optional<std::vector<std::string>> trackNamespace,
     bool compressedKey,
-    bool withKeyId = false
+    bool withKeyId = false,
+    const ProofExtras& extras = {}
 ) {
   using cbor::appendBytes;
   using cbor::appendHead;
@@ -916,12 +923,22 @@ std::string handBuiltProof(
   appendInt(header, 8);
   appendHead(header, cbor::kMajorMap, 1);
   appendInt(header, 1);
-  appendHead(header, cbor::kMajorMap, withKeyId ? 5 : 4);
+  // alg and key_ops come on top of kid.
+  appendHead(header, cbor::kMajorMap, 4 + (withKeyId ? 1 : 0) + (extras.keyOps ? 2 : 0));
   appendInt(header, 1); // kty EC2
   appendInt(header, 2);
   if (withKeyId) {
     appendInt(header, 2); // kid
     appendBytes(header, "client-1");
+  }
+  if (extras.keyOps) {
+    appendInt(header, 3); // alg
+    appendInt(header, kDpopAlgEs256);
+    appendInt(header, 4); // key_ops
+    appendHead(header, cbor::kMajorArray, extras.keyOps->size());
+    for (const auto op : *extras.keyOps) {
+      appendInt(header, op);
+    }
   }
   appendInt(header, -1); // crv P-256
   appendInt(header, 1);
@@ -999,7 +1016,7 @@ std::string handBuiltProof(
   appendHead(proof, cbor::kMajorTag, 18);
   appendHead(proof, cbor::kMajorArray, 4);
   appendBytes(proof, header);
-  appendHead(proof, cbor::kMajorMap, 0);
+  proof += extras.unprotectedHeader;
   appendBytes(proof, payload);
   appendBytes(proof, {reinterpret_cast<const char*>(raw.data()), raw.size()});
   return proof;
@@ -1024,6 +1041,47 @@ TEST(DpopTest, AcceptsAKeyIdInTheProofKey) {
   for (auto kind : {DpopBinding::Kind::Ckt, DpopBinding::Kind::Jkt}) {
     EXPECT_NO_THROW(verifyDpopProof(proof, sha256("t"), bindingFor(key, kind), context, kNow));
   }
+}
+
+// key_ops restricts what a key may be used for; 2 is "verify" (RFC 9052 section 7.1).
+TEST(DpopTest, AcceptsAProofKeyOnlyWhenItsKeyOpsPermitVerification) {
+  const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
+  const auto binding = bindingFor(key, DpopBinding::Kind::Ckt);
+  const DpopContext context{Action::ClientSetup, {}, std::nullopt};
+  const auto proofWith = [](std::vector<int64_t> ops) {
+    return handBuiltProof("t", Action::ClientSetup, std::nullopt, false, true, {.keyOps = ops});
+  };
+
+  EXPECT_NO_THROW(verifyDpopProof(proofWith({2}), sha256("t"), binding, context, kNow));
+  EXPECT_NO_THROW(verifyDpopProof(proofWith({1, 2}), sha256("t"), binding, context, kNow));
+  EXPECT_THROW(verifyDpopProof(proofWith({1}), sha256("t"), binding, context, kNow), C4mError);
+  EXPECT_THROW(verifyDpopProof(proofWith({}), sha256("t"), binding, context, kNow), C4mError);
+}
+
+TEST(DpopTest, AcceptsOnlyAByteStringKeyIdInTheUnprotectedHeader) {
+  const auto key = dpopPublicKey(keyFile("c4m_es256_private.pem"));
+  const auto binding = bindingFor(key, DpopBinding::Kind::Ckt);
+  const DpopContext context{Action::ClientSetup, {}, std::nullopt};
+  const auto proofWith = [](int64_t label, uint8_t major) {
+    ProofExtras extras;
+    extras.unprotectedHeader.clear();
+    cbor::appendHead(extras.unprotectedHeader, cbor::kMajorMap, 1);
+    cbor::appendInt(extras.unprotectedHeader, label);
+    cbor::appendBytes(extras.unprotectedHeader, "client-1", major);
+    return handBuiltProof("t", Action::ClientSetup, std::nullopt, false, false, extras);
+  };
+
+  EXPECT_NO_THROW(
+      verifyDpopProof(proofWith(4, cbor::kMajorByteString), sha256("t"), binding, context, kNow)
+  );
+  EXPECT_THROW(
+      verifyDpopProof(proofWith(4, cbor::kMajorTextString), sha256("t"), binding, context, kNow),
+      C4mError
+  );
+  EXPECT_THROW(
+      verifyDpopProof(proofWith(1, cbor::kMajorByteString), sha256("t"), binding, context, kNow),
+      C4mError
+  );
 }
 
 // The namespace field is present, even when empty, for every action that targets a namespace.
