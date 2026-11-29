@@ -102,6 +102,25 @@ AuthTokenVerifier::verify(const AuthToken& token, uint64_t connectionId) const {
   return result;
 }
 
+// Frees one expired entry of a full cache, looking from the least recently used end. Unexpired
+// entries met on the way move to the other end, so later calls reach the entries behind them. The
+// number looked at is bounded to keep the cost under the lock constant.
+bool AuthTokenVerifier::reclaimReplayEntry(
+    ReplayCache& replay,
+    std::chrono::system_clock::time_point now
+) {
+  constexpr int kMaxProbes = 16;
+  for (int probe = 0; probe < kMaxProbes && !replay.empty(); ++probe) {
+    const ReplayKey oldest = replay.rbegin()->first;
+    if (replay.rbegin()->second.expiresAt <= now) {
+      replay.erase(oldest);
+      return true;
+    }
+    replay.find(oldest); // promotes
+  }
+  return false;
+}
+
 // Binds a signature-verified, replay-protected token to its first connection. Binding happens
 // only after the signature verifies so an unauthenticated peer cannot reserve arbitrary cti values.
 bool AuthTokenVerifier::bindReplay(const Grants& grants, uint64_t connectionId) const {
@@ -111,8 +130,14 @@ bool AuthTokenVerifier::bindReplay(const Grants& grants, uint64_t connectionId) 
   const ReplayKey key{grants.issuer.value_or(std::string()), *grants.cti};
   const auto now = std::chrono::system_clock::now();
   auto replay = replay_.wlock();
-  if (auto it = replay->find(key); it != replay->end() && it->second.expiresAt > now) {
-    return it->second.connectionId == connectionId;
+  if (auto it = replay->find(key); it != replay->end()) {
+    if (it->second.expiresAt > now) {
+      return it->second.connectionId == connectionId;
+    }
+  } else if (replay->size() >= config_.replayCacheSize && !reclaimReplayEntry(*replay, now)) {
+    XLOG_EVERY_MS(WARN, 10000) << "replay cache full of unexpired tokens; refusing a new one."
+                               << " Consider raising auth.replay_cache_size";
+    return false;
   }
   replay->set(key, ReplayEntry{connectionId, grants.expiresAt});
   return true;
