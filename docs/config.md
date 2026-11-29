@@ -373,6 +373,13 @@ without `moqt-reval`, a token that never expires, or an `anonymous_claim`, it
 continues. When several revalidated tokens cover it, it ends after the latest
 expiry. New requests after expiry are refused by the normal expiry check.
 
+A token sent in `REQUEST_UPDATE` replaces the earlier one when it covers the
+action itself (`subscribe` for a subscription, and so on), not only the update.
+Once the update succeeds, the deadline is recalculated from that token and the
+session's grants, so it can move later or earlier, or go away if the new token
+does not ask for revalidation. A refused update, an update without a token, or a
+token that does not cover the action leaves the deadline as it was.
+
 The relay logs each ending at INFO (`revalidation: the token authorizing a ... is no
 longer acceptable; ending it`).
 

@@ -161,6 +161,9 @@ struct Revalidation {
 
 struct AuthDecision {
   std::optional<Revalidation> revalidation;
+  // Only with a heldAction: a request token covers that action too, so it replaces what authorized
+  // the action before, and `revalidation` is the action's rather than the message's.
+  bool renewsHeldAction{false};
 };
 
 // Authorizes a request against session grants, or per-request token(s) when
@@ -173,7 +176,9 @@ folly::Expected<AuthDecision, AuthError> authorize(
     const moxygen::TrackNamespace& ns,
     const std::vector<Grants>& sessionGrants,
     std::optional<std::string_view> trackName = std::nullopt,
-    uint64_t connectionId = 0
+    uint64_t connectionId = 0,
+    // The ongoing action that a REQUEST_UPDATE modifies; see AuthDecision.
+    std::optional<Action> heldAction = std::nullopt
 );
 
 } // namespace openmoq::moqx::auth
