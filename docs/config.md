@@ -529,8 +529,9 @@ issuer terminates a supplied namespace with `nil`, so the token does not grant
 access to additional namespace fields. A track restriction without a supplied
 namespace is limited to the zero-field namespace. `SUBSCRIBE_TRACKS` requires
 its own grant; `subscribe_namespace` does not cover it. REQUEST_UPDATE requires
-an independent grant for the original request target. Namespace-changing
-REQUEST_UPDATE parameters are refused with `NOT_SUPPORTED` by this initial core.
+an independent grant for the original request target. A
+REQUEST_UPDATE that carries `TRACK_NAMESPACE_PREFIX`, even one repeating the
+current prefix, is refused with `NOT_SUPPORTED` by this initial core.
 
 With authorization enabled, a REQUEST_UPDATE that carries a fill
 (`FILL_PARAMETERS`) is refused with `NOT_SUPPORTED`. A refused update ends the
