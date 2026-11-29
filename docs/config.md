@@ -720,6 +720,10 @@ services:
 | `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
 | `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
 
+While a sink writes or waits to retry, records that arrive wait behind the write, up to
+64 MB per sink. Past that, the sink drops the oldest waiting records, and its next
+`LOG_DROPPED` line counts them.
+
 In a rendered line, `-` means the field does not apply to the record or is not known, and
 `0` is a real zero. Names use the `safeName()` form (`ns1-ns2--track`), and free text
 escapes space, `"`, `\` and non-printable bytes as `\xHH`.

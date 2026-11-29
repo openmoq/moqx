@@ -20,9 +20,6 @@ namespace {
 constexpr std::chrono::milliseconds kMinRetry{1000};
 constexpr std::chrono::milliseconds kMaxRetry{30000};
 constexpr std::chrono::milliseconds kDrainRetry{10};
-// A sink that is writing or waiting to retry keeps at most this many batches. Older records
-// are dropped and show up as seq gaps.
-constexpr size_t kMaxRetainedBatches = 4;
 
 } // namespace
 
@@ -65,30 +62,40 @@ void AccessLogSink::reportDrops() {
 }
 
 void AccessLogSink::store(const AccessLogRecord& record) {
-  addRecord(record, AccessLogRenderContext{*relayInfo_, nextSeq_++});
-  pending_.push_back(record.dropped.value_or(0));
+  auto bytes = addRecord(record, AccessLogRenderContext{*relayInfo_, nextSeq_++});
+  pending_.push_back({record.dropped.value_or(0), bytes});
+  pendingBytes_ += bytes;
 }
 
 void AccessLogSink::dropBacklog() {
-  auto limit = std::max<size_t>(options_.batchRecords, 1) * kMaxRetainedBatches;
-  if (pending_.size() <= limit) {
-    return;
-  }
-  // Records in a write or partly written stay pending.
-  size_t first = writing_ ? inFlight_ : (partial_ ? 1 : 0);
-  auto excess = std::min(pending_.size() - limit, pending_.size() - first);
-  if (!excess) {
-    return;
-  }
-  auto begin = pending_.begin() + first;
-  auto end = begin + excess;
-  for (auto it = begin; it != end; ++it) {
+  // Drops the oldest records, except those in a write or partly written. They show up as seq
+  // gaps.
+  size_t firstRecord = writing_ ? inFlight_ : (partial_ ? 1 : 0);
+  size_t excessRecords = 0;
+  size_t remainingBytes = pendingBytes_;
+  while (remainingBytes > options_.maxBacklogBytes && firstRecord + excessRecords < pending_.size()
+  ) {
+    const auto& entry = pending_[firstRecord + excessRecords];
     // The next LOG_DROPPED line includes the count of a dropped one.
-    lostSinceReport_ += *it ? *it : 1;
+    lostSinceReport_ += entry.dropped ? entry.dropped : 1;
+    remainingBytes -= entry.bytes;
+    ++excessRecords;
+  }
+  if (!excessRecords) {
+    return;
+  }
+  erasePending(firstRecord, excessRecords);
+  dropRecords(firstRecord, excessRecords);
+  stats_.dropped += excessRecords;
+}
+
+void AccessLogSink::erasePending(size_t first, size_t count) {
+  auto begin = pending_.begin() + first;
+  auto end = begin + count;
+  for (auto it = begin; it != end; ++it) {
+    pendingBytes_ -= it->bytes;
   }
   pending_.erase(begin, end);
-  dropRecords(first, excess);
-  stats_.dropped += excess;
 }
 
 folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
@@ -96,7 +103,7 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
     co_return AccessLogWriteStatus::Ok;
   }
   writing_ = true;
-  inFlight_ = pending_.size();
+  inFlight_ = std::min(pending_.size(), maxRecordsPerWrite());
   writeDone_.reset();
   auto written = co_await folly::coro::co_awaitTry(writePending());
   writing_ = false;
@@ -114,8 +121,8 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
     // The next LOG_DROPPED record also counts the losses that a lost one reported.
     size_t lostSummaries = 0;
     for (size_t i = 0; i < result.records; ++i) {
-      lostSinceReport_ += pending_[i] ? pending_[i] : 1;
-      lostSummaries += pending_[i] ? 1 : 0;
+      lostSinceReport_ += pending_[i].dropped ? pending_[i].dropped : 1;
+      lostSummaries += pending_[i].dropped ? 1 : 0;
     }
     // The output can lose a LOG_DROPPED record again and again, so the sink does not replace a
     // lost one until an ordinary record follows.
@@ -123,7 +130,7 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
   } else {
     lostSinceReport_ += result.lost;
   }
-  pending_.erase(pending_.begin(), pending_.begin() + result.records);
+  erasePending(0, result.records);
   partial_ = result.partial;
   stats_.records += result.records - result.lost;
   stats_.dropped += result.lost;
@@ -173,6 +180,7 @@ folly::coro::Task<void> AccessLogSink::close(uint64_t queueDropped) {
   }
   stats_.dropped += pending_.size();
   pending_.clear();
+  pendingBytes_ = 0;
   partial_ = false;
   co_await closeOutput();
 }
