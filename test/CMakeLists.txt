@@ -319,6 +319,16 @@ add_test(
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
 )
 
+# The mvfstr stack's bench knobs in scripts/moqx-run.sh: dry runs render the bench template, and
+# moqx validates the result; binds no port and runs no stack.
+add_test(
+  NAME moqx_run_mvfstr_knobs
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_moqx_run.sh $<TARGET_FILE:moqx>
+          $<BOOL:${MOQX_WITH_MVFSTR}>
+)
+# The script exits 77 when envsubst, which moqx-run.sh renders with, is not installed.
+set_tests_properties(moqx_run_mvfstr_knobs PROPERTIES SKIP_RETURN_CODE 77)
+
 moqx_add_dual_stack_test(admin_info_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_info.sh $<TARGET_FILE:moqx>
 )
