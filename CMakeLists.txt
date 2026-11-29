@@ -469,6 +469,7 @@ add_library(moqx_core STATIC
   src/logging/access/AccessLogSetup.cpp
   src/logging/access/AccessLogSink.cpp
   src/logging/access/LineSink.cpp
+  src/logging/access/OtlpSink.cpp
   src/logging/access/FileTransport.cpp
   src/stats/AccessLogPrometheus.cpp
 )
@@ -490,6 +491,12 @@ target_link_libraries(moqx_core PUBLIC
   moxygen::openmoq_pico_evb_sharded_server_transport
   moxygen::openmoq_extensions
   proxygen::proxygenhttpserver
+  proxygen::proxygen_http_coro_client_http_client_lib
+  proxygen::proxygen_http_coro_client_http_connpool
+  # Workaround: proxygen_utils_trace uses proxygen_utils_trace_event_types but omits this
+  # dep from its cmake config (meta/proxygen#677).
+  proxygen::proxygen_utils_trace
+  proxygen::proxygen_utils_trace_event_types
   # Workaround: wangle::wangle_acceptor_acceptor_core uses AsyncFdSocket from
   # FizzAcceptorHandshakeHelper but omits this dep from its cmake config.
   Folly::folly_io_async_fdsock_async_fd_socket
