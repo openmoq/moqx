@@ -23,7 +23,10 @@ const TrackNamespace kTestNs{{"test", "namespace"}};
 const FullTrackName kFtn{kTestNs, "track1"};
 
 struct RecordingTrackEventCallback : public TrackEventCallback {
-  void onEmpty(const FullTrackName& ftn) override { onEmptyFtn = ftn; }
+  void onEmpty(const FullTrackName& ftn, const MoQForwarder* source) override {
+    onEmptyFtn = ftn;
+    onEmptySource = source;
+  }
 
   void forwardChanged(const FullTrackName& ftn, bool forward) override {
     forwardChangedFtn = ftn;
@@ -38,6 +41,7 @@ struct RecordingTrackEventCallback : public TrackEventCallback {
   void onPublishDone(const FullTrackName& ftn) override { publishDoneFtn = ftn; }
 
   std::optional<FullTrackName> onEmptyFtn;
+  const MoQForwarder* onEmptySource{nullptr};
   std::optional<FullTrackName> forwardChangedFtn;
   std::optional<FullTrackName> newGroupFtn;
   std::optional<FullTrackName> publishDoneFtn;
@@ -102,6 +106,7 @@ TEST_F(CrossExecForwarderCallbackTest, DeliveryIsDeferredToTheTargetExecutor) {
   EXPECT_FALSE(downstream_->onEmptyFtn.has_value()) << "must not run inline on the caller";
   EXPECT_EQ(target_.run(), 1);
   EXPECT_TRUE(downstream_->onEmptyFtn.has_value());
+  EXPECT_EQ(downstream_->onEmptySource, forwarder.get());
 }
 
 } // namespace

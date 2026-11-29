@@ -1214,7 +1214,8 @@ public:
   // letting in-flight this-capturing lambdas there run first (FIFO).
   void setFilter(std::shared_ptr<CrossExecFilter> filter) { crossExecFilter_ = std::move(filter); }
 
-  void onEmpty(const moxygen::FullTrackName& /*ftn*/) override {
+  void
+  onEmpty(const moxygen::FullTrackName& /*ftn*/, const moxygen::MoQForwarder* /*source*/) override {
     channelSub_.detach(channelId_);
     // handle_ pins the chain (localFwd → callbacks → handle_ → CrossExecFilter → localFwd).
     // removeChannelSubscriber drops the publisher's ref but not this; in the replace
@@ -3014,13 +3015,14 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
 }
 
 void MoqxRelay::onEmpty(MoQForwarder* forwarder) {
-  onEmptyImpl(forwarder->fullTrackName());
+  onEmptyImpl(forwarder->fullTrackName(), forwarder);
 }
 
-void MoqxRelay::onEmptyImpl(const FullTrackName& ftn) {
+void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  if (!upstreamView) {
+  // A replaced or revoked publication can empty after another has taken its name.
+  if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
 

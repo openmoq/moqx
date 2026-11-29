@@ -11,7 +11,7 @@
 namespace openmoq::moqx {
 
 void WeakRelayForwarderCallback::onEmpty(moxygen::MoQForwarder* forwarder) {
-  onEmpty(forwarder->fullTrackName());
+  onEmpty(forwarder->fullTrackName(), forwarder);
 }
 
 void WeakRelayForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
@@ -35,9 +35,12 @@ void WeakRelayForwarderCallback::fillRequested(
   }
 }
 
-void WeakRelayForwarderCallback::onEmpty(const moxygen::FullTrackName& ftn) {
+void WeakRelayForwarderCallback::onEmpty(
+    const moxygen::FullTrackName& ftn,
+    const moxygen::MoQForwarder* source
+) {
   if (auto r = relay_.lock()) {
-    r->onEmptyImpl(ftn);
+    r->onEmptyImpl(ftn, source);
   }
 }
 

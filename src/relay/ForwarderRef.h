@@ -53,6 +53,7 @@ public:
   ForwarderRef& operator=(ForwarderRef&& other) noexcept {
     if (this != &other) {
       mode_ = std::exchange(other.mode_, Mode::Empty);
+      source_ = std::exchange(other.source_, nullptr);
       strong_ = std::move(other.strong_);
       weak_ = std::move(other.weak_);
       owner_ = std::move(other.owner_);
@@ -67,6 +68,7 @@ public:
     ForwarderRef ref;
     ref.mode_ = Mode::Owned;
     ref.ftn_ = forwarder->fullTrackName();
+    ref.source_ = forwarder.get();
     ref.strong_ = std::move(forwarder);
     return ref;
   }
@@ -83,6 +85,7 @@ public:
     ref.mode_ = Mode::Remote;
     ref.ftn_ = forwarder->fullTrackName();
     ref.weak_ = forwarder;
+    ref.source_ = forwarder.get();
     ref.owner_ = std::move(ownerExec);
     return ref;
   }
@@ -97,6 +100,11 @@ public:
 
   // Null in owned mode, where the holder is already on the owning executor.
   folly::Executor* ownerExec() const { return owner_.get(); }
+
+  // Whether this refers to `forwarder`, for telling an event from the current publication apart
+  // from one sent by a publication it replaced. Compares addresses, so any thread may ask and the
+  // forwarder is never touched.
+  bool refersTo(const moxygen::MoQForwarder* forwarder) const { return source_ == forwarder; }
 
   // Null unless this is an owned ref, where the caller owns the forwarder by
   // construction.  Refuses in remote mode so a relay-exec caller cannot reach a
@@ -169,6 +177,7 @@ private:
   }
 
   Mode mode_{Mode::Empty};
+  const moxygen::MoQForwarder* source_{nullptr};  // identity only, never dereferenced
   std::shared_ptr<moxygen::MoQForwarder> strong_; // Owned only
   std::weak_ptr<moxygen::MoQForwarder> weak_;     // Remote only
   folly::Executor::KeepAlive<> owner_;            // Remote only
