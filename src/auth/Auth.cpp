@@ -135,8 +135,9 @@ bool AuthTokenVerifier::bindReplay(const Grants& grants, uint64_t connectionId) 
       return it->second.connectionId == connectionId;
     }
   } else if (replay->size() >= config_.replayCacheSize && !reclaimReplayEntry(*replay, now)) {
-    XLOG_EVERY_MS(WARN, 10000) << "replay cache full of unexpired tokens; refusing a new one."
-                               << " Consider raising auth.replay_cache_size";
+    XLOG_EVERY_MS(WARN, 10000)
+        << "replay cache full and no expired entry found; refusing a new token."
+        << " Consider raising auth.replay_cache_size";
     return false;
   }
   replay->set(key, ReplayEntry{connectionId, grants.expiresAt});
