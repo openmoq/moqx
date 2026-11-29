@@ -106,17 +106,16 @@ bool SubscriptionRegistry::completeSubscription(
     std::shared_ptr<const ParticipantInfo> upstream,
     std::shared_ptr<moxygen::Publisher> publisher
 ) {
+  if (revokedEpochs_.erase(epoch) > 0) {
+    // The publisher accepted a subscription it may no longer serve.
+    handle.post([](const auto& upstreamHandle) { upstreamHandle->unsubscribe(); });
+    return false;
+  }
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end() || it->second.epoch != epoch) {
     return false;
   }
   auto& rsub = it->second;
-  if (rsub.revoked) {
-    // The publisher accepted a subscription it may no longer serve.
-    handle.post([](const auto& upstreamHandle) { upstreamHandle->unsubscribe(); });
-    failAndRemove(ftn, epoch);
-    return false;
-  }
   rsub.pendingUpstream.reset();
   rsub.handle = std::move(handle);
   rsub.requestID = requestID;
@@ -127,6 +126,7 @@ bool SubscriptionRegistry::completeSubscription(
 }
 
 void SubscriptionRegistry::failAndRemove(const moxygen::FullTrackName& ftn, EntryEpoch epoch) {
+  revokedEpochs_.erase(epoch);
   auto it = subscriptions_.find(ftn);
   if (it != subscriptions_.end() && it->second.epoch == epoch) {
     it->second.promise.setException(std::runtime_error("upstream subscribe failed"));
@@ -285,11 +285,17 @@ void SubscriptionRegistry::revokePending(
     const moxygen::TrackNamespace& trackNamespace,
     moxygen::SessionId sessionId
 ) {
-  for (auto& [ftn, rsub] : subscriptions_) {
-    if (rsub.pendingUpstream && rsub.pendingUpstream->sessionId == sessionId &&
+  std::vector<std::pair<moxygen::FullTrackName, EntryEpoch>> revoked;
+  for (const auto& [ftn, rsub] : subscriptions_) {
+    if (rsub.pendingUpstream && !rsub.promise.isFulfilled() &&
+        rsub.pendingUpstream->sessionId == sessionId &&
         ftn.trackNamespace.startsWith(trackNamespace)) {
-      rsub.revoked = true;
+      revoked.emplace_back(ftn, rsub.epoch);
     }
+  }
+  for (const auto& [ftn, epoch] : revoked) {
+    failAndRemove(ftn, epoch);
+    revokedEpochs_.insert(epoch);
   }
 }
 

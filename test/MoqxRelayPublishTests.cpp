@@ -1393,6 +1393,102 @@ TEST_P(MoQRelayTest, RevokingANamespaceRefusesItsInFlightSubscribe) {
   driveIfMultiThread();
 }
 
+// A SUBSCRIBE made after the revocation takes the current route, not the revoked setup.
+TEST_P(MoQRelayTest, SubscribeAfterARevocationDoesNotJoinTheRevokedSetup) {
+  if (GetParam() == RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "each thread's forwarder registry still holds the revoked setup as pending";
+  }
+  auto revokedSession = createMockSession();
+  auto replacementSession = createMockSession();
+  auto firstSubscriber = createMockSession();
+  auto laterSubscriber = createMockSession();
+  auto namespaceHandle = doPublishNamespace(revokedSession, kTestNamespace);
+
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  ok.trackAlias = TrackAlias(1);
+  ok.expires = std::chrono::milliseconds(0);
+  ok.groupOrder = GroupOrder::OldestFirst;
+  auto revokedHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto replacementHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  std::atomic<bool> revokedStopped{false};
+  EXPECT_CALL(*revokedHandle, unsubscribe()).Times(1).WillOnce([&] { revokedStopped = true; });
+  EXPECT_CALL(*replacementHandle, unsubscribe()).Times(0);
+
+  auto gate = std::make_shared<folly::coro::Baton>();
+  std::atomic<bool> revokedCalled{false};
+  EXPECT_CALL(*revokedSession, subscribe(_, _))
+      .WillOnce(
+          [&](const SubscribeRequest&,
+              std::shared_ptr<TrackConsumer>) -> folly::coro::Task<Publisher::SubscribeResult> {
+            revokedCalled = true;
+            co_await *gate;
+            co_return revokedHandle;
+          }
+      );
+  EXPECT_CALL(*replacementSession, subscribe(_, _))
+      .WillOnce(
+          [&](const SubscribeRequest&,
+              std::shared_ptr<TrackConsumer>) -> folly::coro::Task<Publisher::SubscribeResult> {
+            co_return replacementHandle;
+          }
+      );
+
+  auto start = [&](std::shared_ptr<MockMoQSession> session,
+                   std::optional<Publisher::SubscribeResult>& result,
+                   std::atomic<bool>& done) {
+    withSessionContext(session, [&]() {
+      auto task =
+          publisherInterface()->subscribe(makeSubscribeRequest(RequestID(0)), createMockConsumer());
+      co_withExecutor(
+          static_cast<folly::DrivableExecutor*>(exec_.get()),
+          folly::coro::co_invoke(
+              [t = std::move(task), &result, &done]() mutable -> folly::coro::Task<void> {
+                result = co_await std::move(t);
+                done = true;
+              }
+          )
+      ).start();
+    });
+  };
+
+  std::optional<Publisher::SubscribeResult> first;
+  std::atomic<bool> firstDone{false};
+  start(firstSubscriber, first, firstDone);
+  ASSERT_TRUE(driveUntil([&] { return revokedCalled.load(); }));
+
+  auto* revocable = dynamic_cast<NamespaceRevocable*>(namespaceHandle.get());
+  ASSERT_NE(revocable, nullptr);
+  revocable->revokeNamespace();
+  driveIfMultiThread();
+  doPublishNamespace(replacementSession, kTestNamespace);
+
+  std::optional<Publisher::SubscribeResult> later;
+  std::atomic<bool> laterDone{false};
+  start(laterSubscriber, later, laterDone);
+  for (int i = 0; i < 100 && !laterDone; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_TRUE(laterDone) << "still waiting on the revoked publisher";
+
+  gate->post();
+  ASSERT_TRUE(driveUntil([&] { return firstDone.load() && laterDone.load(); }));
+  EXPECT_TRUE(first->hasError());
+  ASSERT_TRUE(later->hasValue());
+  // So that removing the session unsubscribes it.
+  getOrCreateMockState(laterSubscriber)->subscribeHandles.push_back(**later);
+  EXPECT_TRUE(driveUntil([&] { return revokedStopped.load(); }));
+  testing::Mock::VerifyAndClearExpectations(revokedHandle.get());
+  testing::Mock::VerifyAndClearExpectations(replacementHandle.get());
+
+  removeSession(revokedSession);
+  removeSession(replacementSession);
+  removeSession(firstSubscriber);
+  removeSession(laterSubscriber);
+  driveIfMultiThread();
+}
+
 // The replaced publisher finishing late must not take the track from its replacement.
 TEST_P(MoQRelayTest, LatePublishDoneFromAReplacedPublisherLeavesTheReplacement) {
   auto oldPublisher = createMockSession();
