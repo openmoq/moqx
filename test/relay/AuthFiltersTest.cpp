@@ -1054,3 +1054,141 @@ TEST_F(AuthFiltersTest, RevalidationRevokesARevocableNamespaceInsteadOfJustWithd
   EXPECT_EQ(revoked.get_future().wait_for(kRevalWait), std::future_status::ready);
   std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let the cancel follow
 }
+
+// ---- moqt-reval: a token in REQUEST_UPDATE replaces the one that authorized the action ----
+
+namespace {
+
+struct TokenSpec {
+  std::vector<Action> actions;
+  std::chrono::seconds lifetime;
+  bool revalidated{true};
+};
+
+constexpr auto kShort = std::chrono::seconds(2);
+constexpr auto kLong = std::chrono::hours(1);
+
+AuthToken signSpec(const TokenSpec& spec) {
+  auto grants = makeGrants(spec.actions);
+  grants.expiresAt = std::chrono::system_clock::now() + spec.lifetime;
+  if (spec.revalidated) {
+    grants.revalidateEvery = std::chrono::seconds(10); // the configured minimum
+  }
+  return AuthToken{
+      .tokenType = 77,
+      .tokenValue = signGrants("k1", "secret", grants),
+      .alias = AuthToken::DontRegister,
+  };
+}
+
+class AuthFiltersUpdateTest : public AuthFiltersTest {
+protected:
+  // Subscribes with `original`, sends a REQUEST_UPDATE carrying `replacement`, and reports whether
+  // the relay ended the subscription within a few seconds of the short lifetime. The session itself
+  // is granted request_update and nothing else.
+  bool endsAfterUpdate(
+      const TokenSpec& original,
+      const std::optional<TokenSpec>& replacement,
+      bool acceptUpdate = true
+  ) {
+    auto filter = makePublisherFilter({makeGrants({Action::RequestUpdate})});
+    SubscribeOk ok;
+    ok.requestID = RequestID(1);
+    auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+    auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+    EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+      return folly::coro::makeTask<Publisher::SubscribeResult>(
+          std::shared_ptr<SubscriptionHandle>(inner)
+      );
+    });
+    EXPECT_CALL(*inner, requestUpdateCalled(_)).Times(1);
+    EXPECT_CALL(*inner, requestUpdateResult())
+        .WillOnce([acceptUpdate]() -> folly::Expected<RequestOk, RequestError> {
+          if (acceptUpdate) {
+            return RequestOk{RequestID(2)};
+          }
+          return folly::makeUnexpected(
+              RequestError{RequestID(2), RequestErrorCode::INTERNAL_ERROR, "refused"}
+          );
+        });
+    auto ended = std::make_shared<std::promise<void>>();
+    ON_CALL(*consumer, publishDone(_)).WillByDefault([ended](PublishDone) {
+      ended->set_value();
+      return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+    });
+
+    SubscribeRequest request;
+    request.requestID = RequestID(1);
+    request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+    request.params = withAuthToken(FrameType::SUBSCRIBE, signSpec(original));
+    auto* evb = eventBase_.getEventBase();
+    auto subscribed = folly::coro::blockingWait(
+        folly::coro::co_withExecutor(evb, filter->subscribe(request, consumer))
+    );
+    EXPECT_TRUE(subscribed.hasValue());
+    if (!subscribed.hasValue()) {
+      return false;
+    }
+
+    RequestUpdate update;
+    update.requestID = RequestID(2);
+    if (replacement) {
+      update.params = withAuthToken(FrameType::REQUEST_UPDATE, signSpec(*replacement));
+    }
+    auto updated = folly::coro::blockingWait(
+        folly::coro::co_withExecutor(evb, subscribed.value()->requestUpdate(update))
+    );
+    EXPECT_EQ(updated.hasValue(), acceptUpdate);
+
+    const bool didEnd =
+        ended->get_future().wait_for(std::chrono::seconds(4)) == std::future_status::ready;
+    evb->runInEventBaseThreadAndWait([&] { subscribed.value()->unsubscribe(); });
+    return didEnd;
+  }
+};
+
+} // namespace
+
+TEST_F(AuthFiltersUpdateTest, RefreshedTokenKeepsTheSubscriptionAlive) {
+  EXPECT_FALSE(endsAfterUpdate({{Action::Subscribe}, kShort}, TokenSpec{{Action::Subscribe}, kLong})
+  );
+}
+
+TEST_F(AuthFiltersUpdateTest, ShorterReplacementEndsTheSubscriptionSooner) {
+  EXPECT_TRUE(endsAfterUpdate({{Action::Subscribe}, kLong}, TokenSpec{{Action::Subscribe}, kShort})
+  );
+}
+
+TEST_F(AuthFiltersUpdateTest, ReplacementWithoutRevalidationStopsTheTimer) {
+  EXPECT_FALSE(endsAfterUpdate(
+      {{Action::Subscribe}, kShort},
+      TokenSpec{{Action::Subscribe}, kLong, /*revalidated=*/false}
+  ));
+}
+
+TEST_F(AuthFiltersUpdateTest, ExpiringReplacementStartsATimer) {
+  EXPECT_TRUE(endsAfterUpdate(
+      {{Action::Subscribe}, kLong, /*revalidated=*/false},
+      TokenSpec{{Action::Subscribe}, kShort}
+  ));
+}
+
+// A token, or a session grant, that only permits the update says nothing about the subscription.
+TEST_F(AuthFiltersUpdateTest, TokenThatDoesNotCoverTheSubscriptionLeavesItsDeadline) {
+  EXPECT_TRUE(endsAfterUpdate(
+      {{Action::Subscribe}, kShort},
+      TokenSpec{{Action::RequestUpdate}, kLong, /*revalidated=*/false}
+  ));
+}
+
+TEST_F(AuthFiltersUpdateTest, UpdateWithoutATokenLeavesTheDeadline) {
+  EXPECT_TRUE(endsAfterUpdate({{Action::Subscribe}, kShort}, std::nullopt));
+}
+
+TEST_F(AuthFiltersUpdateTest, RefusedUpdateLeavesTheDeadline) {
+  EXPECT_TRUE(endsAfterUpdate(
+      {{Action::Subscribe}, kShort},
+      TokenSpec{{Action::Subscribe}, kLong},
+      /*acceptUpdate=*/false
+  ));
+}

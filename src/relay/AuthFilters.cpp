@@ -13,6 +13,7 @@
 
 #include <folly/Function.h>
 #include <folly/coro/Task.h>
+#include <folly/io/async/Request.h>
 #include <quic/common/events/QuicEventBase.h>
 
 #include <algorithm>
@@ -49,6 +50,8 @@ struct UpdateAuthorization {
   TrackNamespace trackNamespace;
   std::optional<std::string> trackName;
   uint64_t connectionId{0};
+  // The ongoing action the handle stands for.
+  auth::Action action{auth::Action::Subscribe};
 
   folly::Expected<auth::AuthDecision, auth::AuthError> check(const RequestUpdate& update) const {
     return auth::authorize(
@@ -58,14 +61,18 @@ struct UpdateAuthorization {
         trackNamespace,
         *grants,
         trackName ? std::optional<std::string_view>(*trackName) : std::nullopt,
-        connectionId
+        connectionId,
+        action
     );
   }
 };
 
 // Without an authorization, updates pass through unchecked: a PUBLISH handle carries the relay's
 // updates to the publisher, which are not the publisher's to authorize.
-template <typename Handle> class AuthUpdateHandle : public Handle, private quic::QuicTimerCallback {
+template <typename Handle>
+class AuthUpdateHandle : public Handle,
+                         public std::enable_shared_from_this<AuthUpdateHandle<Handle>>,
+                         private quic::QuicTimerCallback {
 public:
   AuthUpdateHandle(std::shared_ptr<Handle> inner, std::optional<UpdateAuthorization> authorization)
       : inner_(std::move(inner)), authorization_(std::move(authorization)) {}
@@ -97,40 +104,40 @@ public:
             })
         );
       }
+      if (authorized.value().renewsHeldAction) {
+        return forwardAndRearm(
+            this->shared_from_this(),
+            std::move(update),
+            authorized.value().revalidation
+        );
+      }
     }
     return inner_->requestUpdate(std::move(update));
   }
 
   // Ends the action through endAction at the token's deadline, unless the peer ends it first.
-  // Call on exec. The timer restores the current request context, through which moxygen finds the
-  // session that owns a handle (MoQSession::getRequestSession); without it the relay ignores the
-  // call.
+  // Without a deadline this only records how to end it, for a later REQUEST_UPDATE that brings
+  // one. Call on exec. The timer restores the request context current here, through which moxygen
+  // finds the session that owns a handle (MoQSession::getRequestSession); without it the relay
+  // ignores the call.
   void expireAt(
       MoQExecutor* exec,
       const char* action,
       const std::optional<auth::Revalidation>& revalidation,
       folly::Function<void(Handle&)> endAction
   ) {
-    if (!revalidation) {
-      return;
-    }
+    exec_ = exec;
     action_ = action;
     endAction_ = std::move(endAction);
-    exec->scheduleTimeout(
-        this,
-        std::max(
-            std::chrono::milliseconds(0),
-            std::chrono::ceil<std::chrono::milliseconds>(
-                revalidation->deadline - std::chrono::system_clock::now()
-            )
-        )
-    );
+    requestContext_ = folly::RequestContext::saveContext();
+    schedule(revalidation);
   }
 
 protected:
   // Call when the peer ends the action. True when revalidation already ended it, so the inner
   // handle must not be torn down a second time.
   bool endedByRevalidation() {
+    ended_ = true;
     cancelTimerCallback();
     return expired_;
   }
@@ -143,6 +150,36 @@ private:
     return folly::coro::makeTask<typename Handle::RequestUpdateResult>(folly::makeUnexpected(
         RequestError{update.requestID, RequestErrorCode::NOT_SUPPORTED, reason}
     ));
+  }
+
+  // Moves the deadline once the update is accepted; a refused one changes nothing.
+  static folly::coro::Task<typename Handle::RequestUpdateResult> forwardAndRearm(
+      std::shared_ptr<AuthUpdateHandle> self,
+      RequestUpdate update,
+      std::optional<auth::Revalidation> revalidation
+  ) {
+    auto result = co_await self->inner_->requestUpdate(std::move(update));
+    if (result.hasValue() && !self->ended_ && !self->expired_) {
+      self->schedule(revalidation);
+    }
+    co_return result;
+  }
+
+  void schedule(const std::optional<auth::Revalidation>& revalidation) {
+    cancelTimerCallback();
+    if (!revalidation) {
+      return;
+    }
+    folly::RequestContextScopeGuard guard(requestContext_);
+    exec_->scheduleTimeout(
+        this,
+        std::max(
+            std::chrono::milliseconds(0),
+            std::chrono::ceil<std::chrono::milliseconds>(
+                revalidation->deadline - std::chrono::system_clock::now()
+            )
+        )
+    );
   }
 
   void timeoutExpired() noexcept override {
@@ -164,7 +201,11 @@ private:
   std::optional<UpdateAuthorization> authorization_;
   const char* action_{""};
   folly::Function<void(Handle&)> endAction_;
+  MoQExecutor* exec_{nullptr};
+  std::shared_ptr<folly::RequestContext> requestContext_;
   bool expired_{false};
+  // The peer ended the action; a pending update must not start the timer again.
+  bool ended_{false};
 };
 
 class AuthSubscriptionHandle final : public AuthUpdateHandle<SubscriptionHandle> {
@@ -303,7 +344,8 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
       grants_,
       sub.fullTrackName.trackNamespace,
       sub.fullTrackName.trackName,
-      connectionId_
+      connectionId_,
+      auth::Action::Subscribe
   };
   const auto requestID = sub.requestID;
   std::weak_ptr<TrackConsumer> weakConsumer = consumer;
@@ -359,7 +401,8 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
       grants_,
       fetch.fullTrackName.trackNamespace,
       fetch.fullTrackName.trackName,
-      connectionId_
+      connectionId_,
+      auth::Action::Fetch
   };
   std::weak_ptr<FetchConsumer> weakConsumer = consumer;
   auto result = co_await downstream_->fetch(std::move(fetch), std::move(consumer));
@@ -409,8 +452,14 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
     }
     revalidation = authResult.value().revalidation;
   }
-  UpdateAuthorization
-      target{verifier_, grants_, subNs.trackNamespacePrefix, std::nullopt, connectionId_};
+  UpdateAuthorization target{
+      verifier_,
+      grants_,
+      subNs.trackNamespacePrefix,
+      std::nullopt,
+      connectionId_,
+      auth::Action::SubscribeNamespace
+  };
   auto result = co_await downstream_->subscribeNamespace(std::move(subNs), std::move(handle));
   if (result.hasValue() && !isPeer) {
     auto wrapped = std::make_shared<AuthSubscribeNamespaceHandle>(
@@ -459,8 +508,14 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
         auth::toString(authResult.error())
     });
   }
-  UpdateAuthorization
-      target{verifier_, grants_, subTracks.trackNamespacePrefix, std::nullopt, connectionId_};
+  UpdateAuthorization target{
+      verifier_,
+      grants_,
+      subTracks.trackNamespacePrefix,
+      std::nullopt,
+      connectionId_,
+      auth::Action::SubscribeTracks
+  };
   auto result =
       co_await downstream_->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
   if (result.hasValue()) {
@@ -560,7 +615,14 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
         auth::toString(authResult.error())
     });
   }
-  UpdateAuthorization target{verifier_, grants_, pubNs.trackNamespace, std::nullopt, connectionId_};
+  UpdateAuthorization target{
+      verifier_,
+      grants_,
+      pubNs.trackNamespace,
+      std::nullopt,
+      connectionId_,
+      auth::Action::PublishNamespace
+  };
   std::weak_ptr<PublishNamespaceCallback> weakCallback = callback;
   auto result = co_await downstream_->publishNamespace(std::move(pubNs), std::move(callback));
   if (result.hasValue()) {
