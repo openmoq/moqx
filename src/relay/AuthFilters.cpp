@@ -350,6 +350,17 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
   const auto requestID = sub.requestID;
   std::weak_ptr<TrackConsumer> weakConsumer = consumer;
   auto result = co_await downstream_->subscribe(std::move(sub), std::move(consumer));
+  const auto& revalidation = authResult.value().revalidation;
+  if (result.hasValue() && revalidation &&
+      revalidation->deadline <= std::chrono::system_clock::now()) {
+    // The token expired while the subscription was being set up, so it never starts.
+    result.value()->unsubscribe();
+    co_return folly::makeUnexpected(SubscribeError{
+        requestID,
+        RequestErrorCode::EXPIRED_AUTH_TOKEN,
+        "authorization token expired during setup"
+    });
+  }
   if (result.hasValue()) {
     auto handle =
         std::make_shared<AuthSubscriptionHandle>(std::move(result.value()), std::move(target));
