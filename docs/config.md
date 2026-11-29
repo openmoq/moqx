@@ -450,8 +450,8 @@ moqx-issuer \
   --auth-ttl-seconds 3600
 ```
 
-`--auth_issuer` and `--auth_audience` (comma-separated for several) add `iss` and `aud`
-claims for relays that configure `issuers`/`audiences`.
+`--auth_issuer` adds an `iss` claim and `--auth_audience` (comma-separated for several
+audiences) adds an `aud` claim, for relays that configure `issuers`/`audiences`.
 
 The default output is `base64:<token>`, which is suitable for tools that accept
 a base64-prefixed CAT token string. Use `--auth-output base64`, `hex`, or `raw`
