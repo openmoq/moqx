@@ -109,7 +109,9 @@ protected:
     co_return AccessLogSinkWriteResult{AccessLogWriteStatus::Ok, 0ms, count};
   }
 
-  void dropOldest(size_t count) override { batch_.erase(batch_.begin(), batch_.begin() + count); }
+  void dropRecords(size_t first, size_t count) override {
+    batch_.erase(batch_.begin() + first, batch_.begin() + first + count);
+  }
 
   folly::coro::Task<void> closeOutput() override {
     batch_.clear();
