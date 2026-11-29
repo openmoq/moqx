@@ -86,16 +86,18 @@ private:
   std::unordered_map<std::string, std::size_t> keyIdIndex_;
 
   // Replay state for catreplay 1: {iss, cti} -> the first connection and the token's expiry. It
-  // outlives the connection, so reuse stays blocked until the token expires or, once the cache
-  // holds replay_cache_size tokens, until it is the least recently used. Local to this process.
+  // outlives the connection, so reuse stays blocked until the token expires. A cache holding
+  // replay_cache_size unexpired tokens refuses new ones. Local to this process.
   struct ReplayEntry {
     uint64_t connectionId;
     std::chrono::system_clock::time_point expiresAt;
   };
   using ReplayKey = std::pair<std::string, std::string>;
+  using ReplayCache = folly::EvictingCacheMap<ReplayKey, ReplayEntry, folly::Hash>;
+  static bool reclaimReplayEntry(ReplayCache& replay, std::chrono::system_clock::time_point now);
   bool bindReplay(const Grants& grants, uint64_t connectionId) const;
 
-  mutable folly::Synchronized<folly::EvictingCacheMap<ReplayKey, ReplayEntry, folly::Hash>> replay_;
+  mutable folly::Synchronized<ReplayCache> replay_;
 };
 
 // Returns every AUTHORIZATION_TOKEN parameter matching tokenType, not just the
