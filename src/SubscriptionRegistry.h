@@ -13,6 +13,7 @@
 #include "relay/TopNFilter.h"
 #include <folly/Function.h>
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 #include <folly/coro/SharedPromise.h>
 #include <folly/coro/Task.h>
 #include <moxygen/relay/MoQForwarder.h>
@@ -239,8 +240,8 @@ public:
       std::shared_ptr<const ParticipantInfo> upstream
   );
 
-  // Refuses the completion of every in-flight upstream SUBSCRIBE that sessionId has been sent for
-  // a track under trackNamespace.
+  // Drops each entry still waiting on this session's SUBSCRIBE under the namespace and fails those
+  // waiting on it, so a later subscriber starts over. A late accept is unsubscribed.
   void revokePending(const moxygen::TrackNamespace& trackNamespace, moxygen::SessionId sessionId);
 
   // === Iteration ===
@@ -277,7 +278,6 @@ private:
     std::shared_ptr<const ParticipantInfo> upstream;
     // Set while the upstream SUBSCRIBE is in flight, before upstream is.
     std::shared_ptr<const ParticipantInfo> pendingUpstream;
-    bool revoked{false};
     std::shared_ptr<moxygen::Publisher> publisher;
     moxygen::RequestID requestID{0};
     // Bound to upstream->executor: the handle keeps the publisher's session alive.
@@ -316,6 +316,8 @@ private:
 
   folly::F14NodeMap<moxygen::FullTrackName, RelaySubscription, moxygen::FullTrackName::hash>
       subscriptions_;
+  // Entries revoked while their SUBSCRIBE was in flight, until that SUBSCRIBE ends.
+  folly::F14FastSet<EntryEpoch> revokedEpochs_;
   // Confined to the relay executor, so a plain counter.
   uint64_t epochCounter_{0};
 };
