@@ -8,8 +8,8 @@ Relay B peers to A through "public".
 - A publisher on "internal" reaches a subscriber on "public" (one shared relay).
 - A publisher on "ops" reaches a subscriber on "ops" but not one on "public":
   the listener, not the rule, picks the service.
-- A subscriber on "isolated" is rejected at setup, over WebTransport and (mvfst
-  only) native QUIC: no service is bound there.
+- A subscriber on "isolated" is rejected at setup, over WebTransport (raw QUIC on
+  mvfstr) and (not on picoquic) native QUIC: no service is bound there.
 - /config reports the binding; /state reports the peer's listener.
 
 Usage: python3 test/test_listener_services.py [path/to/moqx] [--save-logs [DIR]]
@@ -95,7 +95,9 @@ def run(h):
     # Setup succeeded: "default" took the session and has no such namespace.
     h.expect_actor_output(public_sub, r"SubscribeError .*no such namespace")
 
-    h.case("Subscribe over WebTransport on a listener with no service")
+    # On mvfstr the actors speak raw QUIC (the harness's raw-QUIC actor mode).
+    over = "raw QUIC" if h.transport == "quic" else "WebTransport"
+    h.case(f"Subscribe over {over} on a listener with no service")
     isolated = h.actor(
         "isolated",
         "subscriber",
@@ -143,6 +145,7 @@ def run(h):
     pub.stop()
     h.expect_relay_alive("A")
     h.expect_relay_alive("B")
+    h.expect_mvfstr_served("A")
 
 
 main(run, base_port_key="listener_services")

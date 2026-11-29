@@ -174,9 +174,11 @@ wait_ready
 
 # ── Start publisher ────────────────────────────────────────────────────────────
 echo "Starting moqdateserver (publisher)..."
+# shellcheck disable=SC2046 # the flag is a single word or nothing
 "$DATESERVER" \
   --relay_url="https://localhost:$RELAY_PORT/moq-relay" \
   --ns="$NAMESPACE" --versions="$MOQT_CLIENT_VERSION" --insecure \
+  $(moq_actor_transport_flag) \
   >"$DATESERVER_LOG" 2>&1 &
 DATESERVER_PID=$!
 PIDS+=($DATESERVER_PID)
@@ -184,10 +186,12 @@ wait_sessions 1 "publisher connected"
 
 # ── Start subscriber ───────────────────────────────────────────────────────────
 echo "Starting moqtextclient (subscriber)..."
+# shellcheck disable=SC2046 # the flag is a single word or nothing
 "$TEXTCLIENT" \
   --connect_url="https://localhost:$RELAY_PORT/moq-relay" \
   --track_namespace="$NAMESPACE" --track_name="date" \
   --versions="$MOQT_CLIENT_VERSION" --insecure \
+  $(moq_actor_transport_flag) \
   >"$CLIENT_OUT" 2>&1 &
 CLIENT_PID=$!
 PIDS+=($CLIENT_PID)
@@ -295,6 +299,8 @@ if ! grep -q "moqx_moqActiveSessions" <<< "$METRICS"; then
   echo "FAIL [5]: /metrics unresponsive after test (event loop wedged?)" >&2; exit 1
 fi
 echo "PASS [5]: /metrics readable after both phases"
+
+moq_expect_mvfstr_served "$RELAY_LOG" "http://localhost:${ADMIN_PORT}"
 
 echo ""
 echo "ALL PASS — cache-purge concurrency test passed"

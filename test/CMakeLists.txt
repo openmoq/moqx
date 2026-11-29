@@ -208,7 +208,8 @@ moqx_add_gtest(moqx_logging_test
 # Registers an integration test once per QUIC stack. The mvfst run keeps the
 # plain name; the picoquic run gets a _picoquic suffix and selects the stack
 # through MOQ_HARNESS_QUIC_STACK, which the Python harness and the shell tests
-# both read. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
+# both read, and builds with the mvfstr stack (MOQX_WITH_MVFSTR) add an _mvfstr run the same
+# way. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
 # that pins the clients through MOQ_HARNESS_MOQT_VERSION. All variants claim
 # the same ports from test/test_ports.sh, so a RESOURCE_LOCK keeps ctest from
 # running them at the same time.
@@ -217,8 +218,12 @@ function(moqx_add_dual_stack_test name)
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
   endif()
+  set(stacks mvfst picoquic)
+  if(MOQX_WITH_MVFSTR)
+    list(APPEND stacks mvfstr)
+  endif()
   foreach(version ${ARG_MOQT_VERSIONS})
-    foreach(stack mvfst picoquic)
+    foreach(stack ${stacks})
       set(test_name "${name}")
       if(NOT version STREQUAL "16")
         string(APPEND test_name "_d${version}")
@@ -343,6 +348,14 @@ moqx_add_dual_stack_test(admin_connection_logs_endpoint
 moqx_add_dual_stack_test(admin_cache_purge_concurrency_test
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_cache_purge_race.sh $<TARGET_FILE:moqx>
   MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+# Session and QUIC connection gauges follow the clients alike on every stack, and only the mvfstr
+# stack exports moqx_mvfstr_* series.
+moqx_add_dual_stack_test(relay_session_metrics
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_session_metrics.py $<TARGET_FILE:moqx>
+  TIMEOUT 90
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 

@@ -4,6 +4,8 @@ set -euo pipefail
 BINARY="${1:-$(dirname "$0")/../build/default/moqx}"
 # shellcheck source=test_ports.sh
 source "$(dirname "$0")/test_ports.sh"
+# shellcheck source=test_quic_stack.sh
+source "$(dirname "$0")/test_quic_stack.sh"
 # shellcheck source=test_relay_lifecycle.sh
 source "$(dirname "$0")/test_relay_lifecycle.sh"
 LISTEN_PORT=$TEST_ADMIN_TRACK_METRICS_LISTEN
@@ -39,7 +41,7 @@ trap cleanup EXIT
 
 "$(dirname "$0")/make_test_config.sh" "$LISTEN_PORT" "$ADMIN_PORT" --tmpdir "$TMPDIR" > "$TMPDIR/config.yaml"
 
-"$BINARY" --config="$TMPDIR/config.yaml" &
+moq_exec_relay_logged "$TMPDIR/relay.log" "$BINARY" --config="$TMPDIR/config.yaml" &
 MOQX_PID=$!
 
 for i in $(seq 1 100); do
@@ -175,9 +177,11 @@ DATE_NS2="moqdatetrackmetricstwo"
 
 if [[ -x "$DATESERVER" && -x "$TEXTCLIENT" ]]; then
   for ns in "$DATE_NS" "$DATE_NS2"; do
+    # shellcheck disable=SC2046 # the flag is a single word or nothing
     "$DATESERVER" \
       --relay_url="https://localhost:${LISTEN_PORT}/moq-relay" \
       --ns="$ns" --publish --versions="$MOQT_CLIENT_VERSION" --insecure \
+      $(moq_actor_transport_flag) \
       >"$TMPDIR/dateserver-${ns}.log" 2>&1 &
     DATESERVER_PIDS+=("$!")
   done
@@ -188,10 +192,12 @@ if [[ -x "$DATESERVER" && -x "$TEXTCLIENT" ]]; then
   # The relay sets forward=0 with no subscribers, so nothing is ingested to
   # count until someone is actually receiving the track.
   for ns in "$DATE_NS" "$DATE_NS2"; do
+    # shellcheck disable=SC2046 # the flag is a single word or nothing
     "$TEXTCLIENT" \
       --connect_url="https://localhost:${LISTEN_PORT}/moq-relay" \
       --track_namespace="$ns" --track_name="date" \
       --versions="$MOQT_CLIENT_VERSION" --insecure \
+      $(moq_actor_transport_flag) \
       >"$TMPDIR/textclient-${ns}.log" 2>&1 &
     TEXTCLIENT_PIDS+=("$!")
   done
@@ -254,6 +260,10 @@ else
   echo "SKIP: moqdateserver/moqtextclient not found in $MOQBIN; live-track checks skipped" >&2
 fi
 
+# The relay's counters cover the connections above; the relay restarted below
+# serves none.
+moq_expect_mvfstr_served "$TMPDIR/relay.log" "http://localhost:${ADMIN_PORT}"
+
 # Disabled: the endpoint must say so rather than return an empty scrape that
 # reads as "no live tracks".
 kill "$MOQX_PID" 2>/dev/null || true
@@ -269,7 +279,7 @@ assert flipped != text, "config has no track_metrics_enabled: true to flip"
 open(path, "w").write(flipped)
 PYEOF
 
-"$BINARY" --config="$TMPDIR/config.yaml" &
+moq_exec_relay_logged "$TMPDIR/relay.log" "$BINARY" --config="$TMPDIR/config.yaml" &
 MOQX_PID=$!
 for i in $(seq 1 100); do
   HTTP_CODE=$(curl -sw "%{http_code}" -o /dev/null "$INFO_URL" 2>/dev/null || echo "000")
