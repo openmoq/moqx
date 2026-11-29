@@ -1048,6 +1048,7 @@ TEST_F(AuthFiltersTest, RevalidationRevokesARevocableNamespaceInsteadOfJustWithd
     );
   });
   std::promise<void> revoked;
+  std::promise<void> cancelled;
   testing::InSequence order;
   EXPECT_CALL(*pubHandle, revokeNamespace()).Times(1).WillOnce([&] { revoked.set_value(); });
   EXPECT_CALL(*pubHandle, publishNamespaceDone(_)).Times(0);
@@ -1056,7 +1057,8 @@ TEST_F(AuthFiltersTest, RevalidationRevokesARevocableNamespaceInsteadOfJustWithd
       publishNamespaceCancel(
           std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)
       )
-  );
+  )
+      .WillOnce([&] { cancelled.set_value(); });
 
   auto& eventBase = eventBase_;
   PublishNamespace publish;
@@ -1068,7 +1070,7 @@ TEST_F(AuthFiltersTest, RevalidationRevokesARevocableNamespaceInsteadOfJustWithd
   ));
   ASSERT_TRUE(published.hasValue());
   EXPECT_EQ(revoked.get_future().wait_for(kRevalWait), std::future_status::ready);
-  std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let the cancel follow
+  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
 }
 
 // ---- moqt-reval: a token in REQUEST_UPDATE replaces the one that authorized the action ----
