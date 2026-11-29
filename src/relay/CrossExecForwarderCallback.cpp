@@ -20,18 +20,20 @@ void CrossExecForwarderCallback::onPublishDone(moxygen::MoQForwarder* forwarder)
 }
 
 void CrossExecForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
-  targetExec_->add([ftn = forwarder->fullTrackName(), downstream = downstream_, forward]() mutable {
-    downstream->forwardChanged(ftn, forward);
-  });
+  targetExec_->add([ftn = forwarder->fullTrackName(),
+                    downstream = downstream_,
+                    source = forwarder,
+                    forward]() mutable { downstream->forwardChanged(ftn, source, forward); });
 }
 
 void CrossExecForwarderCallback::newGroupRequested(
     moxygen::MoQForwarder* forwarder,
     uint64_t group
 ) {
-  targetExec_->add([ftn = forwarder->fullTrackName(), downstream = downstream_, group]() mutable {
-    downstream->newGroupRequested(ftn, group);
-  });
+  targetExec_->add([ftn = forwarder->fullTrackName(),
+                    downstream = downstream_,
+                    source = forwarder,
+                    group]() mutable { downstream->newGroupRequested(ftn, source, group); });
 }
 
 } // namespace openmoq::moqx

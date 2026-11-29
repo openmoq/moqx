@@ -352,8 +352,16 @@ private:
   // FTN-keyed impl variants — called by the MoQForwarder::Callback overrides
   // above (single-thread) or by WeakRelayForwarderCallback on relay exec.
   void onEmptyImpl(const moxygen::FullTrackName& ftn, const moxygen::MoQForwarder* source);
-  void forwardChangedImpl(const moxygen::FullTrackName& ftn, bool forward);
-  void newGroupRequestedImpl(const moxygen::FullTrackName& ftn, uint64_t group);
+  void forwardChangedImpl(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      bool forward
+  );
+  void newGroupRequestedImpl(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      uint64_t group
+  );
 
   struct PreparedPublish {
     std::shared_ptr<moxygen::MoQForwarder::Subscriber> subscriber;

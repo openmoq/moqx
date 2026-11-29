@@ -28,12 +28,15 @@ struct RecordingTrackEventCallback : public TrackEventCallback {
     onEmptySource = source;
   }
 
-  void forwardChanged(const FullTrackName& ftn, bool forward) override {
+  void forwardChanged(const FullTrackName& ftn, const MoQForwarder* source, bool forward) override {
+    forwardChangedSource = source;
     forwardChangedFtn = ftn;
     lastForward = forward;
   }
 
-  void newGroupRequested(const FullTrackName& ftn, uint64_t group) override {
+  void
+  newGroupRequested(const FullTrackName& ftn, const MoQForwarder* source, uint64_t group) override {
+    newGroupSource = source;
     newGroupFtn = ftn;
     lastGroup = group;
   }
@@ -42,6 +45,8 @@ struct RecordingTrackEventCallback : public TrackEventCallback {
 
   std::optional<FullTrackName> onEmptyFtn;
   const MoQForwarder* onEmptySource{nullptr};
+  const MoQForwarder* forwardChangedSource{nullptr};
+  const MoQForwarder* newGroupSource{nullptr};
   std::optional<FullTrackName> forwardChangedFtn;
   std::optional<FullTrackName> newGroupFtn;
   std::optional<FullTrackName> publishDoneFtn;
@@ -107,6 +112,12 @@ TEST_F(CrossExecForwarderCallbackTest, DeliveryIsDeferredToTheTargetExecutor) {
   EXPECT_EQ(target_.run(), 1);
   EXPECT_TRUE(downstream_->onEmptyFtn.has_value());
   EXPECT_EQ(downstream_->onEmptySource, forwarder.get());
+
+  cb_->forwardChanged(forwarder.get(), true);
+  cb_->newGroupRequested(forwarder.get(), 7);
+  EXPECT_EQ(target_.run(), 2);
+  EXPECT_EQ(downstream_->forwardChangedSource, forwarder.get());
+  EXPECT_EQ(downstream_->newGroupSource, forwarder.get());
 }
 
 } // namespace
