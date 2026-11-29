@@ -795,8 +795,11 @@ TEST_F(AuthFiltersTest, RevalidationIgnoresARefusedPublish) {
   auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
   SubscribeOk subscribeOk;
   auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(subscribeOk);
+  // Kept, so that only the refusal can stop the expiry from reaching the handle.
+  std::shared_ptr<SubscriptionHandle> relayHeld;
   EXPECT_CALL(*subscriberInner_, publish(_, _))
-      .WillOnce([consumer](PublishRequest pub, auto) -> Subscriber::PublishResult {
+      .WillOnce([consumer, &relayHeld](PublishRequest pub, auto held) -> Subscriber::PublishResult {
+        relayHeld = std::move(held);
         return Subscriber::PublishConsumerAndReplyTask{
             .consumer = consumer,
             .reply = folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
