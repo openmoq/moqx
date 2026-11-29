@@ -49,6 +49,17 @@ public:
 
   folly::coro::Task<typename Handle::RequestUpdateResult> requestUpdate(RequestUpdate update
   ) override {
+    // Coalescing can split a fill from the parameters that authorized it, and the split-off fill
+    // cannot be told apart from a fill-only update, so every update carrying one is refused.
+    if (authorization_.verifier->enabled() && update.fill) {
+      return folly::coro::makeTask<typename Handle::RequestUpdateResult>(
+          folly::makeUnexpected(RequestError{
+              update.requestID,
+              RequestErrorCode::NOT_SUPPORTED,
+              "fill in REQUEST_UPDATE is not supported with authorization"
+          })
+      );
+    }
     const auto authorized = authorization_.check(update);
     if (authorized.hasError()) {
       return folly::coro::makeTask<typename Handle::RequestUpdateResult>(
