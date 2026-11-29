@@ -1121,5 +1121,17 @@ TEST(AccessLogSetupTest, UnopenableFileFails) {
   EXPECT_NE(log.error().find("cannot open"), std::string::npos);
 }
 
+TEST(AccessLogSetupTest, AnOtlpOutputBuildsAnOtlpSink) {
+  config::Config cfg;
+  cfg.logging = config::LoggingConfig{};
+  config::AccessLogSinkConfig sink;
+  sink.name = "otel";
+  sink.output = config::AccessLogOtlpOutput{.endpoint = "http://127.0.0.1:4318/v1/logs"};
+  cfg.logging->access = config::AccessLogConfig{.sinks = {sink}};
+  auto log = makeAccessLog(cfg);
+  ASSERT_TRUE(log.hasValue()) << log.error();
+  EXPECT_TRUE(log.value()->enabled());
+}
+
 } // namespace
 } // namespace openmoq::moqx::logging

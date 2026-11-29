@@ -677,6 +677,11 @@ logging:
         file: /var/log/moqx/access-errors.log
       - name: acme
         file: /var/log/moqx/acme.log
+      - name: otel
+        otlp:
+          endpoint: http://otel-collector:4318/v1/logs
+          timeout_ms: 5000
+          fields: [session, peer, req, ftn, status, latency_ms, bytes]
 
 service_defaults:
   access_log:
@@ -686,6 +691,7 @@ service_defaults:
       - { name: control, events: [session, request] }
       - { name: data, events: [periodic] }
       - { name: errors, errors_only: true }
+      - { name: otel }
 
 services:
   acme:
@@ -696,6 +702,7 @@ services:
         - { name: control, events: [session, request] }
         - { name: errors, errors_only: true }
         - { name: acme, events: [SETUP, SESSION_END, SUBSCRIBE], peer_classes: [participant] }
+        - { name: otel }
 ```
 
 #### Sinks
@@ -705,7 +712,10 @@ services:
 | `vars` | `{string: string}` | none | Template variables that every sink can print, for fleet identity such as region or pop. `$name` prints the value as written. A name uses `a-z`, `0-9` and `_`, and must not be a built-in variable. A value must not contain spaces or control bytes. |
 | `queue_limit` | `uint32` | `65536` | Records waiting for the writer. A record that arrives when the queue is full is dropped and counted, and each sink later writes a `LOG_DROPPED` line. |
 | `sinks[].name` | `string` | required | Unique sink name. |
-| `sinks[].file` | `string` | required | The sink's output: a file opened in append mode, or `-` for stdout. It is the only output type for now. |
+| `sinks[].file` | `string` | one output required | Write lines to a file opened in append mode, or `-` for stdout. |
+| `sinks[].otlp.endpoint` | `string` | one output required | Export records to an OpenTelemetry collector, as OTLP/HTTP JSON POSTs to this `http://` or `https://` logs endpoint. See [OTLP sinks](#otlp-sinks). |
+| `sinks[].otlp.timeout_ms` | `uint32` | `5000` | Time limit for one POST, including the connection. A POST that runs out of time is retried. |
+| `sinks[].otlp.fields` | `[string]` | every variable except `path_raw` | The variables to send as attributes. By default, every variable that applies to the record's class, except `path_raw`, whose query can include a token. |
 | `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
 | `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
 | `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
@@ -713,6 +723,27 @@ services:
 In a rendered line, `-` means the field does not apply to the record or is not known, and
 `0` is a real zero. Names use the `safeName()` form (`ns1-ns2--track`), and free text
 escapes space, `"`, `\` and non-printable bytes as `\xHH`.
+
+#### OTLP sinks
+
+An `otlp` sink sends each record as an OpenTelemetry log record. A sink with `otlp` does
+not take a `format`.
+
+- `eventName` is the event, such as `SUBSCRIBE`, and `timeUnixNano` is the record's time.
+- `severityText` is `INFO` for an `ok` status or a record without a status, `WARN` for
+  `rejected` and `LOG_DROPPED`, and `ERROR` for `error` and `aborted`.
+- Each variable in `fields` that applies to the record is an attribute with the variable's
+  name. Counts are `intValue`, flags are `boolValue`, and the rest are `stringValue`. Free
+  text prints a backslash and bytes outside printable ASCII as `\xHH`.
+- The resource carries `service.name` (`moqx`), `service.instance.id` (the relay ID),
+  `service.version`, `host.name`, `moqx.boot_id`, `moqx.schema` and the `vars`.
+
+Each POST carries at most `batch.records` records. A `429`, `502`, `503` or `504` response,
+a timeout or a connection error retries the batch, after `Retry-After` when the
+collector sends one. Any other error response drops the batch. When a connection to the
+collector fails to open, the next POST looks up the collector's name again. Records that a
+`partialSuccess` response rejects count as dropped. Dropped records show up in the next
+`LOG_DROPPED` record and in `moqx_access_log_dropped_total`.
 
 #### Data and transport variables
 
