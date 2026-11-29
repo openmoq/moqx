@@ -618,6 +618,32 @@ Grants revalidatedGrants(std::vector<Action> actions) {
 constexpr auto kRevalWait = std::chrono::seconds(8);
 } // namespace
 
+// A setup can wait for a publisher past the token's deadline. The late success is not passed on.
+TEST_F(AuthFiltersTest, RevalidationRefusesASubscribeThatCompletesAfterTheDeadline) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::co_invoke([inner]() -> folly::coro::Task<Publisher::SubscribeResult> {
+      std::this_thread::sleep_for(std::chrono::seconds(3)); // past the token expiry
+      co_return inner;
+    });
+  });
+  EXPECT_CALL(*inner, unsubscribe(_)).Times(1);
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
+
+  SubscribeRequest sub;
+  sub.requestID = RequestID(1);
+  sub.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto subscribed = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase_.getEventBase(), filter->subscribe(sub, consumer))
+  );
+  ASSERT_TRUE(subscribed.hasError());
+  EXPECT_EQ(subscribed.error().errorCode, RequestErrorCode::EXPIRED_AUTH_TOKEN);
+}
+
 TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredSubscriptionOnly) {
   auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
   SubscribeOk ok;
