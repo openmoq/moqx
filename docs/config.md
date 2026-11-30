@@ -443,16 +443,18 @@ detection, on unless `0`). Such a token is not a bearer token: SETUP and every
 later action it would authorize, including actions covered by the session's
 setup grants, must carry a COSE_Sign1 proof in an AUTHORIZATION_TOKEN of type
 `dpop_token_type`. The proof must have `typ` `dpop-proof+cwt` and carry the
-client key in a `kccs` header; its key thumbprint must match `cnf`, `ath` must be
-the SHA-256 of the token as presented, `iat` must be within the window, and
-`actx` must name the exact action, namespace fields, and track name. A proof
-`cti` is accepted once per token within its window (in-memory, bounded). The
+client key in a `kccs` header; its key thumbprint must match `cnf`, `ath` must
+be the SHA-256 of the token as presented, `iat` must be within the window, and
+`actx` must name the exact action, namespace fields, and track name. With
+detection on, a proof `cti` is accepted once per token within its window for as
+long as the relay remembers it; that memory is in the process and bounded. The
 claim labels for `actx` and `ath` are unassigned; moqx uses the provisional
-private-use values -65539 and -65540, so proofs from other implementations will
-not interoperate until final labels exist. Proofs may be signed with ES256, ES384
-(P-384), or EdDSA (Ed25519); the proof's key type must match its `alg`, and a
-`cnf` thumbprint is computed over that key (`ckt`: RFC 9679, `jkt`: RFC 7638 and
-RFC 8037). Ed448 and other curves are not supported.
+private-use values -65539 and -65540, so until final labels are assigned,
+another implementation interoperates only if it uses the same values. Proofs
+may be signed with ES256, ES384 (P-384), or EdDSA (Ed25519); the proof's key
+type must match its `alg`, and a `cnf` thumbprint is computed over that key
+(`ckt`: RFC 9679, `jkt`: RFC 7638 and RFC 8037). Ed448 and other curves are not
+supported.
 `iss`/`sub`/`iat`/`cti` are informational and do not authenticate identities.
 The decoder accepts definite-length CBOR, at most 64 KiB per token, 1024 scopes,
 and 32 namespace fields per scope. Unsupported encodings are rejected.
