@@ -56,9 +56,6 @@ used for draft-02 parsing; ES256 DER signatures are adapted to COSE's fixed
   [openmoq/moxygen#651](https://github.com/openmoq/moxygen/pull/651) stops the
   coalescing; remove this entry and the matching text in
   [`config.md`](config.md) once moqx builds with it.
-- With `use_local_forwarders`, a SUBSCRIBE made after a revocation can fail with
-  the revoked setup instead of going to a replacement publisher
-  (see [revalidation](config.md#revalidation-moqt-reval)).
 
 ## Integration and evidence gaps
 

@@ -380,12 +380,6 @@ expiry. New requests after expiry are refused by the normal expiry check. A
 SUBSCRIBE or FETCH still being set up at expiry is refused with
 `EXPIRED_AUTH_TOKEN` once the setup succeeds.
 
-One limitation applies with `use_local_forwarders`. If a publisher is revoked
-while a subscription to its track is still being set up, a SUBSCRIBE on an IO
-thread that is still waiting for that setup can fail with it, instead of going to
-a replacement publisher. Subscribing again after the failure takes the current
-route.
-
 A token sent in `REQUEST_UPDATE` replaces the earlier one when it covers the
 action itself (`subscribe` for a subscription, and so on), not only the update.
 Once the update succeeds, the deadline is recalculated from that token and the
