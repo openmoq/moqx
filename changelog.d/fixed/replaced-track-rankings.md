@@ -1,0 +1,1 @@
+- A track published again while an earlier publication of it was still live was not offered to top-N subscribers, and the earlier publisher's later PUBLISH_DONE removed the new publication from the rankings. ([#1024](https://github.com/openmoq/moqx/pull/1024))

@@ -380,6 +380,11 @@ expiry. New requests after expiry are refused by the normal expiry check. A
 SUBSCRIBE or FETCH still being set up at expiry is refused with
 `EXPIRED_AUTH_TOKEN` once the setup succeeds.
 
+One limitation applies with `use_local_forwarders`. If a publisher is revoked
+while a subscription to its track is still being set up, a SUBSCRIBE made after
+the revocation but before that setup finishes can join it. It then gets
+SUBSCRIBE_OK, is not sent to a replacement publisher, and gets no PUBLISH_DONE.
+
 A token sent in `REQUEST_UPDATE` replaces the earlier one when it covers the
 action itself (`subscribe` for a subscription, and so on), not only the update.
 Once the update succeeds, the deadline is recalculated from that token and the
@@ -488,12 +493,12 @@ moqx-issuer \
   --auth-ttl-seconds 3600
 ```
 
-`--auth_dpop_window_seconds` must be 1 to 86400 and `--auth_revalidate_seconds` 0 to
-31536000, the ranges the relay accepts. `--auth_dpop_key_file <pem>` binds the token to a client
-P-256, P-384, or Ed25519 key with `cnf` (`ckt`, or `jkt` with `--auth_dpop_jkt`) and `catdpop`
-(`--auth_dpop_window_seconds`).
-`--auth_replay_protect` adds `catreplay` 1 with a random `cti`. `--auth_issuer` adds an `iss`
-claim and `--auth_audience` (comma-separated for several audiences) adds an `aud` claim, for
+`--auth-dpop-window-seconds` must be 1 to 86400 and `--auth-revalidate-seconds` 0 to
+31536000, the ranges the relay accepts. `--auth-dpop-key-file <pem>` binds the token to a client
+P-256, P-384, or Ed25519 key with `cnf` (`ckt`, or `jkt` with `--auth-dpop-jkt`) and `catdpop`
+(`--auth-dpop-window-seconds`).
+`--auth-replay-protect` adds `catreplay` 1 with a random `cti`. `--auth-issuer` adds an `iss`
+claim and `--auth-audience` (comma-separated for several audiences) adds an `aud` claim, for
 relays that configure `issuers`/`audiences`.
 
 The default output is `base64:<token>`, which is suitable for tools that accept
