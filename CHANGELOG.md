@@ -15,8 +15,8 @@ Entries for the next release are in [changelog.d/](/changelog.d/README.md).
 ====================
 
 - **Breaking:** on MoQT draft 22 sessions, three encodings now follow the draft, so a draft 22 client built to match 0.3.8 must change too. Sessions on earlier drafts are unaffected. ([#997](https://github.com/openmoq/moqx/pull/997))
-  - FILL_PARAMETERS starts with a parameter count, as moq-dev and moqtail write it. Fills between those clients and the relay failed to parse.
-  - TRACK_NAMESPACE_PREFIX is a bare tuple. A peer's prefix update failed to parse and closed the session.
+  - FILL_PARAMETERS starts with a parameter count, as moq-dev and moqtail write it, so fills work with those clients.
+  - TRACK_NAMESPACE_PREFIX is a bare tuple, and the relay reads a peer's prefix updates.
   - FETCH_OK's End Location is inclusive.
 - An operator access log, off unless configured: [`logging.access_log`](/docs/config.md#loggingaccess_log) writes a record for each session and each MoQT request once its outcome is known, with nginx-style templates and per-service sampling. ([#969](https://github.com/openmoq/moqx/pull/969))
   - A sink writes to a file, to stdout, or to an OpenTelemetry collector over OTLP/HTTP; see [OTLP sinks](/docs/config.md#otlp-sinks). Each sink writes on its own, so a slow output delays only its own records. ([#1053](https://github.com/openmoq/moqx/pull/1053), [#1055](https://github.com/openmoq/moqx/pull/1055))
@@ -24,8 +24,8 @@ Entries for the next release are in [changelog.d/](/changelog.d/README.md).
   - `SUB_STATS` records report each sampled subscription's objects, bytes, acks and QUIC transport stats every `periodic_interval_ms`. ([#1031](https://github.com/openmoq/moqx/pull/1031))
   - A request that the relay sends on behalf of a peer's request, such as an upstream SUBSCRIBE or the FETCH for a fill, names that request; see [request links](/docs/config.md#request-links). OTLP records of one chain share a trace ID. ([#1062](https://github.com/openmoq/moqx/pull/1062), [#1063](https://github.com/openmoq/moqx/pull/1063))
   - [`admin.access_log`](/docs/config.md#admin-requests) writes a record for each admin API request to the same sinks. ([#1052](https://github.com/openmoq/moqx/pull/1052))
-  - A full queue or a stalled sink drops records instead of holding up the relay. `LOG_DROPPED` records and the `moqx_access_log_dropped_total` metric count them. ([#1057](https://github.com/openmoq/moqx/pull/1057))
-- A restarted relay can tell its clients at once. With [`quic.stateless_reset_secret_file`](/docs/config.md#quic-settings), mvfst and picoquic listeners keep their stateless reset secret across restarts, so clients of the old process learn of the restart at their next packet instead of waiting out their idle timeout. Each listener must keep its address and port. ([#1001](https://github.com/openmoq/moqx/pull/1001))
+  - The access log does not hold up the relay: a full queue or a stalled sink drops records, which `LOG_DROPPED` records and the `moqx_access_log_dropped_total` metric count. ([#1057](https://github.com/openmoq/moqx/pull/1057))
+- A restarted relay can tell its clients at once. With [`quic.stateless_reset_secret_file`](/docs/config.md#quic-settings), mvfst and picoquic listeners keep their stateless reset secret across restarts, so clients of the old process learn of the restart at their next packet and can reconnect right away. Each listener must keep its address and port. ([#1001](https://github.com/openmoq/moqx/pull/1001))
 
 ## Added
 
@@ -36,20 +36,20 @@ Entries for the next release are in [changelog.d/](/changelog.d/README.md).
 
 ## Changed
 
-- The schema that [`moqx dump-config-schema`](/docs/config.md#tooling) prints follows JSON Schema 2020-12: definitions are under `$defs` instead of `definitions`. It also no longer lists optional fields as required. ([#1005](https://github.com/openmoq/moqx/pull/1005))
-- The MOQT_IMPLEMENTATION setup parameter that the relay sends is now `openmoq moxygen draft-N`, with the negotiated draft. It named Meta and the newest draft moxygen supports. ([#1000](https://github.com/openmoq/moqx/pull/1000), [#1016](https://github.com/openmoq/moqx/pull/1016))
+- The schema that [`moqx dump-config-schema`](/docs/config.md#tooling) prints follows JSON Schema 2020-12, with definitions under `$defs` instead of `definitions`, and lists only required fields as required. ([#1005](https://github.com/openmoq/moqx/pull/1005))
+- The MOQT_IMPLEMENTATION setup parameter that the relay sends is `openmoq moxygen draft-N`, naming the negotiated draft. ([#1000](https://github.com/openmoq/moqx/pull/1000), [#1016](https://github.com/openmoq/moqx/pull/1016))
 
 ## Fixed
 
-- The relay exited on SIGPIPE when the process reading its stdout or stderr closed the pipe. It now ignores SIGPIPE, and the write fails instead. ([#981](https://github.com/openmoq/moqx/pull/981))
-- A draft 22 SUBSCRIBE with a fill could receive some objects twice: objects that arrived while the relay's upstream SUBSCRIBE was pending came live and again in the fill. ([#997](https://github.com/openmoq/moqx/pull/997))
-- A subscriber's NEW_GROUP_REQUEST in SUBSCRIBE or REQUEST_UPDATE was dropped when parsed, so it never reached the publisher, and the relay's own NEW_GROUP_REQUEST went upstream twice. From draft 18, NEW_GROUP_REQUEST on a message that does not allow it is a protocol violation. ([#1000](https://github.com/openmoq/moqx/pull/1000))
-- Objects on the relay's FETCH streams, fills included, carried publisher priority 0. A FETCH now carries the publisher's priority and a fill its subscription's, so a fill matches the live objects of its track unless the publisher varies priority by subgroup. ([#1010](https://github.com/openmoq/moqx/pull/1010))
-- When a REQUEST_UPDATE failed, the relay ended the subscription with a PUBLISH_DONE whose stream count was the error code, so the subscriber could hold the PUBLISH_DONE until its stream count timeout. ([#1016](https://github.com/openmoq/moqx/pull/1016))
-- The relay copied a subscriber's SUBGROUP_DELIVERY_TIMEOUT into its upstream SUBSCRIBE, so one subscriber's value reached the publisher of a subscription that serves every subscriber of the track. ([#1018](https://github.com/openmoq/moqx/pull/1018))
-- A subscriber that paused a subscription, with REQUEST_UPDATE or, before draft 22, with PUBLISH_OK, could be dropped: if the relay was sending to it when the pause arrived, the write failed and the relay removed the subscriber. ([#1032](https://github.com/openmoq/moqx/pull/1032))
-- A late event from a replaced publisher acted on the publisher that replaced it on the same track: it could stop or resume its forwarding, or ask it for a new group. ([#1060](https://github.com/openmoq/moqx/pull/1060))
-- A FETCH that starts after the Largest Object of a track the relay is receiving now gets REQUEST_ERROR with INVALID_RANGE instead of a FETCH_OK whose End Location equals its start. ([#1066](https://github.com/openmoq/moqx/pull/1066))
+- The relay ignores SIGPIPE: when the process reading its stdout or stderr closes the pipe, the write fails and the relay keeps running. ([#981](https://github.com/openmoq/moqx/pull/981))
+- A draft 22 SUBSCRIBE with a fill receives each object once: the fill ends at the upstream's Largest Object, and later objects arrive live. ([#997](https://github.com/openmoq/moqx/pull/997))
+- A subscriber's NEW_GROUP_REQUEST in SUBSCRIBE or REQUEST_UPDATE reaches the publisher, and the relay sends its own NEW_GROUP_REQUEST upstream once. From draft 18, NEW_GROUP_REQUEST on a message that does not allow it is a protocol violation. ([#1000](https://github.com/openmoq/moqx/pull/1000))
+- Objects on the relay's FETCH streams carry the publisher's priority, and a fill's objects its subscription's, so a fill matches the live objects of its track unless the publisher varies priority by subgroup. ([#1010](https://github.com/openmoq/moqx/pull/1010))
+- When a REQUEST_UPDATE fails, the relay's PUBLISH_DONE carries the real stream count, so the subscription ends without waiting for a stream count timeout. ([#1016](https://github.com/openmoq/moqx/pull/1016))
+- The relay keeps a subscriber's SUBGROUP_DELIVERY_TIMEOUT out of its upstream SUBSCRIBE, which serves every subscriber of the track. ([#1018](https://github.com/openmoq/moqx/pull/1018))
+- A subscriber that pauses a subscription, with REQUEST_UPDATE or, before draft 22, with PUBLISH_OK, stays subscribed even when the relay is sending to it as the pause arrives. ([#1032](https://github.com/openmoq/moqx/pull/1032))
+- When a publisher replaces another on the same track, late events from the old publication stay with it: the new publisher's forwarding is left as is, and it gets no stray new-group requests. ([#1060](https://github.com/openmoq/moqx/pull/1060))
+- A FETCH that starts after the Largest Object of a track the relay is receiving gets REQUEST_ERROR with INVALID_RANGE. ([#1066](https://github.com/openmoq/moqx/pull/1066))
 
 ## Dependencies
 
