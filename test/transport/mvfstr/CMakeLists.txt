@@ -93,6 +93,15 @@ add_test(
     "${CMAKE_CURRENT_SOURCE_DIR}/abi_drift.py" --header "${_crate}/include/moqx_mvfstr.h"
     --crate "${_crate}" --work "${CMAKE_CURRENT_BINARY_DIR}/abi-drift-rust-names"
 )
+# In both modes the drift script leaves the caller's files in --work alone.
+add_test(
+  NAME mvfstr_abi_drift_work
+  COMMAND
+    "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/abi_drift_work_test.py" --drift
+    "${CMAKE_CURRENT_SOURCE_DIR}/abi_drift.py" --header "${_crate}/include/moqx_mvfstr.h"
+    --crate "${_crate}" --cxx "${CMAKE_CXX_COMPILER}" --cc "${CMAKE_C_COMPILER}" --work
+    "${CMAKE_CURRENT_BINARY_DIR}/abi-drift-work"
+)
 # On the Rust side, every swap of two adjacent fields of a record's mirror in src/ffi.rs fails the
 # crate's cargo check. That takes about a minute of cargo checks in a target directory of its own,
 # so it carries the ctest label mvfstr_timing, which a run on a shared machine can leave out

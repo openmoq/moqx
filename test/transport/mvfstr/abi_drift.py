@@ -21,6 +21,9 @@ Usage:
   abi_drift.py header --header moqx_mvfstr.h --cxx CXX [--cc CC] --work DIR
   abi_drift.py rust --header moqx_mvfstr.h --crate DIR --cargo CARGO --work DIR \
       [--jobs N] [-- CARGO_ARGS...]
+Each run works in a new directory that it makes under --work and removes when it ends, so other
+files in --work are left alone (the ctest mvfstr_abi_drift_work checks both modes); rust mode
+keeps its cargo target directory, --work/cargo-target, from one run to the next.
 Exit status 0 when the control builds and every mutant fails as required, 1 otherwise.
 """
 
@@ -33,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 _C_RECORD = re.compile(r"typedef struct (\w+) \{(.*?)\} \1;", re.S)
 _C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
@@ -143,7 +147,7 @@ def mutants(records: list[tuple[str, list[str]]]):
             yield name, i, names[i], names[i + 1]
 
 
-def header(args: argparse.Namespace) -> int:
+def header(args: argparse.Namespace, scratch: str) -> int:
     report = Report("abi-drift-header")
     with open(args.header, encoding="utf-8") as f:
         text = f.read()
@@ -152,11 +156,9 @@ def header(args: argparse.Namespace) -> int:
         report.fail(f"no record found in {args.header}")
         return report.finish()
     languages = [("c", "c11", args.cc or args.cxx), ("c++", "c++20", args.cxx)]
-    work = os.path.join(args.work, "header")
-    shutil.rmtree(work, ignore_errors=True)
 
     def compile_all(label: str, content: str) -> list[subprocess.CompletedProcess[str]]:
-        directory = os.path.join(work, label)
+        directory = os.path.join(scratch, label)
         os.makedirs(directory)
         with open(os.path.join(directory, "moqx_mvfstr.h"), "w", encoding="utf-8") as f:
             f.write(content)
@@ -216,7 +218,7 @@ def header(args: argparse.Namespace) -> int:
     return report.finish()
 
 
-def rust(args: argparse.Namespace) -> int:
+def rust(args: argparse.Namespace, scratch: str) -> int:
     report = Report("abi-drift-rust")
     with open(args.header, encoding="utf-8") as f:
         wanted = [
@@ -254,8 +256,7 @@ def rust(args: argparse.Namespace) -> int:
     if report.failures:
         return report.finish()
 
-    copy = os.path.join(args.work, "crate")
-    shutil.rmtree(copy, ignore_errors=True)
+    copy = os.path.join(scratch, "crate")
     shutil.copytree(args.crate, copy, ignore=shutil.ignore_patterns("target"))
     copy_ffi = os.path.join(copy, "src", "ffi.rs")
     check = [
@@ -323,7 +324,14 @@ def main() -> int:
     p.add_argument("cargo_args", nargs="*")
 
     args = parser.parse_args()
-    return header(args) if args.command == "header" else rust(args)
+    os.makedirs(args.work, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix=f"abi-drift-{args.command}-", dir=args.work)
+    try:
+        return (
+            header(args, scratch) if args.command == "header" else rust(args, scratch)
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 if __name__ == "__main__":
