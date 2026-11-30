@@ -52,6 +52,10 @@ DEFINE_bool(strict_config, false, "Reject unknown config fields");
 // libgcov's counter writer: linked in only by MOQX_PGO=generate builds, null otherwise.
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl51-cpp)
 extern "C" void __gcov_dump() __attribute__((weak));
+// LLVM's, for the mvfstr crate's counters: linked in only by MOQX_PGO=generate builds with the
+// mvfstr stack, null otherwise.
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl51-cpp)
+extern "C" int __llvm_profile_write_file() __attribute__((weak));
 #endif
 
 using namespace openmoq::moqx;
@@ -279,9 +283,12 @@ int main(int argc, char* argv[]) {
     std::this_thread::sleep_for(std::chrono::seconds(10));
     XLOG(ERR) << "Shutdown timed out after 10s (relay_id=" << relayID << "), forcing exit";
 #ifdef __linux__
-    // _Exit skips the exit-time profile write.
+    // _Exit skips the exit-time profile writes.
     if (__gcov_dump) {
       __gcov_dump();
+    }
+    if (__llvm_profile_write_file) {
+      __llvm_profile_write_file();
     }
 #endif
     std::_Exit(1);

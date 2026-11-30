@@ -1131,7 +1131,8 @@
                             "enum": [
                                 "mvfst",
                                 "picoquic",
-                                "proxygen_qmux"
+                                "proxygen_qmux",
+                                "mvfstr"
                             ]
                         },
                         {
@@ -1155,6 +1156,17 @@
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedMvfstConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "mvfstr": {
+                    "description": "mvfstr-specific tunables (overrides listener_defaults.mvfstr; mvfstr stack only)",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedMvfstrConfig"
                         },
                         {
                             "type": "null"
@@ -1188,6 +1200,17 @@
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedMvfstConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "mvfstr": {
+                    "description": "Default mvfstr stack tunables for all listeners",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedMvfstrConfig"
                         },
                         {
                             "type": "null"
@@ -1234,7 +1257,8 @@
                             "enum": [
                                 "mvfst",
                                 "picoquic",
-                                "proxygen_qmux"
+                                "proxygen_qmux",
+                                "mvfstr"
                             ]
                         },
                         {
@@ -1258,6 +1282,17 @@
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedMvfstConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "mvfstr": {
+                    "description": "mvfstr-specific tunables (overrides listener_defaults.mvfstr; mvfstr stack only)",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedMvfstrConfig"
                         },
                         {
                             "type": "null"
@@ -1870,6 +1905,197 @@
             },
             "required": []
         },
+        "openmoq__moqx__config__ParsedMvfstrConfig": {
+            "type": "object",
+            "properties": {
+                "txtime": {
+                    "description": "Kernel release pacing through SO_TXTIME and fq (default: auto). auto: on when every routed egress device has fq; on: required, the listener fails to start without it; off: userspace pacing.",
+                    "anyOf": [
+                        {
+                            "type": "string",
+                            "enum": [
+                                "auto",
+                                "on",
+                                "off"
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "build_horizon_us": {
+                    "description": "How far ahead of its release time a packet may be built under kernel release, in microseconds (default: 2000; at most 1000000).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "release_hold_us": {
+                    "description": "How long the socket may hold built packets under kernel release so that one sendmmsg carries those of many connections, in microseconds (default: 0 = off; at most 1000000).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "pacing": {
+                    "description": "Pace sends (default: true; required with cc_algo bbr3).",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "steering": {
+                    "description": "How datagrams reach the worker that holds their connection (default: cid). cid: steer by connection ID, migration allowed; tuple: the kernel's reuseport hash, migration off.",
+                    "anyOf": [
+                        {
+                            "type": "string",
+                            "enum": [
+                                "cid",
+                                "tuple"
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "work_budget_us": {
+                    "description": "Time the mvfstr listeners of an IO thread may run per event-loop iteration of that thread, in microseconds (default: 250). The listeners of a thread share one budget, sized by the first of them with a nonzero value that starts there. 0 = none of the listener's own: its work is not counted, but once the thread's budget is spent it waits for the next iteration with the rest; with 0 on every mvfstr listener, no limit. At most 1000000.",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "udp_socket_buffer_bytes": {
+                    "description": "UDP socket send and receive buffer size in bytes, read back and logged (default: 16777216; 0 = the default; at most 2147483647).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "ignore_path_mtu": {
+                    "description": "Send datagrams at the peer's maximum UDP payload, at most 1452 bytes, once its transport parameters are processed, instead of 1232 (default: false).",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "tx_batch": {
+                    "description": "Messages per sendmmsg call (default: 64, at most 65535).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "tx_slots": {
+                    "description": "Transmit slots per worker (default: 2048).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "max_unsent_kb": {
+                    "description": "Unsent bytes a connection may queue on its socket, in KiB (default: 128).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "rx_batch": {
+                    "description": "Messages per recvmmsg call (default: 32, at most 65535).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "gso": {
+                    "description": "UDP GSO (default: true).",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "gro": {
+                    "description": "UDP GRO (default: false).",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "max_cwnd_in_mss": {
+                    "description": "Maximum congestion window in MSS (default: 860000).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "inline_copy_threshold": {
+                    "description": "Unshared write segments shorter than this many bytes are copied instead of referenced (default: 256; at most 65527).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
+        },
         "openmoq__moqx__config__ParsedQLogConfig": {
             "type": "object",
             "properties": {
@@ -1996,7 +2222,7 @@
                     ]
                 },
                 "cc_algo": {
-                    "description": "Congestion control algorithm (default: bbr). picoquic: bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno. mvfst: bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none.",
+                    "description": "Congestion control algorithm (default: bbr; bbr3 on mvfstr). picoquic: bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno. mvfst: bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none. mvfstr: bbr3, cubic, newreno.",
                     "anyOf": [
                         {
                             "type": "string"

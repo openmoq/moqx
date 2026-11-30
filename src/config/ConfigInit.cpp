@@ -13,8 +13,19 @@
 
 #include <iostream>
 #include <string>
+#include <utility>
 
 namespace openmoq::moqx::config {
+
+namespace {
+
+#if MOQX_WITH_MVFSTR
+constexpr bool kWithMvfstr = true;
+#else
+constexpr bool kWithMvfstr = false;
+#endif
+
+} // namespace
 
 std::string configSubcommandUsage() {
   return "  validate-config      Load and validate config, then exit\n"
@@ -47,6 +58,11 @@ folly::Expected<ResolvedConfig, int> handleConfigSubcommand(
   }
 
   auto result = resolveConfig(parsed);
+  if (result.hasValue()) {
+    if (auto error = checkListenerStacks(result.value().config, kWithMvfstr)) {
+      result = folly::makeUnexpected(std::move(*error));
+    }
+  }
   if (result.hasError()) {
     std::cerr << "Error: " << result.error() << std::endl;
     return folly::makeUnexpected(1);
@@ -70,6 +86,19 @@ folly::Expected<ResolvedConfig, int> handleConfigSubcommand(
   }
 
   return std::move(result.value());
+}
+
+std::optional<std::string> checkListenerStacks(const Config& config, bool withMvfstr) {
+  if (withMvfstr) {
+    return std::nullopt;
+  }
+  for (const auto& listener : config.listeners) {
+    if (listener.quicStack == QuicStack::Mvfstr) {
+      return "listener '" + listener.name +
+             "': quic_stack mvfstr: this moqx does not include the mvfstr server";
+    }
+  }
+  return std::nullopt;
 }
 
 } // namespace openmoq::moqx::config

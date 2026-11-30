@@ -265,14 +265,33 @@ $service_path_line
 )
 
 # Override to exercise the picoquic listener stack instead of the mvfst
-# default: MOQ_HARNESS_QUIC_STACK=picoquic. Picoquic rejects `insecure: true`
-# (openmoq/moxygen#176), so this also switches the listener to a real,
+# default: MOQ_HARNESS_QUIC_STACK=picoquic, or the mvfstr stack in builds that
+# have it: MOQ_HARNESS_QUIC_STACK=mvfstr. Both reject `insecure: true`
+# (openmoq/moxygen#176), so they also switch the listener to a real,
 # harness-generated cert.
 _QUIC_STACK = os.environ.get("MOQ_HARNESS_QUIC_STACK", "mvfst")
+if _QUIC_STACK not in ("mvfst", "picoquic", "mvfstr"):
+    raise SystemExit(
+        f"MOQ_HARNESS_QUIC_STACK must be mvfst, picoquic or mvfstr, got '{_QUIC_STACK}'"
+    )
+
+# Raw-QUIC actor mode, on mvfstr only: the mvfstr listener serves raw QUIC only,
+# so there every actor gets --quic_transport=true and speaks raw MoQT (moqt-NN
+# ALPNs) instead of WebTransport over HTTP/3. Actors on the other stacks keep
+# WebTransport.
+_TRANSPORT = "quic" if _QUIC_STACK == "mvfstr" else "wt"
+
+# The mvfstr listener's start line in the relay log (MoQMvfstrShardedServer),
+# once per listener at INFO.
+_MVFSTR_LISTENER_LINE = "mvfstr listener: serving "
+# How often expect_mvfstr_served reads /metrics: the listener check's 30 polls
+# plus one stats harvest period (1 s) for the mvfstr collector to report.
+_MVFSTR_HARVEST_PERIOD = 1.0
+_MVFSTR_SERVED_POLLS = 30 + round(_MVFSTR_HARVEST_PERIOD / POLL_INTERVAL)
 
 
 def _tls_config(tmpdir: Path) -> tuple[str, str, str]:
-    if _QUIC_STACK != "picoquic":
+    if _QUIC_STACK == "mvfst":
         return "", "    tls:\n      insecure: true\n", '        path: {prefix: "/"}\n'
     cert = tmpdir / "harness-cert.pem"
     key = tmpdir / "harness-key.pem"
@@ -300,12 +319,15 @@ def _tls_config(tmpdir: Path) -> tuple[str, str, str]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+    tls = f'    tls:\n      insecure: false\n      cert_file: "{cert}"\n      key_file: "{key}"\n'
+    if _QUIC_STACK == "mvfstr":
+        return "    quic_stack: mvfstr\n", tls, '        path: {prefix: "/"}\n'
     # picoquic's WebTransport endpoint table only matches exact paths
     # (moxygen openmoq/moxygen#170-adjacent); a prefix match registers no
     # endpoints at all and every connection is rejected.
     return (
         "    quic_stack: picoquic\n",
-        f'    tls:\n      insecure: false\n      cert_file: "{cert}"\n      key_file: "{key}"\n',
+        tls,
         '        path: {exact: "/moq-relay"}\n',
     )
 
@@ -425,6 +447,8 @@ class Actor:
                 f"--versions={self.harness.client_version}",
                 "--insecure",
             ]
+        if self.harness.transport == "quic":
+            argv.append("--quic_transport=true")
         return argv + self.flags
 
     def start(self):
@@ -524,6 +548,7 @@ class Harness:
                 "MOQT_CLIENT_VERSION is not declared in test/test_versions.sh"
             )
         self.quic_stack = _QUIC_STACK
+        self.transport = _TRANSPORT
         self.relays: dict[str, Relay] = {}
         self.actors: dict[str, Actor] = {}
         self.failures = 0
@@ -1156,6 +1181,66 @@ class Harness:
             self._fail(f"[{name} log] no line matches /{pattern}/")
             self._dump_relay_log(name)
 
+    def expect_mvfstr_listener(self, name, since=0):
+        """On mvfstr, the relay log since `since` (a relay_log_mark()) shows the
+        mvfstr start line for each of the relay's listeners, so a run that fell
+        back to another stack fails. A no-op on the other stacks."""
+        if self.quic_stack != "mvfstr":
+            return True
+        relay = self.relay_of("expect_mvfstr_listener", name)
+        missing = list(relay.listeners)
+        for _ in range(30):
+            lines = _lines(relay.log_path)[since:] if relay.log_path else []
+            starts = [line for line in lines if _MVFSTR_LISTENER_LINE in line]
+            missing = [
+                listener
+                for listener, port in relay.listeners.items()
+                if not any(f":{port} on " in line for line in starts)
+            ]
+            if not missing:
+                break
+            # Lines below WARN are written asynchronously.
+            time.sleep(POLL_INTERVAL)
+        if missing:
+            self._fail(
+                f"[{name} log] no mvfstr listener-start line for {', '.join(missing)}"
+            )
+            self._dump_relay_log(name)
+            return False
+        self._pass(
+            f"[{name} log] mvfstr listeners started: {', '.join(relay.listeners)}"
+        )
+        return True
+
+    def expect_mvfstr_served(self, name):
+        """expect_mvfstr_listener, then on the relay's /metrics an mvfstr collector
+        reporting (moqx_mvfstr_workers present) and at least one QUIC connection
+        created (moqx_quicConnectionsCreated_total >= 1). A no-op on the other
+        stacks."""
+        if self.quic_stack != "mvfstr":
+            return
+        if not self.expect_mvfstr_listener(name):
+            return
+        self.relay_of("expect_mvfstr_served", name)
+        workers = created = None
+        for _ in range(_MVFSTR_SERVED_POLLS):
+            workers = self._metric(name, "mvfstr_workers")
+            created = self._metric(name, "quicConnectionsCreated_total")
+            if workers is not None and created is not None and _cmp(created, "ge", 1):
+                self._pass(
+                    f"[{name} /metrics] mvfstr served a connection: "
+                    f"moqx_mvfstr_workers={workers}, "
+                    f"moqx_quicConnectionsCreated_total={created}"
+                )
+                return
+            time.sleep(POLL_INTERVAL)
+        self._fail(
+            f"[{name} /metrics] no connection served by mvfstr: "
+            f"moqx_mvfstr_workers={workers}, "
+            f"moqx_quicConnectionsCreated_total={created}"
+        )
+        self._dump_relay_log(name)
+
     def expect_no_errors(self, actor):
         bad = [line for line in _lines(actor.out_path) if _ACTOR_ERROR.search(line)]
         if bad:
@@ -1318,6 +1403,53 @@ class Harness:
             self._pass(f"[{name} /metrics] moqx_{metric}={got} ({op} {want})")
         else:
             self._fail(f"[{name} /metrics] moqx_{metric}={got}, want {op} {want}")
+
+    def wait_metric(self, name, metric, op, want, timeout=READY_TIMEOUT):
+        """expect_metric that waits up to <timeout> for the value to hold."""
+        self.relay_of("wait_metric", name)
+        got = None
+        for _ in _until(timeout):
+            got = self._metric(name, metric)
+            if got is not None and _cmp(got, op, want):
+                self._pass(f"[{name} /metrics] moqx_{metric}={got} ({op} {want})")
+                return
+        self._fail(
+            f"[{name} /metrics] moqx_{metric}={got}, want {op} {want} within {timeout:g}s"
+        )
+
+    def wait_metric_series(
+        self, name, prefix, present, timeout=READY_TIMEOUT, nonzero=False
+    ):
+        """Expect /metrics to carry a sample line starting with <prefix>
+        (present=True; waits up to <timeout> for one, with a value above 0 if
+        <nonzero>) or none (present=False; checked once)."""
+        self.relay_of("wait_metric_series", name)
+
+        def matches(line):
+            if not line.startswith(prefix):
+                return False
+            if not nonzero:
+                return True
+            try:
+                return float(line.rsplit(" ", 1)[-1]) > 0
+            except ValueError:
+                return False
+
+        found = []
+        body = None
+        for _ in _until(timeout if present else 0):
+            body = self._admin(name, "metrics")
+            found = [line for line in (body or "").splitlines() if matches(line)]
+            if found or (body is not None and not present):
+                break
+        if body is None:
+            self._fail(f"[{name} /metrics] request failed: {self._admin_error}")
+        elif bool(found) == present:
+            self._pass(f"[{name} /metrics] {len(found)} {prefix}* line(s)")
+        elif present:
+            self._fail(f"[{name} /metrics] no {prefix}* line within {timeout:g}s")
+        else:
+            self._fail(f"[{name} /metrics] {prefix}* lines on this stack: {found[:3]}")
 
     def expect_relay_alive(self, name):
         relay = self.relay_of("expect_relay_alive", name)

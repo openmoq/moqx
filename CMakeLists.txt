@@ -410,6 +410,39 @@ target_link_libraries(moqx_access_log_format PUBLIC
 
 target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
 
+# --- mvfstr stack (MOQX_WITH_MVFSTR, off by default) ---
+
+include(cmake/MvfstrRust.cmake)
+
+# The mvfstr stack's C++ (src/transport/mvfstr): the EventBase host over the Rust staticlib, and the
+# WebTransport sessions and workers over it.
+if(MOQX_WITH_MVFSTR)
+  add_library(moqx_mvfstr_transport STATIC
+    src/transport/mvfstr/MvfstrEvbHost.cpp
+    src/transport/mvfstr/MvfstrWorker.cpp
+    src/transport/mvfstr/MvfstrWtSession.cpp
+    src/transport/mvfstr/MoQMvfstrShardedServer.cpp
+  )
+  target_include_directories(moqx_mvfstr_transport
+    PUBLIC
+      ${PROJECT_SOURCE_DIR}/src
+  )
+  target_link_libraries(moqx_mvfstr_transport
+    PUBLIC
+      ${MOQX_MVFSTR_LINK}
+      Folly::folly_io_async_async_base
+      proxygen::proxygen_http_webtransport_wt_util
+      proxygen::proxygen_http_webtransport_wt_stream_manager
+      mvfst::mvfst_priority_http_priority_queue
+      moxygen::moxygen_moq_server_base
+      moxygen::moxygen_events_moq_folly_executor_impl
+    PRIVATE
+      Folly::folly_io_iobuf
+      moxygen::moxygen_moq_versions
+  )
+  target_link_libraries(moqx_mvfstr_transport PRIVATE moqx_warnings)
+endif()
+
 # --- Core library ---
 
 add_library(moqx_core STATIC
@@ -513,6 +546,15 @@ target_link_libraries(moqx_core PRIVATE moqx_warnings)
 # PUBLIC so dependents can include moqx/Version.h.
 target_link_libraries(moqx_core PUBLIC moqx_version)
 
+if(MOQX_WITH_MVFSTR)
+  target_sources(moqx_core PRIVATE src/MoqxMvfstrRelayServer.cpp)
+  target_link_libraries(moqx_core PUBLIC moqx_mvfstr_transport)
+  # MoqxServerFactory.h builds the mvfstr branch only in builds with the mvfstr stack.
+  target_compile_definitions(moqx_core PUBLIC MOQX_WITH_MVFSTR=1)
+  # Next to PicoQuicStatsCollector.cpp in the list above when MOQX_WITH_MVFSTR is on.
+  target_sources(moqx_core PRIVATE src/stats/MvfstrStatsCollector.cpp)
+endif()
+
 # --- Config types (resolved Config structs, header-only, no rfl dependency) ---
 # Library consumers that only need the Config API link this.
 
@@ -563,6 +605,11 @@ target_link_libraries(moqx_config_loader PRIVATE
 )
 
 target_link_libraries(moqx_config_loader PRIVATE moqx_warnings)
+
+if(MOQX_WITH_MVFSTR)
+  # The config subcommands refuse mvfstr listeners only in builds without the mvfstr stack.
+  target_compile_definitions(moqx_config_loader PRIVATE MOQX_WITH_MVFSTR=1)
+endif()
 
 # --- Main executable ---
 

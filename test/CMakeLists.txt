@@ -179,6 +179,10 @@ moqx_add_gtest(moqx_admin_stats_test
     Folly::folly_executors_manual_executor
 )
 target_include_directories(moqx_admin_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+# The mvfstr stack's collector, only in a build with MOQX_WITH_MVFSTR=ON.
+if(MOQX_WITH_MVFSTR)
+  target_sources(moqx_admin_stats_test PRIVATE stats/MvfstrStatsCollectorTest.cpp)
+endif()
 
 moqx_add_gtest(moqx_config_test
   SRCS
@@ -206,7 +210,8 @@ moqx_add_gtest(moqx_logging_test
 # Registers an integration test once per QUIC stack. The mvfst run keeps the
 # plain name; the picoquic run gets a _picoquic suffix and selects the stack
 # through MOQ_HARNESS_QUIC_STACK, which the Python harness and the shell tests
-# both read. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
+# both read, and builds with the mvfstr stack (MOQX_WITH_MVFSTR) add an _mvfstr run the same
+# way. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
 # that pins the clients through MOQ_HARNESS_MOQT_VERSION. All variants claim
 # the same ports from test/test_ports.sh, so a RESOURCE_LOCK keeps ctest from
 # running them at the same time.
@@ -215,8 +220,12 @@ function(moqx_add_dual_stack_test name)
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
   endif()
+  set(stacks mvfst picoquic)
+  if(MOQX_WITH_MVFSTR)
+    list(APPEND stacks mvfstr)
+  endif()
   foreach(version ${ARG_MOQT_VERSIONS})
-    foreach(stack mvfst picoquic)
+    foreach(stack ${stacks})
       set(test_name "${name}")
       if(NOT version STREQUAL "16")
         string(APPEND test_name "_d${version}")
@@ -312,6 +321,23 @@ add_test(
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
 )
 
+# The mvfstr stack's bench knobs in scripts/moqx-run.sh: dry runs render the bench template, and
+# moqx validates the result; binds no port and runs no stack.
+add_test(
+  NAME moqx_run_mvfstr_knobs
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_moqx_run.sh $<TARGET_FILE:moqx>
+          $<BOOL:${MOQX_WITH_MVFSTR}>
+)
+# The script exits 77 when envsubst, which moqx-run.sh renders with, is not installed.
+set_tests_properties(moqx_run_mvfstr_knobs PROPERTIES SKIP_RETURN_CODE 77)
+
+# The scenarios scripts/pgo/train.sh trains, mvfstr's only for a build with the stack: dry runs
+# on stand-in build directories, which start nothing.
+add_test(
+  NAME pgo_train_scenarios
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_pgo_train.sh
+)
+
 moqx_add_dual_stack_test(admin_info_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_info.sh $<TARGET_FILE:moqx>
 )
@@ -344,6 +370,14 @@ moqx_add_dual_stack_test(admin_cache_purge_concurrency_test
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+# Session and QUIC connection gauges follow the clients alike on every stack, and only the mvfstr
+# stack exports moqx_mvfstr_* series.
+moqx_add_dual_stack_test(relay_session_metrics
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_session_metrics.py $<TARGET_FILE:moqx>
+  TIMEOUT 90
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 # TrackFilterLoadTest: requires a live relay process.
 # Run manually: ./track_filter_load_test --relay_url=https://localhost:9668/moq-relay
 # Build it on demand (`ninja track_filter_load_test`); the default build and
@@ -362,3 +396,8 @@ target_link_libraries(track_filter_load_test PRIVATE
   moxygen::moxygen_moq_relay_session
   moxygen::moxygen_util_insecure_verifier_dangerous_do_not_use_in_production
 )
+
+# mvfstr stack tests (test/transport/mvfstr), registered only when the stack is built.
+if(MOQX_WITH_MVFSTR)
+  add_subdirectory(transport/mvfstr)
+endif()

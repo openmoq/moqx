@@ -48,6 +48,8 @@ def run(h):
     h.expect_relay_alive("C")
 
     pub.stop()
+    for name in ("A", "B", "C"):
+        h.expect_mvfstr_served(name)
 
 
 main(run, base_port_key="hops")

@@ -36,6 +36,7 @@ cluster:                   # optional; MoQ Cluster negotiation and Hop ID
 listener_defaults:         # optional; QUIC defaults inherited by all listeners
   quic: { ... }
   mvfst: { ... }           # mvfst listeners only
+  mvfstr: { ... }          # mvfstr listeners only
 
 listeners:                 # required; at least one
   main: { ... }
@@ -81,7 +82,8 @@ BPF steering off; see [tuning.md](tuning.md#relay-config).
 
 Each listener binds a port and accepts connections: MOQT over native QUIC and
 over HTTP/3 WebTransport, or, with `quic_stack: proxygen_qmux`, MOQT over QMux
-on TCP at the `udp.socket` address. HTTP/2 WebTransport is planned
+on TCP at the `udp.socket` address, or, with `quic_stack: mvfstr`, MOQT over
+native QUIC only. HTTP/2 WebTransport is planned
 ([#152](https://github.com/openmoq/moqx/issues/152)).
 
 `listeners` is a map keyed by listener name:
@@ -97,14 +99,31 @@ listeners:
       cert_file: /etc/moqx/cert.pem
       key_file:  /etc/moqx/key.pem
     endpoint: /moq-relay
-    quic_stack: mvfst         # optional; mvfst (default), picoquic or proxygen_qmux
+    quic_stack: mvfst         # optional; mvfst (default), picoquic, proxygen_qmux or mvfstr
     moqt_versions: []         # optional; empty = default [16]
     quic: { ... }             # optional; overrides listener_defaults.quic
     mvfst: { ... }            # optional; overrides listener_defaults.mvfst
+    mvfstr: { ... }           # optional; overrides listener_defaults.mvfstr
 ```
 
 **TLS:** For development only, `tls: {insecure: true}` skips certificate
-verification. This is incompatible with `quic_stack: picoquic`.
+verification. This is incompatible with `quic_stack: picoquic` and
+`quic_stack: mvfstr`.
+
+**quic_stack: mvfstr** runs the listener on mvfstr (see
+[mvfstr Settings](#mvfstr-settings)) and needs a moqx built with
+`-DMOQX_WITH_MVFSTR=ON` ([BUILD.md](/BUILD.md#mvfstr-stack-optional)); a build
+without it rejects such a listener, at startup and in `validate-config`. The
+listener serves MOQT over native QUIC only, with the `moqt-*` ALPNs of its
+`moqt_versions`: it has no HTTP/3 WebTransport, so WebTransport clients cannot
+connect to it. Its start line in the log says so. Its TLS needs a certificate
+and key, from `cert_file` and `key_file`; `insecure: true` and `pkcs12_file` are
+rejected. An `mvfst:` block on an mvfstr listener is ignored with a warning.
+When a config has mvfstr listeners and no mvfst listener,
+`listener_defaults.mvfst` and `mvfst_bpf_steering` are ignored with a warning
+too; in a config with mvfst listeners they apply to those. One moqx process
+serves at most 61 mvfstr listeners, and a config with more is rejected. A
+config with mvfstr listeners runs at most 256 `threads`.
 
 **moqt_versions:**: Supports 16, 18 and 22; any other value is rejected. Order is server ALPN preference: the relay picks the first listed draft the client also offers.
 Draft 22 support is partial: moxygen implements only part of the draft,
@@ -130,20 +149,28 @@ Set under `listener_defaults.quic` (global defaults) or `listeners.<name>.quic`
 | `max_bidi_streams` | 16 | Max concurrent bidirectional streams. Warning if < 16. |
 | `idle_timeout_ms` | 30000 | QUIC idle timeout in ms. Warning if < 5000. |
 | `max_ack_delay_us` | 25000 | Max ACK delay (μs). mvfst ignores this (logs at DBG1). |
-| `min_ack_delay_us` | 1000 | Min ACK delay (μs). Must be ≤ `max_ack_delay_us`. |
+| `min_ack_delay_us` | 1000 | Min ACK delay (μs). Must be ≤ `max_ack_delay_us` (not checked on mvfstr listeners, which ignore it). |
 | `default_stream_priority` | 2 | Default stream priority. |
 | `default_datagram_priority` | 1 | Default datagram priority. |
-| `cc_algo` | `bbr` | Congestion control algorithm (see below). |
+| `cc_algo` | `bbr` (`bbr3` on mvfstr) | Congestion control algorithm (see below). |
 
 **Congestion control algorithms by stack:**
 - `mvfst`: `bbr`, `bbr2`, `bbr2modular`, `bbr3`, `copa`, `cubic`, `newreno`
 - `picoquic`: `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`, `fast`, `newreno`,
 `prague`, `reno`
+- `mvfstr`: `bbr3` (default), `cubic`, `newreno`
+
+mvfst's `bbr` is BBRv1, which mvfstr does not have, so an mvfstr listener
+refuses `cc_algo: bbr` and names `bbr3` in the error. A config whose
+`listener_defaults.quic` sets `cc_algo: bbr` for its other listeners gives each
+mvfstr listener its own `quic: {cc_algo: bbr3}` (or `cubic`, `newreno`), which
+overrides the inherited value.
 
 ### mvfst Settings
 
 Set under `listener_defaults.mvfst` or `listeners[n].mvfst`. Only mvfst
-listeners use them; picoquic listeners ignore the block.
+listeners use them; picoquic listeners ignore the block, and mvfstr listeners
+ignore their own `mvfst:` block with a warning.
 
 | Field | Default | Notes |
 |---|---|---|
@@ -160,6 +187,56 @@ listeners use them; picoquic listeners ignore the block.
 
 Congestion control tunables nest under `bbr`, `bbr2`, `cubic`, `copa` and `l4s`;
 `moqx dump-config-schema` lists them with descriptions.
+
+### mvfstr Settings
+
+Set under `listener_defaults.mvfstr` or `listeners[n].mvfstr`. Only mvfstr
+listeners use them; the other stacks ignore the block. The admin server's
+`/config` shows an `mvfstr` object on every listener, whatever its stack, as it
+shows an `mvfst` object.
+
+[mvfstr](https://github.com/meta/mvfst/tree/main/mvfstr) is a QUIC
+implementation in Rust from the mvfst repository, under the MIT license. Its
+endpoint driver runs on the runtime of
+[Roxygen](https://github.com/facebookincubator/roxygen), Meta's HTTP library
+for Rust, also under the MIT license.
+
+**Kernel release:** packets carry SO_TXTIME release times and the root fq qdisc
+sends each at its time. `txtime: auto` counts a device as releasing packets at
+those times only when its root qdisc is `fq`, or `mq` whose children are all
+`fq`. Without kernel release, mvfstr paces in userspace when `pacing` is on.
+
+A value outside the range a field's notes give is a config error.
+
+| Field | Default | Notes |
+|---|---|---|
+| `txtime` | `auto` | Kernel release. `auto`: on when, at the listener's start, every up, non-loopback device that carries a unicast route has such a root qdisc, else off; `on`: always, and the listener fails to start if its socket refuses SO_TXTIME; `off`: no kernel release, so pacing, when on, runs in userspace. |
+| `build_horizon_us` | 2000 | How far ahead of its release time a packet may be built under kernel release, in μs, 1 to 1000000. |
+| `release_hold_us` | 0 | How long the socket may hold built packets under kernel release so that one `sendmmsg` carries those of many connections, in μs. 0 = off; at most 1000000. |
+| `pacing` | `true` | Pace each connection's sends. Required with `cc_algo: bbr3`. |
+| `steering` | `cid` | How datagrams reach the IO thread that holds their connection. `cid`: by connection ID, so connections may migrate; `tuple`: the kernel's reuseport hash, and connections ask the peer not to migrate. |
+| `work_budget_us` | 250 | Time the mvfstr listeners of an IO thread may run per event-loop iteration of that thread, in μs. The mvfstr listeners of an IO thread share one budget, sized by the first of them with a nonzero value that starts there, so listeners that set different nonzero values get a config warning. 0 = none of the listener's own: its work is not counted, but once the thread's budget is spent it waits for the next iteration with the rest; with 0 on every mvfstr listener, no limit. At most 1000000. |
+| `udp_socket_buffer_bytes` | 16777216 (16 MiB) | UDP socket send and receive buffer, in bytes; 0 = the default; at most 2147483647. The kernel caps it at `net.core.wmem_max`/`rmem_max`; the listener reads back what it got and logs a warning when that is less; see [tuning.md](tuning.md#socket-buffers-the-relay-asks-for). |
+| `ignore_path_mtu` | `false` | `true`: 1232-byte datagrams until the peer's transport parameters are processed, then the peer's maximum UDP payload, at most 1452 bytes. `false`: 1232-byte datagrams. Only for networks with a known MTU. |
+| `tx_batch` | 64 | Messages per `sendmmsg` call, 1 to 65535. |
+| `tx_slots` | 2048 | Transmit buffers of one datagram each, per listener and IO thread; 1 to 4294967295. |
+| `max_unsent_kb` | 128 | Built bytes one connection may have waiting on its socket, in KiB; 1 to 4194303. |
+| `rx_batch` | 32 | Messages per `recvmmsg` call, 1 to 65535. |
+| `gso` | `true` | Send with UDP GSO. |
+| `gro` | `false` | Receive with UDP GRO. |
+| `max_cwnd_in_mss` | 860000 | Congestion window cap, in MSS; 1 to 4294967295. |
+| `inline_copy_threshold` | 256 | Unshared write segments shorter than this many bytes are copied instead of referenced; at most 65527. |
+
+An mvfstr listener whose own `quic:` block sets `min_ack_delay_us`,
+`default_stream_priority` or `default_datagram_priority` gets a warning, since
+mvfstr does not use them. From the `quic:` block, mvfstr listeners use
+`max_data`, `max_stream_data`, `max_uni_streams`, `max_bidi_streams`,
+`idle_timeout_ms`, `max_ack_delay_us` and `cc_algo`, within the bounds mvfstr
+takes: `max_data`, `max_stream_data` and `idle_timeout_ms` below 2^62,
+`max_uni_streams` and `max_bidi_streams` at most 2^60, and `max_ack_delay_us`
+at most 16383000, past which a value is a config
+error. Their transport statistics are on `/metrics`; see
+[docs/metrics.md](metrics.md#mvfstr-transport).
 
 ---
 

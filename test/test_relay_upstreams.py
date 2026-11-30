@@ -42,6 +42,8 @@ def run(h):
 
     pub_b.stop()
     pub_c.stop()
+    for name in ("A", "B", "C"):
+        h.expect_mvfstr_served(name)
 
 
 main(run, base_port_key="upstreams")

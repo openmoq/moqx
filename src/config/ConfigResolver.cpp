@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <random>
 #include <sstream>
@@ -44,6 +45,8 @@ QuicStack parseQuicStack(const std::optional<ParsedQuicStack>& stack) {
     return QuicStack::Picoquic;
   case ParsedQuicStack::value_of<"proxygen_qmux">():
     return QuicStack::ProxygenQmux;
+  case ParsedQuicStack::value_of<"mvfstr">():
+    return QuicStack::Mvfstr;
   }
   return QuicStack::Mvfst;
 }
@@ -373,18 +376,22 @@ void validateListener(
       warnings
   );
 
-  const bool picoquic = parseQuicStack(listener.quic_stack.value()) == QuicStack::Picoquic;
-  if (picoquic && listener.tls.value().insecure.value()) {
+  // picoquic and the mvfstr stack (rustls from PEM) both need a certificate and key file.
+  const auto stack = parseQuicStack(listener.quic_stack.value());
+  const char* pemOnlyStack = stack == QuicStack::Picoquic ? "picoquic"
+                             : stack == QuicStack::Mvfstr ? "mvfstr"
+                                                          : nullptr;
+  if (pemOnlyStack && listener.tls.value().insecure.value()) {
     errors.push_back(
-        "Listener '" + listener.name.value() +
-        "': quic_stack \"picoquic\" requires real TLS credentials (insecure: true is not supported)"
+        "Listener '" + listener.name.value() + "': quic_stack \"" + pemOnlyStack +
+        "\" requires real TLS credentials (insecure: true is not supported)"
     );
   }
   const auto& pkcs12File = listener.tls.value().pkcs12_file.value();
-  if (picoquic && pkcs12File.has_value() && !pkcs12File->empty()) {
+  if (pemOnlyStack && pkcs12File.has_value() && !pkcs12File->empty()) {
     errors.push_back(
-        "Listener '" + listener.name.value() +
-        "': quic_stack \"picoquic\" does not support pkcs12_file yet; use cert_file/key_file"
+        "Listener '" + listener.name.value() + "': quic_stack \"" + pemOnlyStack +
+        "\" does not support pkcs12_file yet; use cert_file/key_file"
     );
   }
   if (const auto& versions = listener.moqt_versions.value(); versions.has_value()) {
@@ -1349,6 +1356,58 @@ MvfstConfig mergeMvfstConfig(
   return result;
 }
 
+void applyMvfstrOverride(MvfstrConfig& base, const ParsedMvfstrConfig& overlay) {
+  if (const auto& v = overlay.txtime.value()) {
+    const auto name = v->name();
+    base.txtime = name == "on"    ? MvfstrTxtime::On
+                  : name == "off" ? MvfstrTxtime::Off
+                                  : MvfstrTxtime::Auto;
+  }
+  if (auto v = overlay.build_horizon_us.value())
+    base.buildHorizonUs = *v;
+  if (auto v = overlay.release_hold_us.value())
+    base.releaseHoldUs = *v;
+  if (auto v = overlay.pacing.value())
+    base.pacing = *v;
+  if (const auto& v = overlay.steering.value()) {
+    base.steering = v->name() == "tuple" ? MvfstrSteering::Tuple : MvfstrSteering::Cid;
+  }
+  if (auto v = overlay.work_budget_us.value())
+    base.workBudgetUs = *v;
+  if (auto v = overlay.udp_socket_buffer_bytes.value())
+    base.udpSocketBufferBytes = *v == 0 ? MvfstrConfig{}.udpSocketBufferBytes : *v;
+  if (auto v = overlay.ignore_path_mtu.value())
+    base.ignorePathMtu = *v;
+  if (auto v = overlay.tx_batch.value())
+    base.txBatch = *v;
+  if (auto v = overlay.tx_slots.value())
+    base.txSlots = *v;
+  if (auto v = overlay.max_unsent_kb.value())
+    base.maxUnsentKb = *v;
+  if (auto v = overlay.rx_batch.value())
+    base.rxBatch = *v;
+  if (auto v = overlay.gso.value())
+    base.gso = *v;
+  if (auto v = overlay.gro.value())
+    base.gro = *v;
+  if (auto v = overlay.max_cwnd_in_mss.value())
+    base.maxCwndInMss = *v;
+  if (auto v = overlay.inline_copy_threshold.value())
+    base.inlineCopyThreshold = *v;
+}
+
+MvfstrConfig mergeMvfstrConfig(
+    const std::optional<ParsedMvfstrConfig>& defaults,
+    const std::optional<ParsedMvfstrConfig>& perListener
+) {
+  MvfstrConfig result; // starts with C++ struct defaults
+  if (defaults)
+    applyMvfstrOverride(result, *defaults);
+  if (perListener)
+    applyMvfstrOverride(result, *perListener);
+  return result;
+}
+
 void validateQuicConfig(
     const QuicConfig& quic,
     QuicStack stack,
@@ -1380,14 +1439,53 @@ void validateQuicConfig(
         ") is very aggressive (< 5000ms)"
     );
   }
-  if (quic.maxAckDelayUs < quic.minAckDelayUs) {
+  // mvfstr ignores min_ack_delay_us, so only the other stacks order the two.
+  if (stack != QuicStack::Mvfstr && quic.maxAckDelayUs < quic.minAckDelayUs) {
     errors.push_back(
         context + " quic: max_ack_delay_us (" + std::to_string(quic.maxAckDelayUs) +
         ") must be >= min_ack_delay_us (" + std::to_string(quic.minAckDelayUs) + ")"
     );
   }
+  // What mvfstr's transport config refuses, so that a listener the resolver passes also starts.
+  if (stack == QuicStack::Mvfstr) {
+    auto atMost = [&](const char* field, uint64_t value, uint64_t limit, const char* why) {
+      if (value > limit) {
+        errors.push_back(
+            context + " quic: " + field + " (" + std::to_string(value) + ") must be at most " +
+            std::to_string(limit) + " on quic_stack mvfstr (" + why + ")"
+        );
+      }
+    };
+    atMost(
+        "max_ack_delay_us",
+        quic.maxAckDelayUs,
+        kMvfstrMaxAckDelayUs,
+        "it is advertised in whole milliseconds, below 2^14"
+    );
+    atMost("max_uni_streams", quic.maxUniStreams, kMvfstrMaxStreams, "2^60, RFC 9000's limit");
+    atMost("max_bidi_streams", quic.maxBidiStreams, kMvfstrMaxStreams, "2^60, RFC 9000's limit");
+    atMost("max_data", quic.maxData, kMvfstrMaxWindow, "a QUIC varint, below 2^62");
+    atMost("max_stream_data", quic.maxStreamData, kMvfstrMaxWindow, "a QUIC varint, below 2^62");
+    atMost(
+        "idle_timeout_ms",
+        quic.idleTimeoutMs,
+        kMvfstrMaxIdleTimeoutMs,
+        "a QUIC varint, below 2^62"
+    );
+  }
   // qmux runs over TCP, so QUIC congestion-control selection does not apply.
   if (stack == QuicStack::ProxygenQmux) {
+    return;
+  }
+  // mvfst's "bbr" is BBRv1; the mvfstr stack has BBRv3 only, under its own name. The value may
+  // come from listener_defaults.quic, which a cc_algo in the listener's own quic: block overrides.
+  if (stack == QuicStack::Mvfstr && quic.ccAlgo == "bbr") {
+    errors.push_back(
+        context +
+        " quic: cc_algo 'bbr' is not valid for quic_stack mvfstr; use bbr3 (valid: bbr3, cubic, "
+        "newreno). A cc_algo in the listener's own quic: block overrides one inherited from "
+        "listener_defaults.quic"
+    );
     return;
   }
   // (excluded: mvfst "custom"/"staticcwnd" require programmatic setup)
@@ -1395,10 +1493,14 @@ void validateQuicConfig(
       {"bbr", "bbr1", "c4", "cubic", "dcubic", "fast", "newreno", "prague", "reno"};
   static const std::unordered_set<std::string> kMvfstCcAlgos =
       {"bbr", "bbr2", "bbr2modular", "bbr3", "copa", "cubic", "newreno", "none"};
-  const auto& validAlgos = (stack == QuicStack::Picoquic) ? kPicoCcAlgos : kMvfstCcAlgos;
-  const auto& validList = (stack == QuicStack::Picoquic)
-                              ? "bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno"
-                              : "bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none";
+  static const std::unordered_set<std::string> kMvfstrCcAlgos = {"bbr3", "cubic", "newreno"};
+  const auto& validAlgos = stack == QuicStack::Picoquic ? kPicoCcAlgos
+                           : stack == QuicStack::Mvfstr ? kMvfstrCcAlgos
+                                                        : kMvfstCcAlgos;
+  const auto& validList =
+      stack == QuicStack::Picoquic ? "bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno"
+      : stack == QuicStack::Mvfstr ? "bbr3, cubic, newreno"
+                                   : "bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none";
   if (!validAlgos.count(quic.ccAlgo)) {
     errors.push_back(
         context + " quic: cc_algo '" + quic.ccAlgo +
@@ -1450,6 +1552,47 @@ void validateMvfstConfig(
   }
 }
 
+// The values the mvfstr worker cannot take (it narrows the batch sizes to 16 bits, the unsent cap
+// to 32-bit bytes and the window cap to 32 bits, and a socket buffer option takes an int), and
+// pacing off with BBRv3, which needs pacing as mvfst's BBR family does.
+void validateMvfstrConfig(
+    const MvfstrConfig& mvfstr,
+    const QuicConfig& quic,
+    const std::string& context,
+    std::vector<std::string>& errors
+) {
+  auto range = [&](const char* field, uint64_t value, uint64_t lo, uint64_t hi) {
+    if (value < lo || value > hi) {
+      errors.push_back(
+          context + " mvfstr: " + field + " (" + std::to_string(value) + ") must be in [" +
+          std::to_string(lo) + ", " + std::to_string(hi) + "]"
+      );
+    }
+  };
+  range("tx_batch", mvfstr.txBatch, 1, UINT16_MAX);
+  range("rx_batch", mvfstr.rxBatch, 1, UINT16_MAX);
+  range("tx_slots", mvfstr.txSlots, 1, UINT32_MAX);
+  range("max_unsent_kb", mvfstr.maxUnsentKb, 1, UINT32_MAX / 1024);
+  range("max_cwnd_in_mss", mvfstr.maxCwndInMss, 1, UINT32_MAX);
+  range("build_horizon_us", mvfstr.buildHorizonUs, 1, kMvfstrMaxBuildHorizonUs);
+  range("release_hold_us", mvfstr.releaseHoldUs, 0, kMvfstrMaxReleaseHoldUs);
+  range("work_budget_us", mvfstr.workBudgetUs, 0, kMvfstrMaxWorkBudgetUs);
+  range("inline_copy_threshold", mvfstr.inlineCopyThreshold, 0, kMvfstrMaxInlineCopyThreshold);
+  range(
+      "udp_socket_buffer_bytes",
+      mvfstr.udpSocketBufferBytes,
+      0,
+      static_cast<uint64_t>(std::numeric_limits<int>::max())
+  );
+  if (!mvfstr.pacing && quic.ccAlgo == "bbr3") {
+    errors.push_back(
+        context +
+        " mvfstr: pacing: false is incompatible with cc_algo 'bbr3' (bbr3 requires pacing; cubic "
+        "and newreno may run unpaced)"
+    );
+  }
+}
+
 // For pico listeners, h3zero routes WebTransport CONNECT by prefix-up-to-'?'
 // path matching. Only exact service paths can be registered as WT endpoints;
 // prefix-path service rules will not route any pico connections.
@@ -1497,6 +1640,7 @@ ListenerConfig resolveListener(
     const ParsedListenerConfig& listener,
     const QuicConfig& quic,
     const MvfstConfig& mvfst,
+    const MvfstrConfig& mvfstr,
     std::optional<TlsMaterial> material
 ) {
   const auto& sock = listener.udp.value().socket.value();
@@ -1520,6 +1664,7 @@ ListenerConfig resolveListener(
       .quicStack = quicStack,
       .quic = quic,
       .mvfst = mvfst,
+      .mvfstr = mvfstr,
   };
 }
 
@@ -1602,13 +1747,20 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   // Extract listener_defaults for use in per-listener merge
   std::optional<ParsedQuicConfig> quicDefaults;
   std::optional<ParsedMvfstConfig> mvfstDefaults;
+  std::optional<ParsedMvfstrConfig> mvfstrDefaults;
   if (auto ld = config.listener_defaults.value()) {
     quicDefaults = ld->quic.value();
     mvfstDefaults = ld->mvfst.value();
+    mvfstrDefaults = ld->mvfstr.value();
   }
 
   std::vector<QuicConfig> mergedQuicConfigs;
   std::vector<MvfstConfig> mergedMvfstConfigs;
+  std::vector<MvfstrConfig> mergedMvfstrConfigs;
+  std::vector<std::string> mvfstrListenerNames;
+  bool hasMvfstListener = false;
+  // Each mvfstr listener's name and merged work_budget_us, in config order.
+  std::vector<std::pair<std::string, uint32_t>> mvfstrBudgets;
   std::vector<std::optional<TlsMaterial>> listenerTlsMaterials;
   std::vector<std::string> listenerNames; // unique, in config.listeners order
   std::unordered_set<std::string> picoListenerNames;
@@ -1650,9 +1802,49 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       }
       auto quic = mergeQuicConfig(quicDefaults, listener.quic.value());
       const auto stack = parseQuicStack(listener.quic_stack.value());
-      validateQuicConfig(quic, stack, "Listener '" + listener.name.value() + "'", errors, warnings);
+      const std::string label = "Listener '" + listener.name.value() + "'";
+      if (stack == QuicStack::Mvfstr) {
+        // mvfstr listeners default to BBRv3, unless cc_algo is set at either level.
+        const bool ccSet = (quicDefaults && quicDefaults->cc_algo.value()) ||
+                           (listener.quic.value() && listener.quic.value()->cc_algo.value());
+        if (!ccSet) {
+          quic.ccAlgo = "bbr3";
+        }
+        mvfstrListenerNames.push_back(listener.name.value());
+        // listener_defaults.mvfst and mvfst_bpf_steering are checked after the loop: they are
+        // ignored only when no mvfst listener uses them.
+        if (listener.mvfst.value()) {
+          warnings.push_back(
+              label + ": its mvfst: block is ignored on quic_stack mvfstr (use mvfstr:)"
+          );
+        }
+        // mvfstr advertises no minimum ACK delay and has no default priorities. Only the
+        // listener's own quic: block warns: listener_defaults.quic also serves the other stacks.
+        if (const auto& own = listener.quic.value()) {
+          const std::pair<bool, const char*> unused[] = {
+              {own->min_ack_delay_us.value().has_value(), "min_ack_delay_us"},
+              {own->default_stream_priority.value().has_value(), "default_stream_priority"},
+              {own->default_datagram_priority.value().has_value(), "default_datagram_priority"},
+          };
+          for (const auto& [set, field] : unused) {
+            if (set) {
+              warnings.push_back(
+                  label + ": quic: " + field + " is not used on quic_stack mvfstr; it is ignored"
+              );
+            }
+          }
+        }
+      } else if (stack == QuicStack::Mvfst) {
+        hasMvfstListener = true;
+      }
+      validateQuicConfig(quic, stack, label, errors, warnings);
       mergedQuicConfigs.push_back(quic);
       mergedMvfstConfigs.push_back(mergeMvfstConfig(mvfstDefaults, listener.mvfst.value()));
+      mergedMvfstrConfigs.push_back(mergeMvfstrConfig(mvfstrDefaults, listener.mvfstr.value()));
+      if (stack == QuicStack::Mvfstr) {
+        validateMvfstrConfig(mergedMvfstrConfigs.back(), quic, label, errors);
+        mvfstrBudgets.emplace_back(listener.name.value(), mergedMvfstrConfigs.back().workBudgetUs);
+      }
       // mvfst tunables don't apply to picoquic (PicoTransportConfig) or qmux
       // (TCP); validating them on those stacks only yields spurious errors.
       if (stack == QuicStack::Mvfst) {
@@ -1673,6 +1865,42 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
           }
         }
       }
+    }
+  }
+
+  // === mvfstr listeners: the process-wide limit and the settings they share ===
+  if (mvfstrListenerNames.size() > kMaxMvfstrListeners) {
+    errors.push_back(
+        std::to_string(mvfstrListenerNames.size()) +
+        " listeners have quic_stack mvfstr; one moqx process serves at most " +
+        std::to_string(kMaxMvfstrListeners) + " mvfstr listeners"
+    );
+  }
+  if (!mvfstrListenerNames.empty()) {
+    // Each IO thread runs one work budget for all its mvfstr listeners, sized by the first of them
+    // with a nonzero value that starts there, so a different nonzero value on a later listener has
+    // no effect.
+    std::vector<std::string> budgets;
+    std::unordered_set<uint32_t> distinct;
+    for (const auto& [name, budget] : mvfstrBudgets) {
+      if (budget != 0) {
+        distinct.insert(budget);
+        budgets.push_back(name + ": " + std::to_string(budget));
+      }
+    }
+    if (distinct.size() > 1) {
+      warnings.push_back(
+          "mvfstr listeners set different work_budget_us (" + folly::join(", ", budgets) +
+          "); the mvfstr listeners of an IO thread share one budget, sized by the first of them "
+          "with a nonzero value that starts there"
+      );
+    }
+    if (mvfstDefaults && !hasMvfstListener) {
+      warnings.push_back(
+          "listener_defaults.mvfst is ignored: no listener has quic_stack mvfst, and the mvfstr "
+          "listeners (" +
+          folly::join(", ", mvfstrListenerNames) + ") take mvfstr:"
+      );
     }
   }
 
@@ -1737,6 +1965,15 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     errors.push_back("threads must be >= 1");
   }
 
+  if (!mvfstrListenerNames.empty() && threads > kMvfstrMaxThreads) {
+    errors.push_back(
+        "threads (" + std::to_string(threads) + ") must be at most " +
+        std::to_string(kMvfstrMaxThreads) +
+        " in a config with quic_stack mvfstr listeners: mvfstr numbers its workers, one per IO "
+        "thread, in 8 bits"
+    );
+  }
+
   const bool useRelayThread = config.use_relay_thread.value().value_or(true);
   if (threads > 1 && !useRelayThread) {
     errors.push_back("use_relay_thread must be true when threads > 1");
@@ -1748,6 +1985,14 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   }
 
   const bool mvfstBpfSteering = config.mvfst_bpf_steering.value().value_or(true);
+  if (config.mvfst_bpf_steering.value().has_value() && !mvfstrListenerNames.empty() &&
+      !hasMvfstListener) {
+    warnings.push_back(
+        "mvfst_bpf_steering is ignored: no listener has quic_stack mvfst, and the mvfstr "
+        "listeners (" +
+        folly::join(", ", mvfstrListenerNames) + ") steer with mvfstr: steering"
+    );
+  }
 
   // === Validate logging ===
   if (config.logging.value().has_value()) {
@@ -1958,6 +2203,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
                           listeners[i],
                           mergedQuicConfigs[i],
                           mergedMvfstConfigs[i],
+                          mergedMvfstrConfigs[i],
                           std::move(listenerTlsMaterials[i])
                       ));
                     }

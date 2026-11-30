@@ -5,6 +5,8 @@ BINARY="${1:-$(dirname "$0")/../build/default/moqx}"
 TESTDIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test_ports.sh
 source "$(dirname "$0")/test_ports.sh"
+# shellcheck source=test_quic_stack.sh
+source "$(dirname "$0")/test_quic_stack.sh"
 # shellcheck source=test_relay_lifecycle.sh
 source "$(dirname "$0")/test_relay_lifecycle.sh"
 LISTEN_PORT=$TEST_ADMIN_TLS_LISTEN
@@ -35,7 +37,7 @@ trap cleanup EXIT
 
 ADMIN_URL="https://localhost:${ADMIN_PORT}/info"
 
-"$BINARY" --config="$TMPDIR/config.yaml" &
+moq_exec_relay_logged "$TMPDIR/relay.log" "$BINARY" --config="$TMPDIR/config.yaml" &
 MOQX_PID=$!
 
 # Wait up to 5s for the admin server to become ready.
@@ -66,3 +68,5 @@ check_response "http/1.1" "$RESPONSE"
 
 RESPONSE=$(curl --silent --fail --insecure --no-alpn "$ADMIN_URL")
 check_response "no-alpn" "$RESPONSE"
+
+moq_expect_mvfstr_listener "$TMPDIR/relay.log"
