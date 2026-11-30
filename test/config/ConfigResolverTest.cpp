@@ -3716,6 +3716,29 @@ TEST(ResolveConfig, MvfstrQuicValuesPastTheMvfstrLimitsRejected) {
   EXPECT_EQ(mvfst.value().config.listeners.at(0).quic.maxAckDelayUs, 16'383'001u);
 }
 
+// mvfstr ignores min_ack_delay_us, so an mvfstr listener's max_ack_delay_us below it, the default
+// 1000 or one inherited from listener_defaults, is no error; an mvfst listener keeps the ordering
+// rule (QuicMaxAckDelayLessThanMinIsError).
+TEST(ResolveConfig, MvfstrMaxAckDelayBelowTheIgnoredMinimumAccepted) {
+  const std::vector<std::pair<std::string, std::string>> accepted{
+      {"max_ack_delay_us 0, minimum unset",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_ack_delay_us", "0"}}))},
+      {"max_ack_delay_us 500, minimum unset",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_ack_delay_us", "500"}}))},
+      {"minimum 2000 from listener_defaults",
+       mvfstrConfigYaml(
+           kMvfstrRealTls,
+           quicBlock({{"max_ack_delay_us", "1500"}}),
+           "listener_defaults:\n  quic:\n    min_ack_delay_us: 2000\n"
+       )},
+  };
+  for (const auto& [label, yaml] : accepted) {
+    SCOPED_TRACE(label);
+    auto result = resolveYaml(yaml);
+    ASSERT_TRUE(result.hasValue()) << result.error();
+  }
+}
+
 // mvfstr's BBRv3 paces, as mvfst's BBR family must: `mvfstr: pacing: false` is refused with
 // cc_algo bbr3, whether the listener sets it or takes it by default, and with pacing off inherited
 // from listener_defaults; the error names the listener, pacing and bbr3. cubic and newreno may run

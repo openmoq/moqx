@@ -149,7 +149,7 @@ Set under `listener_defaults.quic` (global defaults) or `listeners.<name>.quic`
 | `max_bidi_streams` | 16 | Max concurrent bidirectional streams. Warning if < 16. |
 | `idle_timeout_ms` | 30000 | QUIC idle timeout in ms. Warning if < 5000. |
 | `max_ack_delay_us` | 25000 | Max ACK delay (μs). mvfst ignores this (logs at DBG1). |
-| `min_ack_delay_us` | 1000 | Min ACK delay (μs). Must be ≤ `max_ack_delay_us`. |
+| `min_ack_delay_us` | 1000 | Min ACK delay (μs). Must be ≤ `max_ack_delay_us` (not checked on mvfstr listeners, which ignore it). |
 | `default_stream_priority` | 2 | Default stream priority. |
 | `default_datagram_priority` | 1 | Default datagram priority. |
 | `cc_algo` | `bbr` (`bbr3` on mvfstr) | Congestion control algorithm (see below). |

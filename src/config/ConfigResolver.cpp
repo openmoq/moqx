@@ -1411,7 +1411,8 @@ void validateQuicConfig(
         ") is very aggressive (< 5000ms)"
     );
   }
-  if (quic.maxAckDelayUs < quic.minAckDelayUs) {
+  // mvfstr ignores min_ack_delay_us, so only the other stacks order the two.
+  if (stack != QuicStack::Mvfstr && quic.maxAckDelayUs < quic.minAckDelayUs) {
     errors.push_back(
         context + " quic: max_ack_delay_us (" + std::to_string(quic.maxAckDelayUs) +
         ") must be >= min_ack_delay_us (" + std::to_string(quic.minAckDelayUs) + ")"
