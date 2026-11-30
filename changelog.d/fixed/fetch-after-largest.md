@@ -1,1 +1,0 @@
-- A FETCH that starts after the Largest Object of a track the relay is receiving now gets REQUEST_ERROR with INVALID_RANGE instead of a FETCH_OK whose End Location equals its start.
