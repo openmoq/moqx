@@ -103,7 +103,8 @@ public:
 
   // Whether this refers to `forwarder`, for telling an event from the current publication apart
   // from one sent by a publication it replaced. Compares addresses, so any thread may ask and the
-  // forwarder is never touched.
+  // forwarder is never touched. An event that is queued must hold a weak_ptr to its forwarder, so
+  // that no other can have the address by the time it is compared.
   bool refersTo(const moxygen::MoQForwarder* forwarder) const { return source_ == forwarder; }
 
   // Null unless this is an owned ref, where the caller owns the forwarder by
