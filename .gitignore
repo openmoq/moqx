@@ -56,8 +56,3 @@ docker/grafana/provisioning/dashboards/archive/
 __pycache__/
 *.pyc
 .ruff_cache/
-
-# Graphify
-.graphifyignore
-graphify-out
-
