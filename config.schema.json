@@ -2005,6 +2005,17 @@
                             "type": "null"
                         }
                     ]
+                },
+                "stateless_reset_secret_file": {
+                    "description": "File holding the stateless reset secret as 64 hex digits (32 bytes), e.g. from `openssl rand -hex 32`. Keeps stateless resets valid across restarts, so clients notice a restart at their next packet. Default: a random secret at each start. mvfst listeners only.",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": []
