@@ -319,7 +319,8 @@ tagged COSE_Sign1 with ES256 (algorithm -7, `Signature1` context). The adapter
 uses catapult cryptographic primitives, converts its DER ECDSA signatures
 to/from the COSE fixed-width 64-byte form, and retains draft-02 claim handling.
 The legacy CAT4MOQ token format is rejected; existing clients
-must obtain new tokens and select token type `1`.
+must obtain new tokens and send them with the configured `token_type` (default
+`1`).
 
 The `moqt` claim label is still unassigned. moqx uses the appendix's Private Use
 placeholder `-65537`; this is a provisional interoperability value, not an IANA
