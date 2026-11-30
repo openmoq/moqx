@@ -24,6 +24,7 @@ void CrossExecForwarderCallback::onPublishDone(moxygen::MoQForwarder* forwarder)
 void CrossExecForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
   targetExec_->add([ftn = forwarder->fullTrackName(),
                     downstream = downstream_,
+                    pin = source_,
                     source = forwarder,
                     forward]() mutable { downstream->forwardChanged(ftn, source, forward); });
 }
@@ -34,6 +35,7 @@ void CrossExecForwarderCallback::newGroupRequested(
 ) {
   targetExec_->add([ftn = forwarder->fullTrackName(),
                     downstream = downstream_,
+                    pin = source_,
                     source = forwarder,
                     group]() mutable { downstream->newGroupRequested(ftn, source, group); });
 }

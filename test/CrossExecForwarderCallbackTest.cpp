@@ -86,19 +86,30 @@ template <typename T> struct ReleaseTrackingAllocator {
 // The downstream tells publications apart by the forwarder's address, so another forwarder must
 // not be able to take that address while an event is queued.
 TEST_F(CrossExecForwarderCallbackTest, QueuedEventsKeepTheSourceAddressFromBeingReused) {
-  bool released = false;
-  auto forwarder =
-      std::allocate_shared<MoQForwarder>(ReleaseTrackingAllocator<MoQForwarder>(&released), kFtn);
-  auto cb = std::make_shared<CrossExecForwarderCallback>(&target_, downstream_, forwarder);
-  cb->onEmpty(forwarder.get());
-  std::weak_ptr<MoQForwarder> weak = forwarder;
-  forwarder.reset();
-  cb.reset();
-  EXPECT_TRUE(weak.expired()) << "the forwarder itself must not be kept alive";
-  weak.reset();
-  EXPECT_FALSE(released) << "its storage can be reused while the event is queued";
-  target_.run();
-  EXPECT_TRUE(released);
+  using Fire = std::function<void(CrossExecForwarderCallback&, MoQForwarder*)>;
+  const std::pair<const char*, Fire> cases[] = {
+      {"onEmpty", [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.onEmpty(f); }},
+      {"forwardChanged",
+       [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.forwardChanged(f, true); }},
+      {"newGroupRequested",
+       [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.newGroupRequested(f, 7); }}
+  };
+  for (const auto& [name, fire] : cases) {
+    SCOPED_TRACE(name);
+    bool released = false;
+    auto forwarder =
+        std::allocate_shared<MoQForwarder>(ReleaseTrackingAllocator<MoQForwarder>(&released), kFtn);
+    auto cb = std::make_shared<CrossExecForwarderCallback>(&target_, downstream_, forwarder);
+    fire(*cb, forwarder.get());
+    std::weak_ptr<MoQForwarder> weak = forwarder;
+    forwarder.reset();
+    cb.reset();
+    EXPECT_TRUE(weak.expired()) << "the forwarder itself must not be kept alive";
+    weak.reset();
+    EXPECT_FALSE(released) << "its storage can be reused while the event is queued";
+    target_.run();
+    EXPECT_TRUE(released);
+  }
 }
 
 // All four callbacks post the same lambda shape, so all four must capture nothing that keeps the
