@@ -15,16 +15,19 @@
 #include "relay/SessionParticipant.h"
 #include "relay/SubscriberCrossExecFilter.h"
 #include "stats/MoQStatsCollector.h"
+#include "util/ForEachExec.h"
+
 #include <fizz/protocol/DefaultCertificateVerifier.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 #include <moxygen/openmoq/extensions/TopTracksExtension.h>
 #include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
 
+#include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
 #include <folly/coro/Task.h>
-#include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/futures/Future.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
 
 #include <stdexcept>
@@ -40,7 +43,8 @@ MoqxRelayContext::MoqxRelayContext(
     bool useLocalForwarders,
     std::optional<config::ClusterConfig> cluster
 )
-    : relayID_(relayID), cluster_(cluster), useLocalForwarders_(useLocalForwarders) {
+    : relayID_(relayID), cluster_(cluster), useRelayThread_(useRelayThread),
+      useLocalForwarders_(useLocalForwarders) {
   // Built before any thread starts, so a bad CA throws without leaving a relay running.
   folly::F14FastMap<std::string, UpstreamVerifiers> verifiers;
   for (const auto& [name, svc] : services) {
@@ -50,21 +54,8 @@ MoqxRelayContext::MoqxRelayContext(
     }
     verifiers.emplace(name, std::move(*built));
   }
-  std::vector<folly::Executor::KeepAlive<folly::EventBase>> evbs;
-  if (useRelayThread && !services.empty()) {
-    relayThreadPool_ = std::make_unique<folly::IOThreadPoolExecutor>(
-        services.size(),
-        std::make_shared<folly::NamedThreadFactory>("moqx-relay")
-    );
-    evbs = relayThreadPool_->getAllEventBases();
-    XCHECK_EQ(evbs.size(), services.size());
-  }
-  size_t i = 0;
   for (const auto& [name, svc] : services) {
-    servicesUnlocked().emplace(
-        name,
-        prepareService(svc, evbs.empty() ? nullptr : evbs[i++].get(), std::move(verifiers.at(name)))
-    );
+    servicesUnlocked().emplace(name, prepareService(svc, std::move(verifiers.at(name))));
   }
 
   // Lets tests route on the constructing thread; the I/O threads get theirs from
@@ -88,13 +79,114 @@ std::string_view MoqxRelayContext::accessLogPeerClass(const ClientSetup& clientS
              : logging::kAccessLogParticipant;
 }
 
+folly::coro::Task<MoqxRelayContext::AddResult>
+MoqxRelayContext::addServicesAsync(folly::F14FastMap<std::string, config::ServiceConfig> newServices
+) {
+  XCHECK(workerEvb_) << "initUpstreams must run first";
+  XCHECK(!ioEvbs_.empty()) << "installServiceViews must run first";
+
+  const auto cancelToken = co_await folly::coro::co_current_cancellation_token;
+
+  // Stage every service in parallel (they only interleave while binding track stats). A service
+  // that fails is dropped without affecting the others.
+  std::vector<std::string> names;
+  std::vector<folly::coro::Task<StageResult>> stages;
+  names.reserve(newServices.size());
+  stages.reserve(newServices.size());
+  for (const auto& [name, config] : newServices) {
+    XDCHECK(!servicesUnlocked().contains(name)) << "service already exists: " << name;
+    names.push_back(name);
+    stages.push_back(stageService(name, config));
+  }
+  auto results = co_await folly::coro::collectAllRange(std::move(stages));
+
+  std::vector<ServiceError> serviceErrors;
+  std::vector<std::pair<std::string, std::unique_ptr<ServiceEntry>>> staged;
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (results[i].hasError()) {
+      serviceErrors.push_back({std::move(names[i]), std::move(results[i].error())});
+    } else {
+      staged.emplace_back(std::move(names[i]), std::move(*results[i]));
+    }
+  }
+  if (staged.empty()) {
+    co_return AddResult{{}, std::move(serviceErrors)};
+  }
+
+  // The last suspension before the backends start. Nothing has started, so a cancelled reload
+  // (shutdown) discards the batch by destroying the staged entries.
+  if (cancelToken.isCancellationRequested()) {
+    co_return AddResult{{}, std::move(serviceErrors)};
+  }
+
+  // Allocates before any backend starts, so the emplaces below cannot throw. Under the write lock
+  // because a rehash moves entries that admin may be reading.
+  services_.withWLock([&](auto& table) { table.reserve(table.size() + staged.size()); });
+
+  // Start the backends. This must not throw and nothing below suspends before the commit, so
+  // from here the batch cannot be backed out.
+  for (auto& [name, entry] : staged) {
+    entry->peering->start(workerEvb_);
+  }
+
+  // Past this point nothing aborts: entries enter the table first, so no view points at an
+  // absent entry, and each view swap cannot fail. One write lock for the whole batch, so admin
+  // sees all of it or none of it. Admin can list these services before the I/O threads route
+  // to them, since the views are installed below.
+  std::vector<std::string> addedServices;
+  addedServices.reserve(staged.size());
+  {
+    auto table = services_.wlock();
+    for (auto& [name, entry] : staged) {
+      addedServices.push_back(name);
+      table->emplace(std::move(name), std::move(entry));
+    }
+  }
+
+  // Install new views on every I/O thread, making the services routable.
+  std::vector<folly::Executor::KeepAlive<folly::EventBase>> ioKeepAlives;
+  ioKeepAlives.reserve(ioEvbs_.size());
+  for (auto* evb : ioEvbs_) {
+    ioKeepAlives.push_back(folly::getKeepAliveToken(evb));
+  }
+  co_await installServiceViewsAsync(std::move(ioKeepAlives));
+
+  co_return AddResult{std::move(addedServices), std::move(serviceErrors)};
+}
+
+folly::coro::Task<MoqxRelayContext::StageResult>
+MoqxRelayContext::stageService(const std::string& name, const config::ServiceConfig& config) {
+  // Verifiers first, so a bad CA is rejected before the relay's thread starts.
+  auto verifiers = buildUpstreamVerifiers(config);
+  if (verifiers.hasError()) {
+    co_return folly::makeUnexpected(std::move(verifiers.error()));
+  }
+  try {
+    auto entry = prepareService(config, std::move(*verifiers));
+    entry->peering->setAccessLog(accessLog_, name);
+    // Before any session can reach the service.
+    if (trackStats_) {
+      std::vector<folly::Executor*> execs(ioEvbs_.begin(), ioEvbs_.end());
+      if (auto* relayExec = entry->relay->getRelayExec()) {
+        execs.push_back(relayExec);
+      }
+      co_await entry->relay->trackStatsRegistry().bindAllAsync(std::move(execs));
+    }
+    co_return std::move(entry);
+  } catch (const std::exception& ex) {
+    co_return folly::makeUnexpected(std::string(ex.what()));
+  }
+}
+
 std::unique_ptr<MoqxRelayContext::ServiceEntry> MoqxRelayContext::prepareService(
     const config::ServiceConfig& svc,
-    folly::EventBase* evb,
     UpstreamVerifiers verifiers
 ) const {
-  // evb is the relay's own thread, or null in single-thread mode. Local forwarders need a
-  // relay EventBase; without one they stay off.
+  // The relay's own thread, or none in single-thread mode. Local forwarders need a relay
+  // EventBase; without one they stay off.
+  auto relayThread =
+      useRelayThread_ ? std::make_unique<folly::ScopedEventBaseThread>("moqx-relay") : nullptr;
+  auto* evb = relayThread ? relayThread->getEventBase() : nullptr;
   auto relay = std::make_shared<MoqxRelay>(
       svc.cache,
       relayID_,
@@ -110,6 +202,7 @@ std::unique_ptr<MoqxRelayContext::ServiceEntry> MoqxRelayContext::prepareService
   relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
   return std::make_unique<ServiceEntry>(
       svc,
+      std::move(relayThread),
       std::move(peering),
       std::move(relay),
       std::make_shared<const auth::AuthTokenVerifier>(svc.auth)
@@ -281,6 +374,7 @@ void MoqxRelayContext::initThreadStatsCollectors(
     bool initTrackStats
 ) {
   XCHECK(statsRegistry_) << "initThreadStatsCollectors: setStatsRegistry must run first";
+  trackStats_ = initTrackStats;
   std::vector<folly::Executor*> ioExecs;
   for (auto& ka : ioExecutor.getAllEventBases()) {
     auto* evb = ka.get();
@@ -696,20 +790,37 @@ std::unique_ptr<MoqxRelayContext::ThreadServiceView> MoqxRelayContext::buildView
 void MoqxRelayContext::installServiceViews(
     const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& evbs
 ) {
-  // Each thread gets its own copy, built here from the main-thread-owned table.
-  std::vector<folly::SemiFuture<folly::Unit>> pending;
-  pending.reserve(evbs.size());
+  ioEvbs_.clear();
   for (const auto& ka : evbs) {
-    auto* evb = ka.get();
-    // Waiting on the loop we are running on would deadlock. A loop that has not
-    // started yet is fine: the swap runs once it does.
+    ioEvbs_.push_back(ka.get());
+  }
+  folly::coro::blockingWait(installServiceViewsAsync(evbs));
+}
+
+folly::coro::Task<void> MoqxRelayContext::installServiceViewsAsync(
+    std::vector<folly::Executor::KeepAlive<folly::EventBase>> evbs
+) {
+  std::vector<folly::Executor::KeepAlive<>> execs;
+  execs.reserve(evbs.size());
+  std::vector<std::unique_ptr<ThreadServiceView>> views;
+  views.reserve(evbs.size());
+  for (const auto& evb : evbs) {
+    // Waiting on our own loop would deadlock. A loop that has not started yet is fine.
     XCHECK(!evb->inRunningEventBaseThread())
         << "installServiceViews: must not be called from a target EventBase's own thread";
-    pending.push_back(folly::via(evb, [this, view = buildView()]() mutable {
-                        *tlServiceView_ = std::move(view);
-                      }).semi());
+    views.push_back(buildView());
+    execs.push_back(evb);
   }
-  folly::collectAll(std::move(pending)).get();
+  co_await openmoq::moqx::forEachExec<folly::Unit>(
+      std::move(execs),
+      std::move(views),
+      [this](std::unique_ptr<ThreadServiceView> view) { return swapView(std::move(view)); }
+  );
+}
+
+folly::coro::Task<folly::Unit> MoqxRelayContext::swapView(std::unique_ptr<ThreadServiceView> view) {
+  *tlServiceView_ = std::move(view);
+  co_return folly::unit;
 }
 
 } // namespace openmoq::moqx

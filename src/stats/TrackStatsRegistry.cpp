@@ -5,31 +5,44 @@
  */
 
 #include "stats/TrackStatsRegistry.h"
+#include "util/ForEachExec.h"
 
 #include <algorithm>
 
+#include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
-#include <folly/futures/Future.h>
 #include <folly/logging/xlog.h>
 
 namespace openmoq::moqx::stats {
 
 void TrackStatsRegistry::bindAll(const std::vector<folly::Executor*>& execs) {
-  for (auto* exec : execs) {
-    XCHECK(exec) << "TrackStatsRegistry::bindAll: null executor";
-    // Blocks so every thread is bound before serving, and so a queued bind can
-    // never outlive this registry; mirrors
-    // MoqxRelayContext::initThreadStatsCollectors.
-    folly::via(exec, [this, exec] { bind(exec); }).get();
-  }
+  folly::coro::blockingWait(bindAllAsync(execs));
 }
 
-void TrackStatsRegistry::bind(folly::Executor* exec) {
+folly::coro::Task<void> TrackStatsRegistry::bindAllAsync(std::vector<folly::Executor*> execs) {
+  XCHECK(collectors_.empty()) << "bindAllAsync must be called before any collectors are bound";
+  std::vector<folly::Executor::KeepAlive<>> keepalives;
+  keepalives.reserve(execs.size());
+  for (auto* exec : execs) {
+    XCHECK(exec) << "TrackStatsRegistry::bindAllAsync: null executor";
+    keepalives.push_back(folly::getKeepAliveToken(exec));
+  }
+  auto bound = co_await openmoq::moqx::forEachExec<BoundCollector>(
+      std::move(keepalives),
+      std::move(execs),
+      [this](folly::Executor* exec) { return bind(exec); }
+  );
+  // Appended here, after the barrier, so only this thread ever writes the list.
+  collectors_.insert(collectors_.end(), bound.begin(), bound.end());
+}
+
+folly::coro::Task<TrackStatsRegistry::BoundCollector> TrackStatsRegistry::bind(folly::Executor* exec
+) {
   XCHECK(!*tlCollector_) << "track stats already bound on this thread";
   auto collector = std::make_shared<TrackStatsCollector>();
   collector->bindToCurrentThread(exec);
-  collectors_.push_back({exec, collector});
-  *tlCollector_ = std::move(collector);
+  *tlCollector_ = collector;
+  co_return {exec, collector};
 }
 
 folly::coro::Task<TrackCountersMap>
