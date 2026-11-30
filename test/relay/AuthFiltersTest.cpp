@@ -253,10 +253,10 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateAcceptsRequestTokenForOriginalTrack) {
   EXPECT_EQ(changedNamespace.error().errorCode, RequestErrorCode::NOT_SUPPORTED);
 }
 
-// Coalescing can split a fill from the parameters that authorized it, so no REQUEST_UPDATE may
-// carry one, however well authorized the update is.
-TEST_F(AuthFiltersTest, C4mRequestUpdateRefusesFills) {
-  auto filter = makePublisherFilter({makeGrants({Action::Subscribe, Action::RequestUpdate})});
+// A fill needs no authorization of its own: its REQUEST_UPDATE is checked like any other. moxygen
+// can split a fill from a coalesced update, and that part carries no token.
+TEST_F(AuthFiltersTest, C4mRequestUpdateAuthorizesFillsLikeAnyUpdate) {
+  auto filter = makePublisherFilter({makeGrants({Action::Subscribe})});
   SubscribeOk ok;
   ok.requestID = RequestID(1);
   auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
@@ -271,23 +271,29 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateRefusesFills) {
   auto subscribed = folly::coro::blockingWait(filter->subscribe(request, nullptr));
   ASSERT_TRUE(subscribed.hasValue());
 
-  EXPECT_CALL(*inner, requestUpdateCalled(_)).Times(0);
+  EXPECT_CALL(*inner, requestUpdateCalled(_)).Times(1);
+  EXPECT_CALL(*inner, requestUpdateResult()).WillOnce([] {
+    return folly::Expected<RequestOk, RequestError>(RequestOk{RequestID(2)});
+  });
   RequestUpdate update;
   update.requestID = RequestID(2);
   update.fill = FillParameters{};
-  auto refused = folly::coro::blockingWait(subscribed.value()->requestUpdate(update));
-  ASSERT_TRUE(refused.hasError());
-  EXPECT_EQ(refused.error().errorCode, RequestErrorCode::NOT_SUPPORTED);
-  EXPECT_EQ(refused.error().requestID, update.requestID);
-  testing::Mock::VerifyAndClearExpectations(inner.get());
-
-  EXPECT_CALL(*inner, requestUpdateCalled(_)).Times(1);
-  EXPECT_CALL(*inner, requestUpdateResult()).WillOnce([] {
-    return folly::Expected<RequestOk, RequestError>(RequestOk{RequestID(3)});
-  });
-  update.requestID = RequestID(3);
-  update.fill.reset();
+  update.params = withAuthToken(
+      FrameType::REQUEST_UPDATE,
+      AuthToken{
+          .tokenType = 77,
+          .tokenValue = signGrants("k1", "secret", makeGrants({Action::RequestUpdate})),
+          .alias = AuthToken::DontRegister
+      }
+  );
   EXPECT_TRUE(folly::coro::blockingWait(subscribed.value()->requestUpdate(update)).hasValue());
+
+  // The split-off form of the same fill: no token, and the session grants do not cover updates.
+  update.requestID = RequestID(3);
+  update.params = Parameters(FrameType::REQUEST_UPDATE);
+  auto splitOff = folly::coro::blockingWait(subscribed.value()->requestUpdate(update));
+  ASSERT_TRUE(splitOff.hasError());
+  EXPECT_EQ(splitOff.error().errorCode, RequestErrorCode::UNAUTHORIZED);
 }
 
 TEST_F(AuthFiltersTest, C4mAllReturnedHandleKindsGateRequestUpdates) {
