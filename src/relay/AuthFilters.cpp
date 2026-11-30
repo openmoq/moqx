@@ -50,18 +50,11 @@ public:
 
   folly::coro::Task<typename Handle::RequestUpdateResult> requestUpdate(RequestUpdate update
   ) override {
-    if (authorization_.verifier->enabled()) {
-      // Coalescing can split a fill from the parameters that authorized it, and the split-off fill
-      // cannot be told apart from a fill-only update, so every update carrying one is refused.
-      if (update.fill) {
-        return notSupported(update, "fill in REQUEST_UPDATE is not supported with authorization");
-      }
-      if (changesNamespacePrefix(update)) {
-        return notSupported(
-            update,
-            "changing the namespace prefix is not supported with authorization"
-        );
-      }
+    if (authorization_.verifier->enabled() && changesNamespacePrefix(update)) {
+      return notSupported(
+          update,
+          "changing the namespace prefix is not supported with authorization"
+      );
     }
     const auto authorized = authorization_.check(update);
     if (authorized.hasError()) {
