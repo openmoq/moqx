@@ -13,6 +13,7 @@
 #include <folly/IPAddress.h>
 #include <folly/String.h>
 #include <folly/coro/Result.h>
+#include <folly/hash/SpookyHashV2.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <folly/json/json.h>
 #include <folly/logging/xlog.h>
@@ -42,6 +43,38 @@ std::string unixNanos(std::chrono::system_clock::time_point time) {
   return std::to_string(
       std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count()
   );
+}
+
+std::string
+requestKey(std::string_view bootId, std::optional<uint64_t> session, uint64_t requestID) {
+  return fmt::format("{}/{}/{}", bootId, session.value_or(0), requestID);
+}
+
+// Every line of one request shares a span. A request and the tx requests that name it as their
+// parent share a trace.
+void writeTraceIds(admin::JsonWriter& w, const AccessLogRecord& record, std::string_view bootId) {
+  if (!record.session) {
+    return;
+  }
+  std::string root;
+  if (record.parentRequestID) {
+    root = requestKey(bootId, record.parentSession, *record.parentRequestID);
+  } else if (record.requestID) {
+    root = requestKey(bootId, record.session->sessionId, *record.requestID);
+  } else {
+    return;
+  }
+  uint64_t high = 0;
+  uint64_t low = 0;
+  folly::hash::SpookyHashV2::Hash128(root.data(), root.size(), &high, &low);
+  w.field("traceId", fmt::format("{:016x}{:016x}", high, low));
+  if (record.requestID) {
+    auto self = requestKey(bootId, record.session->sessionId, *record.requestID);
+    w.field(
+        "spanId",
+        fmt::format("{:016x}", folly::hash::SpookyHashV2::Hash64(self.data(), self.size(), 0))
+    );
+  }
 }
 
 void writeStringAttribute(admin::JsonWriter& w, std::string_view key, std::string_view value) {
@@ -263,6 +296,7 @@ size_t OtlpSink::addRecord(const AccessLogRecord& record, const AccessLogRenderC
   w.field("severityNumber", severityNumber);
   w.field("severityText", severityText);
   w.field("eventName", accessLogEventName(record.event));
+  writeTraceIds(w, record, relayInfo().bootId);
   w.key("attributes");
   w.beginArray();
   for (const auto* var : vars_) {

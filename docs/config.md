@@ -734,6 +734,9 @@ An `otlp` sink sends each record as an OpenTelemetry log record. A sink with `ot
 not take a `format`.
 
 - `eventName` is the event, such as `SUBSCRIBE`, and `timeUnixNano` is the record's time.
+- Every record of one request has the same `spanId`. A request and the requests that name it
+  in `parent_session` and `parent_req` have the same `traceId`. The IDs are hashes of the
+  boot ID, `session` and `req`, so they do not match across relays.
 - `severityText` is `INFO` for an `ok` status or a record without a status, `WARN` for
   `rejected` and `LOG_DROPPED`, and `ERROR` for `error` and `aborted`.
 - Each variable in `fields` that applies to the record is an attribute with the variable's
