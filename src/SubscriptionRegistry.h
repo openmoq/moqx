@@ -145,6 +145,8 @@ public:
     ForwarderRef forwarder;
     // May be null. Bound to the old publisher's session exec.
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
+    // The old chain's filter, which still feeds the rankings until retired.
+    std::shared_ptr<TopNFilter> topNFilter;
   };
 
   struct PublishEntry {
