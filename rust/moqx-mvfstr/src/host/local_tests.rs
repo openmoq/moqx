@@ -9,8 +9,9 @@
 //! [`TestEvb`] plays `MvfstrEvbHost`'s part with an epoll instance. It is the `cpp_host` of
 //! `moqx_mvfstr_host_new`: `register_fd` adds the fd once, level-triggered, for reads;
 //! `watch_writable` arms one one-shot write watch on a duplicate of the fd, or, while
-//! `fail_write_watch` is set, arms nothing and reports the fd's bit in the next iteration, as the
-//! C++ host does when folly cannot register its WRITE handler; while the fd's watch is armed it
+//! `fail_write_watch` is set or when the duplicate or its epoll entry fails, arms nothing and
+//! reports the fd's bit in the next iteration, as the C++ host does when folly cannot register its
+//! WRITE handler; while the fd's watch is armed it
 //! arms nothing more, as the C++ host does while its WRITE handler is registered. Each iteration bumps
 //! the iteration counter, makes one epoll pass, sets the bits of the fds found ready and pumps in
 //! the same iteration when a bit is set, or when the previous pump returned `more`, as the C++ host
@@ -39,8 +40,6 @@ use std::os::unix::net::UnixDatagram;
 use std::ptr::null;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Waker;
 use std::thread;
@@ -279,14 +278,18 @@ unsafe extern "C" fn watch_writable(cpp_host: *mut c_void, fd: c_int) {
     if evb.armed_watch_bits.get() & (1u64 << bit) != 0 {
         return;
     }
-    if evb.fail_write_watch.get() {
+    let fail = || {
         evb.failed_watch_bits
             .set(evb.failed_watch_bits.get() | (1u64 << bit));
+    };
+    if evb.fail_write_watch.get() {
+        fail();
         return;
     }
     // SAFETY: `fd` is open (registered and not yet closed by the host).
     let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
+        fail();
         return;
     }
     // SAFETY: `dup` is a new descriptor owned by nothing else.
@@ -308,6 +311,8 @@ unsafe extern "C" fn watch_writable(cpp_host: *mut c_void, fd: c_int) {
         evb.write_watches.borrow_mut().push(dup);
         evb.armed_watch_bits
             .set(evb.armed_watch_bits.get() | (1u64 << bit));
+    } else {
+        fail();
     }
 }
 
@@ -533,18 +538,13 @@ fn wake_storm_on_the_production_queue_runs_every_task_exactly_once_on_the_owner_
         storm.counts().parked
     );
 
-    let finished = Arc::new(AtomicUsize::new(0));
     let producers: Vec<_> = (0..THREADS)
         .map(|t| {
-            let (storm, finished) = (Arc::clone(&storm), Arc::clone(&finished));
-            thread::spawn(move || {
-                let woken = storm.wake(t * PER_THREAD, PER_THREAD);
-                finished.fetch_add(1, Ordering::AcqRel);
-                woken
-            })
+            let storm = Arc::clone(&storm);
+            thread::spawn(move || storm.wake(t * PER_THREAD, PER_THREAD))
         })
         .collect();
-    while finished.load(Ordering::Acquire) < THREADS {
+    while !producers.iter().all(thread::JoinHandle::is_finished) {
         evb.loop_once(NONBLOCKING);
     }
     let woken: usize = producers
@@ -1348,6 +1348,32 @@ fn a_reason_longer_than_the_capacity_is_cut_with_a_nul_inside_it() {
         refusal.buffer[CAPACITY..].iter().all(|&b| b == UNWRITTEN),
         "bytes past the capacity were written: {:?}",
         &refusal.buffer[CAPACITY..]
+    );
+}
+
+/// The host's work budget is sliced by the first worker with a nonzero budget that starts: a worker
+/// whose start fails (here on its certificate, after the budget is read) leaves none behind.
+#[test]
+fn a_worker_that_fails_to_start_leaves_no_work_budget_on_the_host() {
+    let evb = TestEvb::new();
+    let mut bytes = WorkerConfigBytes::new();
+    bytes.cert = b"not a certificate".to_vec();
+    let mut config = worker_config(&bytes);
+    config.work_budget_us = 1;
+    let socket = udp_socket();
+    let refusal = start_worker(&evb, &config, socket.as_raw_fd(), 0, 256, 256, false);
+    assert!(
+        refusal.null,
+        "a worker started with a malformed certificate"
+    );
+
+    let budget = evb.host().work_budget(Duration::from_micros(250));
+    let now = Instant::now();
+    budget.open(now);
+    assert_eq!(
+        budget.deadline(),
+        Some(now + Duration::from_micros(250)),
+        "the failed start's 1 us slice stayed on the host"
     );
 }
 

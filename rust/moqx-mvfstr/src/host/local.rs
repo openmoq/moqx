@@ -31,8 +31,9 @@
 //!
 //! `spawn_local` never polls inline: a spawned task first runs in a later pump. A wake on the owner
 //! thread during a pump queues the task for that pump, unless the task was already polled in it (a
-//! self-wake, or a wake after its poll), which waits for the next pump, after the loop's next epoll
-//! pass. Any other wake, from another thread or from the owner thread outside a pump, pushes the
+//! self-wake, or a wake after its poll), which waits for the next pump: normally the next loop
+//! iteration's, after its epoll pass, but a pump C++ makes again in the same iteration
+//! (`MvfstrWorker::forceRelease`) polls it there. Any other wake, from another thread or from the owner thread outside a pump, pushes the
 //! task onto the host's MPSC queue and writes the host's eventfd, whose readiness makes the C++
 //! host pump; each pump reads the eventfd before it pops the queue. `now()` reads CLOCK_MONOTONIC;
 //! `wheel_timer()` is armed on timerfd W.

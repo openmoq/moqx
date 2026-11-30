@@ -188,14 +188,15 @@ impl FineTimers {
                 .collect()
         };
         self.armed.set(None);
-        self.reprogram();
+        let _ = self.reprogram();
         for waker in wakers {
             waker.wake();
         }
     }
 
-    /// Arms F for the earliest armed slot that has not fired, or disarms it.
-    fn reprogram(&self) {
+    /// Arms F for the earliest armed slot that has not fired, or disarms it. A failed system call
+    /// leaves F as it was.
+    fn reprogram(&self) -> io::Result<()> {
         let next = self
             .slots
             .borrow()
@@ -205,13 +206,14 @@ impl FineTimers {
             .filter_map(|slot| slot.deadline)
             .min();
         if next == self.armed.get() {
-            return;
+            return Ok(());
         }
-        let set = match next {
+        match next {
             Some(at) => self.fd.arm_at(at),
             None => self.fd.disarm(),
-        };
-        self.armed.set(if set.is_ok() { next } else { None });
+        }?;
+        self.armed.set(next);
+        Ok(())
     }
 
     fn with_slot<T>(&self, index: usize, f: impl FnOnce(&mut FineSlot) -> T) -> T {
@@ -231,12 +233,19 @@ pub struct EvbFineTimer {
 
 impl FineTimer for EvbFineTimer {
     fn arm(&mut self, deadline: Instant) -> io::Result<()> {
-        self.timers.with_slot(self.index, |slot| {
+        let earlier = self.timers.with_slot(self.index, |slot| {
+            let earlier = (slot.deadline, slot.fired);
             slot.deadline = Some(deadline);
             slot.fired = false;
+            earlier
         });
-        self.timers.reprogram();
-        Ok(())
+        let armed = self.timers.reprogram();
+        if armed.is_err() {
+            self.timers.with_slot(self.index, |slot| {
+                (slot.deadline, slot.fired) = earlier;
+            });
+        }
+        armed
     }
 
     fn disarm(&mut self) {
@@ -246,7 +255,7 @@ impl FineTimer for EvbFineTimer {
             slot.waker.take()
         });
         drop(waker);
-        self.timers.reprogram();
+        let _ = self.timers.reprogram();
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -282,6 +291,33 @@ impl Drop for EvbFineTimer {
     fn drop(&mut self) {
         let slot = self.timers.slots.borrow_mut()[self.index].take();
         drop(slot);
-        self.timers.reprogram();
+        let _ = self.timers.reprogram();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::rc::Rc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use mvfstr_driver::FineTimer;
+
+    use super::FineTimers;
+    use super::Timerfd;
+
+    #[test]
+    fn a_fine_timer_whose_arm_fails_reports_it_and_keeps_its_earlier_state() {
+        // Not a timerfd, so timerfd_settime fails (EINVAL).
+        let fd = Timerfd(File::open("/dev/null").expect("open /dev/null").into());
+        let timers = FineTimers::new(Rc::new(fd));
+        let mut timer = timers.timer();
+        let deadline = Instant::now() + Duration::from_millis(1);
+        assert!(
+            timer.arm(deadline).is_err(),
+            "arm reported success with no timer armed"
+        );
+        assert_eq!(timer.deadline(), None, "the failed arm left its deadline");
     }
 }

@@ -312,7 +312,13 @@ impl<H: IoHost + Clone + 'static> Worker<H> {
     /// Each payload belongs to the one worker whose ops reference it: that worker adopts it, once,
     /// at its first reference, and returns its owner through `iobuf_release` after mvfstr drops
     /// the last clone. A payload no op references is never returned.
-    pub fn stage(&mut self, input: &PumpView<'_>) {
+    pub fn stage(&mut self, input: PumpView<'_>) {
+        self.stage_view(&input);
+    }
+
+    /// [`stage`](Self::stage) on a borrowed view: the host's pump hands its one view to each of
+    /// its workers.
+    pub(crate) fn stage_view(&mut self, input: &PumpView<'_>) {
         self.staged_at = Some(Instant::now());
         self.payloads.clear();
         self.payloads.resize(input.payloads().len(), None);

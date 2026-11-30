@@ -248,8 +248,10 @@ pub struct Part {
 }
 
 /// A payload segment whose owner transfers to Rust at the pump call. It belongs to the one worker
-/// whose ops reference it, which returns the owner through `iobuf_release` after its last ACK; a
-/// payload no op references is never returned.
+/// whose ops reference it, which returns the owner through `iobuf_release` once the stack drops
+/// its last reference to the bytes: stream data once acknowledged or abandoned, a datagram once
+/// sent or dropped, and within the pump for an op on a closed connection or a malformed op. A
+/// payload no op references is returned only by a failed pump ([`moqx_mvfstr_pump`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Payload {
@@ -579,8 +581,20 @@ pub struct WorkerStartInfo {
     pub warnings_len: usize,
 }
 
-/// The input of one pump as Rust reads it: borrowed views of the C++ staging arrays.
-#[derive(Clone, Copy, Debug)]
+/// The input of one pump as Rust reads it: borrowed views of the C++ staging arrays. Staging
+/// consumes it, so the owners one view transfers are adopted once:
+///
+/// ```compile_fail,E0382
+/// use moqx_mvfstr::ffi::PumpView;
+/// use moqx_mvfstr::host::EvbIoHost;
+/// use moqx_mvfstr::worker::Worker;
+///
+/// fn stage_twice(worker: &mut Worker<EvbIoHost>, view: PumpView<'_>) {
+///     worker.stage(view);
+///     worker.stage(view);
+/// }
+/// ```
+#[derive(Debug)]
 pub struct PumpView<'a> {
     evb_iteration: u64,
     ready_mask: u64,
@@ -597,11 +611,12 @@ impl<'a> PumpView<'a> {
     ///
     /// # Safety
     ///
-    /// Every owner transfers to the crate with this call. Each payload's `data` must stay readable
-    /// for `len` bytes until the crate returns its `owner` through the host's `iobuf_release`,
-    /// which it does at most once. The crate never returns the owner of a payload that no op of
-    /// the worker references (the header's `moqx_mvfstr_payload` rule), nor any owner when the
-    /// worker has no release callback, in which case it copies the bytes during the pump.
+    /// Every owner transfers to the crate with this call, and the ops of at most one worker
+    /// reference each payload. Each payload's `data` must stay readable for `len` bytes until the
+    /// crate returns its `owner` through the host's `iobuf_release`, which it does at most once.
+    /// The crate never returns the owner of a payload that no op of the worker references (the
+    /// header's `moqx_mvfstr_payload` rule), nor any owner when the worker has no release callback,
+    /// in which case it copies the bytes during the pump.
     pub unsafe fn new(
         evb_iteration: u64,
         ready_mask: u64,
@@ -1124,7 +1139,7 @@ pub unsafe extern "C" fn moqx_mvfstr_pump(
             )
         }
         .with_adoption_ledger(&adopted);
-        match catch_unwind(AssertUnwindSafe(|| host.pump_workers(&pump_in))) {
+        match catch_unwind(AssertUnwindSafe(move || host.pump_workers(pump_in))) {
             Ok(out) => {
                 // SAFETY: `output` is non-null and writable for a `PumpOut`, as the caller
                 // promises.

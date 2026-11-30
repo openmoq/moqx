@@ -70,7 +70,14 @@ const WORKER_COMMANDS: usize = 64;
 type SharedWorker = Rc<RefCell<Worker<EvbIoHost>>>;
 
 /// The C ABI's `moqx_mvfstr_host`: made by `moqx_mvfstr_host_new`, pumped by `moqx_mvfstr_pump` and
-/// freed by `moqx_mvfstr_host_free`, all on its EventBase's thread.
+/// freed by `moqx_mvfstr_host_free`, all on its EventBase's thread. Safe code cannot make one, since
+/// the host calls the C++ callbacks with the raw `cpp_host` it is given:
+///
+/// ```compile_fail,E0624
+/// fn host(callbacks: moqx_mvfstr::ffi::HostCallbacks) {
+///     let _ = moqx_mvfstr::host::EvbHost::new(callbacks, std::ptr::null_mut());
+/// }
+/// ```
 pub struct EvbHost {
     local: Rc<EvbLocalHost>,
     io: Rc<IoShared>,
@@ -94,8 +101,12 @@ pub struct EvbHost {
 
 impl EvbHost {
     /// Creates the host on the calling thread, its EventBase's, and registers its eventfd and
-    /// timerfds with the C++ host through `callbacks.register_fd`.
-    pub fn new(callbacks: HostCallbacks, cpp_host: *mut c_void) -> std::io::Result<Self> {
+    /// timerfds with the C++ host through `callbacks.register_fd`. The host calls `callbacks` with
+    /// `cpp_host`, on this thread only, from this call and from its pumps, workers and drop, so
+    /// `cpp_host` must stay valid for them until the host drops: the contract of
+    /// `moqx_mvfstr_host_new`, its only caller, which is why safe code outside the crate cannot
+    /// make a host.
+    pub(crate) fn new(callbacks: HostCallbacks, cpp_host: *mut c_void) -> std::io::Result<Self> {
         let io = IoShared::new(callbacks, cpp_host)?;
         let local = Rc::new(EvbLocalHost::new()?);
         let fine = FineTimers::new(Rc::new(Timerfd::new()?));
@@ -191,7 +202,7 @@ impl EvbHost {
 impl EvbHost {
     /// Starts a listener worker on the host (`moqx_mvfstr_worker_new`): its Roxygen worker and
     /// endpoint driver become tasks of the host, and it takes the smallest free tag. The work
-    /// budget is the host's, sliced by the first worker that asks for one. Owner thread.
+    /// budget is the host's, sliced by the first worker with one that starts. Owner thread.
     pub fn start_worker(
         &self,
         settings: &Settings,
@@ -207,12 +218,17 @@ impl EvbHost {
             .ok_or_else(|| io_error("the host has a worker at every tag"))?;
         let (driver, roxygen) = WorkerDriver::with_host(WORKER_COMMANDS, self.roxygen_host())
             .map_err(|error| io_error(&error.to_string()))?;
-        let budget = (settings.work_budget_us > 0)
-            .then(|| self.work_budget(Duration::from_micros(u64::from(settings.work_budget_us))));
+        let slice = Duration::from_micros(u64::from(settings.work_budget_us));
+        let budget = (settings.work_budget_us > 0).then(|| {
+            self.budget
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| WorkBudget::new(slice))
+        });
         let parts = HostParts {
             io: self.io(),
             timers: self.host_timers(),
-            budget,
+            budget: budget.clone(),
             iobuf_release: self.io.iobuf_release(),
         };
         let placement = Placement {
@@ -222,6 +238,9 @@ impl EvbHost {
         };
         let worker =
             Worker::spawn_tagged(roxygen.context(), parts, settings, socket, placement, tag)?;
+        if let Some(budget) = budget {
+            self.budget.borrow_mut().get_or_insert(budget);
+        }
         self.local.spawn_local(Box::pin(roxygen));
         let worker = Rc::new(RefCell::new(worker));
         self.workers.insert(tag, Rc::clone(&worker));
@@ -237,11 +256,12 @@ impl EvbHost {
     /// One pump with the host's workers (`moqx_mvfstr_pump`): each worker takes its ops of `input`,
     /// the host pumps, and each worker's output is merged into one set of arrays that the host owns
     /// until its next pump.
-    pub fn pump_workers(&self, input: &PumpView<'_>) -> PumpOut {
+    pub fn pump_workers(&self, input: PumpView<'_>) -> PumpOut {
         self.collected.borrow_mut().clear();
         #[cfg(any(test, feature = "host-probe"))]
         self.probe.before_stage();
-        self.workers.each(|worker| worker.borrow_mut().stage(input));
+        self.workers
+            .each(|worker| worker.borrow_mut().stage_view(&input));
         let mut more = self.pump(input.evb_iteration(), input.ready_mask());
         let mut out = self.workers.out();
         out.clear();

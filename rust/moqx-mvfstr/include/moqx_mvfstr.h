@@ -172,8 +172,10 @@ typedef struct moqx_mvfstr_part { /* 8 bytes */
 } moqx_mvfstr_part;
 
 /* 24 bytes; owner transfers to Rust at the pump call. Each payload belongs to the one worker whose
- * ops reference it, which returns the owner through iobuf_release after its last ACK; a payload
- * no op references is never returned. */
+ * ops reference it, which returns the owner through iobuf_release once the stack drops its last
+ * reference to the bytes: stream data once acknowledged or abandoned, a datagram once sent or
+ * dropped, and within the pump for an op on a closed connection or a malformed op. A payload no op
+ * references is returned only by a failed pump (moqx_mvfstr_pump). */
 typedef struct moqx_mvfstr_payload {
   const uint8_t* data;
   uint32_t len;
@@ -205,8 +207,9 @@ typedef struct moqx_mvfstr_pump_out {      /* 56 bytes */
  *   DATAGRAM           a = segment
  *   PATH_MIGRATED      b = index of the new peer address
  *   CONN_CLOSED        a = error code, b = initiator (0 local, 1 peer, 2 idle timeout, 3 stateless
- *                      reset, 4 PTO limit, 5 internal) plus 0x100 when a is a transport error code
- *                      (b is for logs only) */
+ *                      reset, 4 PTO limit, 5 internal) plus 0x100 when a is a transport error code;
+ *                      C++ derives the session-end code from a and b (closeCode in
+ *                      src/transport/mvfstr/MvfstrWorker.cpp) */
 typedef struct moqx_mvfstr_event {
   uint8_t kind, flags, worker, _pad0;
   uint32_t conn_index, conn_gen, _pad1;

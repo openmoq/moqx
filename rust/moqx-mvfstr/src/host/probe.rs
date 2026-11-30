@@ -254,12 +254,16 @@ fn storm_task(shared: Arc<StormShared>, index: usize) -> impl Future<Output = ()
             return Poll::Ready(());
         }
         let slot = &s.slots[index];
+        // Under the slot's lock, which `Storm::wake` takes after marking the task woken: a wake
+        // either is seen here or finds the stored waker.
+        let mut waker = slot.waker.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.woken.load(Ordering::Acquire) {
             done = true;
             s.ran.fetch_add(1, Ordering::AcqRel);
             return Poll::Ready(());
         }
-        *slot.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+        *waker = Some(cx.waker().clone());
+        drop(waker);
         if parked {
             s.spurious.fetch_add(1, Ordering::AcqRel);
         } else {

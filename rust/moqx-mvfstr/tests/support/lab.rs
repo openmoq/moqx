@@ -399,7 +399,7 @@ impl Lab {
         }
         let first = self.events.len();
         let input = stage.pump_in(self.pumps);
-        self.worker.stage(&input);
+        self.worker.stage(input);
         self.worker_loop.poll_io(Some(Duration::ZERO));
         self.worker_loop.run_ready();
         let pump = self.pumps;
