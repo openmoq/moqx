@@ -254,15 +254,17 @@ if [[ -x "$DATESERVER" && -x "$TEXTCLIENT" ]]; then
   HTTP_CODE=$(curl -sw "%{http_code}" -o /dev/null "${TRACK_URL}?limit=2" 2>/dev/null)
   [[ "$HTTP_CODE" == "200" ]] || fail "expected HTTP 200 for limit=2 with 2 live tracks, got $HTTP_CODE"
 
+  # The relay's counters cover the connections above; the relay restarted below
+  # serves none.
+  moq_expect_mvfstr_served "$TMPDIR/relay.log" "http://localhost:${ADMIN_PORT}"
+
   kill "${TEXTCLIENT_PIDS[@]}" "${DATESERVER_PIDS[@]}" 2>/dev/null || true
   reap_helpers "${TEXTCLIENT_PIDS[@]}" "${DATESERVER_PIDS[@]}"
 else
   echo "SKIP: moqdateserver/moqtextclient not found in $MOQBIN; live-track checks skipped" >&2
+  # Without actors no connection is made, so only the listener can be checked.
+  moq_expect_mvfstr_listener "$TMPDIR/relay.log"
 fi
-
-# The relay's counters cover the connections above; the relay restarted below
-# serves none.
-moq_expect_mvfstr_served "$TMPDIR/relay.log" "http://localhost:${ADMIN_PORT}"
 
 # Disabled: the endpoint must say so rather than return an empty scrape that
 # reads as "no live tracks".
