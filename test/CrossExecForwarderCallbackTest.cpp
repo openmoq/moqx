@@ -23,14 +23,20 @@ const TrackNamespace kTestNs{{"test", "namespace"}};
 const FullTrackName kFtn{kTestNs, "track1"};
 
 struct RecordingTrackEventCallback : public TrackEventCallback {
-  void onEmpty(const FullTrackName& ftn) override { onEmptyFtn = ftn; }
+  void onEmpty(const FullTrackName& ftn, const MoQForwarder* source) override {
+    onEmptyFtn = ftn;
+    onEmptySource = source;
+  }
 
-  void forwardChanged(const FullTrackName& ftn, bool forward) override {
+  void forwardChanged(const FullTrackName& ftn, const MoQForwarder* source, bool forward) override {
+    forwardChangedSource = source;
     forwardChangedFtn = ftn;
     lastForward = forward;
   }
 
-  void newGroupRequested(const FullTrackName& ftn, uint64_t group) override {
+  void
+  newGroupRequested(const FullTrackName& ftn, const MoQForwarder* source, uint64_t group) override {
+    newGroupSource = source;
     newGroupFtn = ftn;
     lastGroup = group;
   }
@@ -38,6 +44,9 @@ struct RecordingTrackEventCallback : public TrackEventCallback {
   void onPublishDone(const FullTrackName& ftn) override { publishDoneFtn = ftn; }
 
   std::optional<FullTrackName> onEmptyFtn;
+  const MoQForwarder* onEmptySource{nullptr};
+  const MoQForwarder* forwardChangedSource{nullptr};
+  const MoQForwarder* newGroupSource{nullptr};
   std::optional<FullTrackName> forwardChangedFtn;
   std::optional<FullTrackName> newGroupFtn;
   std::optional<FullTrackName> publishDoneFtn;
@@ -56,6 +65,52 @@ protected:
   std::shared_ptr<RecordingTrackEventCallback> downstream_;
   std::shared_ptr<CrossExecForwarderCallback> cb_;
 };
+
+// Records when a shared_ptr's storage is returned, which is after the last weak reference goes.
+template <typename T> struct ReleaseTrackingAllocator {
+  using value_type = T;
+  explicit ReleaseTrackingAllocator(bool* released) : released(released) {}
+  template <typename U>
+  ReleaseTrackingAllocator(const ReleaseTrackingAllocator<U>& other) : released(other.released) {}
+  T* allocate(size_t n) { return std::allocator<T>().allocate(n); }
+  void deallocate(T* p, size_t n) {
+    *released = true;
+    std::allocator<T>().deallocate(p, n);
+  }
+  template <typename U> bool operator==(const ReleaseTrackingAllocator<U>& other) const {
+    return released == other.released;
+  }
+  bool* released;
+};
+
+// The downstream tells publications apart by the forwarder's address, so another forwarder must
+// not be able to take that address while an event is queued.
+TEST_F(CrossExecForwarderCallbackTest, QueuedEventsKeepTheSourceAddressFromBeingReused) {
+  using Fire = std::function<void(CrossExecForwarderCallback&, MoQForwarder*)>;
+  const std::pair<const char*, Fire> cases[] = {
+      {"onEmpty", [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.onEmpty(f); }},
+      {"forwardChanged",
+       [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.forwardChanged(f, true); }},
+      {"newGroupRequested",
+       [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.newGroupRequested(f, 7); }}
+  };
+  for (const auto& [name, fire] : cases) {
+    SCOPED_TRACE(name);
+    bool released = false;
+    auto forwarder =
+        std::allocate_shared<MoQForwarder>(ReleaseTrackingAllocator<MoQForwarder>(&released), kFtn);
+    auto cb = std::make_shared<CrossExecForwarderCallback>(&target_, downstream_, forwarder);
+    fire(*cb, forwarder.get());
+    std::weak_ptr<MoQForwarder> weak = forwarder;
+    forwarder.reset();
+    cb.reset();
+    EXPECT_TRUE(weak.expired()) << "the forwarder itself must not be kept alive";
+    weak.reset();
+    EXPECT_FALSE(released) << "its storage can be reused while the event is queued";
+    target_.run();
+    EXPECT_TRUE(released);
+  }
+}
 
 // All four callbacks post the same lambda shape, so all four must capture nothing that keeps the
 // forwarder alive.
@@ -102,6 +157,13 @@ TEST_F(CrossExecForwarderCallbackTest, DeliveryIsDeferredToTheTargetExecutor) {
   EXPECT_FALSE(downstream_->onEmptyFtn.has_value()) << "must not run inline on the caller";
   EXPECT_EQ(target_.run(), 1);
   EXPECT_TRUE(downstream_->onEmptyFtn.has_value());
+  EXPECT_EQ(downstream_->onEmptySource, forwarder.get());
+
+  cb_->forwardChanged(forwarder.get(), true);
+  cb_->newGroupRequested(forwarder.get(), 7);
+  EXPECT_EQ(target_.run(), 2);
+  EXPECT_EQ(downstream_->forwardChangedSource, forwarder.get());
+  EXPECT_EQ(downstream_->newGroupSource, forwarder.get());
 }
 
 } // namespace

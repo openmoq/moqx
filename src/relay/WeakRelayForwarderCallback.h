@@ -36,9 +36,17 @@ public:
       moxygen::Fetch fetch
   ) override;
 
-  void onEmpty(const moxygen::FullTrackName& ftn) override;
-  void forwardChanged(const moxygen::FullTrackName& ftn, bool forward) override;
-  void newGroupRequested(const moxygen::FullTrackName& ftn, uint64_t group) override;
+  void onEmpty(const moxygen::FullTrackName& ftn, const moxygen::MoQForwarder* source) override;
+  void forwardChanged(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      bool forward
+  ) override;
+  void newGroupRequested(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      uint64_t group
+  ) override;
   void onPublishDone(const moxygen::FullTrackName& ftn) override;
 
 private:

@@ -1,0 +1,1 @@
+- A late event from a replaced publisher acted on the new publisher of the same track: it could stop or resume forwarding, or request a new group.

@@ -658,7 +658,7 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
   auto& localReg = localRegistry();
   auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
   auto crossExec =
-      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter));
+      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter), fwd);
   bool removeOnEmpty = kind == InstallKind::FromSubscribe;
   auto callback =
       std::make_shared<LocalForwarderCallback>(&localReg, ftn, std::move(crossExec), removeOnEmpty);
@@ -1167,7 +1167,8 @@ public:
   // letting in-flight this-capturing lambdas there run first (FIFO).
   void setFilter(std::shared_ptr<CrossExecFilter> filter) { crossExecFilter_ = std::move(filter); }
 
-  void onEmpty(const moxygen::FullTrackName& /*ftn*/) override {
+  void
+  onEmpty(const moxygen::FullTrackName& /*ftn*/, const moxygen::MoQForwarder* /*source*/) override {
     channelSub_.detach(channelId_);
     // handle_ pins the chain (localFwd → callbacks → handle_ → CrossExecFilter → localFwd).
     // removeChannelSubscriber drops the publisher's ref but not this; in the replace
@@ -1180,14 +1181,22 @@ public:
     }
   }
 
-  void forwardChanged(const moxygen::FullTrackName&, bool forward) override {
+  void forwardChanged(
+      const moxygen::FullTrackName&,
+      const moxygen::MoQForwarder* /*source*/,
+      bool forward
+  ) override {
     if (!handle_) {
       return;
     }
     launchUpdate(channelSub_.exec(), doSubscribeUpdate(handle_, forward));
   }
 
-  void newGroupRequested(const moxygen::FullTrackName&, uint64_t group) override {
+  void newGroupRequested(
+      const moxygen::FullTrackName&,
+      const moxygen::MoQForwarder* /*source*/,
+      uint64_t group
+  ) override {
     if (!handle_) {
       return;
     }
@@ -2965,13 +2974,14 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
 }
 
 void MoqxRelay::onEmpty(MoQForwarder* forwarder) {
-  onEmptyImpl(forwarder->fullTrackName());
+  onEmptyImpl(forwarder->fullTrackName(), forwarder);
 }
 
-void MoqxRelay::onEmptyImpl(const FullTrackName& ftn) {
+void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  if (!upstreamView) {
+  // A replaced publication can empty after another has taken its name.
+  if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
 
@@ -2998,13 +3008,17 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn) {
 }
 
 void MoqxRelay::forwardChanged(MoQForwarder* forwarder, bool forward) {
-  forwardChangedImpl(forwarder->fullTrackName(), forward);
+  forwardChangedImpl(forwarder->fullTrackName(), forwarder, forward);
 }
 
-void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
+void MoqxRelay::forwardChangedImpl(
+    const FullTrackName& ftn,
+    const MoQForwarder* source,
+    bool forward
+) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  if (!upstreamView) {
+  if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
   if (!upstreamView->isReady) {
@@ -3023,7 +3037,7 @@ void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
 }
 
 void MoqxRelay::newGroupRequested(MoQForwarder* forwarder, uint64_t group) {
-  newGroupRequestedImpl(forwarder->fullTrackName(), group);
+  newGroupRequestedImpl(forwarder->fullTrackName(), forwarder, group);
 }
 
 // beginFill must run on the session's executor. Posting there keeps the fill stream
@@ -3063,11 +3077,15 @@ void MoqxRelay::serveFill(std::shared_ptr<TrackConsumer> consumer, Fetch fetch) 
   );
 }
 
-void MoqxRelay::newGroupRequestedImpl(const FullTrackName& ftn, uint64_t group) {
+void MoqxRelay::newGroupRequestedImpl(
+    const FullTrackName& ftn,
+    const MoQForwarder* source,
+    uint64_t group
+) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  // Check if handle is still valid (publisher may have terminated)
-  if (!upstreamView || !upstreamView->upstreamLive) {
+  // The publisher may have terminated, or another may have taken its name.
+  if (!upstreamView || !upstreamView->upstreamLive || !upstreamView->forwarder.refersTo(source)) {
     XLOG(DBG4) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - publisher terminated";
     return;
   }
