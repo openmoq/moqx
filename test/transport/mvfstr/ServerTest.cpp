@@ -19,11 +19,13 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -971,6 +973,91 @@ TEST(MvfstrShardedServerTest, AnAcceptedConnectionIsLoggedOnceAtDbg1) {
   closeClient(evb, client);
 }
 
+// The process's UDP sockets bound to an IP address.
+std::vector<int> boundUdpSockets() {
+  std::vector<int> fds;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    const int fd = std::atoi(entry.path().filename().c_str());
+    int type = 0;
+    socklen_t typeLen = sizeof(type);
+    sockaddr_storage addr{};
+    socklen_t addrLen = sizeof(addr);
+    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeLen) == 0 && type == SOCK_DGRAM &&
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0 &&
+        (addr.ss_family == AF_INET || addr.ss_family == AF_INET6)) {
+      fds.push_back(fd);
+    }
+  }
+  return fds;
+}
+
+// Stats whose addWorker throws after noting the descriptors of the worker's socket. Destroyed
+// after the worker's teardown closed them, it opens /dev/null at each of their numbers, so a second
+// close of one of them closes /dev/null instead; reused gets those numbers.
+class AddWorkerThrows : public MoQMvfstrShardedServer::Stats {
+public:
+  explicit AddWorkerThrows(std::vector<int>& reused) : reused_(reused) {}
+  ~AddWorkerThrows() override {
+    for (int fd : sockets_) {
+      if (::fcntl(fd, F_GETFD) != -1) {
+        continue;
+      }
+      const int devNull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+      if (devNull >= 0 && devNull != fd) {
+        ::dup2(devNull, fd);
+        ::close(devNull);
+      }
+      reused_.push_back(fd);
+    }
+  }
+  AddWorkerThrows(const AddWorkerThrows&) = delete;
+  AddWorkerThrows& operator=(const AddWorkerThrows&) = delete;
+
+  void addWorker(uint64_t /*key*/, MvfstrWorker& /*worker*/) override {
+    sockets_ = boundUdpSockets();
+    throw std::runtime_error("the stats refused the worker");
+  }
+  void removeWorker(uint64_t /*key*/) override {}
+  void
+  onPump(const moqx_mvfstr_pump_in& /*in*/, const moqx_mvfstr_pump_out& /*out*/) noexcept override {
+  }
+  void hostFailed() noexcept override {}
+
+private:
+  std::vector<int>& reused_;
+  std::vector<int> sockets_;
+};
+
+// A worker owns its socket from the moment it starts: when the listener's start fails after that
+// (here in its stats), the worker's teardown closes the socket, and start() does not close the
+// number again, which by then may name another file.
+TEST(MvfstrShardedServerTest, AStartThatFailsAfterTheWorkerStartedClosesItsSocketOnce) {
+  folly::ScopedEventBaseThread thread("mvfstr-w0");
+  auto config = workerConfig(MOQX_MVFSTR_STEERING_TUPLE);
+  config.txtime = MOQX_MVFSTR_TXTIME_OFF;
+  auto server = std::make_shared<TestServer>(
+      readFile(testFile("test_cert.pem")),
+      readFile(testFile("test_key.pem")),
+      "/moq-relay",
+      "16",
+      config
+  );
+  std::vector<int> reused;
+  server->setStatsFactory([&reused](folly::EventBase& /*evb*/) {
+    return std::make_shared<AddWorkerThrows>(reused);
+  });
+  EXPECT_THROW(
+      server->start(folly::SocketAddress("::1", 0), {thread.getEventBase()}),
+      std::runtime_error
+  );
+  ASSERT_FALSE(reused.empty()) << "harness: the worker's teardown closed none of its descriptors";
+  for (int fd : reused) {
+    EXPECT_NE(::fcntl(fd, F_GETFD), -1)
+        << "start() closed fd " << fd << " again after the worker had closed it";
+    ::close(fd);
+  }
+}
+
 // --- The relay's mvfstr listener ---
 
 class MvfstrRelayServerTest : public ::testing::Test {
@@ -1330,6 +1417,7 @@ TEST_F(MvfstrRelayServerTest, ReleaseHoldFromTheRelayConfigReachesTheSendPathLin
 // window in which no Initial waited reads 0 in all three gauges within five periods, and they stay
 // 0 (a reset starts the next window at the queue's occupancy, so an empty queue gives 0). Without
 // the reset after each harvest the gauges would keep the burst's peaks, as maxima since the start.
+// Its bounds are wall-clock bounds, so it carries the ctest label mvfstr_timing.
 TEST_F(MvfstrRelayServerTest, WaitingPeaksStartEachHarvestWindowAfresh) {
   constexpr auto kHarvestPeriod = 100ms;
   constexpr auto kWithin = 5 * kHarvestPeriod;
@@ -1355,8 +1443,8 @@ TEST_F(MvfstrRelayServerTest, WaitingPeaksStartEachHarvestWindowAfresh) {
   EXPECT_EQ(quiet.waitingLongestUs, 0u);
 
   // The burst: each client completes its handshake and MoQ SETUP before the next starts. The
-  // gauges are sampled after each one, so a window that held part of the burst is seen whenever
-  // it closes.
+  // gauges are sampled after each one and then polled, so a window that held part of the burst
+  // goes unseen only if no sample falls in the harvest period in which it is the latest.
   folly::EventBase evb;
   std::vector<std::unique_ptr<TestClient>> clients;
   std::optional<stats::MvfstrSnapshot> burst;

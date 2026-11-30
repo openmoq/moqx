@@ -269,12 +269,14 @@ target_link_libraries(
 )
 set_target_properties(mvfstr_server_test PROPERTIES MOQX_MVFSTR_HOST_PROBE ON)
 # The ramp opens 2,096 connections from 8 client threads, a load a shared machine can starve, and
-# the stop bounds are wall-clock bounds, so they carry the ctest label mvfstr_timing too.
+# the stop bounds and the waiting peaks' harvest windows are wall-clock bounds, so they carry the
+# ctest label mvfstr_timing too.
 set(_server_timing_tests
     MvfstrRelayServerTest.Ramp2096ConnectionsIn704BatchesDropsNoInitials
     MvfstrShardedServerTest.StopWithLiveClientsReturnsWithinTheDrainBound
     MvfstrRelayServerTest.StopWith400LiveSessionsReturnsWithinTheDrainBound
     MvfstrRelayServerTest.TwoBusyListenersStopWellInsideMainsWatchdog
+    MvfstrRelayServerTest.WaitingPeaksStartEachHarvestWindowAfresh
 )
 string(JOIN ":" _server_timing ${_server_timing_tests})
 set(_server_props RUN_SERIAL TRUE TIMEOUT 300)

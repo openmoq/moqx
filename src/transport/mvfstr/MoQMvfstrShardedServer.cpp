@@ -14,8 +14,6 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
-#include <map>
-#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -27,6 +25,7 @@
 #include <folly/String.h>
 #include <folly/Try.h>
 #include <folly/coro/Task.h>
+#include <folly/io/async/EventBaseLocal.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
 #include <moxygen/MoQVersions.h>
@@ -41,35 +40,16 @@ namespace openmoq::moqx::mvfstr {
 namespace {
 
 // One MvfstrEvbHost per IO EventBase, shared by the workers of every mvfstr listener on it. Hosts
-// are made and their last reference dropped on their EventBase's thread; the map only lets a
-// second listener find the host the first one made.
-std::mutex& hostsMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-
-std::map<folly::EventBase*, std::weak_ptr<MvfstrEvbHost>>& hosts() {
-  static auto* map = new std::map<folly::EventBase*, std::weak_ptr<MvfstrEvbHost>>();
-  return *map;
-}
-
+// are made and their last reference dropped on their EventBase's thread; the EventBase's slot only
+// lets a second listener find the host the first one made.
 std::shared_ptr<MvfstrEvbHost> acquireHost(folly::EventBase& evb) {
   evb.dcheckIsInEventBaseThread();
-  std::lock_guard<std::mutex> lock(hostsMutex());
-  auto& slot = hosts()[&evb];
+  static folly::EventBaseLocal<std::weak_ptr<MvfstrEvbHost>> hosts;
+  auto& slot = hosts.try_emplace(evb);
   if (auto host = slot.lock()) {
     return host;
   }
-  std::shared_ptr<MvfstrEvbHost> host(new MvfstrEvbHost(evb), [](MvfstrEvbHost* dying) {
-    {
-      std::lock_guard<std::mutex> lock(hostsMutex());
-      auto it = hosts().find(&dying->eventBase());
-      if (it != hosts().end() && it->second.expired()) {
-        hosts().erase(it);
-      }
-    }
-    delete dying;
-  });
+  auto host = std::make_shared<MvfstrEvbHost>(evb);
   slot = host;
   return host;
 }
@@ -278,6 +258,8 @@ void MoQMvfstrShardedServer::start(
               onWorkerSession(std::move(wt), executor, i);
             }
         );
+        // The worker owns the socket now, so a later throw must not close it here as well.
+        fds[i] = -1;
         if (worker.stats) {
           worker.statsKey = nextStatsKey();
           worker.stats->addWorker(worker.statsKey, *worker.mvfstr);
@@ -305,7 +287,6 @@ void MoQMvfstrShardedServer::start(
       });
     });
     started.throwUnlessValue();
-    fds[i] = -1;
     if (worker.stats && std::find(stats_.begin(), stats_.end(), worker.stats) == stats_.end()) {
       stats_.push_back(worker.stats);
     }

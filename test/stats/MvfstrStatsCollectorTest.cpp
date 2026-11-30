@@ -654,6 +654,8 @@ TEST_F(MvfstrStatsCollectorTest, ScheduledHarvestRunsEveryPeriodUntilTheWorkerIs
 
   std::vector<Clock::time_point> calls;
   uint64_t sent = 0;
+  // Read before the timer is armed, so a pause of this thread cannot shorten the first interval.
+  const auto scheduled = Clock::now();
   collector->scheduleHarvest(3, [&](MvfstrStatsCollector& c) {
     calls.push_back(Clock::now());
     sent += 1'000;
@@ -668,7 +670,6 @@ TEST_F(MvfstrStatsCollectorTest, ScheduledHarvestRunsEveryPeriodUntilTheWorkerIs
       evb.terminateLoopSoon();
     }
   });
-  const auto scheduled = Clock::now();
   EXPECT_TRUE(calls.empty()) << "nothing runs before the first period";
 
   evb.runAfterDelay([&evb] { evb.terminateLoopSoon(); }, 5'000);
