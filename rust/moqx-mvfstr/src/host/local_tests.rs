@@ -40,6 +40,7 @@ use std::os::unix::net::UnixDatagram;
 use std::ptr::null;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::task::Context;
 use std::task::Waker;
 use std::thread;
@@ -523,6 +524,91 @@ fn yield_to_io_completes_only_after_an_epoll_pass() {
     );
 }
 
+/// Runs `pump` until every one of `threads` has finished, then joins them and returns what they
+/// returned. When `limit` passes first, it joins only the finished threads, since joining a
+/// running one could block, and returns how many were still running. A joined thread's panic is
+/// resumed here, with its own message.
+fn join_while_pumping<T>(
+    threads: Vec<thread::JoinHandle<T>>,
+    limit: Duration,
+    mut pump: impl FnMut(),
+) -> Result<Vec<T>, String> {
+    fn join<T>(thread: thread::JoinHandle<T>) -> T {
+        thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+    let start = Instant::now();
+    while !threads.iter().all(thread::JoinHandle::is_finished) {
+        if start.elapsed() >= limit {
+            let total = threads.len();
+            let (finished, running): (Vec<_>, Vec<_>) = threads
+                .into_iter()
+                .partition(thread::JoinHandle::is_finished);
+            for thread in finished {
+                join(thread);
+            }
+            return Err(format!(
+                "{} of {total} threads were still running after {limit:?}",
+                running.len()
+            ));
+        }
+        pump();
+    }
+    Ok(threads.into_iter().map(join).collect())
+}
+
+/// `handle` once its thread has finished; fails when that takes 10 s.
+fn finished<T>(handle: thread::JoinHandle<T>) -> thread::JoinHandle<T> {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "a thread that returns at once ran for 10 s"
+        );
+        thread::yield_now();
+    }
+    handle
+}
+
+/// A thread that runs until the returned sender is used or dropped, or for 10 s.
+fn stuck_thread() -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+    let (release, released) = mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let _ = released.recv_timeout(Duration::from_secs(10));
+    });
+    (release, handle)
+}
+
+#[test]
+fn the_wait_for_threads_ends_at_its_limit_and_names_how_many_were_still_running() {
+    let (release, stuck) = stuck_thread();
+    let done = finished(thread::spawn(|| {}));
+    let result = join_while_pumping(
+        vec![done, stuck],
+        Duration::from_millis(20),
+        thread::yield_now,
+    );
+    let _ = release.send(());
+    assert_eq!(
+        result.err().as_deref(),
+        Some("1 of 2 threads were still running after 20ms"),
+        "the wait did not end at its limit with the count of running threads"
+    );
+}
+
+#[test]
+#[should_panic(expected = "a finished thread's panic")]
+fn the_wait_for_threads_reports_a_finished_threads_panic_when_it_ends_at_its_limit() {
+    let (_release, stuck) = stuck_thread();
+    let panicked = finished(thread::spawn(|| panic!("a finished thread's panic")));
+    let _ = join_while_pumping(
+        vec![stuck, panicked],
+        Duration::from_millis(20),
+        thread::yield_now,
+    );
+}
+
 #[test]
 fn wake_storm_on_the_production_queue_runs_every_task_exactly_once_on_the_owner_thread() {
     const TASKS: usize = 1_000_000;
@@ -544,13 +630,12 @@ fn wake_storm_on_the_production_queue_runs_every_task_exactly_once_on_the_owner_
             thread::spawn(move || storm.wake(t * PER_THREAD, PER_THREAD))
         })
         .collect();
-    while !producers.iter().all(thread::JoinHandle::is_finished) {
+    let woken: usize = join_while_pumping(producers, Duration::from_secs(120), || {
         evb.loop_once(NONBLOCKING);
-    }
-    let woken: usize = producers
-        .into_iter()
-        .map(|producer| producer.join().expect("producer thread"))
-        .sum();
+    })
+    .unwrap_or_else(|why| panic!("wake-storm producers: {why}"))
+    .into_iter()
+    .sum();
     assert_eq!(woken, TASKS, "the producers found {woken} stored wakers");
 
     // One loop iteration after the last wake.
