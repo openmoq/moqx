@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# train.sh — train a GCC PGO profile by driving an instrumented moqx over loopback.
+# train.sh — train PGO profiles by driving an instrumented moqx over loopback.
 #
 # Runs the relay as deployed (jemalloc, local forwarders, 4 IO threads, relay
 # thread, cache) on mvfst and on picoquic, over raw QUIC and WebTransport,
@@ -8,9 +8,16 @@
 # instrumented stack, so they write theirs under a discard GCOV_PREFIX.
 # Scenarios share the profile dir, which libgcov sums into; it is emptied first.
 #
+# A relay built with the mvfstr stack (MOQX_WITH_MVFSTR=ON in its CMakeCache.txt)
+# also runs on mvfstr over raw QUIC. When the relay stops, LLVM's profiler
+# runtime writes the Rust code's raw profiles under <profile dir>/rust, which
+# llvm-profdata then merges into <profile dir>/rust/mvfstr.profdata for the
+# MOQX_PGO=use build.
+#
 # Usage:
 #   scripts/pgo/train.sh [--relay PATH] [--moqbin DIR] [--profile-dir DIR]
 #                        [--work-dir DIR] [--duration SECONDS] [--subscribers N]
+#                        [--dry-run] [--merge-only]
 #
 #   --relay PATH        instrumented moqx (default: build/release-pgo/moqx)
 #   --moqbin DIR        moxygen bin dir (default: from moqx-tools.env beside the relay)
@@ -18,11 +25,19 @@
 #   --work-dir DIR      logs and discarded counters (default: mktemp)
 #   --duration SECONDS  base duration per scenario (default: 60)
 #   --subscribers N     peak subscribers per scenario (default: 200)
+#   --dry-run           print the scenarios for this relay (and, with the mvfstr
+#                       stack, the llvm-profdata it merges with) and exit
+#   --merge-only        run no scenario: merge and check the mvfstr stack's raw
+#                       profiles already in the profile dir, from a run of your own
 #
 # Env: GCOV_DUMP names the gcov-dump matching the compiler (default: gcov-dump).
+# LLVM_PROFDATA names the llvm-profdata matching rustc's LLVM (default: the one
+# in the sysroot of the build's rustc, RUSTC in its CMakeCache.txt, from
+# `rustup component add llvm-tools`).
 #
 # Fails when a scenario fails, when the relay does not exit on SIGTERM, or when
-# a hot object of moqx, moxygen, mvfst, picoquic or folly has no non-zero counters.
+# a hot object of moqx, moxygen, mvfst, picoquic or folly, or a hot crate of the
+# mvfstr stack, has no non-zero counters.
 
 set -euo pipefail
 
@@ -39,6 +54,9 @@ PORT=4433
 ADMIN_PORT=19701
 ENDPOINT=/moq-relay
 GCOV_DUMP="${GCOV_DUMP:-gcov-dump}"
+LLVM_PROFDATA="${LLVM_PROFDATA:-}"
+DRY_RUN=0
+MERGE_ONLY=0
 
 # Columns: name, quic stack, transport, duration and subscriber percent, first/
 # other object bytes, objects per group. Object sizes are the perf profiles'
@@ -50,9 +68,13 @@ SCENARIOS=(
   "picoquic-quic  picoquic  quic          100  100  26516   3788   60"
   "picoquic-wt    picoquic  webtransport  50   25   106064  26516  60"
 )
+# Added for a relay built with the mvfstr stack, which serves raw QUIC only.
+MVFSTR_SCENARIO="mvfstr-quic    mvfstr    quic          100  100  26516   3788   60"
 
 # One translation unit per layer whose counters prove its hot path ran.
 HOT_OBJECTS=(MoqxRelay.cpp MoQSession.cpp QuicTransportFunctions.cpp sender.c EventBase.cpp)
+# The same for the mvfstr stack's crates; Rust's symbol names carry the crate name.
+HOT_CRATES=(moqx_mvfstr mvfstr_driver mvfstr_proto)
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit "${1:-0}"; }
 
@@ -64,6 +86,8 @@ while [[ $# -gt 0 ]]; do
     --work-dir)     WORK_DIR="$2"; shift 2 ;;
     --duration)     DURATION="$2"; shift 2 ;;
     --subscribers)  SUBSCRIBERS="$2"; shift 2 ;;
+    --dry-run)      DRY_RUN=1; shift ;;
+    --merge-only)   MERGE_ONLY=1; shift ;;
     -h|--help)      usage 0 ;;
     *) echo "Unknown option: $1" >&2; usage 1 ;;
   esac
@@ -84,6 +108,73 @@ if [[ -z "$PROFILE_DIR" && -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     || die "$BUILD_DIR is not a MOQX_PGO=generate build"
 fi
 [[ -n "$PROFILE_DIR" ]] || die "no --profile-dir and no MOQX_PGO_DIR in $BUILD_DIR/CMakeCache.txt"
+RUST_PROFILE="$PROFILE_DIR/rust/mvfstr.profdata"
+MVFSTR=0
+if grep -qE '^MOQX_WITH_MVFSTR:BOOL=(ON|TRUE|1)$' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then
+  MVFSTR=1
+  SCENARIOS+=("$MVFSTR_SCENARIO")
+fi
+
+# The relay's congestion control per stack; the perf harness runs mvfstr on bbr3.
+stack_cc() {
+  case "$1" in
+    picoquic) echo bbr ;;
+    mvfstr)   echo bbr3 ;;
+    *)        echo bbr2 ;;
+  esac
+}
+
+# The llvm-profdata of the build's rustc, whose sysroot is asked in the crate's
+# directory, as cargo runs it, so a toolchain override there applies.
+if (( MVFSTR )); then
+  if [[ -z "$LLVM_PROFDATA" ]]; then
+    rustc="$(sed -n 's/^RUSTC:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt")"
+    crate="$REPO/rust/moqx-mvfstr"
+    sysroot="$(cd "$crate" && "${rustc:-rustc}" --print sysroot 2>/dev/null)" || true
+    for f in "$sysroot"/lib/rustlib/*/bin/llvm-profdata; do
+      [[ -x "$f" ]] && LLVM_PROFDATA="$f" && break
+    done
+  fi
+  if [[ -z "$LLVM_PROFDATA" ]] || ! command -v "$LLVM_PROFDATA" >/dev/null; then
+    die "the mvfstr stack needs llvm-profdata: rustup component add llvm-tools, or set LLVM_PROFDATA"
+  fi
+fi
+
+# Merges the Rust raw profiles into RUST_PROFILE; fails unless every hot crate
+# has a function with a non-zero block count.
+merge_rust_profile() {
+  local raw shown crate n
+  raw=("$PROFILE_DIR"/rust/*.profraw)
+  [[ -f "${raw[0]}" ]] || die "no .profraw files under $PROFILE_DIR/rust"
+  "$LLVM_PROFDATA" merge -o "$RUST_PROFILE" "${raw[@]}" || die "llvm-profdata merge failed"
+  shown="$WORK_DIR/mvfstr-profile.txt"
+  "$LLVM_PROFDATA" show --all-functions --counts "$RUST_PROFILE" >"$shown" \
+    || die "llvm-profdata show failed on $RUST_PROFILE"
+  for crate in "${HOT_CRATES[@]}"; do
+    # Functions of the crate (two-space indented names) whose block counts are not all zero.
+    n=$(awk -v crate="$crate" '/^  [^ ]/ { f = index($0, crate) > 0 }
+        f && /Block counts:/ && /[1-9]/ { n++ } END { print n + 0 }' "$shown")
+    (( n > 0 )) || die "no non-zero counters for $crate in $RUST_PROFILE"
+  done
+  log "rust profile: ${#raw[@]} .profraw files merged into $RUST_PROFILE, counters in ${HOT_CRATES[*]}"
+}
+
+if (( DRY_RUN )); then
+  for row in "${SCENARIOS[@]}"; do
+    read -r name stack transport _ <<<"$row"
+    log "scenario $name: $stack/$transport cc=$(stack_cc "$stack")"
+  done
+  if (( MVFSTR )); then log "llvm-profdata: $LLVM_PROFDATA"; fi
+  exit 0
+fi
+if (( MERGE_ONLY )); then
+  (( MVFSTR )) || die "--merge-only: the relay in $BUILD_DIR was built without the mvfstr stack"
+  [[ -n "$WORK_DIR" ]] || WORK_DIR="$(mktemp -d)"
+  mkdir -p "$WORK_DIR"
+  merge_rust_profile
+  exit 0
+fi
+
 for bin in moqtest_server moqperf_test_client; do
   [[ -x "${MOQBIN:-}/$bin" ]] || die "${MOQBIN:-<unset>}/$bin missing; pass --moqbin"
 done
@@ -93,11 +184,13 @@ done
 
 [[ -n "$WORK_DIR" ]] || WORK_DIR="$(mktemp -d)"
 mkdir -p "$WORK_DIR" "$PROFILE_DIR"
-find "$PROFILE_DIR" -name '*.gcda' -delete
+# LLVM's runtime merges into an existing raw profile of the same binary, so it is emptied too.
+find "$PROFILE_DIR" \( -name '*.gcda' -o -name '*.profraw' \) -delete
+rm -f "$RUST_PROFILE"
 DISCARD="$WORK_DIR/discard"
 RELAY_URL="https://127.0.0.1:${PORT}${ENDPOINT}"
 
-# picoquic refuses an insecure listener; nothing verifies the cert.
+# picoquic and mvfstr refuse an insecure listener; nothing verifies the cert.
 CERT="$WORK_DIR/cert.pem" KEY="$WORK_DIR/key.pem"
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$KEY" -out "$CERT" \
   -days 1 -subj "/CN=localhost" >/dev/null 2>&1 || die "could not mint a TLS cert"
@@ -125,8 +218,8 @@ publisher_connected() {
   [[ -n "$n" ]] && (( ${n%.*} >= 1 ))
 }
 
-# SIGTERM, then wait: the relay returns from main and libgcov writes on exit.
-# Past 10 s the shutdown watchdog writes the counters itself and exits 1.
+# SIGTERM, then wait: the relay returns from main and the profile runtimes write
+# on exit. Past 10 s the shutdown watchdog writes the counters itself and exits 1.
 stop_relay() {
   local log=$1 deadline=$(( SECONDS + 30 )) rc=0
   kill -TERM "$RELAY_PID"
@@ -154,11 +247,11 @@ run_scenario() {
   (( ramp >= 1 )) || ramp=1
   local dir="$WORK_DIR/$name"
   mkdir -p "$dir"
-  log "scenario $name: $stack/$transport subscribers=$subs ramp=$ramp/s duration=${dur}s objects=${first}/${other} x ${per_group}"
-
-  local cc=bbr2 tls=(--insecure) tflag=--transport=quic
-  [[ "$stack" == picoquic ]] && cc=bbr tls=(--cert "$CERT" --key "$KEY")
+  local cc tls=(--insecure) tflag=--transport=quic
+  cc=$(stack_cc "$stack")
+  [[ "$stack" != mvfst ]] && tls=(--cert "$CERT" --key "$KEY")
   [[ "$transport" == webtransport ]] && tflag=--transport=h3wt
+  log "scenario $name: $stack/$transport cc=$cc subscribers=$subs ramp=$ramp/s duration=${dur}s objects=${first}/${other} x ${per_group}"
 
   MOQX_RELAY_ID="pgo-train" MOQX_RESOLVED_CONFIG="$dir/relay.yaml" \
     "$REPO/scripts/moqx-run.sh" --env /dev/null \
@@ -224,3 +317,7 @@ for obj in "${HOT_OBJECTS[@]}"; do
   (( hit )) || die "no non-zero counters for $obj under $PROFILE_DIR"
 done
 log "profile: $count .gcda files, $(du -sh "$PROFILE_DIR" | cut -f1), counters in ${HOT_OBJECTS[*]}"
+
+if (( MVFSTR )); then
+  merge_rust_profile
+fi

@@ -41,8 +41,8 @@ rustls = { version = "0.23.46", features = ["aws-lc-rs", "std"], default-feature
 # builds a second archive with it, which only those test executables link. Adds no dependency.
 host-probe = []
 
-# Release profile matched to moqx's RelWithDebInfo build (no LTO or PGO). Unwinding is kept for
-# catch_unwind at the FFI entries.
+# Release profile matched to moqx's RelWithDebInfo build; MOQX_LTO overrides it and MOQX_PGO adds
+# profile flags (cmake/MvfstrRust.cmake). Unwinding is kept for catch_unwind at the FFI entries.
 [profile.release]
 opt-level = 3
 lto = false

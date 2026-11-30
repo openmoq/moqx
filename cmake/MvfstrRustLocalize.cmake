@@ -4,6 +4,8 @@
 # references from moqx, mvfst and folly ahead of libm and libgcc, and change what the other stacks
 # run. A partial link takes the members the C ABI needs, exactly as a final link would, then every
 # other definition is made local, so the crate binds to its own runtime and nothing else does.
+# An instrumented build (MOQX_PGO=generate) also keeps the profile's file name and format version
+# global (__llvm_profile_*): LLVM's profiler runtime reads them, and has weak defaults of its own.
 # Rust's prebuilt std embeds LLVM bitcode in its objects (.llvmbc, .llvmcmd), which the partial link
 # concatenates into one invalid stream; ar loads the LLVM linker plugin in bfd-plugins, and older
 # ones read that section and abort, so the localized object drops it and the output is checked.
@@ -51,7 +53,8 @@ if(NOT _rc EQUAL 0)
   message(FATAL_ERROR "MvfstrRustLocalize: partial link of ${INPUT} failed")
 endif()
 execute_process(
-  COMMAND "${OBJCOPY}" --wildcard "--keep-global-symbol=moqx_mvfstr_*" --remove-section=.llvmbc
+  COMMAND "${OBJCOPY}" --wildcard "--keep-global-symbol=moqx_mvfstr_*"
+          "--keep-global-symbol=__llvm_profile_*" --remove-section=.llvmbc
           --remove-section=.llvmcmd "${_linked}" "${_local}"
   RESULT_VARIABLE _rc)
 if(NOT _rc EQUAL 0)

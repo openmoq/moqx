@@ -13,6 +13,8 @@
 #   MOQX_MVFSTR_CARGO_ARGS   every other cargo argument a source override needs (`--config ...`):
 #                            empty without one; the same ones the cargo build target passes
 #   CARGO                    the cargo executable (found here if MvfstrRust.cmake did not set it)
+#   RUSTC                    the rustc cargo runs, whose profiler runtime a MOQX_PGO=generate
+#                            build links
 # and MOQX_MVFSTR_REFERENCE_LOCK, the mvfstr lock that the build target mvfstr_lock_sync compares
 # the crate's lock with (when empty: the one in MOQX_MVFSTR_SOURCE, or without an override the one
 # at the pinned commit, which the check finds through cargo metadata in the build's CARGO_HOME).
@@ -117,6 +119,19 @@ add_test(
 set_tests_properties(
   mvfstr_abi_drift_rust PROPERTIES RUN_SERIAL TRUE TIMEOUT 900 LABELS mvfstr_timing
 )
+# MOQX_LTO and MOQX_PGO reach the crate's cargo build: a small project that includes
+# PgoFlags.cmake and this stack's CMake file configures each setting, with a stand-in cargo that
+# records the environment and arguments the cargo target runs it with, and localizes the small
+# archive it reports.
+add_test(
+  NAME mvfstr_pgo_cargo_env
+  COMMAND
+    "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/pgo_cargo_env_test.py" --cmake
+    "${CMAKE_COMMAND}" --generator "${CMAKE_GENERATOR}" --make-program "${CMAKE_MAKE_PROGRAM}"
+    --cxx "${CMAKE_CXX_COMPILER}" --source "${PROJECT_SOURCE_DIR}" --rustc "${RUSTC}" --ar
+    "${CMAKE_AR}" --nm "${CMAKE_NM}" --work "${CMAKE_CURRENT_BINARY_DIR}/pgo-cargo-env"
+)
+set_tests_properties(mvfstr_pgo_cargo_env PROPERTIES TIMEOUT 300)
 add_custom_target(
   mvfstr_lock_sync
   COMMAND ${_checks} roxygen-pin --lock "${_crate}/Cargo.lock" ${_roxygen_arg}

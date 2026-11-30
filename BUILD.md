@@ -194,6 +194,23 @@ runs these steps for linux-amd64 and linux-arm64. arm64 builds with gcc-12, sinc
 gcc-11 fails on the stack at `-O3` there; set `CC`, `CXX` and, for `train.sh`,
 `GCOV_DUMP=gcov-dump-12` to match.
 
+With the [mvfstr stack](#mvfstr-stack-optional) (`-DMOQX_WITH_MVFSTR=ON` on both
+configures), both settings reach the Rust crate too. `MOQX_LTO=ON` builds it
+with fat LTO in one codegen unit, so LLVM optimizes the crate, mvfstr, Roxygen
+and Rust's standard library as one module. GCC cannot read LLVM bitcode, so no
+LTO crosses between the C++ and the Rust code. `MOQX_PGO=generate` instruments
+every crate cargo builds (`-Cprofile-generate`) and links Rust's profiler
+runtime. `train.sh` then also trains on mvfstr over raw QUIC and merges the Rust
+counters into `build/pgo-profile/rust/mvfstr.profdata`, which the use pass reads
+with `-Cprofile-use`; its configure stops when the file is missing. The merge
+needs `llvm-profdata` from the same toolchain: `rustup component add llvm-tools`,
+or set `LLVM_PROFDATA`. The profile flags reach cargo in `CARGO_ENCODED_RUSTFLAGS`,
+after any `RUSTFLAGS` from the environment, so these builds ignore the rustflags
+of cargo config files and `CARGO_BUILD_RUSTFLAGS`: pass extra ones in `RUSTFLAGS`.
+Both passes also run cargo with `RUSTC` set to the `rustc` configure found
+(`RUSTC` or `CARGO_BUILD_RUSTC` from the environment, else the one beside
+`cargo`), so a `build.rustc` in a cargo config file does not apply.
+
 ## mvfstr stack (optional)
 
 `quic_stack: mvfstr` listeners ([docs/config.md](/docs/config.md#mvfstr-settings))

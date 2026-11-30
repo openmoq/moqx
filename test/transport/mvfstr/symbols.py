@@ -8,10 +8,12 @@ Subcommands, each one ctest:
            OpenSSL's or bind to it. aws-lc-rs prefixes its own symbols; the check also requires
            prefixed aws-lc definitions, so that it is not passing on an archive without the TLS
            stack.
-  exports  the archive moqx links defines no global symbol outside the C ABI (`moqx_mvfstr_*`),
-           and defines every C ABI symbol cargo's archive does. Rust's runtime (compiler_builtins'
-           weak `cbrt`, `fma`, `__udivti3`, ...) would otherwise resolve references from moqx,
-           mvfst and folly ahead of libm and libgcc, changing what the other stacks run.
+  exports  the archive moqx links defines no global symbol outside the C ABI (`moqx_mvfstr_*`)
+           and, in an instrumented build, LLVM's profile symbols (`__llvm_profile_*`, which the
+           profiler runtime reads), and defines every such symbol cargo's archive does. Rust's
+           runtime (compiler_builtins' weak `cbrt`, `fma`, `__udivti3`, ...) would otherwise
+           resolve references from moqx, mvfst and folly ahead of libm and libgcc, changing what
+           the other stacks run.
   probes   the moqx executable defines no test probe entry (`moqx_mvfstr_probe_*`) in its symbol
            table or its dynamic symbol table: the probes, which panic a pump or inject events on
            demand, are linked into the test executables only. A binary without a symbol table
@@ -34,6 +36,7 @@ import sys
 UNPREFIXED = re.compile(r"^(SSL|EVP|CRYPTO)_")
 AWS_LC = re.compile(r"^aws_lc_[0-9_]+_(SSL|EVP|CRYPTO)_")
 ABI_PREFIX = "moqx_mvfstr_"
+PROFILE_PREFIX = "__llvm_profile_"
 PROBE_PREFIX = "moqx_mvfstr_probe_"
 UNDEFINED = ("U", "w", "v")
 
@@ -91,32 +94,35 @@ def exports(args: argparse.Namespace) -> int:
     cargo = global_symbols(args.nm, args.cargo_archive)
     if linked is None or cargo is None:
         return 1
+    kept = (ABI_PREFIX, PROFILE_PREFIX)
     defined = {n for _, k, n in linked if k not in UNDEFINED}
-    outside = sorted(n for n in defined if not n.startswith(ABI_PREFIX))
-    abi = {n for _, k, n in cargo if k not in UNDEFINED and n.startswith(ABI_PREFIX)}
-    missing = sorted(abi - defined)
+    outside = sorted(n for n in defined if not n.startswith(kept))
+    cargo_kept = {n for _, k, n in cargo if k not in UNDEFINED and n.startswith(kept)}
+    missing = sorted(cargo_kept - defined)
     failed = False
     if outside:
         failed = True
         print(
-            f"FAIL: {len(outside)} global definition(s) outside {ABI_PREFIX}* in {args.archive}:"
+            f"FAIL: {len(outside)} global definition(s) outside {ABI_PREFIX}* and "
+            f"{PROFILE_PREFIX}* in {args.archive}:"
         )
         for name in outside[:50]:
             print(f"  {name}")
-    if not abi:
+    if not any(n.startswith(ABI_PREFIX) for n in cargo_kept):
         failed = True
         print(f"FAIL: no {ABI_PREFIX}* definition in {args.cargo_archive}")
     if missing:
         failed = True
         print(
-            f"FAIL: C ABI symbol(s) of {args.cargo_archive} missing from {args.archive}:"
+            f"FAIL: C ABI or profile symbol(s) of {args.cargo_archive} missing from {args.archive}:"
         )
         for name in missing:
             print(f"  {name}")
     if failed:
         return 1
     print(
-        f"PASS: {len(defined)} global definition(s), all C ABI: {', '.join(sorted(defined))}"
+        f"PASS: {len(defined)} global definition(s), all C ABI or profile: "
+        f"{', '.join(sorted(defined))}"
     )
     return 0
 

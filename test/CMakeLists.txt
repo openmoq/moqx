@@ -329,6 +329,13 @@ add_test(
 # The script exits 77 when envsubst, which moqx-run.sh renders with, is not installed.
 set_tests_properties(moqx_run_mvfstr_knobs PROPERTIES SKIP_RETURN_CODE 77)
 
+# The scenarios scripts/pgo/train.sh trains, mvfstr's only for a build with the stack: dry runs
+# on stand-in build directories, which start nothing.
+add_test(
+  NAME pgo_train_scenarios
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_pgo_train.sh
+)
+
 moqx_add_dual_stack_test(admin_info_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_info.sh $<TARGET_FILE:moqx>
 )
