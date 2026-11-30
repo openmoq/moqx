@@ -7,6 +7,8 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::ThreadId;
 
@@ -35,12 +37,17 @@ impl Key {
 /// A heap payload standing in for a `folly::IOBuf`: the worker gets `data`, and the owner pointer
 /// back through `iobuf_release`, which frees it.
 pub struct Owner {
+    /// Unique over the test binary's life, unlike the address, which a later owner may reuse.
+    id: u64,
     #[allow(dead_code)]
     data: Vec<u8>,
 }
 
-/// Every `iobuf_release` call: the owner's address and the calling thread.
-static RELEASES: Mutex<Vec<(usize, ThreadId)>> = Mutex::new(Vec::new());
+/// The id of the next owner [`Stage::payload`] makes.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// Every `iobuf_release` call: the owner's id and the calling thread.
+static RELEASES: Mutex<Vec<(u64, ThreadId)>> = Mutex::new(Vec::new());
 
 /// The host's `iobuf_release`: records the call and frees the owner, as C++ frees the `IOBuf`.
 ///
@@ -48,17 +55,17 @@ static RELEASES: Mutex<Vec<(usize, ThreadId)>> = Mutex::new(Vec::new());
 ///
 /// `owner` must come from [`Stage::payload`] and be released once.
 pub unsafe extern "C" fn record_release(owner: *mut c_void) {
+    // SAFETY: the owner is a `Box<Owner>` that `Stage::payload` leaked, released once.
+    let owner = unsafe { Box::from_raw(owner.cast::<Owner>()) };
     RELEASES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .push((owner as usize, thread::current().id()));
-    // SAFETY: the owner is a `Box<Owner>` that `Stage::payload` leaked, released once.
-    drop(unsafe { Box::from_raw(owner.cast::<Owner>()) });
+        .push((owner.id, thread::current().id()));
 }
 
-/// The threads of the `iobuf_release` calls for `owner`, in order.
+/// The threads of the `iobuf_release` calls for the owner with id `owner`, in order.
 #[allow(dead_code)]
-pub fn releases_of(owner: usize) -> Vec<ThreadId> {
+pub fn releases_of(owner: u64) -> Vec<ThreadId> {
     RELEASES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -116,10 +123,11 @@ impl Stage {
         Self::default()
     }
 
-    /// Adds a payload holding `data` and returns its index and its owner's address.
+    /// Adds a payload holding `data` and returns its index and its owner's id.
     #[allow(dead_code)]
-    pub fn payload(&mut self, data: Vec<u8>) -> (u32, usize) {
-        let owner = Box::into_raw(Box::new(Owner { data }));
+    pub fn payload(&mut self, data: Vec<u8>) -> (u32, u64) {
+        let id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+        let owner = Box::into_raw(Box::new(Owner { id, data }));
         // SAFETY: `owner` was just leaked and lives until `record_release` frees it.
         let (ptr, len) = unsafe { ((*owner).data.as_ptr(), (*owner).data.len()) };
         self.payloads.push(Payload {
@@ -130,7 +138,7 @@ impl Stage {
         });
         (
             u32::try_from(self.payloads.len() - 1).expect("payload index"),
-            owner as usize,
+            id,
         )
     }
 
@@ -235,8 +243,9 @@ impl Stage {
         self.ops.push(op(MOQX_MVFSTR_OP_RELEASE_CONN, conn));
     }
 
-    /// The pump input that views these arrays, at EventBase iteration `iteration`.
-    pub fn pump_in(&self, iteration: u64) -> PumpView<'_> {
+    /// The pump input that views these arrays, at EventBase iteration `iteration`. Only
+    /// `Lab::pump` takes it, once per stage, since the owners transfer with the view.
+    pub(super) fn pump_in(&self, iteration: u64) -> PumpView<'_> {
         // SAFETY: every payload's data lives in its `Owner` until the worker hands the owner to
         // `record_release`, once.
         unsafe {

@@ -264,10 +264,18 @@ fn conn_shared_is_freed_only_by_release_conn_never_at_conn_drained() {
             .is_empty()),
         "the connection closes and drains"
     );
+    let first = |kind| {
+        lab.events
+            .iter()
+            .position(|e| e.ev.kind == kind && Key::of(&e.ev) == key)
+    };
+    let (closed, drained) = (
+        first(MOQX_MVFSTR_EVENT_CONN_CLOSED),
+        first(MOQX_MVFSTR_EVENT_CONN_DRAINED),
+    );
     assert!(
-        !lab.conn_events(key, MOQX_MVFSTR_EVENT_CONN_CLOSED)
-            .is_empty(),
-        "CONN_CLOSED came first"
+        matches!((closed, drained), (Some(c), Some(d)) if c < d),
+        "CONN_CLOSED came first: event positions {closed:?} and {drained:?}"
     );
     assert!(
         !alloc::watched_freed(),

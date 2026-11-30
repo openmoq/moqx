@@ -131,16 +131,14 @@ impl Relay {
     }
 
     /// Forwards every datagram waiting in either direction, and every held one whose time has
-    /// come; returns how many it forwarded.
-    pub fn forward(&mut self) -> usize {
-        let mut n = 0;
+    /// come.
+    pub fn forward(&mut self) {
         let now = Instant::now();
         loop {
             match self.front.recv_from(&mut self.buf) {
                 Ok((len, client)) => {
                     if self.options.hold.is_zero() {
                         self.send_up(client, len);
-                        n += 1;
                     } else {
                         self.held.push_back((
                             now + self.options.hold,
@@ -158,7 +156,6 @@ impl Relay {
             let len = bytes.len();
             self.buf[..len].copy_from_slice(&bytes);
             self.send_up(client, len);
-            n += 1;
         }
         for (client, back) in &self.backs {
             loop {
@@ -173,9 +170,11 @@ impl Relay {
                 match received {
                     Ok(len) => {
                         self.down_sizes.push(len);
-                        self.down_first.push(self.buf[0]);
+                        // An empty datagram carries no packet: a long-header byte keeps it out of
+                        // the 1-RTT ones.
+                        self.down_first
+                            .push(self.buf[..len].first().copied().unwrap_or(0x80));
                         let _ = self.front.send_to(&self.buf[..len], client);
-                        n += 1;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == ErrorKind::ConnectionRefused => break,
@@ -183,7 +182,6 @@ impl Relay {
                 }
             }
         }
-        n
     }
 
     /// Sends the first `len` bytes of the buffer from `client`'s back socket to the worker.

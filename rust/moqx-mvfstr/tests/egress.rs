@@ -92,6 +92,7 @@ fn one_payload_on_1000_streams_of_100_connections_is_one_owner_released_after_th
 
     // A data+FIN write of 5 + 1,000 bytes from offset 0: callback offset 1,004 + 1 for the FIN.
     let expected = (header.len() + payload.len()) as u64;
+    let tracked: HashSet<(Key, u64)> = streams.iter().copied().collect();
     let mut done: HashSet<(Key, u64)> = HashSet::new();
     let end = Instant::now() + LONG;
     while done.len() < streams.len() {
@@ -104,8 +105,13 @@ fn one_payload_on_1000_streams_of_100_connections_is_one_owner_released_after_th
         let range = lab.pump(Stage::new());
         for e in &lab.events[range] {
             if e.ev.kind == MOQX_MVFSTR_EVENT_BYTES_ACKED {
+                let id = (Key::of(&e.ev), e.ev.stream);
+                assert!(
+                    tracked.contains(&id),
+                    "BYTES_ACKED for {id:?}, which no tracked write staged"
+                );
                 assert_eq!(e.ev.a, expected, "BYTES_ACKED of the one tracked write");
-                done.insert((Key::of(&e.ev), e.ev.stream));
+                done.insert(id);
             }
         }
         if done.len() < streams.len() {
@@ -402,7 +408,7 @@ fn observe_releases(
     lab: &Lab,
     range: std::ops::Range<usize>,
     streams: &[(Key, u64)],
-    owners: &[usize],
+    owners: &[u64],
     ends: &[u64],
     highest: &mut HashMap<(Key, u64), u64>,
     released_at: &mut [Option<u64>],

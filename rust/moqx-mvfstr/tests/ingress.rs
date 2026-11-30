@@ -37,17 +37,21 @@ const PAGE: usize = 16 * 1024;
 const CLIENT_UNI: u64 = 2;
 
 /// Releases `tokens` on a new thread, counting the token-sized blocks each release frees there.
-/// Returns (tokens, blocks freed).
-fn release_on_another_thread(tokens: Vec<u64>) -> (u64, u64) {
+/// Returns the number of tokens and the first token whose release did not free exactly one block,
+/// with the blocks it freed.
+fn release_on_another_thread(tokens: Vec<u64>) -> (u64, Option<(u64, u64)>) {
     thread::spawn(move || {
-        let mut frees = 0;
-        for token in &tokens {
+        let mut odd = None;
+        for &token in &tokens {
             alloc::arm(TOKEN);
             // SAFETY: tokens the worker handed out, each released once.
-            unsafe { moqx_mvfstr_bytes_release(*token) };
-            frees += alloc::disarm().frees;
+            unsafe { moqx_mvfstr_bytes_release(token) };
+            let frees = alloc::disarm().frees;
+            if frees != 1 {
+                odd.get_or_insert((token, frees));
+            }
         }
-        (tokens.len() as u64, frees)
+        (tokens.len() as u64, odd)
     })
     .join()
     .expect("the releasing thread")
@@ -99,11 +103,12 @@ fn a_segment_released_from_another_thread_is_freed_there_and_its_page_reclaimed(
             "round {round}: the worker delivers the round's 48 KiB"
         );
         let tokens = std::mem::take(&mut lab.held);
-        let (released, freed) = release_on_another_thread(tokens);
+        let (released, odd) = release_on_another_thread(tokens);
         assert!(released > 0, "round {round} delivered segments");
         assert_eq!(
-            freed, released,
-            "round {round}: each bytes_release frees its token on the releasing thread"
+            odd, None,
+            "round {round}: each bytes_release frees its token on the releasing thread (the first \
+             that did not: token, blocks freed)"
         );
         let mut stage = Stage::new();
         stage.consume(key, CLIENT_UNI, ROUND as u64);
@@ -216,15 +221,18 @@ fn eight_threads_release_1_000_000_ingress_tokens_while_the_owner_pumps_each_fre
         let (tx, rx) = mpsc::channel::<u64>();
         senders.push(tx);
         threads.push(thread::spawn(move || {
-            let (mut count, mut frees) = (0u64, 0u64);
+            let (mut count, mut odd) = (0u64, None);
             for token in rx {
                 alloc::arm(TOKEN);
                 // SAFETY: tokens the worker handed out, each sent to one thread once.
                 unsafe { moqx_mvfstr_bytes_release(token) };
-                frees += alloc::disarm().frees;
+                let frees = alloc::disarm().frees;
+                if frees != 1 {
+                    odd.get_or_insert((token, frees));
+                }
                 count += 1;
             }
-            (count, frees)
+            (count, odd)
         }));
     }
     // 16-byte chunks on 100 streams, so packets carry many small STREAM frames and the worker hands
@@ -280,19 +288,17 @@ fn eight_threads_release_1_000_000_ingress_tokens_while_the_owner_pumps_each_fre
     }
     drop(senders);
     let mut released = 0;
-    let mut freed = 0;
     for (i, thread) in threads.into_iter().enumerate() {
-        let (count, frees) = thread.join().expect("a releasing thread");
+        let (count, odd) = thread.join().expect("a releasing thread");
         assert_eq!(
-            frees, count,
-            "thread {i}: each of its {count} releases freed one token"
+            odd, None,
+            "thread {i}: each of its {count} releases freed one token (the first that did not: \
+             token, blocks freed)"
         );
         released += count;
-        freed += frees;
     }
     assert_eq!(released, lab.tokens, "every token delivered was released");
     assert!(released >= TOKENS, "{released} tokens, at least {TOKENS}");
-    assert_eq!(freed, released, "every token freed exactly once");
     println!(
         "debug_assertions: {}; tokens: {released}",
         cfg!(debug_assertions)

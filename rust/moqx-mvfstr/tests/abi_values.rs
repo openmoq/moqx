@@ -21,7 +21,12 @@ use moqx_mvfstr::settings::UDP_SEND_PACKET_LEN;
 /// The header's integer `#define`s named `MOQX_MVFSTR_*`, by name.
 fn header_values() -> HashMap<String, u64> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include/moqx_mvfstr.h");
-    let text = fs::read_to_string(&path).expect("the header");
+    defines(&fs::read_to_string(&path).expect("the header"))
+}
+
+/// The object-like `MOQX_MVFSTR_*` `#define`s of `text` that carry a value, by name. Each value is
+/// a decimal or `0x` literal, or the check fails.
+fn defines(text: &str) -> HashMap<String, u64> {
     let mut values = HashMap::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -39,9 +44,10 @@ fn header_values() -> HashMap<String, u64> {
             Some(hex) => u64::from_str_radix(hex, 16),
             None => digits.parse(),
         };
-        if let Ok(v) = parsed {
-            values.insert(name.to_owned(), v);
-        }
+        let v = parsed.unwrap_or_else(|_| {
+            panic!("{name} {value}: not a decimal or 0x literal, so abi_values.rs cannot check it")
+        });
+        values.insert(name.to_owned(), v);
     }
     values
 }
@@ -71,6 +77,14 @@ fn mirrored(prefix: &str, except: &[&str], group: &[(&str, u64)], max: u64) {
             "{name} = {rust} fits its field (at most {max})"
         );
     }
+}
+
+/// A define whose value is not a plain literal fails the check: skipped, a name missing from a
+/// group's list would go unnoticed.
+#[test]
+#[should_panic(expected = "MOQX_MVFSTR_OP_UNMIRRORED")]
+fn a_define_whose_value_is_not_a_literal_fails_the_name_check() {
+    defines("#define MOQX_MVFSTR_OP_UNMIRRORED (1u << 5)\n");
 }
 
 fn distinct(what: &str, group: &[(&str, u64)]) {
