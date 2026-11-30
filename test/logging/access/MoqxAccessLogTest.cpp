@@ -121,12 +121,12 @@ std::unique_ptr<AccessLogSink> callbackSink(
   );
 }
 
-std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, std::string session = "s1") {
+std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, uint64_t session = 7) {
   auto r = std::make_unique<AccessLogRecord>();
   r->event = event;
   r->time = std::chrono::system_clock::now();
   auto info = std::make_shared<AccessLogSessionInfo>();
-  info->session = std::move(session);
+  info->sessionId = session;
   r->session = std::move(info);
   return r;
 }
@@ -159,7 +159,7 @@ TEST(MoqxAccessLogTest, WritesRecordsInOrderWithSeq) {
   log->stop(std::chrono::steady_clock::now() + 5s);
   EXPECT_EQ(
       captured->get(),
-      (std::vector<std::string>{"1 SETUP s1", "2 SUBSCRIBE s1", "3 SESSION_END s1"})
+      (std::vector<std::string>{"1 SETUP 7", "2 SUBSCRIBE 7", "3 SESSION_END 7"})
   );
 }
 
@@ -319,14 +319,14 @@ TEST(MoqxAccessLogTest, OverflowCountsDropsAndReportsThem) {
   auto gate = log->gateSession("live", "viewer", "s1");
   auto mask = log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false);
   // The log has not started, so the second and third records overflow the queue.
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "a"), mask);
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "b"), mask);
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "c"), mask);
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 11), mask);
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 12), mask);
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 13), mask);
   EXPECT_EQ(log->queueDropped(), 2u);
   log->start();
   log->stop(std::chrono::steady_clock::now() + 5s);
-  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 LOG_DROPPED 2", "2 SUBSCRIBE a"}));
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "d"), mask);
+  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 LOG_DROPPED 2", "2 SUBSCRIBE 11"}));
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 14), mask);
   EXPECT_EQ(log->queueDropped(), 3u);
 }
 
@@ -339,12 +339,12 @@ TEST(MoqxAccessLogTest, EventBaseThreadsSubmitInBatches) {
   auto log = makeLog(std::move(sinks), /*queueLimit=*/1);
   auto gate = log->gateSession("live", "viewer", "s1");
   auto mask = log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false);
-  auto submitThree = [&](folly::ScopedEventBaseThread& thread, std::string prefix) {
+  auto submitThree = [&](folly::ScopedEventBaseThread& thread, uint64_t firstSession) {
     folly::Baton<> handedOver;
     auto* evb = thread.getEventBase();
     evb->runInEventBaseThread([&] {
       for (int i = 0; i < 3; ++i) {
-        log->submit(record(AccessLogEvent::SUBSCRIBE, prefix + std::to_string(i)), mask);
+        log->submit(record(AccessLogEvent::SUBSCRIBE, firstSession + i), mask);
       }
       // Runs after the access log's loop callback, which was scheduled first.
       evb->runInLoop([&] { handedOver.post(); });
@@ -353,16 +353,16 @@ TEST(MoqxAccessLogTest, EventBaseThreadsSubmitInBatches) {
   };
   folly::ScopedEventBaseThread a("a");
   folly::ScopedEventBaseThread b("b");
-  submitThree(a, "a");
+  submitThree(a, 10);
   EXPECT_EQ(log->queueDepth(), 3u);
-  submitThree(b, "b");
+  submitThree(b, 20);
   EXPECT_EQ(log->queueDropped(), 3u);
   log->start();
   log->stop(std::chrono::steady_clock::now() + 5s);
   EXPECT_EQ(
       captured->get(),
       (std::vector<
-          std::string>{"1 LOG_DROPPED 3", "2 SUBSCRIBE a0", "3 SUBSCRIBE a1", "4 SUBSCRIBE a2"})
+          std::string>{"1 LOG_DROPPED 3", "2 SUBSCRIBE 10", "3 SUBSCRIBE 11", "4 SUBSCRIBE 12"})
   );
 }
 
@@ -379,7 +379,7 @@ TEST(MoqxAccessLogTest, RecordsBufferedOnAnEventBaseSurviveItsDestruction) {
       folly::EventBaseManager::get()->clearEventBase();
     };
     log->submit(
-        record(AccessLogEvent::SUBSCRIBE, "a"),
+        record(AccessLogEvent::SUBSCRIBE, 11),
         log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false)
     );
     EXPECT_EQ(log->queueDepth(), 0u);
@@ -387,7 +387,7 @@ TEST(MoqxAccessLogTest, RecordsBufferedOnAnEventBaseSurviveItsDestruction) {
   EXPECT_EQ(log->queueDepth(), 1u);
   log->start();
   log->stop(std::chrono::steady_clock::now() + 5s);
-  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 SUBSCRIBE a"}));
+  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 SUBSCRIBE 11"}));
 }
 
 TEST(MoqxAccessLogTest, MetricsNameEachSink) {
@@ -398,7 +398,7 @@ TEST(MoqxAccessLogTest, MetricsNameEachSink) {
   log->start();
   auto gate = log->gateSession("live", "participant", "s1");
   log->submit(
-      record(AccessLogEvent::SUBSCRIBE, "a"),
+      record(AccessLogEvent::SUBSCRIBE, 11),
       log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false)
   );
   auto text =

@@ -752,7 +752,7 @@ TEST_F(AccessLogRequestTest, AProbeReportsTheStateOfASessionWithoutMoQSession) {
   bool closed = false;
   context_ = std::make_shared<AccessLogSessionContext>(log_, AccessLogOpenedBy::Peer);
   context_->setup(
-      {.sessionId = "peer-7", .evb = &evb_, .probe = std::make_unique<FakeProbe>(closed)},
+      {.sessionId = 7, .evb = &evb_, .probe = std::make_unique<FakeProbe>(closed)},
       {.service = "live", .peerClass = "relay-peer"}
   );
   auto pending = request(Event::SUBSCRIBE, AccessLogDir::Rx);
@@ -761,7 +761,7 @@ TEST_F(AccessLogRequestTest, AProbeReportsTheStateOfASessionWithoutMoQSession) {
   pending.reset();
   context_->writeSessionEnd(std::nullopt);
   ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::UNSUBSCRIBE, Event::SESSION_END}));
-  EXPECT_EQ(line(0).session->session, "peer-7");
+  EXPECT_EQ(line(0).session->sessionId, 7u);
   EXPECT_EQ(line(1).endReason, "session_closed");
   EXPECT_EQ(line(2).srttUs, 1500);
 }

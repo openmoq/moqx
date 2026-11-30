@@ -67,7 +67,7 @@ AccessLogSessionSource accessLogSource(
     const folly::SocketAddress& local
 ) {
   AccessLogSessionSource source{
-      .sessionId = folly::to<std::string>(session->sessionId().value),
+      .sessionId = session->sessionId().value,
       .peer = session->getPeerAddress(),
       .local = local,
       .upstream = std::move(upstream),
