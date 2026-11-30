@@ -1,1 +1,1 @@
-- A replaced publisher that emptied late told the new publisher of the same track to stop forwarding.
+- A late event from a replaced publisher acted on the new publisher of the same track: it could stop or resume forwarding, or request a new group.

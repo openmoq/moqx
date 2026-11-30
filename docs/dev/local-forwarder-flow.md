@@ -331,6 +331,10 @@ on the publisher's own forwarder must reach relay-global state on `relayExec_`:
 [Relay]           └─ WeakRelayForwarderCallback ──▶ MoqxRelay::onEmptyImpl / forwardChangedImpl / newGroupRequestedImpl
 ```
 
+Each event carries the forwarder that fired it. The `…Impl` methods drop an event whose
+forwarder is no longer the one registered for the track, as when a reconnecting publisher has
+replaced it.
+
 ### Local forwarder → publisher
 
 Built by `buildLocalToPublisherCallbacks` (subscribe and fan-out paths). A subscriber thread's
