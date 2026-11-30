@@ -137,6 +137,9 @@ struct AccessLogRecord {
   std::optional<uint64_t> alias;
   std::shared_ptr<const moxygen::FullTrackName> ftn;
   bool namespaceOnly{false};
+  // On a tx request: the rx request that the relay was handling when it sent this one.
+  std::optional<uint64_t> parentSession;
+  std::optional<uint64_t> parentRequestID;
 
   // Outcome. errorCode is a REQUEST_ERROR, PUBLISH_DONE, close or stream reset code.
   // endReason says which.

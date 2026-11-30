@@ -297,6 +297,8 @@ const auto kVars = std::to_array<AccessLogVar>({
     // Request
     {"req", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(requestID)},
     {"alias", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(alias)},
+    {"parent_session", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(parentSession)},
+    {"parent_req", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(parentRequestID)},
     {"namespace", kRequest | kPeriodic, kName, valueNamespace},
     {"track", kRequest | kPeriodic, kName, valueTrack},
     {"ns_prefix", kRequest, kName, valueNsPrefix},

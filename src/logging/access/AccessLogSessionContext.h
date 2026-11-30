@@ -120,6 +120,8 @@ public:
 
   void countRequest() { ++requests_; }
 
+  std::optional<uint64_t> sessionId() const { return info_->sessionId; }
+
   // The sinks that take SUB_STATS for one of the session's subscriptions.
   AccessLogSinkMask periodicMask(uint64_t requestID) const;
   // Registers logRequest with the timer for its interval on the session's EventBase, which calls

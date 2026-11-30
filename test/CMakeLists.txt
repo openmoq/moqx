@@ -79,6 +79,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelaySubNsTests.cpp
     MoqxRelayDataPlaneTests.cpp
     MoqxRelayFetchTests.cpp
+    MoqxRelayAccessLogTests.cpp
     MoqxRelayTrackStatusTests.cpp
     MoqxRelayNGRTests.cpp
     MoqxRelayPeerTests.cpp
