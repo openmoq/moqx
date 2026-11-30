@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include <folly/CPortability.h>
 #include <folly/CancellationToken.h>
 #include <folly/logging/LogCategory.h>
 #include <folly/logging/LogHandler.h>
@@ -47,10 +48,14 @@
 // freeing it. A later use of a freed WtStreamManager handle then follows a garbage pointer and
 // crashes, where it would otherwise pass unnoticed in a build without ASan. The default operator
 // new allocates with malloc; noinline keeps GCC from pairing an inlined free with that operator new
-// (-Wmismatched-new-delete).
+// (-Wmismatched-new-delete). An ASan build keeps its own operator delete, whose new it would
+// otherwise report as freed by the wrong function, and its quarantine catches such a use itself.
 namespace {
 std::atomic<bool> gPoisonFreedMemory{false};
+} // namespace
 
+#ifndef FOLLY_SANITIZE_ADDRESS
+namespace {
 // size 0: the block's usable size.
 void poisonThenFree(void* p, std::size_t size) noexcept {
   if (p != nullptr && gPoisonFreedMemory.load(std::memory_order_relaxed)) {
@@ -69,6 +74,7 @@ void poisonThenFree(void* p, std::size_t size) noexcept {
 [[gnu::noinline]] void operator delete(void* p, std::size_t size) noexcept {
   poisonThenFree(p, size);
 }
+#endif
 
 namespace openmoq::moqx::mvfstr::test {
 namespace {
@@ -120,6 +126,15 @@ WT::BidiStreamHandle requestFetch(
     throw std::runtime_error("request not read");
   }
   return bh;
+}
+
+// The test payload does not repeat at any shift up to 64 KiB, so a transport that moves part of a
+// payload by a whole number of blocks fails the byte-order checks.
+TEST(WtContractPattern, NoShiftUpTo64KiBRepeatsThePayload) {
+  const std::string head = patternString(0, 64);
+  for (uint64_t shift = 1; shift <= 64 * 1024; ++shift) {
+    ASSERT_NE(patternString(shift, 64), head) << "the pattern repeats after " << shift << " bytes";
+  }
 }
 
 class WtContractTest : public ::testing::TestWithParam<Backend>, public BackendFixture {
@@ -526,6 +541,7 @@ TEST_P(WtContractTest, FetchWriterBlocksAtPeerWindowAndResumesOnMaxStreamData) {
 
   peer.resume(id);
   ASSERT_TRUE(loop_.until([&] { return writable.isReady(); })) << "resumes after MAX_STREAM_DATA";
+  EXPECT_TRUE(writable.hasValue()) << "the wait completes with a value";
   ASSERT_TRUE(loop_.until([&] { return events_.count(id, kOverWindow - 1, Kind::Delivered) == 1; })
   );
   ASSERT_TRUE(w->writeStreamData(pattern(kOverWindow, kOverWindow), true, &events_).hasValue());
@@ -560,6 +576,7 @@ TEST_P(WtContractTest, MaxStreamDataBeforeTheArmIsNotLost) {
     auto writable = std::move(*aw);
     ASSERT_TRUE(loop_.until([&] { return writable.isReady(); }))
         << "a raise that came before the arm must still unblock the writer";
+    EXPECT_TRUE(writable.hasValue()) << "the wait completes with a value";
   }
   ASSERT_TRUE(loop_.until([&] { return events_.count(id, kOverWindow - 1, Kind::Delivered) == 1; })
   );
@@ -589,6 +606,7 @@ TEST_P(WtContractTest, FetchWriterAtAZeroPeerWindowResumesOnMaxStreamData) {
   // The peer's first MAX_STREAM_DATA for the stream, with no read.
   peer.setStreamWindow(id, kRaisedWindow);
   ASSERT_TRUE(loop_.until([&] { return writable.isReady(); })) << "resumes after MAX_STREAM_DATA";
+  EXPECT_TRUE(writable.hasValue()) << "the wait completes with a value";
   ASSERT_TRUE(loop_.until([&] { return events_.count(id, kOverWindow - 1, Kind::Delivered) == 1; })
   );
   ASSERT_TRUE(w->writeStreamData(pattern(kOverWindow, 100), true, &events_).hasValue());

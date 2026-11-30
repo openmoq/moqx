@@ -662,6 +662,8 @@ TEST(MvfstrEvbHost, ProcessThreadCountIsUnchangedAfterStartingFourHosts) {
     threads[i]->getEventBase()->runInEventBaseThreadAndWait(fn);
   };
   const size_t before = threadCount();
+  ASSERT_GT(before, static_cast<size_t>(kHosts))
+      << "harness: cannot count the process's threads in /proc/self/task";
 
   struct Started {
     std::unique_ptr<MvfstrEvbHost> host;

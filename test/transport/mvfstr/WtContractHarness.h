@@ -92,9 +92,14 @@ inline std::string toString(const folly::IOBuf* buf) {
   return out;
 }
 
-// The byte at stream offset k of every test payload, so a reader can check order and integrity.
+// The byte at stream offset k of every test payload, so a reader can check order and integrity:
+// letters from a 64-bit mix of k, so no block of the stream repeats another at a short distance.
 inline char patternByte(uint64_t k) {
-  return static_cast<char>('a' + (k * 31 + 7) % 26);
+  uint64_t x = (k + 1) * 0x9E3779B97F4A7C15ull;
+  x ^= x >> 31;
+  x *= 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 29;
+  return static_cast<char>('a' + x % 26);
 }
 
 inline std::string patternString(uint64_t offset, size_t len) {
@@ -405,6 +410,11 @@ private:
 class MvfstrServer : public ServerUnderTest {
 public:
   MvfstrServer(folly::EventBase& evb, const ServerSettings& s) : host_(evb) {
+    // Read before the socket exists, so a missing file leaks no descriptor.
+    cert_ = readFile(testFile("test_cert.pem"));
+    key_ = readFile(testFile("test_key.pem"));
+    alpn_ = std::string(1, static_cast<char>(std::char_traits<char>::length(kAlpn))) + kAlpn;
+
     int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
       throw std::runtime_error("socket failed");
@@ -417,10 +427,6 @@ public:
       throw std::runtime_error("bind failed");
     }
     address_.setFromLocalAddress(folly::NetworkSocket::fromFd(fd));
-
-    cert_ = readFile(testFile("test_cert.pem"));
-    key_ = readFile(testFile("test_key.pem"));
-    alpn_ = std::string(1, static_cast<char>(std::char_traits<char>::length(kAlpn))) + kAlpn;
 
     moqx_mvfstr_worker_config cfg{};
     cfg.cert_chain_pem = reinterpret_cast<const uint8_t*>(cert_.data());
@@ -784,7 +790,7 @@ protected:
         })) {
       throw std::runtime_error("peer did not connect");
     }
-    if (!peer.ready() || server_->sessionCount() < want) {
+    if (!peer.ready() || peer.ended() || server_->sessionCount() < want) {
       throw std::runtime_error("peer connection failed");
     }
     return peer;

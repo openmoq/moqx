@@ -82,7 +82,8 @@ moqx_mvfstr_probe_yield_counts(const moqx_mvfstr_probe_yield* rounds);
 void moqx_mvfstr_probe_yield_free(moqx_mvfstr_probe_yield* rounds);
 
 // Io watch: registers `fd` with the host's IoHost (read interest) and spawns a task that counts the
-// fd's readiness sets; it never reads or writes the fd. Null if the registration fails.
+// fd's readiness sets; it never reads or writes the fd. Null if the registration fails. The probe
+// borrows `fd`: keep it open until moqx_mvfstr_probe_io_free.
 moqx_mvfstr_probe_io* moqx_mvfstr_probe_io_new(const moqx_mvfstr_host* host, int fd);
 // IoHost::watch_writable on the fd's registration, as HostBackend does after EAGAIN. 0 or -errno.
 int moqx_mvfstr_probe_io_watch_writable(const moqx_mvfstr_probe_io* watch);
