@@ -16,7 +16,7 @@ namespace openmoq::moqx {
 
 // Dispatches MoQForwarder::Callback methods to a target executor (fire-and-forget).
 // Reads the track name on the calling thread (the forwarder's owner) and sends that
-// across threads, so no reference to the forwarder can be released off its owner.
+// across threads, so no strong reference to the forwarder is released off its owner.
 //
 // source: the forwarder this is installed on, when the downstream tells publications apart by
 // address. Each queued event holds it weakly, so its storage is not reused before the event runs.
