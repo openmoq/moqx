@@ -11,6 +11,37 @@ How to add an entry: see [CONTRIBUTING.md](/CONTRIBUTING.md#changelog).
 
 Entries for the next release are in [changelog.d/](/changelog.d/README.md).
 
+[0.3.9] - 2026-11-30
+====================
+
+## Added
+
+- The performance dashboard highlights parameter changes from the previous run with marked chart points and an expandable list; see [performance tracking](/docs/perf-tracking.md#triggering). ([#921](https://github.com/openmoq/moqx/pull/921))
+- An operator access log: [`logging.access_log`](/docs/config.md#loggingaccess_log) writes one line per session and per MoQT request to a file or stdout, with per-service sink selection, session sampling and nginx-style templates. The access log also writes a `SUB_STATS` line for each sampled subscription every [`periodic_interval_ms`](/docs/config.md#loggingaccess_log). ([#969](https://github.com/openmoq/moqx/pull/969))
+- [`quic.stateless_reset_secret_file`](/docs/config.md#quic-settings) keeps the stateless reset secret across restarts. Clients of a restarted relay then notice the restart at their next packet instead of at their idle timeout. ([#1001](https://github.com/openmoq/moqx/pull/1001))
+- Performance dashboard: nightly runs record p50, p90, p95, p99, p99.9 and max object latency. The dashboard charts p99 for each profile and p95, p99 and max for each stack, and comparison reports flag increases in average, p95 and p99 latency. See [perf tracking](/docs/perf-tracking.md#tracked-metrics). ([#1002](https://github.com/openmoq/moqx/pull/1002))
+- [`config.schema.json`](/docs/config.md#tooling), the config's JSON schema, ships in the repo; editors with YAML schema support load it by path or by its raw GitHub URL at the release tag. ([#1006](https://github.com/openmoq/moqx/pull/1006))
+- [`cc_algo: bbr3`](/docs/config.md#quic-settings) on mvfst listeners selects mvfst's BBRv3; `pacing_enabled: false` is refused with it, as with the other BBR versions. ([#1049](https://github.com/openmoq/moqx/pull/1049))
+- An access log sink can export to an OpenTelemetry collector: [`logging.access_log.sinks[].otlp`](/docs/config.md#otlp-sinks) sends each record as an OTLP log record with typed attributes, over OTLP/HTTP JSON. Each sink now writes independently, so a slow output delays only its own records. ([#1055](https://github.com/openmoq/moqx/pull/1055))
+
+## Changed
+
+- The JSON schema from [`moqx dump-config-schema`](/docs/config.md#tooling) changed with the reflect-cpp update and is JSON Schema compliant. ([#1005](https://github.com/openmoq/moqx/pull/1005))
+
+## Fixed
+
+- The relay exited on SIGPIPE when the reader of its stdout, stderr or access log pipe closed. It now ignores SIGPIPE, and the write fails with EPIPE. ([#981](https://github.com/openmoq/moqx/pull/981))
+- A draft 22 SUBSCRIBE with a fill could receive some objects twice: objects that arrived while the relay's upstream SUBSCRIBE was pending came live and again in the fill. ([#997](https://github.com/openmoq/moqx/pull/997))
+- The JSON schema from [`moqx dump-config-schema`](/docs/config.md#tooling) listed optional config fields as required. ([#1005](https://github.com/openmoq/moqx/pull/1005))
+- A subscriber's SUBGROUP_DELIVERY_TIMEOUT was forwarded in the relay's upstream SUBSCRIBE. ([#1018](https://github.com/openmoq/moqx/pull/1018))
+- A late event from a replaced publisher acted on the new publisher of the same track: it could stop or resume forwarding, or request a new group. ([#1060](https://github.com/openmoq/moqx/pull/1060))
+- A FETCH that starts after the Largest Object of a track the relay is receiving now gets REQUEST_ERROR with INVALID_RANGE instead of a FETCH_OK whose End Location equals its start. ([#1066](https://github.com/openmoq/moqx/pull/1066))
+
+## Dependencies
+
+- moxygen [5dd8d64](https://github.com/openmoq/moxygen/commit/5dd8d64b8c3ad08dda42abfb78832216355331b5)
+- reflect-cpp [v0.22.0](https://github.com/getml/reflect-cpp/releases/tag/v0.22.0)
+
 [0.3.8] - 2026-11-14
 ====================
 

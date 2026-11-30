@@ -1,1 +1,0 @@
-- An access log sink can export to an OpenTelemetry collector: [`logging.access_log.sinks[].otlp`](/docs/config.md#otlp-sinks) sends each record as an OTLP log record with typed attributes, over OTLP/HTTP JSON. Each sink now writes independently, so a slow output delays only its own records.
