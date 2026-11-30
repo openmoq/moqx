@@ -217,15 +217,18 @@ protected:
 
   // What the relay would hold for session.
   Participant participantOf(const std::shared_ptr<MoQSession>& session) {
-    return SessionParticipant::makeParticipant(session, relay_->getRelayExec(), peering_.get());
+    return SessionParticipant::makeParticipant(
+        session,
+        relay_->getRelayExec(),
+        peering_.get(),
+        accessLogContextOf(session)
+    );
   }
 
   template <typename Func>
   auto withSessionContext(std::shared_ptr<MoQSession> session, Func&& func) -> decltype(func()) {
     folly::RequestContextScopeGuard guard;
-    attachParticipant(
-        SessionParticipant::makeParticipant(session, relay_->getRelayExec(), peering_.get())
-    );
+    attachParticipant(participantOf(session));
     folly::RequestContext::get()->setContextData(
         sessionRequestToken(),
         std::make_unique<MoQSession::MoQSessionRequestData>(std::move(session))
@@ -234,6 +237,14 @@ protected:
   }
 
   static const folly::RequestToken& sessionRequestToken();
+
+  // The relay's requests to a session in this map are logged as tx.
+  std::map<MoQSession*, std::shared_ptr<logging::AccessLogSessionContext>> accessLogContexts_;
+  std::shared_ptr<logging::AccessLogSessionContext>
+  accessLogContextOf(const std::shared_ptr<MoQSession>& session) const {
+    auto it = accessLogContexts_.find(session.get());
+    return it == accessLogContexts_.end() ? nullptr : it->second;
+  }
 
   struct MockSessionState {
     std::shared_ptr<MoQSession> session;

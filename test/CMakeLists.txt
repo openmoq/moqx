@@ -79,6 +79,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelaySubNsTests.cpp
     MoqxRelayDataPlaneTests.cpp
     MoqxRelayFetchTests.cpp
+    MoqxRelayAccessLogTests.cpp
     MoqxRelayTrackStatusTests.cpp
     MoqxRelayNGRTests.cpp
     MoqxRelayPeerTests.cpp
@@ -197,8 +198,9 @@ moqx_add_gtest(moqx_logging_test
     logging/access/AccessLogTemplateTest.cpp
     logging/access/MoqxAccessLogTest.cpp
     logging/access/FieldSinkTest.cpp
+    logging/access/OtlpSinkTest.cpp
     logging/access/AccessLogRequestTest.cpp
-  LIBS moqx_core moqx_test_main GTest::gmock
+  LIBS moqx_core moqx_test_main GTest::gmock Folly::folly_executors_manual_executor
 )
 
 # Registers an integration test once per QUIC stack. The mvfst run keeps the

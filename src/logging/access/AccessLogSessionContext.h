@@ -49,7 +49,7 @@ public:
 
 // The session fields that do not change after setup(), and how to read the session.
 struct AccessLogSessionSource {
-  std::string sessionId;
+  uint64_t sessionId{0};
   folly::SocketAddress peer;
   folly::SocketAddress local;
   // The upstream URL, on sessions the relay connected.
@@ -119,6 +119,8 @@ public:
   bool filteredOut() const { return probe_ && !active(); }
 
   void countRequest() { ++requests_; }
+
+  std::optional<uint64_t> sessionId() const { return info_->sessionId; }
 
   // The sinks that take SUB_STATS for one of the session's subscriptions.
   AccessLogSinkMask periodicMask(uint64_t requestID) const;

@@ -128,7 +128,6 @@ void MoqxAccessLog::stop(std::chrono::steady_clock::time_point deadline) {
   state_.store(State::Stopped, std::memory_order_release);
   stopDeadline_ = deadline;
   queue_.enqueue(Item{ItemKind::Stop, {}});
-  flushCancel_.requestCancellation();
   auto remaining = deadline + kStopGrace - std::chrono::steady_clock::now();
   if (!std::move(done_).wait(std::chrono::ceil<std::chrono::milliseconds>(
           std::max(remaining, std::chrono::steady_clock::duration::zero())
@@ -271,7 +270,7 @@ std::optional<std::chrono::steady_clock::time_point> MoqxAccessLog::nextFlush() 
   auto now = std::chrono::steady_clock::now();
   for (size_t i = 0; i < sinks_.size(); ++i) {
     const auto& sink = *sinks_[i];
-    if (!sink.hasPending()) {
+    if (!sink.hasPending() || sink.writing()) {
       continue;
     }
     auto due =
@@ -282,7 +281,7 @@ std::optional<std::chrono::steady_clock::time_point> MoqxAccessLog::nextFlush() 
   return next;
 }
 
-folly::coro::Task<void> MoqxAccessLog::flushDue() {
+void MoqxAccessLog::startDueWrites() {
   auto now = std::chrono::steady_clock::now();
   for (size_t i = 0; i < sinks_.size(); ++i) {
     auto& sink = *sinks_[i];
@@ -290,12 +289,25 @@ folly::coro::Task<void> MoqxAccessLog::flushDue() {
       lastFlush_[i] = now;
       continue;
     }
-    if (sink.batchFull() || sink.retrying() ||
-        now - lastFlush_[i] >= sink.options().flushInterval) {
-      co_await sink.flush();
-      lastFlush_[i] = now;
+    if (sink.writing() || now < sink.retryAt() ||
+        !(sink.batchFull() || sink.retrying() || now - lastFlush_[i] >= sink.options().flushInterval
+        )) {
+      continue;
     }
+    lastFlush_[i] = now;
+    // Runs inline until the write suspends, so writing() is true for the next pass. The
+    // sink's close() waits for the write.
+    std::ignore = folly::coro::co_withExecutor(
+                      thread_->getEventBase(),
+                      folly::coro::co_withCancellation(flushCancel_.getToken(), writeAndWake(i))
+    )
+                      .startInlineUnsafe();
   }
+}
+
+folly::coro::Task<void> MoqxAccessLog::writeAndWake(size_t i) {
+  co_await folly::coro::co_awaitTry(sinks_[i]->flush());
+  queue_.enqueue(Item{ItemKind::Wake, {}});
 }
 
 folly::coro::Task<void> MoqxAccessLog::visitStats(AccessLogStatsVisitor& visitor) {
@@ -368,7 +380,20 @@ folly::coro::Task<void> MoqxAccessLog::run() {
           sink->reopen();
         }
         break;
+      case ItemKind::Wake:
+        break;
       case ItemKind::Stop:
+        // A write in progress has until the deadline to finish.
+        thread_->getEventBase()->runAfterDelay(
+            [this] { flushCancel_.requestCancellation(); },
+            uint32_t(std::max<int64_t>(
+                std::chrono::ceil<std::chrono::milliseconds>(
+                    stopDeadline_ - std::chrono::steady_clock::now()
+                )
+                    .count(),
+                0
+            ))
+        );
         while (auto more = queue_.try_dequeue()) {
           if (more->kind != ItemKind::Records) {
             continue;
@@ -379,19 +404,13 @@ folly::coro::Task<void> MoqxAccessLog::run() {
           } else {
             noteDropped(more->entries.size());
           }
-          if (std::any_of(sinks_.begin(), sinks_.end(), [](const auto& s) {
-                return s->batchFull();
-              })) {
-            co_await untilStopDeadline(flushDue());
-          }
+          startDueWrites();
         }
         co_await closeSinks();
         co_return;
       }
     }
-    co_await folly::coro::co_awaitTry(
-        folly::coro::co_withCancellation(flushCancel_.getToken(), flushDue())
-    );
+    startDueWrites();
   }
 }
 

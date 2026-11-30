@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/EventBase.h>
+#include <folly/io/async/Request.h>
 
 #include <gtest/gtest.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
@@ -265,6 +266,66 @@ TEST_F(AccessLogRequestTest, PublisherFilterTakesRxIdFromRequestAndTxIdFromReply
   EXPECT_EQ(line(0).requestID, 4);
   EXPECT_EQ(line(1).requestID, 11);
   EXPECT_EQ(line(1).dir, AccessLogDir::Tx);
+}
+
+// The relay's handler for an rx SUBSCRIBE that sends a SUBSCRIBE upstream.
+class ForwardingPublisher : public moxygen::Publisher {
+public:
+  explicit ForwardingPublisher(std::shared_ptr<moxygen::Publisher> upstream)
+      : upstream_(std::move(upstream)) {}
+
+  folly::coro::Task<SubscribeResult> subscribe(
+      moxygen::SubscribeRequest sub,
+      std::shared_ptr<moxygen::TrackConsumer> consumer
+  ) override {
+    co_return co_await upstream_->subscribe(std::move(sub), std::move(consumer));
+  }
+
+private:
+  std::shared_ptr<moxygen::Publisher> upstream_;
+};
+
+TEST_F(AccessLogRequestTest, ATxRequestNamesTheRxRequestThatSentIt) {
+  auto upstreamSession = std::make_shared<NiceMock<MockMoQSession>>(exec_);
+  auto upstreamContext = std::make_shared<AccessLogSessionContext>(log_, AccessLogOpenedBy::Relay);
+  upstreamContext->setup(
+      accessLogSource(upstreamSession),
+      accessLogSetup(*upstreamSession, "live", "relay-peer")
+  );
+  ASSERT_NE(upstreamContext->sessionId(), context_->sessionId());
+  auto tx = logPublisher(std::make_shared<FakePublisher>(), upstreamContext, AccessLogDir::Tx);
+  auto rx = logPublisher(std::make_shared<ForwardingPublisher>(tx), context_, AccessLogDir::Rx);
+
+  auto sub = moxygen::SubscribeRequest::make(
+      moxygen::FullTrackName{moxygen::TrackNamespace({"live"}), "video"}
+  );
+  sub.requestID = 4;
+  std::vector<std::shared_ptr<moxygen::SubscriptionHandle>> handles;
+  // Each rx request runs in its own request context, as in the session.
+  {
+    folly::RequestContextScopeGuard guard;
+    auto result = folly::coro::blockingWait(rx->subscribe(sub, nullptr));
+    ASSERT_TRUE(result.hasValue());
+    handles.push_back(std::move(result.value()));
+  }
+  {
+    folly::RequestContextScopeGuard guard;
+    auto result = folly::coro::blockingWait(tx->subscribe(sub, nullptr));
+    ASSERT_TRUE(result.hasValue());
+    handles.push_back(std::move(result.value()));
+  }
+
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::SUBSCRIBE, Event::SUBSCRIBE}));
+  // The upstream reply comes first.
+  EXPECT_EQ(line(0).dir, AccessLogDir::Tx);
+  EXPECT_EQ(line(0).parentSession, context_->sessionId());
+  EXPECT_EQ(line(0).parentRequestID, 4);
+  EXPECT_EQ(line(1).dir, AccessLogDir::Rx);
+  EXPECT_FALSE(line(1).parentRequestID.has_value());
+  // Sent outside any rx request.
+  EXPECT_EQ(line(2).dir, AccessLogDir::Tx);
+  EXPECT_FALSE(line(2).parentSession.has_value());
+  EXPECT_FALSE(line(2).parentRequestID.has_value());
 }
 
 TEST_F(AccessLogRequestTest, TxSubscribeThroughTheFilterWritesReceivingSubStats) {
@@ -752,7 +813,7 @@ TEST_F(AccessLogRequestTest, AProbeReportsTheStateOfASessionWithoutMoQSession) {
   bool closed = false;
   context_ = std::make_shared<AccessLogSessionContext>(log_, AccessLogOpenedBy::Peer);
   context_->setup(
-      {.sessionId = "peer-7", .evb = &evb_, .probe = std::make_unique<FakeProbe>(closed)},
+      {.sessionId = 7, .evb = &evb_, .probe = std::make_unique<FakeProbe>(closed)},
       {.service = "live", .peerClass = "relay-peer"}
   );
   auto pending = request(Event::SUBSCRIBE, AccessLogDir::Rx);
@@ -761,7 +822,7 @@ TEST_F(AccessLogRequestTest, AProbeReportsTheStateOfASessionWithoutMoQSession) {
   pending.reset();
   context_->writeSessionEnd(std::nullopt);
   ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::UNSUBSCRIBE, Event::SESSION_END}));
-  EXPECT_EQ(line(0).session->session, "peer-7");
+  EXPECT_EQ(line(0).session->sessionId, 7u);
   EXPECT_EQ(line(1).endReason, "session_closed");
   EXPECT_EQ(line(2).srttUs, 1500);
 }

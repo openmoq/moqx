@@ -32,15 +32,15 @@ public:
   void reopen() override;
 
 protected:
-  void addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override;
+  size_t addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override;
   folly::coro::Task<AccessLogSinkWriteResult> writePending() override;
-  void dropOldest(size_t count) override;
+  void dropRecords(size_t first, size_t count) override;
   folly::coro::Task<void> closeOutput() override;
 
 private:
   void clearPending();
-  // Removes the bytes a partial write sent, and returns the lines it completed.
-  size_t consume(size_t bytes);
+  // Removes the bytes that a partial write sent, and returns the lines it completed.
+  size_t consume(folly::IOBufQueue& lines, quic::CircularDeque<size_t>& lengths, size_t bytes);
 
   TemplateEncoder encoder_;
   std::unique_ptr<AccessLogTransport> transport_;
