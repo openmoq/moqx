@@ -113,4 +113,108 @@ TEST_F(TrackStatsRegistryTest, UnboundRegistryCountsNothing) {
   EXPECT_TRUE(folly::coro::blockingWait(unbound.aggregateAsync({makeFtn("ns", "track")})).empty());
 }
 
+// bindAllAsync cases use their own registries and threads, so they do not depend on SetUp's bind.
+class TrackStatsRegistryAsyncBindTest : public ::testing::Test {
+protected:
+  static void countOn(
+      TrackStatsRegistry& registry,
+      folly::EventBase* evb,
+      const moxygen::FullTrackName& ftn,
+      uint64_t objects,
+      std::vector<std::shared_ptr<TrackStats>>& held
+  ) {
+    evb->runInEventBaseThreadAndWait([&] {
+      auto* collector = registry.currentCollector();
+      ASSERT_NE(collector, nullptr);
+      auto stats = collector->getOrCreate(ftn);
+      stats->counters().received.objects += objects;
+      held.push_back(std::move(stats));
+    });
+  }
+
+  static std::vector<folly::Executor*>
+  execsOf(const std::vector<std::unique_ptr<folly::ScopedEventBaseThread>>& threads) {
+    std::vector<folly::Executor*> execs;
+    for (const auto& thread : threads) {
+      execs.push_back(thread->getEventBase());
+    }
+    return execs;
+  }
+
+  std::vector<std::unique_ptr<folly::ScopedEventBaseThread>> makeThreads(size_t n) {
+    std::vector<std::unique_ptr<folly::ScopedEventBaseThread>> threads;
+    for (size_t i = 0; i < n; ++i) {
+      threads.push_back(std::make_unique<folly::ScopedEventBaseThread>("track-stats-async"));
+    }
+    return threads;
+  }
+};
+
+// Many executors binding at once is what would race on collectors_ if a target thread appended.
+TEST_F(TrackStatsRegistryAsyncBindTest, BindsEveryExecutorAndAggregatesAll) {
+  constexpr size_t kThreads = 8;
+  auto threads = makeThreads(kThreads);
+  TrackStatsRegistry registry;
+  std::vector<std::shared_ptr<TrackStats>> held;
+  auto ftn = makeFtn("ns", "track");
+
+  folly::coro::blockingWait(registry.bindAllAsync(execsOf(threads)));
+
+  EXPECT_EQ(registry.currentCollector(), nullptr); // the calling thread is not a target
+  for (auto& thread : threads) {
+    countOn(registry, thread->getEventBase(), ftn, 1, held);
+  }
+  auto merged = folly::coro::blockingWait(registry.aggregateAsync({ftn}));
+  EXPECT_EQ(merged[ftn].received.objects, kThreads);
+
+  // Drop the entries on their owning threads before the registry goes away.
+  for (auto& thread : threads) {
+    thread->getEventBase()->runInEventBaseThreadAndWait([&] { held.clear(); });
+  }
+}
+
+TEST_F(TrackStatsRegistryAsyncBindTest, AwaitableFromARunningLoop) {
+  folly::ScopedEventBaseThread caller{"track-stats-caller"};
+  auto threads = makeThreads(2);
+  TrackStatsRegistry registry;
+
+  folly::coro::co_withExecutor(caller.getEventBase(), registry.bindAllAsync(execsOf(threads)))
+      .start()
+      .get();
+
+  for (auto& thread : threads) {
+    thread->getEventBase()->runInEventBaseThreadAndWait([&] {
+      EXPECT_NE(registry.currentCollector(), nullptr);
+    });
+  }
+}
+
+// A service added by reload binds its own registry on threads that already serve others.
+TEST_F(TrackStatsRegistryAsyncBindTest, BindingAnotherRegistryLeavesExistingOneUntouched) {
+  auto threads = makeThreads(2);
+  TrackStatsRegistry existing;
+  TrackStatsRegistry added;
+  std::vector<std::shared_ptr<TrackStats>> held;
+  auto ftn = makeFtn("ns", "track");
+
+  existing.bindAll(execsOf(threads));
+  countOn(existing, threads[0]->getEventBase(), ftn, 5, held);
+  TrackStatsCollector* before = nullptr;
+  threads[0]->getEventBase()->runInEventBaseThreadAndWait([&] {
+    before = existing.currentCollector();
+  });
+
+  folly::coro::blockingWait(added.bindAllAsync(execsOf(threads)));
+
+  TrackStatsCollector* after = nullptr;
+  threads[0]->getEventBase()->runInEventBaseThreadAndWait([&] {
+    after = existing.currentCollector();
+  });
+  EXPECT_EQ(before, after);
+  EXPECT_EQ(folly::coro::blockingWait(existing.aggregateAsync({ftn}))[ftn].received.objects, 5);
+  EXPECT_TRUE(folly::coro::blockingWait(added.aggregateAsync({ftn})).empty());
+
+  threads[0]->getEventBase()->runInEventBaseThreadAndWait([&] { held.clear(); });
+}
+
 } // namespace openmoq::moqx::stats

@@ -32,6 +32,11 @@ public:
   // that drives one of execs — the wait would deadlock.
   void bindAll(const std::vector<folly::Executor*>& execs);
 
+  // Awaitable bindAll: binds every executor in parallel while the caller's loop keeps running.
+  // Call once per registry, before the owner is reachable by any session; the list is complete
+  // when it returns. execs is by value because the frame outlives the caller's statement.
+  folly::coro::Task<void> bindAllAsync(std::vector<folly::Executor*> execs);
+
   // Null on threads that were never bound; callers skip counting rather than
   // fail, so tests and benchmarks can leave collectors unbound.
   TrackStatsCollector* currentCollector() { return tlCollector_->get(); }
@@ -45,7 +50,8 @@ private:
     std::shared_ptr<TrackStatsCollector> collector;
   };
 
-  void bind(folly::Executor* exec);
+  // Runs on exec's thread and touches only tlCollector_.
+  folly::coro::Task<BoundCollector> bind(folly::Executor* exec);
 
   folly::ThreadLocal<std::shared_ptr<TrackStatsCollector>> tlCollector_;
   std::vector<BoundCollector> collectors_;
