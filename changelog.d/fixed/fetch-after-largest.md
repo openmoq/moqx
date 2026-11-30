@@ -1,0 +1,1 @@
+- A FETCH that starts after a track's Largest Object now gets REQUEST_ERROR with INVALID_RANGE instead of a FETCH_OK whose End Location equals its start.
