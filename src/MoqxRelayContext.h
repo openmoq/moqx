@@ -224,11 +224,44 @@ public:
       std::shared_ptr<moxygen::MoQSession> session
   );
 
-  // Gives each target thread its own service view, swapped in on that thread so the
-  // old view is destroyed where it was used. Blocks until every swap has run, so call
-  // it only when no target needs the calling thread (startup, tests).
-  // Targets are the I/O and admin EventBases; do not include the constructing thread's.
+  // Blocking form of installServiceViewsAsync: call it only when no target needs the
+  // calling thread (startup, tests).
   void installServiceViews(const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& evbs);
+
+  // A service to add: `name` is the key in the service table, routing and logs.
+  struct NewService {
+    std::string name;
+    config::ServiceConfig config;
+  };
+
+  // Owned by main and valid for the whole call. Raw pointers: a keep-alive would pin the pool
+  // past ioExecutor.reset(). Main thread only.
+  struct ReloadTargets {
+    folly::IOThreadPoolExecutor* io{nullptr};
+    folly::EventBase* admin{nullptr};
+    bool trackStats{false}; // the flag main passed to initThreadStatsCollectors
+  };
+
+  struct ServiceError {
+    std::string service;
+    std::string message;
+  };
+
+  struct AddResult {
+    std::vector<std::string> applied; // routable on every target; empty if cancelled
+    std::vector<ServiceError> errors;
+  };
+
+  // Adds services to a running context without touching existing ones. Run on the main
+  // EventBase, one call at a time, after initUpstreams() and the startup installServiceViews().
+  // Each service is applied or dropped as a unit; failures are reported in `errors`, including
+  // a name already in the table or repeated in the batch (the first occurrence is kept).
+  // Cancellation is checked before any backend starts and again before the entries are
+  // committed; either discards the whole batch. Once committed, the view install runs to
+  // completion, so on shutdown the caller must cancel and then await this task before
+  // stop()/drainExecs()/join(), and before the main EventBase is destroyed.
+  folly::coro::Task<AddResult>
+  addServicesAsync(std::vector<NewService> services, ReloadTargets targets);
 
 private:
   folly::Expected<folly::Unit, moxygen::SessionCloseErrorCode> authorizeSession(
@@ -265,6 +298,34 @@ private:
 
   std::unique_ptr<ThreadServiceView> buildView() const;
 
+  // Gives each target thread its own service view, built here before the first suspension and
+  // swapped in on that thread so the old view is destroyed where it was used. Targets are the
+  // I/O and admin EventBases; do not include the constructing thread's.
+  folly::coro::Task<void>
+  installServiceViewsAsync(std::vector<folly::Executor::KeepAlive<folly::EventBase>> evbs);
+
+  // Runs on the target: replaces its view; must not fail.
+  folly::coro::Task<folly::Unit> swapView(std::unique_ptr<ThreadServiceView> view);
+
+  // Returns k relay EventBases (nulls in single-thread mode): unused ones first, then the pool
+  // grows by the rest. Claims what it returns. A pool cannot drop a chosen thread, so a released
+  // EventBase is reused, never removed.
+  std::vector<folly::EventBase*> acquireRelayEvbs(size_t k);
+  void releaseRelayEvb(folly::EventBase* evb);
+
+  // A service being added; owns the entry until it moves into services_.
+  struct Staged {
+    std::string name;
+    config::ServiceConfig config;
+    UpstreamVerifiers verifiers;
+    folly::EventBase* evb{nullptr};
+    std::unique_ptr<ServiceEntry> entry;
+    bool started{false}; // start() was called: stop and drain before destroying
+    bool errored{false}; // failed in the current step; removed after it
+  };
+
+  folly::coro::Task<void> discardStaged(Staged s);
+
   // When use_relay_thread=true: one dedicated thread per service, each with its
   // own executor, isolating relay state from I/O threads.  Null when disabled.
   // Each relay owns its MoQFollyExecutorImpl; the pool just keeps threads alive.
@@ -282,6 +343,9 @@ private:
   folly::ThreadLocal<std::unique_ptr<ThreadServiceView>> tlServiceView_;
   folly::EventBase* workerEvb_{nullptr};
   std::shared_ptr<logging::AccessLog> accessLog_;
+
+  // Relay EventBases held by a live or staged service. Main thread only.
+  folly::F14FastSet<folly::EventBase*> inUseRelayEvbs_;
 };
 
 } // namespace openmoq::moqx

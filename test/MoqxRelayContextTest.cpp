@@ -7,7 +7,11 @@
 #include "MoqxRelayContext.h"
 #include "MoqxRelaySession.h"
 
+#include <folly/CancellationToken.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/Task.h>
+#include <folly/coro/WithCancellation.h>
+#include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
@@ -688,6 +692,217 @@ TEST_F(MoqxRelayContextTest, BuildUpstreamVerifiersHandlesTheLegacySingleUpstrea
   ASSERT_TRUE(single.hasValue());
   ASSERT_EQ(single->size(), 1u);
   EXPECT_NE((*single)[0], nullptr);
+}
+
+// --- addServices ---
+
+// A context that looks like a running relay: workers for I/O, admin and the upstream backends,
+// with views installed as main does at startup. Reload tests must route on these threads, not
+// the test thread.
+class LiveContext {
+public:
+  explicit LiveContext(
+      folly::F14FastMap<std::string, config::ServiceConfig> services = {},
+      bool useRelayThread = true
+  )
+      : ctx_(services, "test-relay", useRelayThread) {
+    ctx_.initUpstreams(worker_.getEventBase());
+    ctx_.installServiceViews(io_.getAllEventBases());
+    ctx_.installServiceViews({folly::getKeepAliveToken(admin_.getEventBase())});
+  }
+
+  ~LiveContext() {
+    ctx_.stop();
+    ctx_.drainExecs(io_.getAllEventBases());
+    ctx_.join();
+  }
+
+  MoqxRelayContext::AddResult
+  add(std::vector<MoqxRelayContext::NewService> services,
+      bool trackStats = false,
+      folly::CancellationToken token = {}) {
+    return folly::coro::blockingWait(folly::coro::co_withCancellation(
+        std::move(token),
+        ctx_.addServicesAsync(std::move(services), {&io_, admin_.getEventBase(), trackStats})
+    ));
+  }
+
+  // What every view target (each I/O thread, then admin) routes `authority` to.
+  std::vector<std::optional<std::string>> matchEverywhere(const std::string& authority) {
+    std::vector<folly::EventBase*> evbs;
+    for (const auto& ka : io_.getAllEventBases()) {
+      evbs.push_back(ka.get());
+    }
+    evbs.push_back(admin_.getEventBase());
+    std::vector<std::optional<std::string>> out;
+    for (auto* evb : evbs) {
+      out.push_back(folly::via(evb, [&]() -> std::optional<std::string> {
+                      auto name = ctx_.listenerMatcher(kListener).match(authority, "/");
+                      return name ? std::optional<std::string>(*name) : std::nullopt;
+                    }).get());
+    }
+    return out;
+  }
+
+  MoqxRelayContext& ctx() { return ctx_; }
+  folly::EventBase* adminEvb() { return admin_.getEventBase(); }
+
+private:
+  folly::IOThreadPoolExecutor io_{2};
+  folly::ScopedEventBaseThread admin_;
+  folly::ScopedEventBaseThread worker_;
+  MoqxRelayContext ctx_;
+};
+
+MoqxRelayContext::NewService newService(std::string name, std::string authority) {
+  return {std::move(name), makeService(std::move(authority))};
+}
+
+config::ServiceConfig withBadCA(config::ServiceConfig svc) {
+  svc.upstream =
+      makeUpstream("moqt://origin.example.com:4433/", {.caCertFile = "/nonexistent/ca.pem"});
+  return svc;
+}
+
+MATCHER_P(RoutesTo, name, "") {
+  return arg == std::optional<std::string>(name);
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_RoutesOnEveryViewTarget) {
+  LiveContext live({{"old", makeService("old.example.com")}});
+
+  auto result = live.add({newService("new", "new.example.com")});
+
+  EXPECT_THAT(result.applied, ElementsAre("new"));
+  EXPECT_THAT(result.errors, IsEmpty());
+  EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(RoutesTo("new")));
+  EXPECT_THAT(live.matchEverywhere("old.example.com"), Each(RoutesTo("old")));
+}
+
+// The relay pool grows without disturbing the running relay: it still serves requests.
+TEST_F(MoqxRelayContextTest, AddServices_ExistingServiceStillWorksAfterPoolGrows) {
+  LiveContext live({{"old", makeService("old.example.com")}});
+  FullTrackName ftn{TrackNamespace({"live"}), "video"};
+
+  ASSERT_THAT(
+      live.add({newService("a", "a.example.com"), newService("b", "b.example.com")}).applied,
+      UnorderedElementsAre("a", "b")
+  );
+
+  // purgeCache reads the caller's view, so it runs on a view target (admin).
+  auto purged =
+      folly::coro::co_withExecutor(live.adminEvb(), live.ctx().purgeCache("old", ftn, std::nullopt))
+          .start()
+          .get();
+  EXPECT_TRUE(purged.hasValue());
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_ZeroServicesAtStartupCreatesThePool) {
+  LiveContext live;
+  EXPECT_THAT(live.add({newService("new", "new.example.com")}).applied, ElementsAre("new"));
+  EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(RoutesTo("new")));
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_SingleThreadModeUsesNoRelayThread) {
+  LiveContext live({{"old", makeService("old.example.com")}}, /*useRelayThread=*/false);
+  EXPECT_THAT(live.add({newService("new", "new.example.com")}).applied, ElementsAre("new"));
+  EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(RoutesTo("new")));
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_BadCASkipsOneAndAppliesTheOther) {
+  LiveContext live;
+  auto result = live.add(
+      {{"bad", withBadCA(makeService("bad.example.com"))}, newService("good", "good.example.com")}
+  );
+
+  EXPECT_THAT(result.applied, ElementsAre("good"));
+  ASSERT_EQ(result.errors.size(), 1u);
+  EXPECT_EQ(result.errors[0].service, "bad");
+  EXPECT_THAT(result.errors[0].message, HasSubstr("upstreams[0]"));
+  EXPECT_THAT(live.matchEverywhere("bad.example.com"), Each(Eq(std::nullopt)));
+  EXPECT_THAT(live.matchEverywhere("good.example.com"), Each(RoutesTo("good")));
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_AllVerifiersFailingAppliesNothing) {
+  LiveContext live({{"old", makeService("old.example.com")}});
+  auto result = live.add({{"bad", withBadCA(makeService("bad.example.com"))}});
+
+  EXPECT_THAT(result.applied, IsEmpty());
+  EXPECT_EQ(result.errors.size(), 1u);
+  EXPECT_THAT(live.matchEverywhere("bad.example.com"), Each(Eq(std::nullopt)));
+  EXPECT_THAT(live.matchEverywhere("old.example.com"), Each(RoutesTo("old")));
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_ExistingNameIsReportedNotFatal) {
+  LiveContext live({{"old", makeService("old.example.com")}});
+
+  auto result =
+      live.add({newService("old", "other.example.com"), newService("new", "new.example.com")});
+
+  EXPECT_THAT(result.applied, ElementsAre("new"));
+  ASSERT_EQ(result.errors.size(), 1u);
+  EXPECT_EQ(result.errors[0].service, "old");
+  EXPECT_THAT(live.matchEverywhere("old.example.com"), Each(RoutesTo("old")));
+  EXPECT_THAT(live.matchEverywhere("other.example.com"), Each(Eq(std::nullopt)));
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_DuplicateNameInBatchKeepsTheFirst) {
+  LiveContext live;
+
+  auto result =
+      live.add({newService("dup", "first.example.com"), newService("dup", "second.example.com")});
+
+  EXPECT_THAT(result.applied, ElementsAre("dup"));
+  ASSERT_EQ(result.errors.size(), 1u);
+  EXPECT_EQ(result.errors[0].service, "dup");
+  EXPECT_THAT(live.matchEverywhere("first.example.com"), Each(RoutesTo("dup")));
+  EXPECT_THAT(live.matchEverywhere("second.example.com"), Each(Eq(std::nullopt)));
+}
+
+TEST_F(MoqxRelayContextTest, AddServices_AppliesWithTrackStatsEnabled) {
+  LiveContext live({{"old", makeService("old.example.com")}});
+  auto result = live.add({newService("new", "new.example.com")}, /*trackStats=*/true);
+  EXPECT_THAT(result.applied, ElementsAre("new"));
+  EXPECT_THAT(result.errors, IsEmpty());
+  EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(RoutesTo("new")));
+}
+
+// A cancelled reload (shutdown) backs out before anything is routable and frees what it took, so
+// the same name can be added again. Cancelling before the backends start means no upstream is
+// dialled.
+TEST_F(MoqxRelayContextTest, AddServices_CancelledBeforeInstallDiscardsTheBatch) {
+  LiveContext live;
+  auto svc = makeService("new.example.com");
+  svc.upstream = makeUpstream("moqt://127.0.0.1:1/", {.insecure = true});
+
+  folly::CancellationSource source;
+  source.requestCancellation();
+  auto cancelled = live.add({{"new", svc}}, /*trackStats=*/false, source.getToken());
+
+  EXPECT_THAT(cancelled.applied, IsEmpty());
+  EXPECT_THAT(cancelled.errors, IsEmpty());
+  EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(Eq(std::nullopt)));
+
+  EXPECT_THAT(live.add({newService("new", "new.example.com")}).applied, ElementsAre("new"));
+}
+
+// Track stats are bound before the check, so the discard must also free the bound registry.
+TEST_F(MoqxRelayContextTest, AddServices_CancelledAfterStatsBindDiscardsTheBatch) {
+  LiveContext live;
+
+  folly::CancellationSource source;
+  source.requestCancellation();
+  auto cancelled =
+      live.add({newService("new", "new.example.com")}, /*trackStats=*/true, source.getToken());
+
+  EXPECT_THAT(cancelled.applied, IsEmpty());
+  EXPECT_THAT(cancelled.errors, IsEmpty());
+  EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(Eq(std::nullopt)));
+
+  EXPECT_THAT(
+      live.add({newService("new", "new.example.com")}, /*trackStats=*/true).applied,
+      ElementsAre("new")
+  );
 }
 
 } // namespace
