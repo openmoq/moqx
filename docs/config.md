@@ -371,8 +371,8 @@ when everything that authorizes it has expired: if it is also covered by a token
 without `moqt-reval`, a token that never expires, or an `anonymous_claim`, it
 continues. When several revalidated tokens cover it, it ends after the latest
 expiry. New requests after expiry are refused by the normal expiry check. A
-SUBSCRIBE still waiting for its publisher at expiry is refused with
-`EXPIRED_AUTH_TOKEN` once the wait ends in success.
+SUBSCRIBE or FETCH still being set up at expiry is refused with
+`EXPIRED_AUTH_TOKEN` once the setup succeeds.
 
 A token sent in `REQUEST_UPDATE` replaces the earlier one when it covers the
 action itself (`subscribe` for a subscription, and so on), not only the update.

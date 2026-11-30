@@ -736,6 +736,30 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespacePublication) {
   });
 }
 
+TEST_F(AuthFiltersTest, RevalidationRefusesAFetchThatCompletesAfterTheDeadline) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Fetch})});
+  FetchOk ok;
+  ok.requestID = RequestID(2);
+  auto inner = std::make_shared<NiceMock<MockFetchHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  EXPECT_CALL(*publisherInner_, fetch(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::co_invoke([inner]() -> folly::coro::Task<Publisher::FetchResult> {
+      std::this_thread::sleep_for(std::chrono::seconds(3)); // past the token expiry
+      co_return std::shared_ptr<Publisher::FetchHandle>(inner);
+    });
+  });
+  EXPECT_CALL(*inner, fetchCancel()).Times(1);
+
+  Fetch fetch;
+  fetch.requestID = RequestID(2);
+  fetch.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto fetched = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase_.getEventBase(), filter->fetch(fetch, consumer))
+  );
+  ASSERT_TRUE(fetched.hasError());
+  EXPECT_EQ(fetched.error().errorCode, FetchErrorCode::EXPIRED_AUTH_TOKEN);
+}
+
 TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredFetch) {
   auto filter = makePublisherFilter({revalidatedGrants({Action::Fetch})});
   FetchOk ok;
