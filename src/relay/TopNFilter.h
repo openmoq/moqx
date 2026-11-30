@@ -88,7 +88,7 @@ public:
   // Notify observers that the track has ended.
   void notifyTrackEnded();
 
-  // For a track ended without a publishDone through this filter. The observers act by
+  // For a track ended or replaced without a publishDone through this filter. The observers act by
   // track name, so they are dropped: a late publishDone must not end a replacement.
   void retire() {
     notifyTrackEnded();

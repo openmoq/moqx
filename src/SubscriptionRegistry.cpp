@@ -149,7 +149,11 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   // publishDone → onEmpty may fire during the erase.
   auto it = subscriptions_.find(ftn);
   if (it != subscriptions_.end()) {
-    evicted = Evicted{std::move(it->second.forwarder), std::move(it->second.handle)};
+    evicted = Evicted{
+        std::move(it->second.forwarder),
+        std::move(it->second.handle),
+        it->second.topNFilter
+    };
     subscriptions_.erase(it);
   }
 
