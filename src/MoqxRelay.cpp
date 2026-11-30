@@ -628,7 +628,19 @@ void MoqxRelay::doRevokeNamespace(
   if (!doPublishNamespaceDone(trackNamespace, sessionId, requestID)) {
     return;
   }
-  registry_.revokePending(trackNamespace, sessionId);
+  auto pending = registry_.revokePending(trackNamespace, sessionId);
+  if (mode() == Mode::LocalForwarder) {
+    // The publisher forwarder's thread would mark it ready when the publisher accepts, and its
+    // subscribers there join it without asking the relay. Drop it before that, which also fails
+    // those already waiting. Not publishDone: that reaches the relay chain, which removes by name.
+    for (const auto& ref : pending) {
+      ref.post([weak = weak_from_this(), ftn = ref.track().ftn](MoQForwarder& f) {
+        if (auto relay = weak.lock()) {
+          relay->localRegistry().remove(ftn, &f);
+        }
+      });
+    }
+  }
   for (const auto& ftn : tracks) {
     auto view = registry_.getUpstreamView(ftn);
     if (!view || !view->upstreamLive) {

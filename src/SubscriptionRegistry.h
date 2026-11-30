@@ -243,8 +243,10 @@ public:
   );
 
   // Drops each entry still waiting on this session's SUBSCRIBE under the namespace and fails those
-  // waiting on it, so a later subscriber starts over. A late accept is unsubscribed.
-  void revokePending(const moxygen::TrackNamespace& trackNamespace, moxygen::SessionId sessionId);
+  // waiting on it, so a later subscriber starts over. A late accept is unsubscribed. Returns the
+  // dropped entries' forwarders.
+  std::vector<ForwarderRef>
+  revokePending(const moxygen::TrackNamespace& trackNamespace, moxygen::SessionId sessionId);
 
   // === Iteration ===
 

@@ -285,22 +285,25 @@ void SubscriptionRegistry::setPendingUpstream(
   }
 }
 
-void SubscriptionRegistry::revokePending(
+std::vector<ForwarderRef> SubscriptionRegistry::revokePending(
     const moxygen::TrackNamespace& trackNamespace,
     moxygen::SessionId sessionId
 ) {
   std::vector<std::pair<moxygen::FullTrackName, EntryEpoch>> revoked;
+  std::vector<ForwarderRef> forwarders;
   for (const auto& [ftn, rsub] : subscriptions_) {
     if (rsub.pendingUpstream && !rsub.promise.isFulfilled() &&
         rsub.pendingUpstream->sessionId == sessionId &&
         ftn.trackNamespace.startsWith(trackNamespace)) {
       revoked.emplace_back(ftn, rsub.epoch);
+      forwarders.push_back(rsub.forwarder);
     }
   }
   for (const auto& [ftn, epoch] : revoked) {
     failAndRemove(ftn, epoch);
     revokedEpochs_.insert(epoch);
   }
+  return forwarders;
 }
 
 namespace {

@@ -1440,14 +1440,13 @@ TEST_P(MoQRelayTest, RevokingANamespaceRefusesItsInFlightSubscribe) {
   driveIfMultiThread();
 }
 
-// A SUBSCRIBE made after the revocation takes the current route, not the revoked setup.
+// A SUBSCRIBE waiting on a revoked setup fails, and one made after the revocation takes the current
+// route.
 TEST_P(MoQRelayTest, SubscribeAfterARevocationDoesNotJoinTheRevokedSetup) {
-  if (GetParam() == RelayMode::LocalForwarderMT) {
-    GTEST_SKIP() << "each thread's forwarder registry still holds the revoked setup as pending";
-  }
   auto revokedSession = createMockSession();
   auto replacementSession = createMockSession();
   auto firstSubscriber = createMockSession();
+  auto waitingSubscriber = createMockSession();
   auto laterSubscriber = createMockSession();
   auto namespaceHandle = doPublishNamespace(revokedSession, kTestNamespace);
 
@@ -1491,7 +1490,18 @@ TEST_P(MoQRelayTest, SubscribeAfterARevocationDoesNotJoinTheRevokedSetup) {
           static_cast<folly::DrivableExecutor*>(exec_.get()),
           folly::coro::co_invoke(
               [t = std::move(task), &result, &done]() mutable -> folly::coro::Task<void> {
-                result = co_await std::move(t);
+                // A failed setup reaches a waiter as an exception, which the session reports as a
+                // request error.
+                auto tried = co_await folly::coro::co_awaitTry(std::move(t));
+                if (tried.hasException()) {
+                  result = folly::makeUnexpected(SubscribeError{
+                      RequestID(0),
+                      SubscribeErrorCode::INTERNAL_ERROR,
+                      tried.exception().what().toStdString()
+                  });
+                } else {
+                  result = std::move(tried.value());
+                }
                 done = true;
               }
           )
@@ -1503,6 +1513,10 @@ TEST_P(MoQRelayTest, SubscribeAfterARevocationDoesNotJoinTheRevokedSetup) {
   std::atomic<bool> firstDone{false};
   start(firstSubscriber, first, firstDone);
   ASSERT_TRUE(driveUntil([&] { return revokedCalled.load(); }));
+  std::optional<Publisher::SubscribeResult> waiting;
+  std::atomic<bool> waitingDone{false};
+  start(waitingSubscriber, waiting, waitingDone);
+  driveIfMultiThread();
 
   auto* revocable = dynamic_cast<NamespaceRevocable*>(namespaceHandle.get());
   ASSERT_NE(revocable, nullptr);
@@ -1520,8 +1534,9 @@ TEST_P(MoQRelayTest, SubscribeAfterARevocationDoesNotJoinTheRevokedSetup) {
   EXPECT_TRUE(laterDone) << "still waiting on the revoked publisher";
 
   gate->post();
-  ASSERT_TRUE(driveUntil([&] { return firstDone.load() && laterDone.load(); }));
+  ASSERT_TRUE(driveUntil([&] { return firstDone && waitingDone && laterDone; }));
   EXPECT_TRUE(first->hasError());
+  EXPECT_TRUE(waiting->hasError()) << "told it subscribed to the revoked publisher";
   ASSERT_TRUE(later->hasValue());
   // So that removing the session unsubscribes it.
   getOrCreateMockState(laterSubscriber)->subscribeHandles.push_back(**later);
@@ -1532,6 +1547,7 @@ TEST_P(MoQRelayTest, SubscribeAfterARevocationDoesNotJoinTheRevokedSetup) {
   removeSession(revokedSession);
   removeSession(replacementSession);
   removeSession(firstSubscriber);
+  removeSession(waitingSubscriber);
   removeSession(laterSubscriber);
   driveIfMultiThread();
 }
