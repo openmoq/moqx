@@ -749,6 +749,22 @@ to the collector fails to open, the next POST looks up the collector's name agai
 that a `partialSuccess` response rejects count as dropped. Dropped records show up in the next
 `LOG_DROPPED` record and in `moqx_access_log_dropped_total`.
 
+#### Request links
+
+A request that the relay sends while it handles a peer's request names that request in
+`parent_session` and `parent_req`: an upstream `SUBSCRIBE`, each `FETCH` that fills a
+subscription or a cached `FETCH`, and each `PUBLISH` forwarded to a namespace subscriber. A
+`SUBSCRIBE` that joins an existing subscription does not cause an upstream `SUBSCRIBE`, so
+only its own fill names it.
+
+When the `rx` request's session is not logged to any sink, the parent session ID and request ID
+are empty. If sampling omits the parent's line, the `tx` request has a parent session ID and
+request ID that do not match any line in the log.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `parent_session`, `parent_req` | request, periodic | On a `tx` request, the `session` and `req` of the `rx` request that caused it. |
+
 #### Data and transport variables
 
 A request's end line, `FETCH` and `SUB_STATS` carry the request's data counts, and

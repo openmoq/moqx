@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include <folly/coro/Task.h>
+#include <folly/io/async/Request.h>
 #include <folly/logging/xlog.h>
 #include <moxygen/MoQSession.h>
 
@@ -17,6 +18,44 @@
 namespace openmoq::moqx::logging {
 
 namespace {
+
+// Values, not the session, so the relay can read them on any thread.
+struct ParentRequest : public folly::RequestData {
+  ParentRequest(std::optional<uint64_t> session, uint64_t requestID)
+      : session(session), requestID(requestID) {}
+  bool hasCallback() override { return false; }
+  std::optional<uint64_t> session;
+  uint64_t requestID;
+};
+
+const folly::RequestToken& parentRequestToken() {
+  static const folly::RequestToken token("moqx::access_log_parent");
+  return token;
+}
+
+// The session gives each rx request its own request context, which follows the relay's work
+// for it across executors, into the tx requests that the work sends.
+void setParent(const AccessLogSessionContext& context, const AccessLogRecord& record) {
+  auto* requestContext = folly::RequestContext::try_get();
+  if (requestContext && record.requestID) {
+    requestContext->overwriteContextData(
+        parentRequestToken(),
+        std::make_unique<ParentRequest>(context.sessionId(), *record.requestID)
+    );
+  }
+}
+
+void takeParent(AccessLogRecord& record) {
+  auto* requestContext = folly::RequestContext::try_get();
+  auto* parent =
+      requestContext
+          ? static_cast<ParentRequest*>(requestContext->getContextData(parentRequestToken()))
+          : nullptr;
+  if (parent) {
+    record.parentSession = parent->session;
+    record.parentRequestID = parent->requestID;
+  }
+}
 
 template <typename MakeLogRecord>
 std::shared_ptr<AccessLogRequest> startRequest(
@@ -28,7 +67,13 @@ std::shared_ptr<AccessLogRequest> startRequest(
   if (!context->active()) {
     return nullptr;
   }
-  return std::make_shared<AccessLogRequest>(context, startEvent, dir, makeLogRecord());
+  auto record = makeLogRecord();
+  if (dir == AccessLogDir::Rx) {
+    setParent(*context, record);
+  } else {
+    takeParent(record);
+  }
+  return std::make_shared<AccessLogRequest>(context, startEvent, dir, std::move(record));
 }
 
 // The session assigns a tx request's ID, so only an rx request has one up front.
