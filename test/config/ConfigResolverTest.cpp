@@ -2234,18 +2234,29 @@ TEST(ResolveConfig, StatelessResetSecretFileAtCapIsRead) {
   EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
 }
 
-TEST(ResolveConfig, StatelessResetSecretWarnsOnPicoquic) {
+TEST(ResolveConfig, StatelessResetSecretOnPicoquic) {
+  test::TempFile file(kResetSecretHex, ".key");
+  auto cfg = makeMinimalPicoConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
+  EXPECT_THAT(
+      result.value().warnings,
+      ::testing::Not(::testing::Contains(HasSubstr("stateless_reset_secret_file")))
+  );
+}
+
+TEST(ResolveConfig, StatelessResetSecretMissingFileOnPicoquic) {
   auto cfg = makeMinimalPicoConfig();
   cfg.listeners.value()[0].quic =
       std::optional<ParsedQuicConfig>{quicWithResetSecretFile("/nonexistent/moqx-reset.key")};
 
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue()) << result.error();
-  EXPECT_FALSE(result.value().config.listeners[0].quic.statelessResetSecret.has_value());
-  EXPECT_THAT(
-      result.value().warnings,
-      ::testing::Contains(HasSubstr("stateless_reset_secret_file is not supported on picoquic"))
-  );
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("failed to read stateless_reset_secret_file"));
 }
 
 // --- maxCacheDuration tests ---

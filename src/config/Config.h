@@ -81,7 +81,7 @@ struct QuicConfig {
   std::string ccAlgo{"bbr"};          // congestion control algorithm name
 
   // This listener's stateless reset secret, derived from statelessResetSecretFile.
-  // Unset: mvfst picks a random one at startup. Never log or serialize the bytes.
+  // Unset: the QUIC stack picks a random one at startup. Never log or serialize the bytes.
   std::string statelessResetSecretFile;
   std::optional<std::array<uint8_t, kStatelessResetSecretBytes>> statelessResetSecret;
 };

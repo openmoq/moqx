@@ -134,7 +134,7 @@ Set under `listener_defaults.quic` (global defaults) or `listeners.<name>.quic`
 | `default_stream_priority` | 2 | Default stream priority. |
 | `default_datagram_priority` | 1 | Default datagram priority. |
 | `cc_algo` | `bbr` | Congestion control algorithm (see below). |
-| `stateless_reset_secret_file` | none | File holding the stateless reset secret (see below). mvfst listeners only; picoquic listeners warn and ignore it. |
+| `stateless_reset_secret_file` | none | File holding the stateless reset secret (see below). qmux listeners ignore it. |
 
 **Congestion control algorithms by stack:**
 - `mvfst`: `bbr`, `bbr2`, `bbr2modular`, `bbr3`, `copa`, `cubic`, `newreno`
@@ -145,8 +145,8 @@ Set under `listener_defaults.quic` (global defaults) or `listeners.<name>.quic`
 example after a restart, answers the client's next packet with a stateless
 reset. The client accepts it only if the relay derives the same token as
 before, which needs the same secret. Without `stateless_reset_secret_file`,
-mvfst picks a random secret at each start, so clients of a restarted relay
-wait for their idle timeout instead.
+mvfst and picoquic pick a random secret at each start, so clients of a
+restarted relay wait for their idle timeout instead.
 
 ```bash
 openssl rand -hex 32 > /etc/moqx/reset.key
@@ -157,6 +157,12 @@ openssl rand -hex 32 > /etc/moqx/reset.key
 - Each listener derives its own secret from the file and its configured
   address and port, so several listeners can share one file. The restarted
   relay must keep each listener's address and port.
+- picoquic listeners with `threads` above 1 give each thread its own secret,
+  and the kernel picks the thread from each packet's addresses and ports. The
+  restarted relay must run the same `threads` on the same host, without a
+  reboot and in the same network namespace (a restarted container usually
+  gets a new one), or the packet can reach a thread whose reset the client
+  rejects.
 - A client learns of the restart only when it next sends a packet. An idle
   subscriber with no keepalive still waits for its idle timeout.
 - Anyone holding the secret and seeing a connection's packets can close that

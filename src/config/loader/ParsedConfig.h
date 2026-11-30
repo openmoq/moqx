@@ -120,8 +120,7 @@ struct ParsedQuicConfig {
   rfl::Description<
       "File holding the stateless reset secret as 64 hex digits (32 bytes), e.g. from "
       "`openssl rand -hex 32`. Keeps stateless resets valid across restarts, so clients "
-      "notice a restart at their next packet. Default: a random secret at each start. "
-      "mvfst listeners only.",
+      "notice a restart at their next packet. Default: a random secret at each start.",
       std::optional<std::string>>
       stateless_reset_secret_file;
 };

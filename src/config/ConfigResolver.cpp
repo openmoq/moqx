@@ -1415,26 +1415,18 @@ void validateQuicConfig(
 }
 
 // Sets quic.statelessResetSecret to HMAC-SHA256(file secret, listenerAddr).
-// mvfst mixes the bound address but not the port into each token, so listeners
-// sharing one file would otherwise issue identical tokens. qmux runs over TCP
-// and has no stateless reset; picoquic listeners ignore the secret.
+// Neither stack mixes the port into its tokens, so listeners sharing one file
+// would otherwise issue identical tokens. qmux runs over TCP and has no
+// stateless reset.
 void resolveStatelessResetSecret(
     QuicConfig& quic,
     QuicStack stack,
     const std::string& listenerAddr,
     const std::string& context,
-    std::vector<std::string>& errors,
-    std::vector<std::string>& warnings
+    std::vector<std::string>& errors
 ) {
   const auto& path = quic.statelessResetSecretFile;
   if (path.empty() || stack == QuicStack::ProxygenQmux) {
-    return;
-  }
-  if (stack == QuicStack::Picoquic) {
-    warnings.push_back(
-        context + " quic: stateless_reset_secret_file is not supported on picoquic listeners; this "
-                  "listener uses a random secret at each start"
-    );
     return;
   }
   constexpr size_t kMaxSecretFileBytes = 4096;
@@ -1728,8 +1720,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
           stack,
           addr,
           "Listener '" + listener.name.value() + "'",
-          errors,
-          warnings
+          errors
       );
       mergedQuicConfigs.push_back(quic);
       mergedMvfstConfigs.push_back(mergeMvfstConfig(mvfstDefaults, listener.mvfst.value()));
