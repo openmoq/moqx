@@ -274,6 +274,50 @@ TEST_F(OtlpSinkTest, ThePathWithItsQueryIsSentOnlyWhenListed) {
   EXPECT_EQ(attribute(selected, "path_raw")["stringValue"], "/moq?token=secret");
 }
 
+TEST_F(OtlpSinkTest, ARequestAndTheRequestsThatItCausedShareATrace) {
+  auto downstream = std::make_shared<AccessLogSessionInfo>();
+  downstream->sessionId = 17;
+  auto upstream = std::make_shared<AccessLogSessionInfo>();
+  upstream->sessionId = 3;
+  auto line = [](std::shared_ptr<AccessLogSessionInfo> session, std::optional<uint64_t> id) {
+    auto r = request(0, AccessLogStatus::Ok);
+    r->session = std::move(session);
+    r->requestID = id;
+    return r;
+  };
+  auto rx = line(downstream, 4);
+  auto tx = line(upstream, 12);
+  tx->parentSession = 17;
+  tx->parentRequestID = 4;
+  auto rxEnd = line(downstream, 4);
+  rxEnd->event = AccessLogEvent::UNSUBSCRIBE;
+  auto unrelated = line(downstream, 6);
+  auto txWithoutId = line(upstream, std::nullopt);
+  txWithoutId->parentSession = 17;
+  txWithoutId->parentRequestID = 4;
+  auto withoutRequest = line(downstream, std::nullopt);
+
+  auto sink = makeSink();
+  for (const auto* r : {&rx, &tx, &rxEnd, &unrelated, &txWithoutId, &withoutRequest}) {
+    sink->append(**r, 0);
+  }
+  flush(*sink);
+  auto requests = collector_.requests();
+  ASSERT_EQ(requests.size(), 1u);
+  const auto& recs = requests[0]["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+  ASSERT_EQ(recs.size(), 6u);
+  EXPECT_EQ(recs[0]["traceId"].asString().size(), 32u);
+  EXPECT_EQ(recs[0]["spanId"].asString().size(), 16u);
+  EXPECT_EQ(recs[1]["traceId"], recs[0]["traceId"]);
+  EXPECT_NE(recs[1]["spanId"], recs[0]["spanId"]);
+  EXPECT_EQ(recs[2]["spanId"], recs[0]["spanId"]);
+  EXPECT_NE(recs[3]["traceId"], recs[0]["traceId"]);
+  EXPECT_EQ(recs[4]["traceId"], recs[0]["traceId"]);
+  EXPECT_EQ(recs[4].count("spanId"), 0u);
+  EXPECT_EQ(recs[5].count("traceId"), 0u);
+  close(*sink);
+}
+
 TEST_F(OtlpSinkTest, FieldsSelectTheAttributes) {
   auto sink = makeSink(OtlpSinkOptions{.fields = {"bytes"}});
   sink->append(*request(7, AccessLogStatus::Ok), 0);
