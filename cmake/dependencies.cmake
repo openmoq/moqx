@@ -15,11 +15,11 @@
 # on the next reconfigure of an existing build dir. A cached pin would silently
 # shadow the file's value.
 set(MOXYGEN_REPOSITORY "openmoq/moxygen")
-set(MOXYGEN_REV "e1cf8c9e2f2ae63238e2dda1c323927a9bda5011")
+set(MOXYGEN_REV "949d00d8de7f525527882fc8b40ac655f276ceb9")
 
 set(CATAPULT_REPOSITORY "Quicr/catapult")
 set(CATAPULT_REV "2bbf479fe2e65e425624316d335443a8c0fc0507")
 
 # Release tags, not shas — these projects publish stable tagged releases.
 set(YAMLCPP_VERSION "0.8.0")
-set(REFLECTCPP_VERSION "v0.18.0")
+set(REFLECTCPP_VERSION "v0.22.0")

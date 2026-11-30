@@ -79,6 +79,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelaySubNsTests.cpp
     MoqxRelayDataPlaneTests.cpp
     MoqxRelayFetchTests.cpp
+    MoqxRelayAccessLogTests.cpp
     MoqxRelayTrackStatusTests.cpp
     MoqxRelayNGRTests.cpp
     MoqxRelayPeerTests.cpp
@@ -162,6 +163,7 @@ moqx_add_gtest(moqx_admin_stats_test
   SRCS
     CborReaderTest.cpp
     QLogCaptureTest.cpp
+    admin/AdminRequestLogTest.cpp
     admin/StateResponseTest.cpp
     admin/StateStreamTest.cpp
     admin/TrackMetricsFormatTest.cpp
@@ -187,12 +189,18 @@ moqx_add_gtest(moqx_config_test
   LIBS moqx_config_loader OpenSSL::Crypto moqx_test_main GTest::gmock
 )
 set_source_files_properties(config/LoaderTest.cpp PROPERTIES COMPILE_DEFINITIONS
-  "CONFIG_EXAMPLE_PATH=\"${PROJECT_SOURCE_DIR}/config.example.yaml\""
+  "CONFIG_EXAMPLE_PATH=\"${PROJECT_SOURCE_DIR}/config.example.yaml\";CONFIG_SCHEMA_PATH=\"${PROJECT_SOURCE_DIR}/config.schema.json\""
 )
 
 moqx_add_gtest(moqx_logging_test
-  SRCS LoggingMultiFlagTest.cpp
-  LIBS moqx_core moqx_test_main
+  SRCS
+    LoggingMultiFlagTest.cpp
+    logging/access/AccessLogTemplateTest.cpp
+    logging/access/MoqxAccessLogTest.cpp
+    logging/access/FieldSinkTest.cpp
+    logging/access/OtlpSinkTest.cpp
+    logging/access/AccessLogRequestTest.cpp
+  LIBS moqx_core moqx_test_main GTest::gmock Folly::folly_executors_manual_executor
 )
 
 # Registers an integration test once per QUIC stack. The mvfst run keeps the

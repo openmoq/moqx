@@ -1991,6 +1991,35 @@ TEST(ResolveConfig, QuicCcAlgoRoundTrips) {
   EXPECT_EQ(result.value().config.listeners[0].quic.ccAlgo, "cubic");
 }
 
+// mvfst listeners accept cc_algo bbr3 (mvfst's BBRv3).
+TEST(ResolveConfig, MvfstCcAlgoAcceptsBbr3) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedQuicConfig quicCfg;
+  quicCfg.cc_algo = std::optional<std::string>{"bbr3"};
+  cfg.listeners.value()[0].quic = std::optional<ParsedQuicConfig>{std::move(quicCfg)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.listeners[0].quicStack, QuicStack::Mvfst);
+  EXPECT_EQ(result.value().config.listeners[0].quic.ccAlgo, "bbr3");
+}
+
+// pacing_enabled: false is refused with bbr3, as with the other BBR versions.
+TEST(ResolveConfig, MvfstPacingDisabledRejectsBbr3) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedQuicConfig quicCfg;
+  quicCfg.cc_algo = std::optional<std::string>{"bbr3"};
+  cfg.listeners.value()[0].quic = std::optional<ParsedQuicConfig>{std::move(quicCfg)};
+  ParsedMvfstConfig mvfst;
+  mvfst.pacing_enabled = std::optional<bool>{false};
+  cfg.listeners.value()[0].mvfst = std::optional<ParsedMvfstConfig>{std::move(mvfst)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError()) << "bbr3 with pacing_enabled: false was accepted";
+  EXPECT_THAT(result.error(), HasSubstr("pacing_enabled"));
+  EXPECT_THAT(result.error(), HasSubstr("bbr3"));
+}
+
 // --- Pico WebTransport path validation tests ---
 
 // Helper: make a minimal pico listener config (TLS required for picoquic).
@@ -2850,6 +2879,382 @@ TEST(ResolveConfig, PicoPathWarningsScopedToBoundServices) {
   for (const auto& w : result.value().warnings) {
     EXPECT_THAT(w, Not(HasSubstr("Picoquic listener")));
   }
+}
+
+ParsedAccessLogSinkConfig makeAccessSink(std::string name = "main") {
+  ParsedAccessLogSinkConfig sink;
+  sink.name = std::move(name);
+  sink.file = std::string("-");
+  return sink;
+}
+
+ParsedConfig withAccessSinks(std::vector<ParsedAccessLogSinkConfig> sinks) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedAccessLogConfig access;
+  access.sinks = std::move(sinks);
+  ParsedLoggingConfig logging;
+  logging.access_log = std::move(access);
+  cfg.logging = std::move(logging);
+  return cfg;
+}
+
+TEST(ResolveConfig, AccessLogResolvesSinkAndDefaults) {
+  auto sink = makeAccessSink();
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$schema $time $event $req");
+  format.event = std::map<std::string, std::string>{{"FETCH", "$schema $time $event $fetch_ms"}};
+  sink.format = std::move(format);
+  auto cfg = withAccessSinks({std::move(sink)});
+  cfg.relay_id = std::string("edge-1");
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& access = result.value().config.logging->access;
+  ASSERT_TRUE(access.has_value());
+  EXPECT_EQ(access->queueLimit, 65536u);
+  ASSERT_EQ(access->sinks.size(), 1u);
+  const auto& resolved = access->sinks[0];
+  EXPECT_EQ(std::get<AccessLogFileOutput>(resolved.output).path, "-");
+  EXPECT_EQ(resolved.batchRecords, 256u);
+  EXPECT_EQ(resolved.classFormats.at("request"), "$schema $time $event $req");
+  EXPECT_EQ(resolved.eventFormats.at("FETCH"), "$schema $time $event $fetch_ms");
+  EXPECT_THAT(result.value().warnings, ::testing::Not(::testing::Contains(HasSubstr("relay_id"))));
+  // Without an access_log block, every sink takes every class.
+  const auto& serviceLog = result.value().config.services.at("default").accessLog;
+  for (const auto* accessLog : {&access->serviceDefaults, &serviceLog}) {
+    EXPECT_EQ(accessLog->sessionSample, 1.0);
+    EXPECT_EQ(accessLog->periodicSample, 1.0);
+    EXPECT_EQ(accessLog->periodicIntervalMs, 5000u);
+    ASSERT_EQ(accessLog->sinks.size(), 1u);
+    EXPECT_EQ(accessLog->sinks[0].name, "main");
+    EXPECT_TRUE(accessLog->sinks[0].events.empty());
+    EXPECT_FALSE(accessLog->sinks[0].errorsOnly);
+  }
+}
+
+ParsedAccessLogSinkSelection selectSink(std::string name) {
+  ParsedAccessLogSinkSelection selection;
+  selection.name = std::move(name);
+  return selection;
+}
+
+ParsedAccessLogSampleConfig
+samples(std::optional<double> session, std::optional<double> periodic = std::nullopt) {
+  ParsedAccessLogSampleConfig sample;
+  sample.session = session;
+  sample.periodic = periodic;
+  return sample;
+}
+
+ParsedAccessLogSampleConfig sessionSample(double rate) {
+  return samples(rate);
+}
+
+TEST(ResolveConfig, AccessLogServiceOverridesTheDefaults) {
+  auto cfg = withAccessSinks({makeAccessSink("control"), makeAccessSink("errors")});
+  ParsedAccessLogServiceConfig defaults;
+  defaults.sample = samples(0.1, 0.5);
+  defaults.periodic_interval_ms = 2000u;
+  auto errors = selectSink("errors");
+  errors.errors_only = true;
+  errors.unsampled_errors = false;
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("control"), errors};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+
+  auto acme = makeAuthorityService({makeExactAuthorityMatch("acme.example")});
+  ParsedAccessLogServiceConfig acmeLog;
+  acmeLog.sample = samples(std::nullopt, 0.25);
+  auto control = selectSink("control");
+  control.events = std::vector<std::string>{"session"};
+  control.peer_classes = std::vector<std::string>{"participant"};
+  acmeLog.sinks = std::vector<ParsedAccessLogSinkSelection>{control};
+  acme.access_log = std::move(acmeLog);
+  cfg.services.value().emplace("acme", std::move(acme));
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& config = result.value().config;
+  const auto& fallback = config.logging->access->serviceDefaults;
+  EXPECT_EQ(fallback.sessionSample, 0.1);
+  ASSERT_EQ(fallback.sinks.size(), 2u);
+  EXPECT_TRUE(fallback.sinks[1].errorsOnly);
+  EXPECT_TRUE(fallback.sinks[0].unsampledErrors);
+  EXPECT_FALSE(fallback.sinks[1].unsampledErrors);
+  EXPECT_EQ(config.services.at("default").accessLog.sinks.size(), 2u);
+  EXPECT_EQ(fallback.periodicSample, 0.5);
+  EXPECT_EQ(fallback.periodicIntervalMs, 2000u);
+  // acme keeps the default session sample and interval and replaces the default sinks.
+  const auto& acmeResolved = config.services.at("acme").accessLog;
+  EXPECT_EQ(acmeResolved.sessionSample, 0.1);
+  EXPECT_EQ(acmeResolved.periodicSample, 0.25);
+  EXPECT_EQ(acmeResolved.periodicIntervalMs, 2000u);
+  ASSERT_EQ(acmeResolved.sinks.size(), 1u);
+  EXPECT_EQ(acmeResolved.sinks[0].name, "control");
+  EXPECT_EQ(acmeResolved.sinks[0].events, (std::vector<std::string>{"session"}));
+  EXPECT_EQ(acmeResolved.sinks[0].peerClasses, (std::vector<std::string>{"participant"}));
+}
+
+TEST(ResolveConfig, AccessLogServiceInheritsTheDefaultSinksOrTurnsThemOff) {
+  auto cfg = withAccessSinks({makeAccessSink("control"), makeAccessSink("errors")});
+  ParsedAccessLogServiceConfig defaults;
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("errors")};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+  ParsedAccessLogServiceConfig sampleOnly;
+  sampleOnly.sample = sessionSample(0.5);
+  cfg.services.value().at("default").access_log = std::move(sampleOnly);
+  auto off = makeAuthorityService({makeExactAuthorityMatch("off.example")});
+  ParsedAccessLogServiceConfig offLog;
+  offLog.sinks = std::vector<ParsedAccessLogSinkSelection>{};
+  off.access_log = std::move(offLog);
+  cfg.services.value().emplace("off", std::move(off));
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& services = result.value().config.services;
+  const auto& inherited = services.at("default").accessLog;
+  EXPECT_EQ(inherited.sessionSample, 0.5);
+  ASSERT_EQ(inherited.sinks.size(), 1u);
+  EXPECT_EQ(inherited.sinks[0].name, "errors");
+  EXPECT_TRUE(services.at("off").accessLog.sinks.empty());
+}
+
+TEST(ResolveConfig, AccessLogServiceSinksNeedLoggingAccess) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedAccessLogServiceConfig serviceLog;
+  serviceLog.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("main")};
+  cfg.services.value().at("default").access_log = std::move(serviceLog);
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("sink 'main': not defined in logging.access_log.sinks"));
+}
+
+TEST(ResolveConfig, AccessLogRejectsBadServiceSelections) {
+  auto cfg = withAccessSinks({makeAccessSink()});
+  ParsedAccessLogServiceConfig defaults;
+  defaults.sample = samples(1.5, -1.0);
+  defaults.periodic_interval_ms = 0u;
+  auto bad = selectSink("main");
+  bad.events = std::vector<std::string>{"session", "nope", "internal", "LOG_DROPPED"};
+  bad.peer_classes = std::vector<std::string>{"participant", "relay_peer"};
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{bad, selectSink("main")};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+  ParsedAccessLogServiceConfig serviceLog;
+  serviceLog.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("mian")};
+  cfg.services.value().at("default").access_log = std::move(serviceLog);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("service_defaults.access_log: sample.session must be in"));
+  EXPECT_THAT(result.error(), HasSubstr("sample.periodic must be in [0.0, 1.0]"));
+  EXPECT_THAT(result.error(), HasSubstr("periodic_interval_ms must be >= 1"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'nope'"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'internal'"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'LOG_DROPPED'"));
+  EXPECT_THAT(result.error(), HasSubstr("sink 'main': listed more than once"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown peer class 'relay_peer'"));
+  EXPECT_THAT(result.error(), Not(HasSubstr("unknown peer class 'participant'")));
+  EXPECT_THAT(
+      result.error(),
+      HasSubstr("service 'default' access_log sink 'mian': not defined in logging.access_log.sinks")
+  );
+}
+
+ParsedAdminAccessLogSink adminSink(std::string name, std::optional<bool> errorsOnly = {}) {
+  ParsedAdminAccessLogSink sink;
+  sink.name = std::move(name);
+  sink.errors_only = errorsOnly;
+  return sink;
+}
+
+TEST(ResolveConfig, AccessLogAdminSelectsSinksForTheAdminClass) {
+  auto cfg = withAccessSinks({makeAccessSink("main"), makeAccessSink("audit")});
+  ParsedAdminAccessLogConfig adminLog;
+  adminLog.sinks =
+      std::vector<ParsedAdminAccessLogSink>{adminSink("main"), adminSink("audit", true)};
+  cfg.admin.value()->access_log = std::move(adminLog);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& sinks = result.value().config.admin->accessLogSinks;
+  ASSERT_EQ(sinks.size(), 2u);
+  EXPECT_EQ(sinks[0].name, "main");
+  EXPECT_EQ(sinks[0].events, (std::vector<std::string>{"admin"}));
+  EXPECT_FALSE(sinks[0].errorsOnly);
+  EXPECT_EQ(sinks[1].name, "audit");
+  EXPECT_TRUE(sinks[1].errorsOnly);
+}
+
+TEST(ResolveConfig, AccessLogAdminSinksAreOffByDefault) {
+  auto result = resolveConfig(withAccessSinks({makeAccessSink()}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.admin->accessLogSinks.empty());
+}
+
+TEST(ResolveConfig, AccessLogRejectsBadAdminSelections) {
+  auto cfg = withAccessSinks({makeAccessSink()});
+  ParsedAdminAccessLogConfig adminLog;
+  adminLog.sinks = std::vector<ParsedAdminAccessLogSink>{
+      adminSink("main"),
+      adminSink("main"),
+      adminSink("mian")
+  };
+  cfg.admin.value()->access_log = std::move(adminLog);
+  ParsedAccessLogServiceConfig defaults;
+  auto selection = selectSink("main");
+  selection.events = std::vector<std::string>{"admin", "ADMIN"};
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{selection};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("admin.access_log sink 'main': listed more than once"));
+  EXPECT_THAT(
+      result.error(),
+      HasSubstr("admin.access_log sink 'mian': not defined in logging.access_log.sinks")
+  );
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'admin'"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'ADMIN'"));
+}
+
+TEST(ResolveConfig, AccessLogWarnsWithoutRelayId) {
+  auto result = resolveConfig(withAccessSinks({makeAccessSink()}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, ::testing::Contains(HasSubstr("relay_id is not set")));
+}
+
+TEST(ResolveConfig, AccessLogRejectsBadTemplatesAndNames) {
+  auto bad = makeAccessSink("bad");
+  ParsedAccessLogFormatConfig format;
+  format.session = std::string("$time $session");
+  format.event = std::map<std::string, std::string>{{"WHATEVER", "$event"}};
+  bad.format = std::move(format);
+  auto result = resolveConfig(withAccessSinks({std::move(bad), makeAccessSink("bad")}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("format.session: template must include $event"));
+  EXPECT_THAT(result.error(), HasSubstr("format.event: unknown event 'WHATEVER'"));
+  EXPECT_THAT(result.error(), HasSubstr("duplicate sink name"));
+}
+
+TEST(ResolveConfig, AccessLogVarsWorkInTemplates) {
+  auto sink = makeAccessSink();
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$schema $time $event $region $req");
+  sink.format = std::move(format);
+  auto cfg = withAccessSinks({std::move(sink)});
+  cfg.logging.value()->access_log.value()->vars =
+      std::map<std::string, std::string>{{"region", "us-east-1"}};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.logging->access->vars.at("region"), "us-east-1");
+
+  cfg.logging.value()->access_log.value()->vars =
+      std::map<std::string, std::string>{{"Region", "x"}, {"host", "y"}, {"pop", "a b"}};
+  result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("access_log.vars.Region: a name uses only a-z, 0-9 and _"));
+  EXPECT_THAT(result.error(), HasSubstr("access_log.vars.host: the name is a built-in variable"));
+  EXPECT_THAT(result.error(), HasSubstr("access_log.vars.pop: a value must be non-empty"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown variable $region"));
+}
+
+TEST(ResolveConfig, AccessLogRejectsTemplatesWithDifferentPrefixes) {
+  auto sink = makeAccessSink();
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$time $event $req");
+  sink.format = std::move(format);
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("must match up to and including $event"));
+}
+
+TEST(ResolveConfig, AccessLogRequiresAFile) {
+  auto sink = makeAccessSink();
+  sink.file = std::nullopt;
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("an output is required"));
+}
+
+ParsedAccessLogSinkConfig makeOtlpSink(
+    std::string endpoint = "http://collector:4318/v1/logs",
+    std::optional<std::vector<std::string>> fields = std::nullopt
+) {
+  auto sink = makeAccessSink();
+  sink.file = std::nullopt;
+  ParsedAccessLogOtlpConfig otlp;
+  otlp.endpoint = std::move(endpoint);
+  otlp.fields = std::move(fields);
+  sink.otlp = std::move(otlp);
+  return sink;
+}
+
+TEST(ResolveConfig, AccessLogResolvesAnOtlpSink) {
+  auto sink =
+      makeOtlpSink("http://collector:4318/v1/logs", std::vector<std::string>{"bytes", "status"});
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& output =
+      std::get<AccessLogOtlpOutput>(result.value().config.logging->access->sinks[0].output);
+  EXPECT_EQ(output.endpoint, "http://collector:4318/v1/logs");
+  EXPECT_EQ(output.timeoutMs, 5000u);
+  EXPECT_EQ(output.fields, (std::vector<std::string>{"bytes", "status"}));
+}
+
+TEST(ResolveConfig, AccessLogRejectsABadOtlpSink) {
+  auto both = makeOtlpSink();
+  both.file = std::string("-");
+  auto result = resolveConfig(withAccessSinks({std::move(both)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("set one output"));
+
+  auto sink = makeOtlpSink("collector:4318", std::vector<std::string>{"nope"});
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$event");
+  sink.format = std::move(format);
+  result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("otlp.endpoint must be"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown variable 'nope'"));
+  EXPECT_THAT(result.error(), HasSubstr("does not take a format"));
+
+  for (const char* endpoint : {"http://", "https://:4318/v1/logs", "http://[]/v1/logs"}) {
+    result = resolveConfig(withAccessSinks({makeOtlpSink(endpoint)}));
+    ASSERT_TRUE(result.hasError()) << endpoint;
+    EXPECT_THAT(result.error(), HasSubstr("otlp.endpoint must be"));
+  }
+  EXPECT_TRUE(
+      resolveConfig(withAccessSinks({makeOtlpSink("https://[::1]:4318/v1/logs")})).hasValue()
+  );
+}
+
+TEST(ResolveConfig, AccessLogRejectsANanSampleRate) {
+  auto cfg = withAccessSinks({makeAccessSink()});
+  ParsedAccessLogServiceConfig serviceLog;
+  serviceLog.sample = sessionSample(std::numeric_limits<double>::quiet_NaN());
+  cfg.services.value().at("default").access_log = std::move(serviceLog);
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("sample.session must be in [0.0, 1.0]"));
+}
+
+TEST(ResolveConfig, AccessLogKeepsAQueueLimitWithoutSinks) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedAccessLogConfig access;
+  access.queue_limit = 1024u;
+  ParsedLoggingConfig logging;
+  logging.access_log = std::move(access);
+  cfg.logging = std::move(logging);
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  ASSERT_TRUE(result.value().config.logging->access.has_value());
+  EXPECT_EQ(result.value().config.logging->access->queueLimit, 1024u);
+}
+
+TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
+  auto sink = makeAccessSink();
+  sink.file = std::string("/nonexistent-moqx-dir/access.log");
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("does not exist"));
 }
 
 } // namespace

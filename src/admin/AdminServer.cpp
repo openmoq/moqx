@@ -115,7 +115,8 @@ private:
 // AdminServer
 // ---------------------------------------------------------------------------
 
-AdminServer::AdminServer() = default;
+AdminServer::AdminServer(std::shared_ptr<AdminRequestLog> requestLog)
+    : requestLog_(std::move(requestLog)) {}
 AdminServer::~AdminServer() = default;
 
 void AdminServer::addRoute(std::string method, std::string path, RouteHandler handler) {
@@ -128,6 +129,8 @@ static constexpr int kAdminServerThreads = 1;
 bool AdminServer::start(const config::AdminConfig& adminConfig) {
   proxygen::HTTPServerOptions options;
   options.threads = kAdminServerThreads;
+  // proxygen wraps each factory's handler in the filters listed before it.
+  options.handlerFactories.push_back(std::make_unique<AdminRequestLogFilterFactory>(requestLog_));
   options.handlerFactories.push_back(std::make_unique<AdminHandlerFactory>(routes_));
 
   proxygen::HTTPServer::IPConfig cfg{

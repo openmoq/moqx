@@ -10,6 +10,8 @@
 #include <string_view>
 #include <variant>
 
+#include <folly/Overload.h>
+
 #include "auth/Action.h"
 #include "config/Config.h"
 
@@ -253,6 +255,35 @@ inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
   s.endObject();
 }
 
+inline void
+serializeAccessLogService(ConfigSink& s, std::string_view key, const AccessLogServiceConfig& a) {
+  auto strings = [&s](std::string_view key, const std::vector<std::string>& values) {
+    s.beginArray(key);
+    for (const auto& v : values) {
+      s.stringField("", v);
+    }
+    s.endArray();
+  };
+  s.beginObject(key);
+  s.beginObject("sample");
+  s.doubleField("session", a.sessionSample);
+  s.doubleField("periodic", a.periodicSample);
+  s.endObject();
+  s.uintField("periodic_interval_ms", a.periodicIntervalMs);
+  s.beginArray("sinks");
+  for (const auto& sink : a.sinks) {
+    s.beginObject("");
+    s.stringField("name", sink.name);
+    strings("events", sink.events);
+    strings("peer_classes", sink.peerClasses);
+    s.boolField("errors_only", sink.errorsOnly);
+    s.boolField("unsampled_errors", sink.unsampledErrors);
+    s.endObject();
+  }
+  s.endArray();
+  s.endObject();
+}
+
 inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
   s.beginObject("logging");
   if (l.mlog) {
@@ -270,6 +301,58 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
     s.endObject();
   } else {
     s.nullField("qlog");
+  }
+  if (l.access) {
+    s.beginObject("access_log");
+    s.uintField("queue_limit", l.access->queueLimit);
+    s.beginObject("vars");
+    for (const auto& [name, value] : l.access->vars) {
+      s.stringField(name, value);
+    }
+    s.endObject();
+    s.beginArray("sinks");
+    for (const auto& sink : l.access->sinks) {
+      s.beginObject("");
+      s.stringField("name", sink.name);
+      std::visit(
+          folly::overload(
+              [&s](const AccessLogFileOutput& file) { s.stringField("file", file.path); },
+              [&s](const AccessLogOtlpOutput& otlp) {
+                s.beginObject("otlp");
+                s.stringField("endpoint", otlp.endpoint);
+                s.uintField("timeout_ms", otlp.timeoutMs);
+                s.beginArray("fields");
+                for (const auto& field : otlp.fields) {
+                  s.stringField("", field);
+                }
+                s.endArray();
+                s.endObject();
+              }
+          ),
+          sink.output
+      );
+      s.beginObject("batch");
+      s.uintField("records", sink.batchRecords);
+      s.uintField("flush_ms", sink.flushMs);
+      s.endObject();
+      s.beginObject("format");
+      for (const auto& [cls, text] : sink.classFormats) {
+        s.stringField(cls, text);
+      }
+      s.beginObject("event");
+      for (const auto& [event, text] : sink.eventFormats) {
+        s.stringField(event, text);
+      }
+      s.endObject();
+      s.endObject();
+      s.endObject();
+    }
+    s.endArray();
+    // service_defaults.access_log, which sessions without a service use.
+    serializeAccessLogService(s, "service_defaults", l.access->serviceDefaults);
+    s.endObject();
+  } else {
+    s.nullField("access_log");
   }
   s.endObject();
 }
@@ -322,6 +405,16 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.boolField("track_metrics_enabled", cfg.admin->trackMetricsEnabled);
     s.uintField("track_metrics_endpoint_default_limit", cfg.admin->trackMetricsLimit);
     s.uintField("track_metrics_endpoint_max_limit", cfg.admin->trackMetricsMaxLimit);
+    s.beginObject("access_log");
+    s.beginArray("sinks");
+    for (const auto& sink : cfg.admin->accessLogSinks) {
+      s.beginObject("");
+      s.stringField("name", sink.name);
+      s.boolField("errors_only", sink.errorsOnly);
+      s.endObject();
+    }
+    s.endArray();
+    s.endObject();
     s.endObject();
   } else {
     s.nullField("admin");
@@ -358,6 +451,7 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     serializeCache(s, svc.cache);
     serializeAuth(s, svc.auth);
     s.uintField("max_subscription_buffer_kb", svc.maxSubscriptionBufferKb);
+    serializeAccessLogService(s, "access_log", svc.accessLog);
     if (svc.upstream) {
       serializeUpstream(s, *svc.upstream, "upstream");
     }
