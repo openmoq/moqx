@@ -501,11 +501,11 @@ an independent grant for the original request target. A
 REQUEST_UPDATE that carries `TRACK_NAMESPACE_PREFIX`, even one repeating the
 current prefix, is refused with `NOT_SUPPORTED` by this initial core.
 
-With authorization enabled, a REQUEST_UPDATE that carries a fill
-(`FILL_PARAMETERS`) is refused with `NOT_SUPPORTED`. A refused update ends the
-subscription with PUBLISH_DONE `UPDATE_FAILED`. When the fill came from one of
-several updates that were coalesced, only that fill's stream may be reset. Fills
-requested on the SUBSCRIBE itself are not affected.
+A REQUEST_UPDATE that carries a fill (`FILL_PARAMETERS`) is authorized like any
+other. When moxygen coalesces queued updates, a fill split off from the batch
+carries no token, so it is checked against the session's grants only. A client
+that relies on a request token for `request_update` can then have that fill
+stream reset.
 
 ### Client Integration
 
