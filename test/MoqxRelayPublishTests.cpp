@@ -1333,6 +1333,53 @@ TEST_P(MoQRelayTest, LatePublishDoneFromARevokedPublisherLeavesTheReplacementRan
   driveIfMultiThread();
 }
 
+// A replacement is a new track to the rankings: top-N subscribers of the old one are offered it,
+// and the replaced publisher finishing late does not take it out again.
+TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
+  auto publisherSession = createMockSession();
+  auto replacementSession = createMockSession();
+  auto otherPublisherSession = createMockSession();
+  auto viewer = createMockSession();
+  const FullTrackName otherTrack{TrackNamespace{{"test", "other"}}, "track1"};
+
+  std::atomic<int> offeredFirst{0};
+  std::atomic<int> offeredOther{0};
+  ON_CALL(*viewer, publish(testing::_, testing::_))
+      .WillByDefault([&](const PublishRequest& pub, auto) {
+        ++(pub.fullTrackName == otherTrack ? offeredOther : offeredFirst);
+        return acceptPublish(pub, createMockConsumer());
+      });
+  auto viewerHandle = withSessionContext(viewer, [&]() {
+    return folly::coro::blockingWait(
+        publisherInterface()->subscribeNamespace(topOneSubscription(), nullptr),
+        exec_.get()
+    );
+  });
+  ASSERT_TRUE(viewerHandle.hasValue());
+
+  auto replacedConsumer = doPublish(publisherSession, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return offeredFirst == 1; }));
+  doPublish(replacementSession, kTestTrackName);
+  EXPECT_TRUE(driveUntil([&] { return offeredFirst == 2; })) << "never offered the replacement";
+
+  doPublish(otherPublisherSession, otherTrack);
+  replacedConsumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(offeredOther, 0) << "the replacement still holds the only top-1 place";
+
+  (*viewerHandle)->unsubscribeNamespace();
+  removeSession(publisherSession);
+  removeSession(replacementSession);
+  removeSession(otherPublisherSession);
+  removeSession(viewer);
+  driveIfMultiThread();
+}
+
 // An upstream SUBSCRIBE still in flight when the authorization lapses must not come to life when
 // the publisher answers it.
 TEST_P(MoQRelayTest, RevokingANamespaceRefusesItsInFlightSubscribe) {

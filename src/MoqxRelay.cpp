@@ -894,6 +894,12 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     }
   }
 
+  // The replacement is a new track to the rankings. Retiring the old filter first lets it
+  // register afresh, and keeps the old publisher's late publishDone from taking it out.
+  if (publishEntry.evicted && publishEntry.evicted->topNFilter) {
+    publishEntry.evicted->topNFilter->retire();
+  }
+
   auto topNFilter = registry_.getTopNView(pub.fullTrackName)->topNFilter;
 
   namespaceTree_.addPublish(pub.fullTrackName, publisher);
