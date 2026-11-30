@@ -580,6 +580,7 @@ private:
       const moxygen::SubscribeRequest& subReq,
       LocalForwarderRegistry* subscriberReg,
       folly::Executor* subscriberExec,
+      ForwarderRef subscriberClaim,
       std::shared_ptr<CrossExecFilter> crossExecFilter,
       bool forward,
       moxygen::SessionId subscriberId,

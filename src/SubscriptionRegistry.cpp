@@ -117,6 +117,7 @@ bool SubscriptionRegistry::completeSubscription(
   }
   auto& rsub = it->second;
   rsub.pendingUpstream.reset();
+  rsub.pendingClaim = ForwarderRef{};
   rsub.handle = std::move(handle);
   rsub.requestID = requestID;
   rsub.upstream = std::move(upstream);
@@ -285,6 +286,12 @@ void SubscriptionRegistry::setPendingUpstream(
   }
 }
 
+void SubscriptionRegistry::setPendingClaim(const moxygen::FullTrackName& ftn, ForwarderRef claim) {
+  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
+    it->second.pendingClaim = std::move(claim);
+  }
+}
+
 std::vector<ForwarderRef> SubscriptionRegistry::revokePending(
     const moxygen::TrackNamespace& trackNamespace,
     moxygen::SessionId sessionId
@@ -297,6 +304,9 @@ std::vector<ForwarderRef> SubscriptionRegistry::revokePending(
         ftn.trackNamespace.startsWith(trackNamespace)) {
       revoked.emplace_back(ftn, rsub.epoch);
       forwarders.push_back(rsub.forwarder);
+      if (rsub.pendingClaim) {
+        forwarders.push_back(rsub.pendingClaim);
+      }
     }
   }
   for (const auto& [ftn, epoch] : revoked) {
