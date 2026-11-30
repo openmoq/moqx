@@ -1113,9 +1113,26 @@ TEST(DpopTest, IgnoresOtherClaimsBesideCnfInKccs) {
   });
   EXPECT_NO_THROW(verifyDpopProof(textLabelled, sha256("t"), binding, context, kNow));
 
-  const auto secondCnf = proofWith([](std::string& out) {
+  const auto malformedCnf = proofWith([](std::string& out) {
     cbor::appendInt(out, 8);
     cbor::appendInt(out, 0);
+  });
+  EXPECT_THROW(verifyDpopProof(malformedCnf, sha256("t"), binding, context, kNow), C4mError);
+
+  // A complete cnf, so that only its being the second one can get the proof refused.
+  const auto secondCnf = proofWith([&key](std::string& out) {
+    cbor::appendInt(out, 8);
+    cbor::appendHead(out, cbor::kMajorMap, 1);
+    cbor::appendInt(out, 1); // COSE_Key
+    cbor::appendHead(out, cbor::kMajorMap, 4);
+    cbor::appendInt(out, 1); // kty EC2
+    cbor::appendInt(out, 2);
+    cbor::appendInt(out, -1); // crv P-256
+    cbor::appendInt(out, 1);
+    cbor::appendInt(out, -2);
+    cbor::appendBytes(out, key.x);
+    cbor::appendInt(out, -3);
+    cbor::appendBytes(out, key.y);
   });
   EXPECT_THROW(verifyDpopProof(secondCnf, sha256("t"), binding, context, kNow), C4mError);
 }
