@@ -308,6 +308,12 @@ TEST_P(MoQRelayTest, FetchAfterLargestIsInvalidRange) {
     EXPECT_EQ(res.error().errorCode, FetchErrorCode::INVALID_RANGE);
   });
 
+  EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
+  consumer->publishDone(
+      {RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "publisher ended"}
+  );
+  driveIfMultiThread();
+
   removeSession(publisher);
   removeSession(fetchSession);
   driveIfMultiThread();
@@ -338,6 +344,12 @@ TEST_P(MoQRelayTest, FetchAtLargestIsServed) {
     auto res = folly::coro::blockingWait(std::move(task), exec_.get());
     ASSERT_TRUE(res.hasValue());
   });
+  driveIfMultiThread();
+
+  EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
+  consumer->publishDone(
+      {RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "publisher ended"}
+  );
   driveIfMultiThread();
 
   removeSession(publisher);
