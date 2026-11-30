@@ -21,7 +21,7 @@ constexpr auto kTime = std::chrono::system_clock::time_point(1791565330020ms);
 
 std::shared_ptr<AccessLogSessionInfo> makeSession() {
   auto info = std::make_shared<AccessLogSessionInfo>();
-  info->session = "9c01";
+  info->sessionId = 9001;
   info->openedBy = AccessLogOpenedBy::Peer;
   info->service = "live";
   info->peerTrunc = "203.0.113.0/24";
@@ -60,7 +60,7 @@ TEST(AccessLogTemplateTest, RendersSessionLine) {
           "$status $latency_ms $error_class",
           setupRecord()
       ),
-      "moqx.v1 2026-10-09T17:02:10.020Z SETUP 9c01 accepted - 203.0.113.0/24 origin-ingest live 16 "
+      "moqx.v1 2026-10-09T17:02:10.020Z SETUP 9001 accepted - 203.0.113.0/24 origin-ingest live 16 "
       "ok 1 -"
   );
 }
@@ -80,7 +80,7 @@ TEST(AccessLogTemplateTest, RendersRequestLineWithSafeNames) {
   r.latencyMs = 38;
   EXPECT_EQ(
       render("$event $session $dir $req $ftn $namespace $track $ns_prefix $status $latency_ms", r),
-      "SUBSCRIBE 9c01 tx 1 live-ch1--video live-ch1 video - ok 38"
+      "SUBSCRIBE 9001 tx 1 live-ch1--video live-ch1 video - ok 38"
   );
 }
 
@@ -127,7 +127,7 @@ TEST(AccessLogTemplateTest, RendersEpochMillis) {
 }
 
 TEST(AccessLogTemplateTest, BracedVariableJoinsLiteralText) {
-  EXPECT_EQ(render("${event}:${session}x", setupRecord()), "SETUP:9c01x");
+  EXPECT_EQ(render("${event}:${session}x", setupRecord()), "SETUP:9001x");
 }
 
 TEST(AccessLogTemplateTest, StaticVarsPrintAsLiteralText) {

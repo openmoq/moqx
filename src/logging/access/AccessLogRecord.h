@@ -90,7 +90,8 @@ struct AccessLogRelayInfo {
 // Fields that are the same for every record of one session. Filled once at SETUP and
 // shared by that session's records.
 struct AccessLogSessionInfo {
-  std::string session;
+  // Unset on ADMIN records.
+  std::optional<uint64_t> sessionId;
   AccessLogOpenedBy openedBy{AccessLogOpenedBy::Peer};
   std::string service;
   std::string peer;

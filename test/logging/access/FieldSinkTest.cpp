@@ -158,12 +158,12 @@ fieldSink(std::shared_ptr<Exporter> exporter, size_t batchRecords = 256) {
   );
 }
 
-std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, std::string session = "s1") {
+std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, uint64_t session = 7) {
   auto r = std::make_unique<AccessLogRecord>();
   r->event = event;
   r->time = std::chrono::system_clock::now();
   auto info = std::make_shared<AccessLogSessionInfo>();
-  info->session = std::move(session);
+  info->sessionId = session;
   r->session = std::move(info);
   return r;
 }
@@ -196,7 +196,7 @@ TEST(FieldSinkTest, RecordsArriveAsTypedFields) {
   ASSERT_EQ(records.size(), 2u);
   EXPECT_EQ(std::get<uint64_t>(records[0].at("seq")), 1u);
   EXPECT_EQ(std::get<std::string>(records[0].at("event")), "SETUP");
-  EXPECT_EQ(std::get<std::string>(records[0].at("session")), "s1");
+  EXPECT_EQ(std::get<uint64_t>(records[0].at("session")), 7u);
   EXPECT_FALSE(records[0].contains("bytes"));
   // The vars and the relay's identity go with each request, not with each record.
   ASSERT_EQ(exporter->resources.size(), exporter->requests.size());
