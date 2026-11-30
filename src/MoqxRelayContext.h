@@ -26,6 +26,7 @@
 #include <folly/coro/Task.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/io/async/EventBase.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
 
 #include <vector>
 
@@ -78,7 +79,9 @@ class MoqxRelayContext {
 public:
   struct ServiceEntry {
     config::ServiceConfig config;
-    // Declared before relay, so the relay is destroyed first.
+    // Members are destroyed in reverse order: the relay first, then its backend, and the
+    // relay's thread last, since the relay and backend run on it. Null in single-thread mode.
+    std::unique_ptr<folly::ScopedEventBaseThread> relayThread;
     std::unique_ptr<PeeringBackend> peering;
     std::shared_ptr<MoqxRelay> relay;
     std::shared_ptr<const auth::AuthTokenVerifier> verifier;
@@ -227,11 +230,41 @@ public:
       std::shared_ptr<moxygen::MoQSession> session
   );
 
-  // Gives each target thread its own service view, swapped in on that thread so the
-  // old view is destroyed where it was used. Blocks until every swap has run, so call
-  // it only when no target needs the calling thread (startup, tests).
-  // Targets are the I/O and admin EventBases; do not include the constructing thread's.
+  // Blocking form of installServiceViewsAsync: call it only when no target needs the
+  // calling thread (startup, tests).
   void installServiceViews(const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& evbs);
+
+  // Owned by main and valid for the whole call. Raw pointers: a keep-alive would pin the pool
+  // past ioExecutor.reset(). Main thread only.
+  struct ReloadTargets {
+    folly::IOThreadPoolExecutor* io{nullptr};
+    folly::EventBase* admin{nullptr};
+    bool trackStats{false}; // the flag main passed to initThreadStatsCollectors
+  };
+
+  struct ServiceError {
+    std::string service;
+    std::string message;
+  };
+
+  struct AddResult {
+    std::vector<std::string> applied; // routable on every target; empty if cancelled
+    std::vector<ServiceError> errors;
+  };
+
+  // Adds services to a running context without touching existing ones. Run on the main
+  // EventBase, one call at a time, after initUpstreams() and the startup installServiceViews().
+  // Each service is applied or dropped as a unit; failures are reported in `errors`. The keys
+  // are the service names (routing and logs) and must not already be in the table: pass only
+  // what planReload() reports as added. Applied order follows the map's iteration order.
+  // Cancellation is checked once, before any backend starts, and discards the whole batch.
+  // After that the batch is committed and the view install runs to completion, so on shutdown
+  // the caller must cancel and then await this task before stop()/drainExecs()/join(), and
+  // before the main EventBase is destroyed.
+  folly::coro::Task<AddResult> addServicesAsync(
+      folly::F14FastMap<std::string, config::ServiceConfig> newServices,
+      ReloadTargets targets
+  );
 
 private:
   folly::Expected<folly::Unit, moxygen::SessionCloseErrorCode> authorizeSession(
@@ -243,13 +276,11 @@ private:
   );
 
   // Builds a service without inserting it or touching any thread's view; the entry's address
-  // is fixed from here on. Does not call peering->start(), so an entry that was never started
-  // can be discarded. verifiers: one per upstream, from buildUpstreamVerifiers.
-  std::unique_ptr<ServiceEntry> prepareService(
-      const config::ServiceConfig& svc,
-      folly::EventBase* evb,
-      UpstreamVerifiers verifiers
-  ) const;
+  // is fixed from here on. Starts the relay's thread (when enabled) but not peering->start(), so
+  // an entry that was never started can be discarded. verifiers: one per upstream, from
+  // buildUpstreamVerifiers.
+  std::unique_ptr<ServiceEntry>
+  prepareService(const config::ServiceConfig& svc, UpstreamVerifiers verifiers) const;
 
   struct ThreadServiceView {
     folly::F14FastMap<std::string, ServiceMatcher> listenerMatchers;
@@ -258,14 +289,32 @@ private:
 
   std::unique_ptr<ThreadServiceView> buildView() const;
 
-  // When use_relay_thread=true: one dedicated thread per service, each with its
-  // own executor, isolating relay state from I/O threads.  Null when disabled.
-  // Each relay owns its MoQFollyExecutorImpl; the pool just keeps threads alive.
-  std::unique_ptr<folly::IOThreadPoolExecutor> relayThreadPool_;
+  // Gives each target thread its own service view, built here before the first suspension and
+  // swapped in on that thread so the old view is destroyed where it was used. Targets are the
+  // I/O and admin EventBases; do not include the constructing thread's.
+  folly::coro::Task<void>
+  installServiceViewsAsync(std::vector<folly::Executor::KeepAlive<folly::EventBase>> evbs);
+
+  // Runs on the target: replaces its view; must not fail.
+  folly::coro::Task<folly::Unit> swapView(std::unique_ptr<ThreadServiceView> view);
+
+  using StageResult = folly::Expected<std::unique_ptr<ServiceEntry>, std::string>;
+
+  // Builds one service that is ready to start: verifiers, relay, backend, and track stats bound
+  // on every thread. Starts nothing and inserts nothing; a failure leaves nothing behind. The
+  // arguments must outlive the task.
+  folly::coro::Task<StageResult> stageService(
+      const std::string& name,
+      const config::ServiceConfig& config,
+      const ReloadTargets& targets
+  );
 
   folly::F14FastMap<std::string, std::unique_ptr<ServiceEntry>> services_;
   std::string relayID_;
   std::optional<config::ClusterConfig> cluster_;
+  // One dedicated thread per service, each with its own executor, isolating relay state from
+  // I/O threads. Off when use_relay_thread=false.
+  bool useRelayThread_;
   bool useLocalForwarders_;
   std::shared_ptr<stats::StatsRegistry> statsRegistry_;
   // One collector per io thread; tlStatsCollector_ binds each to its own thread.
