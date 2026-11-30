@@ -407,8 +407,20 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
       connectionId_,
       auth::Action::Fetch
   };
+  const auto requestID = fetch.requestID;
   std::weak_ptr<FetchConsumer> weakConsumer = consumer;
   auto result = co_await downstream_->fetch(std::move(fetch), std::move(consumer));
+  const auto& revalidation = authResult.value().revalidation;
+  if (result.hasValue() && revalidation &&
+      revalidation->deadline <= std::chrono::system_clock::now()) {
+    // As for a subscribe. The session resets any stream the fetch already wrote to.
+    result.value()->fetchCancel();
+    co_return folly::makeUnexpected(FetchError{
+        requestID,
+        FetchErrorCode::EXPIRED_AUTH_TOKEN,
+        "authorization token expired during setup"
+    });
+  }
   if (result.hasValue()) {
     auto handle = std::make_shared<AuthFetchHandle>(std::move(result.value()), std::move(target));
     handle->expireAt(
