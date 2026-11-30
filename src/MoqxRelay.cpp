@@ -658,7 +658,7 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
   auto& localReg = localRegistry();
   auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
   auto crossExec =
-      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter));
+      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter), fwd);
   bool removeOnEmpty = kind == InstallKind::FromSubscribe;
   auto callback =
       std::make_shared<LocalForwarderCallback>(&localReg, ftn, std::move(crossExec), removeOnEmpty);

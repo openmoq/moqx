@@ -9,8 +9,10 @@
 namespace openmoq::moqx {
 
 void CrossExecForwarderCallback::onEmpty(moxygen::MoQForwarder* forwarder) {
-  targetExec_->add([ftn = forwarder->fullTrackName(), forwarder, downstream = downstream_](
-                   ) mutable { downstream->onEmpty(ftn, forwarder); });
+  targetExec_->add([ftn = forwarder->fullTrackName(),
+                    forwarder,
+                    downstream = downstream_,
+                    pin = source_]() mutable { downstream->onEmpty(ftn, forwarder); });
 }
 
 void CrossExecForwarderCallback::onPublishDone(moxygen::MoQForwarder* forwarder) {

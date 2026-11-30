@@ -61,6 +61,41 @@ protected:
   std::shared_ptr<CrossExecForwarderCallback> cb_;
 };
 
+// Records when a shared_ptr's storage is returned, which is after the last weak reference goes.
+template <typename T> struct ReleaseTrackingAllocator {
+  using value_type = T;
+  explicit ReleaseTrackingAllocator(bool* released) : released(released) {}
+  template <typename U>
+  ReleaseTrackingAllocator(const ReleaseTrackingAllocator<U>& other) : released(other.released) {}
+  T* allocate(size_t n) { return std::allocator<T>().allocate(n); }
+  void deallocate(T* p, size_t n) {
+    *released = true;
+    std::allocator<T>().deallocate(p, n);
+  }
+  template <typename U> bool operator==(const ReleaseTrackingAllocator<U>& other) const {
+    return released == other.released;
+  }
+  bool* released;
+};
+
+// The downstream tells publications apart by the forwarder's address, so another forwarder must
+// not be able to take that address while an event is queued.
+TEST_F(CrossExecForwarderCallbackTest, QueuedEventsKeepTheSourceAddressFromBeingReused) {
+  bool released = false;
+  auto forwarder =
+      std::allocate_shared<MoQForwarder>(ReleaseTrackingAllocator<MoQForwarder>(&released), kFtn);
+  auto cb = std::make_shared<CrossExecForwarderCallback>(&target_, downstream_, forwarder);
+  cb->onEmpty(forwarder.get());
+  std::weak_ptr<MoQForwarder> weak = forwarder;
+  forwarder.reset();
+  cb.reset();
+  EXPECT_TRUE(weak.expired()) << "the forwarder itself must not be kept alive";
+  weak.reset();
+  EXPECT_FALSE(released) << "its storage can be reused while the event is queued";
+  target_.run();
+  EXPECT_TRUE(released);
+}
+
 // All four callbacks post the same lambda shape, so all four must capture nothing that keeps the
 // forwarder alive.
 TEST_F(CrossExecForwarderCallbackTest, QueuedEventsCarryTheNameNotTheForwarder) {
