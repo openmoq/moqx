@@ -172,6 +172,7 @@ moqx_add_gtest(moqx_admin_stats_test
     stats/PicoQuicStatsCollectorTest.cpp
     stats/TrackStatsRegistryTest.cpp
     stats/TrackStatsTest.cpp
+    util/ForEachExecTest.cpp
   LIBS
     moqx_core
     moqx_test_main
