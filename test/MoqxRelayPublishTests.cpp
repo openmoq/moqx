@@ -1552,6 +1552,127 @@ TEST_P(MoQRelayTest, SubscribeAfterARevocationDoesNotJoinTheRevokedSetup) {
   driveIfMultiThread();
 }
 
+// The same with the publisher on another thread, where the first subscriber's thread holds its own
+// claim on the track. Neither that thread's waiters nor later subscribers may wait for the revoked
+// publisher to answer.
+TEST_P(MoQRelayTest, ARevocationFreesTheFirstSubscribersThread) {
+  if (GetParam() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only local forwarders keep a per-thread claim";
+  }
+  auto& pubAux = makeAuxExec("pub-iothread");
+  auto* pubEvb = pubAux.evb;
+  auto revokedSession = createMockSessionOn(pubAux.exec);
+  auto replacementSession = createMockSessionOn(pubAux.exec);
+  auto firstSubscriber = createMockSession();
+  auto waitingSubscriber = createMockSession();
+  auto laterSubscriber = createMockSession();
+  auto lastSubscriber = createMockSession();
+  auto laterConsumer = createMockConsumer();
+  std::atomic<bool> laterEnded{false};
+  ON_CALL(*laterConsumer, publishDone(_)).WillByDefault([&](PublishDone) {
+    laterEnded = true;
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  auto namespaceHandle = doPublishNamespace(revokedSession, kTestNamespace);
+
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  ok.trackAlias = TrackAlias(1);
+  ok.expires = std::chrono::milliseconds(0);
+  ok.groupOrder = GroupOrder::OldestFirst;
+  auto revokedHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto replacementHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+
+  folly::coro::Baton gate;
+  std::atomic<bool> revokedCalled{false};
+  EXPECT_CALL(*revokedSession, subscribe(_, _))
+      .WillOnce(
+          [&](const SubscribeRequest&,
+              std::shared_ptr<TrackConsumer>) -> folly::coro::Task<Publisher::SubscribeResult> {
+            revokedCalled = true;
+            co_await gate;
+            co_return revokedHandle;
+          }
+      );
+  EXPECT_CALL(*replacementSession, subscribe(_, _))
+      .WillOnce(
+          [&](const SubscribeRequest&,
+              std::shared_ptr<TrackConsumer>) -> folly::coro::Task<Publisher::SubscribeResult> {
+            co_return replacementHandle;
+          }
+      );
+  auto releaseGate = folly::makeGuard([&]() noexcept { gate.post(); });
+
+  auto pump = [&](auto done) {
+    for (int i = 0; i < 200 && !done(); ++i) {
+      exec_->drive();
+      pubEvb->runInEventBaseThreadAndWait([] {});
+    }
+    return done();
+  };
+  auto start = [&](const std::shared_ptr<MockMoQSession>& session,
+                   std::shared_ptr<TrackConsumer> consumer) {
+    return startSubscribe(
+        sessionExec(),
+        session,
+        makeSubscribeRequest(RequestID(0)),
+        std::move(consumer)
+    );
+  };
+  auto refused = [](const PendingSubscribe& pending) {
+    return pending.result->hasException() || pending.result->value().hasError();
+  };
+
+  auto first = start(firstSubscriber, createMockConsumer());
+  ASSERT_TRUE(pump([&] { return revokedCalled.load(); }));
+  auto waiting = start(waitingSubscriber, createMockConsumer());
+  exec_->drive();
+
+  auto* revocable = dynamic_cast<NamespaceRevocable*>(namespaceHandle.get());
+  ASSERT_NE(revocable, nullptr);
+  revocable->revokeNamespace();
+  driveIfMultiThread();
+  doPublishNamespace(replacementSession, kTestNamespace);
+
+  auto later = start(laterSubscriber, laterConsumer);
+  EXPECT_TRUE(pump([&] { return waiting.ready() && later.ready(); }))
+      << "still waiting on the revoked publisher";
+  if (waiting.ready()) {
+    EXPECT_TRUE(refused(waiting)) << "told it subscribed to the revoked publisher";
+  }
+  if (later.ready()) {
+    EXPECT_NE(later.handle(), nullptr);
+  }
+
+  releaseGate.dismiss();
+  gate.post();
+  ASSERT_TRUE(pump([&] { return first.ready() && waiting.ready() && later.ready(); }));
+  EXPECT_TRUE(refused(first));
+
+  // The first subscriber's teardown leaves the replacement's track alone: another subscriber joins
+  // it without a second upstream SUBSCRIBE.
+  auto last = start(lastSubscriber, createMockConsumer());
+  EXPECT_TRUE(pump([&] { return last.ready(); }));
+  EXPECT_FALSE(laterEnded);
+  // So that removing the sessions unsubscribes them.
+  if (later.ready() && !refused(later)) {
+    getOrCreateMockState(laterSubscriber)->subscribeHandles.push_back(later.handle());
+  }
+  if (last.ready() && !refused(last)) {
+    getOrCreateMockState(lastSubscriber)->subscribeHandles.push_back(last.handle());
+  } else {
+    ADD_FAILURE() << "could not join the replacement's track";
+  }
+
+  removeSession(revokedSession);
+  removeSession(replacementSession);
+  removeSession(firstSubscriber);
+  removeSession(waitingSubscriber);
+  removeSession(laterSubscriber);
+  removeSession(lastSubscriber);
+  drainExecs(4);
+}
+
 // The replaced publisher finishing late must not take the track from its replacement.
 TEST_P(MoQRelayTest, LatePublishDoneFromAReplacedPublisherLeavesTheReplacement) {
   auto oldPublisher = createMockSession();

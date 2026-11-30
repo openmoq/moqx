@@ -630,9 +630,10 @@ void MoqxRelay::doRevokeNamespace(
   }
   auto pending = registry_.revokePending(trackNamespace, sessionId);
   if (mode() == Mode::LocalForwarder) {
-    // The publisher forwarder's thread would mark it ready when the publisher accepts, and its
-    // subscribers there join it without asking the relay. Drop it before that, which also fails
-    // those already waiting. Not publishDone: that reaches the relay chain, which removes by name.
+    // Each of these is a thread's entry for the track, which others on that thread wait for. The
+    // publisher's thread would mark its own ready when the publisher accepts, and they would join
+    // it without asking the relay. Drop them, which fails those already waiting. Not publishDone:
+    // that reaches the relay chain, which removes by name.
     for (const auto& ref : pending) {
       ref.post([weak = weak_from_this(), ftn = ref.track().ftn](MoQForwarder& f) {
         if (auto relay = weak.lock()) {
@@ -2243,6 +2244,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
     const SubscribeRequest& subReq,
     LocalForwarderRegistry* subscriberReg,
     folly::Executor* subscriberExec,
+    ForwarderRef subscriberClaim,
     std::shared_ptr<CrossExecFilter> crossExecFilter,
     bool forward,
     SessionId subscriberId,
@@ -2264,6 +2266,8 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
   }
   std::shared_ptr<CrossExecFilter> relayChainFilter;
   if (sr.firstSetup) {
+    // Before anything suspends, so that a revocation finds it.
+    registry_.setPendingClaim(ftn, std::move(subscriberClaim));
     // Built with its downstream: a CrossExecFilter that reaches the forwarder without one
     // fails the first object, and the forwarder then drops it for the life of the track.
     auto topNView = registry_.getTopNView(ftn);
@@ -2609,6 +2613,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
           subReq,
           localReg,
           subscriberExec,
+          ForwarderRef::remote(localFwd, folly::getKeepAliveToken(subscriberExec)),
           crossExecFilter,
           forward,
           subscriber.sessionId,

@@ -242,9 +242,13 @@ public:
       std::shared_ptr<const ParticipantInfo> upstream
   );
 
+  // LocalForwarder: records the forwarder the first subscriber's thread holds back while the
+  // upstream SUBSCRIBE is in flight, which others on that thread wait for.
+  void setPendingClaim(const moxygen::FullTrackName& ftn, ForwarderRef claim);
+
   // Drops each entry still waiting on this session's SUBSCRIBE under the namespace and fails those
   // waiting on it, so a later subscriber starts over. A late accept is unsubscribed. Returns the
-  // dropped entries' forwarders.
+  // dropped entries' forwarders, and any claims recorded for them.
   std::vector<ForwarderRef>
   revokePending(const moxygen::TrackNamespace& trackNamespace, moxygen::SessionId sessionId);
 
@@ -282,6 +286,7 @@ private:
     std::shared_ptr<const ParticipantInfo> upstream;
     // Set while the upstream SUBSCRIBE is in flight, before upstream is.
     std::shared_ptr<const ParticipantInfo> pendingUpstream;
+    ForwarderRef pendingClaim;
     std::shared_ptr<moxygen::Publisher> publisher;
     moxygen::RequestID requestID{0};
     // Bound to upstream->executor: the handle keeps the publisher's session alive.
