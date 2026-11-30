@@ -152,10 +152,11 @@ def header(args: argparse.Namespace) -> int:
         report.fail(f"no record found in {args.header}")
         return report.finish()
     languages = [("c", "c11", args.cc or args.cxx), ("c++", "c++20", args.cxx)]
-    shutil.rmtree(args.work, ignore_errors=True)
+    work = os.path.join(args.work, "header")
+    shutil.rmtree(work, ignore_errors=True)
 
     def compile_all(label: str, content: str) -> list[subprocess.CompletedProcess[str]]:
-        directory = os.path.join(args.work, label)
+        directory = os.path.join(work, label)
         os.makedirs(directory)
         with open(os.path.join(directory, "moqx_mvfstr.h"), "w", encoding="utf-8") as f:
             f.write(content)
@@ -222,6 +223,9 @@ def rust(args: argparse.Namespace) -> int:
             (name, [c_name(f) for f in fields])
             for name, _, fields in c_records(f.read())
         ]
+    if not wanted:
+        report.fail(f"no record found in {args.header}")
+        return report.finish()
     ffi_path = os.path.join(args.crate, "src", "ffi.rs")
     with open(ffi_path, encoding="utf-8") as f:
         text = f.read()

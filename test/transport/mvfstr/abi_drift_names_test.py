@@ -10,8 +10,9 @@ each call and succeeds:
   control  the unchanged copy passes the pairing (`r#gen` pairs with `gen`), so cargo is called;
   swap     moqx_mvfstr_conn_key's `index` and `r#gen` trade places, struct and offsets both: exit 1,
            a FAIL line naming moqx_mvfstr_conn_key, and no cargo call;
-  rename   moqx_mvfstr_conn_shared's `srtt_us` is `smoothed_rtt_us` in the struct and its assert:
-           exit 1, a FAIL line naming moqx_mvfstr_conn_shared, and no cargo call.
+  rename   moqx_mvfstr_conn_shared's `srtt_us` is `smoothed_rtt_us` in the struct, its assert and
+           every use in the crate: exit 1, a FAIL line naming moqx_mvfstr_conn_shared, and no
+           cargo call.
 
 Usage:
   abi_drift_names_test.py --drift abi_drift.py --header moqx_mvfstr.h --crate DIR \
@@ -24,6 +25,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -40,24 +42,29 @@ def tail(output: str, lines: int = 12) -> str:
 
 
 def run_case(args: argparse.Namespace, label: str, edit) -> tuple[int, str, bool]:
-    """Copies the crate, applies `edit` to its src/ffi.rs, runs the drift script with a recording
-    cargo, and returns (exit status, output, whether cargo was called)."""
+    """Copies the crate, applies `edit` to each .rs file under its src/, runs the drift script
+    with a recording cargo, and returns (exit status, output, whether cargo was called)."""
     base = os.path.join(args.work, label)
     shutil.rmtree(base, ignore_errors=True)
     crate = os.path.join(base, "crate")
     shutil.copytree(args.crate, crate, ignore=shutil.ignore_patterns("target"))
-    ffi = os.path.join(crate, "src", "ffi.rs")
-    with open(ffi, encoding="utf-8") as f:
-        text = f.read()
-    changed = edit(text)
-    if changed == text and label != "control":
-        raise SystemExit(f"case {label}: the edit did not apply to {ffi}")
-    with open(ffi, "w", encoding="utf-8") as f:
-        f.write(changed)
+    applied = False
+    for directory, _, files in os.walk(os.path.join(crate, "src")):
+        for name in (n for n in files if n.endswith(".rs")):
+            path = os.path.join(directory, name)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            changed = edit(text)
+            if changed != text:
+                applied = True
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(changed)
+    if not applied and label != "control":
+        raise SystemExit(f"case {label}: the edit did not apply under {crate}/src")
     marker = os.path.join(base, "cargo-calls")
     cargo = os.path.join(base, "cargo")
     with open(cargo, "w", encoding="utf-8") as f:
-        f.write(f'#!/bin/sh\necho "$@" >> "{marker}"\nexit 0\n')
+        f.write(f'#!/bin/sh\necho "$@" >> {shlex.quote(marker)}\n')
     os.chmod(cargo, os.stat(cargo).st_mode | stat.S_IXUSR)
     result = subprocess.run(
         [
@@ -98,12 +105,8 @@ def swap_conn_key(text: str) -> str:
 
 
 def rename_srtt(text: str) -> str:
-    """moqx_mvfstr_conn_shared's `srtt_us` renamed in the struct and in its assert."""
-    text = text.replace("    pub srtt_us: u64,\n", "    pub smoothed_rtt_us: u64,\n")
-    return text.replace(
-        "field!(ConnShared, srtt_us, 0, 8);",
-        "field!(ConnShared, smoothed_rtt_us, 0, 8);",
-    )
+    """moqx_mvfstr_conn_shared's `srtt_us` renamed in the struct, its assert and its uses."""
+    return re.sub(r"\bsrtt_us\b", "smoothed_rtt_us", text)
 
 
 def main() -> int:

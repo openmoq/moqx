@@ -83,13 +83,22 @@ if(NOT _moqx_mvfstr_dep MATCHES "rev = \"([^\"]+)\"")
 endif()
 set(_moqx_mvfstr_rev "${CMAKE_MATCH_1}")
 
+# A TOML basic string of `value`, for the `--config` arguments.
+function(_moqx_toml_string out value)
+  string(REPLACE "\\" "\\\\" value "${value}")
+  string(REPLACE "\"" "\\\"" value "${value}")
+  set(${out} "\"${value}\"" PARENT_SCOPE)
+endfunction()
+
 set(MOQX_MVFSTR_CARGO_LOCK_FLAG --locked)
 set(MOQX_MVFSTR_CARGO_ARGS "")
 set(_moqx_mvfstr_from "${_moqx_mvfstr_git} at ${_moqx_mvfstr_rev}")
 if(MOQX_MVFSTR_SOURCE OR MOQX_MVFSTR_ROXYGEN_SOURCE)
   # Older cargo ignores resolver.lockfile-path and would write the overridden resolution into the
-  # committed lock.
+  # committed lock. Asked in the crate's directory, where the build runs cargo, so a toolchain
+  # override there applies.
   execute_process(COMMAND "${CARGO}" --version OUTPUT_VARIABLE _moqx_cargo_version
+                  WORKING_DIRECTORY "${MOQX_MVFSTR_CRATE_DIR}"
                   ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
   set(_moqx_cargo_release 0)
   if(_moqx_cargo_version MATCHES "^cargo ([0-9]+\\.[0-9]+\\.[0-9]+)")
@@ -110,8 +119,9 @@ if(MOQX_MVFSTR_SOURCE OR MOQX_MVFSTR_ROXYGEN_SOURCE)
         message(FATAL_ERROR
           "MOQX_MVFSTR_SOURCE=${MOQX_MVFSTR_SOURCE} has no mvfstr crate at ${_dir}")
       endif()
+      _moqx_toml_string(_path "${_dir}")
       list(APPEND MOQX_MVFSTR_CARGO_ARGS --config
-           "patch.\"${_moqx_mvfstr_git}\".mvfstr_${_crate}.path=\"${_dir}\"")
+           "patch.\"${_moqx_mvfstr_git}\".mvfstr_${_crate}.path=${_path}")
     endforeach()
     set(_moqx_mvfstr_from "${_moqx_mvfst} (MOQX_MVFSTR_SOURCE)")
   endif()
@@ -123,37 +133,39 @@ if(MOQX_MVFSTR_SOURCE OR MOQX_MVFSTR_ROXYGEN_SOURCE)
         message(FATAL_ERROR
           "MOQX_MVFSTR_ROXYGEN_SOURCE=${MOQX_MVFSTR_ROXYGEN_SOURCE} has no crate at ${_dir}")
       endif()
+      _moqx_toml_string(_path "${_dir}")
       list(APPEND MOQX_MVFSTR_CARGO_ARGS --config
-           "patch.\"https://github.com/facebookincubator/roxygen.git\".ferroxygen_${_crate}.path=\"${_dir}\"")
+           "patch.\"https://github.com/facebookincubator/roxygen.git\".ferroxygen_${_crate}.path=${_path}")
     endforeach()
   endif()
   # Each configure seeds the copy from the committed lock again.
   set(_moqx_lock_copy "${CMAKE_BINARY_DIR}/moqx-mvfstr/Cargo.lock")
   configure_file("${MOQX_MVFSTR_CRATE_DIR}/Cargo.lock" "${_moqx_lock_copy}" COPYONLY)
-  list(APPEND MOQX_MVFSTR_CARGO_ARGS --config "resolver.lockfile-path=\"${_moqx_lock_copy}\"")
+  _moqx_toml_string(_path "${_moqx_lock_copy}")
+  list(APPEND MOQX_MVFSTR_CARGO_ARGS --config "resolver.lockfile-path=${_path}")
 endif()
 
 # cargo builds the crate into one target directory: once without test code, the archive moqx
 # links, and, when tests are built, once more with the host-probe feature, the archive of the test
 # executables that call the EventBase host's test probes (test/transport/mvfstr). cargo keeps both
 # builds, so neither recompiles while its sources are unchanged, but each build puts its archive at
-# the same path, so the step copies it out to its own; the test build runs after the other, never
-# beside it.
+# the same path, so the step copies the archive cargo reports out to its own
+# (MvfstrCargoBuild.cmake); the test build runs after the other, never beside it.
 #
 # Each step always runs: cargo's fingerprints decide what to rebuild, across the crate and its
 # dependencies' sources alike. The copy is a byproduct written only when its content changed, so
 # Ninja reruns the steps after it only then.
 set(MOQX_MVFSTR_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo-target")
-set(_moqx_cargo_built "${MOQX_MVFSTR_CARGO_TARGET_DIR}/release/libmoqx_mvfstr.a")
 function(_moqx_mvfstr_cargo_build target archive comment)
   get_filename_component(_dir "${archive}" DIRECTORY)
   file(MAKE_DIRECTORY "${_dir}")
   add_custom_target(${target} ALL
-    COMMAND "${CARGO}" build --release ${MOQX_MVFSTR_CARGO_LOCK_FLAG} -j ${MOQX_CARGO_JOBS}
+    COMMAND "${CMAKE_COMMAND}" "-DARCHIVE=${archive}"
+            -P "${PROJECT_SOURCE_DIR}/cmake/MvfstrCargoBuild.cmake" --
+            "${CARGO}" build --release ${MOQX_MVFSTR_CARGO_LOCK_FLAG} -j ${MOQX_CARGO_JOBS}
             --manifest-path "${MOQX_MVFSTR_CRATE_DIR}/Cargo.toml"
             --target-dir "${MOQX_MVFSTR_CARGO_TARGET_DIR}"
             ${ARGN} ${MOQX_MVFSTR_CARGO_ARGS}
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_moqx_cargo_built}" "${archive}"
     WORKING_DIRECTORY "${MOQX_MVFSTR_CRATE_DIR}"
     BYPRODUCTS "${archive}"
     COMMENT "${comment}"

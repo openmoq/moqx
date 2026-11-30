@@ -14,7 +14,8 @@ Subcommands, each one ctest:
            mvfst and folly ahead of libm and libgcc, changing what the other stacks run.
   probes   the moqx executable defines no test probe entry (`moqx_mvfstr_probe_*`) in its symbol
            table or its dynamic symbol table: the probes, which panic a pump or inject events on
-           demand, are linked into the test executables only.
+           demand, are linked into the test executables only. A binary without a symbol table
+           (stripped) fails, since it could hide them.
 
 Usage:
   symbols.py openssl --nm NM --archive CARGO_ARCHIVE
@@ -38,12 +39,13 @@ UNDEFINED = ("U", "w", "v")
 
 
 def global_symbols(nm: str, archive: str) -> list[tuple[str, str, str]] | None:
-    """(member, type, name) of every global symbol in `archive`, defined or undefined. Local
-    symbols (lowercase types other than the weak w and v) take no part in linking."""
-    run = subprocess.run([nm, "-P", archive], capture_output=True, text=True)
+    """(member, type, name) of every global symbol in `archive`, defined or undefined, as
+    `nm -g` lists them: weak, unique and indirect-function symbols included, whose types are
+    lowercase too, and local symbols, which take no part in linking, left out."""
+    run = subprocess.run([nm, "-P", "-g", archive], capture_output=True, text=True)
     if run.returncode != 0:
         print(
-            f"FAIL: `{nm} -P {archive}` exited {run.returncode}: {run.stderr.strip()}"
+            f"FAIL: `{nm} -P -g {archive}` exited {run.returncode}: {run.stderr.strip()}"
         )
         return None
     member = ""
@@ -55,10 +57,7 @@ def global_symbols(nm: str, archive: str) -> list[tuple[str, str, str]] | None:
         fields = line.split()
         if len(fields) < 2:
             continue
-        name, kind = fields[0], fields[1]
-        if kind.islower() and kind not in ("w", "v"):
-            continue
-        symbols.append((member, kind, name))
+        symbols.append((member, fields[1], fields[0]))
     return symbols
 
 
@@ -133,6 +132,12 @@ def probes(args: argparse.Namespace) -> int:
             print(
                 f"FAIL: `{args.nm} -P {' '.join(table)} {args.binary}` exited "
                 f"{run.returncode}: {run.stderr.strip()}"
+            )
+            return 1
+        if not table and ("no symbols" in run.stderr or not run.stdout.strip()):
+            print(
+                f"FAIL: {args.binary} has no symbol table (stripped?); the probe check needs "
+                "an unstripped binary"
             )
             return 1
         for line in run.stdout.splitlines():

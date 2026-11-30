@@ -29,14 +29,16 @@ for checking a lock edited by hand.
                   version, every other one by version, source and checksum. mvfstr's lock is
                   --reference when given; otherwise it is mvfstr/Cargo.lock in the checkout of the
                   `mvfstr_driver` that `cargo metadata --offline` (on the host's graph, run with
-                  the arguments after `--`) resolves.
+                  the arguments after `--`, which carry --locked exactly when neither
+                  --mvfstr-source nor --roxygen-path is given) resolves.
 
 Usage:
   cargo_checks.py single-roxygen --cargo CARGO --manifest Cargo.toml \
       [--mvfstr-source DIR] [--roxygen-path DIR] [-- CARGO_ARGS...]
   cargo_checks.py roxygen-pin --lock Cargo.lock [--roxygen-path DIR]
   cargo_checks.py compare-lock --lock Cargo.lock --manifest Cargo.toml \
-      [--reference MVFSTR_LOCK] [--cargo CARGO] [--roxygen-path DIR] [-- CARGO_ARGS...]
+      [--reference MVFSTR_LOCK] [--cargo CARGO] [--mvfstr-source DIR] [--roxygen-path DIR] \
+      [-- CARGO_ARGS...]
 
 Exit status 0 when every assertion holds, 1 otherwise; each failed assertion prints one FAIL line.
 """
@@ -202,6 +204,14 @@ def check_roxygen_clone(report: Report, roxygen_path: str, lock: str) -> None:
     if pin is None:
         return
     head = git_head(roxygen_path)
+    if head is None:
+        # A layout the file read does not cover, such as the reftable ref format.
+        run = subprocess.run(
+            ["git", "-C", roxygen_path, "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        head = run.stdout.strip() or None
     if head != pin:
         report.fail(
             f"Roxygen path clone {roxygen_path} is at {head}; {lock} pins {pin}"
@@ -303,8 +313,12 @@ def single_roxygen(args: argparse.Namespace) -> int:
     if dup.returncode != 0:
         report.fail(f"`cargo tree -d` exited {dup.returncode}: {dup.stderr.strip()}")
     else:
+        # Only the root lines name a duplicated crate; a Roxygen crate on a branch below one is
+        # a dependent of some other duplicate.
         lines = [
-            x for x in dup.stdout.splitlines() if any(c in x for c in ROXYGEN_CRATES)
+            x
+            for x in dup.stdout.splitlines()
+            if any(x.startswith(f"{c} v") for c in ROXYGEN_CRATES)
         ]
         if lines:
             report.fail(
@@ -375,7 +389,9 @@ def find_reference(report: Report, args: argparse.Namespace) -> str | None:
     if not usable_cargo(report, args.cargo):
         report.fail("no --reference, and no cargo to find mvfstr's lock with")
         return None
-    check_lock_flag(report, args.cargo_args, bool(args.roxygen_path))
+    check_lock_flag(
+        report, args.cargo_args, bool(args.roxygen_path or args.mvfstr_source)
+    )
     version = subprocess.run([args.cargo, "-vV"], capture_output=True, text=True)
     hosts = [
         x.split(":", 1)[1].strip()
@@ -516,6 +532,7 @@ def main() -> int:
     p.add_argument("--manifest", required=True)
     p.add_argument("--reference", default="")
     p.add_argument("--cargo", default="")
+    p.add_argument("--mvfstr-source", default="")
     p.add_argument("--roxygen-path", default="")
     p.add_argument("cargo_args", nargs="*")
 

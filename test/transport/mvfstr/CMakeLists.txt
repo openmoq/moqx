@@ -82,6 +82,7 @@ add_test(
   COMMAND
     ${_checks} single-roxygen --cargo "${_cargo}" --manifest "${_crate}/Cargo.toml" ${_mvfst_arg}
     ${_roxygen_arg} -- ${_cargo_args}
+  WORKING_DIRECTORY "${_crate}"
 )
 # The Rust check pairs the mirror's fields with the header's by name, in order: a mirror reordered
 # or renamed together with its const asserts passes cargo, so the pairing must catch it.
@@ -102,6 +103,7 @@ add_test(
     ${_drift} rust --header "${_crate}/include/moqx_mvfstr.h" --crate "${_crate}" --cargo
     "${_cargo}" --work "${CMAKE_CURRENT_BINARY_DIR}/abi-drift-rust" --jobs ${MOQX_CARGO_JOBS} --
     ${_cargo_args}
+  WORKING_DIRECTORY "${_crate}"
 )
 set_tests_properties(
   mvfstr_abi_drift_rust PROPERTIES RUN_SERIAL TRUE TIMEOUT 900 LABELS mvfstr_timing
@@ -111,8 +113,8 @@ add_custom_target(
   COMMAND ${_checks} roxygen-pin --lock "${_crate}/Cargo.lock" ${_roxygen_arg}
   COMMAND
     ${_checks} compare-lock --lock "${_crate}/Cargo.lock" --manifest "${_crate}/Cargo.toml"
-    --cargo "${_cargo}" ${_reference_arg} ${_roxygen_arg} -- ${_cargo_args}
-  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    --cargo "${_cargo}" ${_reference_arg} ${_mvfst_arg} ${_roxygen_arg} -- ${_cargo_args}
+  WORKING_DIRECTORY "${_crate}"
   COMMENT "Checking that the mvfstr crate's Cargo.lock follows mvfstr's"
   VERBATIM
 )
