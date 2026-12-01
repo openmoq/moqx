@@ -1,0 +1,1 @@
+- Listeners on every QUIC stack accept a WebTransport session on any path and route it by the services' [match rules](/docs/config.md#matching-rules), including prefix paths and authorities on picoquic.

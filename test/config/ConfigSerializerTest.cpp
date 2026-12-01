@@ -29,7 +29,7 @@ static_assert(
     "ClusterConfig changed — update serializeConfig()"
 );
 static_assert(
-    rfl::internal::num_fields<ListenerConfig> == 8,
+    rfl::internal::num_fields<ListenerConfig> == 7,
     "ListenerConfig changed — update serializeConfig()"
 );
 static_assert(
@@ -199,7 +199,6 @@ Config makeFullConfig() {
   l.name = "main";
   l.address = folly::SocketAddress("::", 4433);
   l.tlsMode = TlsConfig{"/etc/relay.crt", "/etc/relay.key", {}};
-  l.endpoint = "/moq-relay";
   l.moqtVersions = "16";
   l.quicStack = QuicStack::Mvfst;
   cfg.listeners.push_back(l);

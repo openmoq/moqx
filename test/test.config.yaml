@@ -8,7 +8,6 @@ listeners:
         port: 9668
     tls:
       insecure: true
-    endpoint: "/moq-relay"
 services:
   default:
     match:

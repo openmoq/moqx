@@ -47,7 +47,7 @@ Listener (templated into the config; CLI > .env > default):
                             use :: or 0.0.0.0 to accept remote clients, e.g. cross-box bench)
       --port N              UDP listen port (default 4433)
       --admin-port N        admin HTTP port (default 8000)
-      --endpoint PATH       WebTransport endpoint path (default /moq-relay)
+      --endpoint PATH       deprecated and ignored: listeners accept WebTransport on every path
       --insecure            use a self-signed dev cert; ignore --cert/--key
       --cert PATH           TLS cert PEM (default: letsencrypt under DOMAIN)
       --key PATH            TLS key PEM  (default: letsencrypt under DOMAIN)

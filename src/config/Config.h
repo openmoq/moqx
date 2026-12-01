@@ -181,7 +181,6 @@ struct ListenerConfig {
   std::string name;
   folly::SocketAddress address;
   TlsMode tlsMode;
-  std::string endpoint;
   std::string moqtVersions; // comma-separated string
   QuicStack quicStack{QuicStack::Mvfst};
   QuicConfig quic;   // merged from listener_defaults.quic + per-listener quic override

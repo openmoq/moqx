@@ -96,7 +96,6 @@ listeners:
     tls:
       cert_file: /etc/moqx/cert.pem
       key_file:  /etc/moqx/key.pem
-    endpoint: /moq-relay
     quic_stack: mvfst         # optional; mvfst (default), picoquic or proxygen_qmux
     moqt_versions: []         # optional; empty = default [16]
     quic: { ... }             # optional; overrides listener_defaults.quic
@@ -111,6 +110,10 @@ Draft 22 support is partial: moxygen implements only part of the draft,
 including the Location Filter and fill fetch.
 
 **Duplicate listeners** (same address+port combination) are rejected.
+
+**WebTransport paths:** a listener accepts a WebTransport session on any path,
+on every QUIC stack. The services' [match rules](#matching-rules) route it.
+The `endpoint` field is deprecated and ignored. Setting it is a warning.
 
 **WebTransport idle timeout (mvfst):** `mvfst.h3_txn_timeout_ms` (per listener
 or in `listener_defaults`) closes a WebTransport session after that many ms
@@ -259,9 +262,10 @@ any path
 Duplicate (authority, path) combinations within a service are rejected.
 Across services, they are rejected when the services share a listener.
 
-**picoquic limitation:** Only exact path matches work reliably with
-picoquic. Prefix path rules on a service bound to a picoquic listener generate
-a warning, and connections may fail to route correctly.
+Authority rules compare the authority as the client sent it: the `:authority`
+of a WebTransport CONNECT, or the AUTHORITY setup parameter of a raw QUIC
+session. Clients include a port other than the default, so an exact rule for
+clients of `https://live.example.com:4433/` is `{exact: "live.example.com:4433"}`.
 
 ### Listener Binding
 
@@ -294,9 +298,6 @@ services:
       - authority: {any: true}
         path: {exact: "/ops"}
 ```
-
-An mvfst listener accepts WebTransport sessions only on its `endpoint` path, so
-its WebTransport clients reach only the services that match that path.
 
 `/config` reports each service's resolved `listeners`. `/state` reports the
 listener each downstream peer connected on.

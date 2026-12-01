@@ -86,7 +86,6 @@ TEST(MoqxQmuxRelayServer, ConstructsWithPkcs12Material) {
   config::ListenerConfig listener;
   listener.address = folly::SocketAddress("::1", 0);
   listener.tlsMode = config::TlsConfig{.material = makeMaterial()};
-  listener.endpoint = "/moq";
   listener.moqtVersions = "16";
   listener.quicStack = config::QuicStack::ProxygenQmux;
   auto context = std::make_shared<MoqxRelayContext>(

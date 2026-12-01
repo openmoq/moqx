@@ -288,6 +288,12 @@ moqx_add_dual_stack_test(listener_services
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+moqx_add_dual_stack_test(service_routing
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_service_routing.py $<TARGET_FILE:moqx>
+  TIMEOUT 90
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 # QMUX is a TCP transport, not a QUIC stack, so this one sweeps drafts only.
 foreach(version 16 18 22)
   set(test_name qmux_relay)

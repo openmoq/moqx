@@ -134,7 +134,7 @@ MoqxRelayServer::MoqxRelayServer(
 )
     : MoQServer(
           buildFizzContext(listenerCfg),
-          listenerCfg.endpoint,
+          std::string(kAnyEndpoint),
           MoQServer::Options{
               .transportSettings = buildTransportSettings(listenerCfg.quic, listenerCfg.mvfst),
               .udpSendBufferBytes = listenerCfg.mvfst.udpSocketBufferBytes,

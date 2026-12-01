@@ -56,7 +56,7 @@ MoqxQmuxRelayServer::MoqxQmuxRelayServer(
     folly::IOThreadPoolExecutor* ioExecutor
 )
     : MoQQmuxServer(
-          listenerCfg.endpoint,
+          std::string(kAnyEndpoint),
           buildFizzContext(listenerCfg),
           buildQmuxConfig(listenerCfg.quic)
       ),

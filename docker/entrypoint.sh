@@ -15,7 +15,8 @@
 #   MOQX_ADMIN_PORT — admin HTTP port (default: 8000)
 #   MOQX_INSECURE   — use built-in dev cert (default: false)
 #   MOQX_BIND_ADDR  — listen address: 0.0.0.0 (default) or :: (dual-stack)
-#   MOQX_ENDPOINT   — WebTransport endpoint path (default: /moq-relay)
+#   MOQX_ENDPOINT   — deprecated and ignored: listeners accept WebTransport on
+#                     every path
 #   MOQX_MOQT_VERSIONS — advertised MoQT draft versions, YAML inline list
 #                     (default: [16, 18, 22]). The relay selects by server
 #                     preference — the first listed version the client also
@@ -113,7 +114,6 @@ export MOQX_ADMIN_PORT="${MOQX_ADMIN_PORT:-8000}"
 export MOQX_CERT="${MOQX_CERT:-}"
 export MOQX_KEY="${MOQX_KEY:-}"
 export MOQX_INSECURE="${MOQX_INSECURE:-false}"
-export MOQX_ENDPOINT="${MOQX_ENDPOINT:-/moq-relay}"
 export MOQX_MOQT_VERSIONS="${MOQX_MOQT_VERSIONS:-[16, 18, 22]}"
 export MOQX_MAX_TRACKS="${MOQX_MAX_TRACKS:-1000}"
 export MOQX_MAX_GROUPS="${MOQX_MAX_GROUPS:-100}"
@@ -153,7 +153,6 @@ if [ "$MOQX_PICO_ENABLE" = "true" ]; then
       cert_file: "${MOQX_CERT}"
       key_file: "${MOQX_KEY}"
       insecure: ${MOQX_INSECURE}
-    endpoint: "${MOQX_ENDPOINT}"
     quic:
       cc_algo: ${MOQX_PICO_CC}
 PICO
