@@ -14,6 +14,7 @@
 #include "admin/AdminServer.h"
 #include "admin/JsonWriter.h"
 #include "config/ConfigSerializer.h"
+#include "reload/ConfigReloader.h"
 
 namespace openmoq::moqx::admin {
 
@@ -97,21 +98,23 @@ std::unique_ptr<folly::IOBuf> buildConfigBody(const config::Config& cfg) {
 
 } // namespace
 
-void registerConfigRoute(AdminServer& adminServer, std::shared_ptr<const config::Config> config) {
+void registerConfigRoute(AdminServer& adminServer, const reload::ConfigReloader& reloader) {
   adminServer.addRoute(
       "GET",
       "/config",
-      [config = std::move(config)](
+      [&reloader](
           auto /*req*/,
           auto /*body*/,
           auto* downstream,
           auto /*cancelToken*/,
           const auto& /*egress*/
       ) {
+        // Rendered under the reloader's read lock, which main takes only to record a reload.
+        auto body = reloader.withConfig(buildConfigBody);
         proxygen::ResponseBuilder(downstream)
             .status(200, proxygen::HTTPMessage::getDefaultReason(200))
             .header("Content-Type", "application/json")
-            .body(buildConfigBody(*config))
+            .body(std::move(body))
             .sendWithEOM();
       }
   );
