@@ -53,6 +53,7 @@ services:                  # required; at least one
     cache: { ... }
     upstream: { ... }
     access_log: { ... }
+    active_tracks: [ ... ] # optional; see Active Tracks
 
 admin:                     # optional; omit to disable the admin server
   { ... }
@@ -300,6 +301,46 @@ its WebTransport clients reach only the services that match that path.
 
 `/config` reports each service's resolved `listeners`. `/state` reports the
 listener each downstream peer connected on.
+
+### Active Tracks
+
+By default the relay pauses a track upstream while no downstream subscriber
+forwards it, including a PUBLISH that arrives with no subscriber, and
+unsubscribes from a pulled track when its last subscriber leaves.
+`active_tracks` lists tracks the relay keeps unpaused instead, from the moment
+it has the track until the publisher ends it (PUBLISH_DONE, cancel or session
+close). A standby relay can then serve a subscriber that fails over to it from
+a warm cache.
+
+```yaml
+services:
+  contribution:
+    active_tracks:
+      - namespace_match: {prefix: ["contrib"]}
+      - namespace_match: {exact: ["live", "cam1"]}
+        track_match: {prefix: "video"}
+```
+
+Each entry takes the `namespace_match` and `track_match` forms of
+[`anonymous_claim`](#anonymous-claim). An omitted field matches anything, so
+`- {}` covers every track of the service. A track that matches any entry is
+active:
+
+- A PUBLISH is answered unpaused, with or without subscribers.
+- A SUBSCRIBE that pulls the track from a PUBLISH_NAMESPACE publisher
+  subscribes upstream unpaused, even when the SUBSCRIBE itself is paused
+  (FORWARD=0). The track keeps flowing after that subscriber leaves.
+- Each downstream subscriber still receives only what its own Forward State
+  asks for.
+
+An active track is cached like any other track, within the service's
+[cache](#cache) limits. It stays live in the cache, so it is never evicted
+whole and counts against `max_tracks` and `max_cached_mb` while it flows. With
+the cache disabled, objects that reach no subscriber are dropped.
+
+Any authorized subscriber that pulls an active track keeps it flowing until
+the publisher ends it, so list only the namespaces that need a standby.
+`/state` marks each active subscription with `"active": true`.
 
 ---
 
@@ -930,7 +971,7 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/info` | Returns `{"service":"moqx","version":"...","start_time":<epoch seconds>,"uptime_seconds":<n>}`. |
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
-| `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
+| `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
 
 ---
 

@@ -248,6 +248,15 @@ struct AccessLogServiceConfig {
   std::vector<AccessLogSinkSelectionConfig> sinks;
 };
 
+// Matches a track the way AuthConfig::AnonymousScope does.
+struct ActiveTrackRule {
+  // nullopt matches any namespace.
+  std::optional<std::vector<std::string>> namespaceSegments;
+  auth::MatchRuleType namespaceMatchMode{auth::MatchRuleType::Exact};
+  std::optional<std::string> trackName; // nullopt matches any track
+  auth::MatchRuleType trackMatchMode{auth::MatchRuleType::Exact};
+};
+
 struct ServiceConfig {
   struct MatchEntry {
     struct ExactAuthority {
@@ -279,6 +288,7 @@ struct ServiceConfig {
   std::vector<UpstreamConfig> upstreams; // exclusive with upstream
   uint32_t maxSubscriptionBufferKb{0};   // 0 = unlimited
   AccessLogServiceConfig accessLog;
+  std::vector<ActiveTrackRule> activeTracks;
 };
 
 inline uint64_t subscriptionBufferBytes(const ServiceConfig& svc) {

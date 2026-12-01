@@ -41,6 +41,9 @@ struct MatchRule {
   std::string value;
 };
 
+// A namespace rule's value and `actual` are both canonicalNamespace() bytes.
+bool matches(const MatchRule& rule, std::string_view actual);
+
 struct Scope {
   std::vector<Action> actions;
   std::vector<MatchRule> namespaceMatches;

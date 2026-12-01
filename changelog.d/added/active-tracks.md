@@ -1,0 +1,1 @@
+- [`services.<name>.active_tracks`](/docs/config.md#active-tracks) lists tracks the relay keeps unpaused upstream, with or without subscribers, until their publisher ends them, so a standby relay's cache stays warm. `/state` marks them `active`.

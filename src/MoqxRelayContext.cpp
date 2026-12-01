@@ -101,6 +101,7 @@ void MoqxRelayContext::addService(
     std::shared_ptr<MoqxRelay> relay
 ) {
   auto peering = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
+  relay->setActiveTracks(svc.activeTracks);
   relay->setPeering(peering.get());
   relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
   services_.emplace(
