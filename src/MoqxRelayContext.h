@@ -44,8 +44,9 @@ class AccessLogSessionContext;
 std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::UpstreamTlsConfig& tls
 );
 
-// One verifier per upstream, in MoqtRelayBackend::upstreamConfigs order. Never throws;
-// the error names the failing upstream. A null element means "system CAs".
+// One verifier per upstream, in MoqtRelayBackend::upstreamConfigs order. Never throws; the error
+// names the failing upstream by index and says why, without its URL (which can hold a private
+// query value). A null element means "system CAs".
 folly::Expected<UpstreamVerifiers, std::string>
 buildUpstreamVerifiers(const config::ServiceConfig& svc);
 

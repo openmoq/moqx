@@ -13,6 +13,7 @@
 #include "admin/ConnectionLogsHandler.h"
 #include "admin/MetricsHandler.h"
 #include "admin/QLogCaptureHandler.h"
+#include "admin/ReloadHandler.h"
 #include "admin/StateHandler.h"
 #include "admin/TrackMetricsHandler.h"
 #include "bpf/QuicReuseportSteering.h"
@@ -20,6 +21,7 @@
 #include "logging/LogSetup.h"
 #include "logging/access/AccessLogSetup.h"
 #include "moqx/Version.h"
+#include "reload/ConfigReloader.h"
 #include "stats/StatsRegistry.h"
 
 #include <csignal>
@@ -74,12 +76,24 @@ public:
 
   void signalReceived(int signum) noexcept override {
     if (signum == SIGHUP) {
-      XLOG(WARNING) << "Ignoring SIGHUP: config reload is not supported, restart to apply changes";
+      if (reloader_) {
+        reloader_->requestReload();
+      } else {
+        XLOG(WARNING) << "Ignoring SIGHUP: relay is not ready to reload";
+      }
       return;
     }
     XLOG(INFO) << "Received signal " << signum << ", shutting down";
+    if (reloader_) {
+      reloader_->beginShutdown();
+    }
     getEventBase()->terminateLoopSoon();
   }
+
+  void setReloader(reload::ConfigReloader* r) { reloader_ = r; }
+
+private:
+  reload::ConfigReloader* reloader_{nullptr};
 };
 
 } // namespace
@@ -120,15 +134,16 @@ int main(int argc, char* argv[]) {
     subcommand = argv[1];
   }
 
-  auto result = cfg::handleConfigSubcommand(subcommand, FLAGS_config, FLAGS_strict_config, argv[0]);
-  if (result.hasError()) {
-    return result.error();
+  auto resolvedConfig =
+      cfg::handleConfigSubcommand(subcommand, FLAGS_config, FLAGS_strict_config, argv[0]);
+  if (resolvedConfig.hasError()) {
+    return resolvedConfig.error();
   }
 
-  for (const auto& w : result.value().warnings) {
+  for (const auto& w : resolvedConfig.value().warnings) {
     XLOG(WARNING) << w;
   }
-  const auto& config = result.value().config;
+  const auto& config = resolvedConfig.value().config;
 
   if (subcommand != kServeCommand) {
     std::cerr << "Unknown subcommand: " << subcommand << "\n";
@@ -230,6 +245,15 @@ int main(int argc, char* argv[]) {
   }
 
   // === 7. Start health checks / admin endpoints ===
+  // Declared before the admin server so it outlives it: the /config and /config/reload handlers
+  // hold a reference. It is only state until a reload runs, so it is built before anything starts.
+  auto reloader = std::make_unique<reload::ConfigReloader>(
+      reload::ConfigReloader::Deps{&evb, context.get()},
+      resolvedConfig.value(), // a copy: the reloader owns the running config from here on
+      [path = FLAGS_config, strict = FLAGS_strict_config] {
+        return cfg::loadAndResolveConfig(path, strict);
+      }
+  );
   admin::AdminServer adminServer(admin::makeAdminRequestLog(accessLog));
   admin::registerBuiltinRoutes(adminServer);
   admin::registerMetricsRoute(adminServer, statsRegistry);
@@ -244,9 +268,10 @@ int main(int argc, char* argv[]) {
     };
   }
   admin::registerTrackMetricsRoute(adminServer, context, trackLimits);
-  admin::registerConfigRoute(adminServer, std::make_shared<const cfg::Config>(config));
+  admin::registerConfigRoute(adminServer, *reloader);
   admin::registerConnectionLogsRoutes(adminServer, config.logging);
   admin::registerQLogCaptureRoutes(adminServer, qlogCapture, qlogConfig ? qlogConfig->dir : "");
+  admin::registerConfigReloadRoute(adminServer, *reloader);
 
   // === 8. Start serving ===
   // The peering backends start before the servers accept, so a request does not see a backend
@@ -267,6 +292,14 @@ int main(int argc, char* argv[]) {
       // addr ignored — each server binds its own listenerCfg address
       server->start(folly::SocketAddress{});
     }
+  }
+
+  // A reload needs the I/O views and upstreams from above. Without them (startup failed, or no
+  // listeners) refuse it before admin can forward one: requests get 503 "shutting down".
+  if (exitCode == 0 && !servers.empty()) {
+    signalHandler.setReloader(reloader.get());
+  } else {
+    reloader->beginShutdown();
   }
 
   // Start admin after servers so every stats collector is registered before /metrics can read them.
@@ -298,6 +331,11 @@ int main(int argc, char* argv[]) {
   // ============================================
   // Teardown (reverse order, on signal/shutdown)
   // ============================================
+  // Finish or abort any reload before anything it uses is stopped. The reloader holds a raw
+  // pointer to the context, so it drains first. It is destroyed only after the admin server stops,
+  // since admin handlers hold a reference to it.
+  reloader->drain();
+  signalHandler.setReloader(nullptr);
 
   // === 9. Stop accepting new connections ===
   accessLog->beginShutdown();
@@ -319,6 +357,7 @@ int main(int argc, char* argv[]) {
   // === 13. Clean up resources ===
   // Stop admin last — allows a final metrics scrape during drain.
   adminServer.stop();
+  reloader.reset();
 
   // Stop servers before joining the IO pool — stop() needs worker EVBs alive,
   // and lingering shared_ptr refs could delay ~MoqxRelayServer past that point.

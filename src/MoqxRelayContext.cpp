@@ -252,9 +252,9 @@ buildUpstreamVerifiers(const config::ServiceConfig& svc) {
     try {
       out.push_back(makeUpstreamVerifier(configs[i].tls));
     } catch (const std::exception& e) {
-      return folly::makeUnexpected(
-          "upstreams[" + std::to_string(i) + "] (" + configs[i].url + "): " + e.what()
-      );
+      // The index and reason only: the URL can carry a private query value, and this message
+      // reaches reload logs and HTTP responses. The caller adds the service name.
+      return folly::makeUnexpected("upstreams[" + std::to_string(i) + "]: " + e.what());
     }
   }
   return out;

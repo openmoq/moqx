@@ -628,6 +628,7 @@ TEST(ResolveConfig, PathNoSlash) {
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("must start with '/'"));
+  EXPECT_THAT(result.error(), Not(HasSubstr("no-slash"))); // the rejected value is not echoed
 }
 
 TEST(ResolveConfig, DuplicateAuthorityPathTuple) {
@@ -2773,6 +2774,7 @@ TEST(ResolveConfig, DuplicateRuleOnSharedListenerRejected) {
       )
   );
   EXPECT_THAT(result.error(), Not(HasSubstr("on listener 'public'")));
+  EXPECT_THAT(result.error(), Not(HasSubstr("|"))); // no composite key
 }
 
 TEST(ResolveConfig, DuplicateRuleOnSeveralSharedListenersReportedOnce) {
@@ -2806,6 +2808,7 @@ TEST(ResolveConfig, DuplicateRuleWithinServiceRejectedOnce) {
       1u
   );
   EXPECT_THAT(result.error(), Not(HasSubstr("on listener")));
+  EXPECT_THAT(result.error(), Not(HasSubstr("|"))); // no composite key
 }
 
 TEST(ResolveConfig, DuplicateRuleWithinUnboundServiceRejected) {
@@ -2821,6 +2824,8 @@ TEST(ResolveConfig, DuplicateRuleWithinUnboundServiceRejected) {
       result.error(),
       HasSubstr("Duplicate (authority, path) combination in service 'unbound'")
   );
+  EXPECT_THAT(result.error(), Not(HasSubstr("/other/"))); // the path is not echoed
+  EXPECT_THAT(result.error(), Not(HasSubstr("|")));
 }
 
 ParsedAccessLogSinkConfig makeAccessSink(std::string name = "main") {

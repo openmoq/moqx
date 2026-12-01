@@ -509,7 +509,7 @@ bool validatePath(
       errors.push_back(prefix + ".path: value must be non-empty");
       valid = false;
     } else if (pathVal[0] != '/') {
-      errors.push_back(prefix + ".path: value must start with '/', got '" + pathVal + "'");
+      errors.push_back(prefix + ".path: value must start with '/'");
       valid = false;
     }
   });
@@ -815,7 +815,7 @@ void validateService(
 
     auto key = makeCompositeKey(authInfo->type, authInfo->value, entry.path.value());
     if (!ownKeys.insert(key).second) {
-      errors.push_back("Duplicate (authority, path) combination in service '" + name + "': " + key);
+      errors.push_back("Duplicate (authority, path) combination in service '" + name + "'");
       continue;
     }
     // Rules of different services only collide when both are reachable on the same listener.
@@ -830,7 +830,7 @@ void validateService(
       errors.push_back(
           "Duplicate (authority, path) combination on listener" +
           std::string(shared.size() > 1 ? "s" : "") + " '" + folly::join("', '", shared) +
-          "' in services '" + other + "' and '" + name + "': " + key
+          "' in services '" + other + "' and '" + name + "'"
       );
     }
   }
