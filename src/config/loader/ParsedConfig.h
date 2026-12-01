@@ -300,7 +300,11 @@ using ParsedQuicStack = rfl::Literal<"mvfst", "picoquic", "proxygen_qmux">;
 struct ParsedListenerEntry {
   rfl::Description<"UDP/QUIC transport config", ParsedUdpConfig> udp;
   rfl::Description<"TLS configuration", ParsedListenerTlsConfig> tls;
-  rfl::Description<"WebTransport endpoint path", std::string> endpoint;
+  rfl::Description<
+      "Deprecated and ignored: listeners accept WebTransport on every path, and services' match "
+      "rules route by path",
+      std::optional<std::string>>
+      endpoint;
   rfl::Description<
       "MOQT draft versions: any of 16, 18, 22 in server preference order (empty = default 16)",
       std::optional<std::vector<uint32_t>>>

@@ -361,13 +361,6 @@ MoqxRelayContext::ListenerMatcher::match(std::string_view authority, std::string
   return matcher_->match(authority, path);
 }
 
-std::vector<std::string> MoqxRelayContext::ListenerMatcher::exactPaths() const {
-  if (!matcher_) {
-    return {};
-  }
-  return matcher_->allExactPaths();
-}
-
 void MoqxRelayContext::onSessionEnd(
     const ListenerMatcher& listener,
     std::shared_ptr<MoQSession> session

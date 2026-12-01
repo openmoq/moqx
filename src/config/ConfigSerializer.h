@@ -425,7 +425,6 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.beginObject("");
     s.stringField("name", l.name);
     s.stringField("address", l.address.describe());
-    s.stringField("endpoint", l.endpoint);
     s.stringField("moqt_versions", l.moqtVersions);
     s.stringField("quic_stack", quicStackName(l.quicStack));
     serializeListenerTls(s, l.tlsMode);

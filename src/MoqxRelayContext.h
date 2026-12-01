@@ -89,9 +89,6 @@ public:
     // Matches only the services bound to this listener.
     std::optional<std::string_view> match(std::string_view authority, std::string_view path) const;
 
-    // Unique exact paths of the services bound to this listener.
-    std::vector<std::string> exactPaths() const;
-
   private:
     friend class MoqxRelayContext;
     ListenerMatcher(std::string name, const ServiceMatcher* matcher)

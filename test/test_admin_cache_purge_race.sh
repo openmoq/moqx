@@ -144,13 +144,12 @@ listeners:
         address: "::"
         port: $RELAY_PORT
 $(moq_listener_stack_yaml "$TMPDIR_SCRIPT")
-    endpoint: "/moq-relay"
     moqt_versions: ${MOQT_TEST_VERSIONS}
 services:
   default:
     match:
       - authority: {any: true}
-$(moq_service_path_yaml)
+        path: {prefix: "/"}
     cache:
       enabled: true
       max_tracks: 100

@@ -36,7 +36,6 @@ protected:
     listener.name = "main";
     listener.address = folly::SocketAddress("::1", 0);
     listener.tlsMode = config::Insecure{};
-    listener.endpoint = "/moq";
     listener.moqtVersions = "18";
     listener.mvfst.h3TxnTimeoutMs = h3TxnTimeoutMs;
     auto context = std::make_shared<MoqxRelayContext>(
@@ -85,11 +84,11 @@ protected:
     );
   }
 
-  void connectWebTransport() {
+  void connectWebTransport(const std::string& path = "/moq") {
     wtClient_ = std::make_unique<moxygen::MoQWebTransportClient>(
         std::make_shared<moxygen::MoQFollyExecutorImpl>(&clientEvb_),
         proxygen::URL(
-            folly::to<std::string>("https://localhost:", server_->getAddress().getPort(), "/moq")
+            folly::to<std::string>("https://localhost:", server_->getAddress().getPort(), path)
         ),
         std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>()
     );
@@ -146,6 +145,13 @@ TEST_F(MoqxRelayServerTest, ReliableResetKeepsConnectionOpen) {
   EXPECT_TRUE(client_->good());
   EXPECT_FALSE(client_->getState()->localConnectionError.has_value());
   EXPECT_FALSE(client_->getState()->peerConnectionError.has_value());
+}
+
+TEST_F(MoqxRelayServerTest, WebTransportReachesServiceOnAnyPath) {
+  connectWebTransport("/live/feed");
+  auto session = wtClient_->moqSession_;
+  ASSERT_NE(session, nullptr);
+  EXPECT_FALSE(session->isClosed());
 }
 
 TEST_F(MoqxRelayServerTest, H3TxnTimeoutEndsIdleWebTransportSession) {

@@ -332,37 +332,6 @@ TEST_F(MoqxRelayContextTest, ValidateAuthority_SameRuleOnDisjointListeners) {
   EXPECT_EQ(toOps.error(), SessionCloseErrorCode::UNAUTHORIZED);
 }
 
-TEST_F(MoqxRelayContextTest, ExactServicePathsAreScopedToListener) {
-  folly::F14FastMap<std::string, config::ServiceConfig> services = {
-      {"relay",
-       config::ServiceConfig{
-           .match = {MatchEntry{
-               .authority = MatchEntry::AnyAuthority{},
-               .path = MatchEntry::ExactPath{"/moq-relay"},
-           }},
-           .listeners = {"public", "internal"},
-           .cache = {100, 3},
-       }},
-      {"ops",
-       config::ServiceConfig{
-           .match = {MatchEntry{
-               .authority = MatchEntry::AnyAuthority{},
-               .path = MatchEntry::ExactPath{"/ops"},
-           }},
-           .listeners = {"internal"},
-           .cache = {100, 3},
-       }},
-  };
-  MoqxRelayContext ctx(services, "test-relay");
-
-  EXPECT_THAT(ctx.listenerMatcher("public").exactPaths(), UnorderedElementsAre("/moq-relay"));
-  EXPECT_THAT(
-      ctx.listenerMatcher("internal").exactPaths(),
-      UnorderedElementsAre("/moq-relay", "/ops")
-  );
-  EXPECT_THAT(ctx.listenerMatcher("other").exactPaths(), IsEmpty());
-}
-
 // --- validateAuthority: anonymous claim ---
 
 TEST_F(

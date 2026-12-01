@@ -376,6 +376,14 @@ void validateListener(
       warnings
   );
 
+  if (listener.endpoint.value()) {
+    warnings.push_back(
+        "Listener '" + listener.name.value() +
+        "': endpoint is deprecated and ignored; the listener accepts WebTransport on every path, "
+        "and services' match rules route by path"
+    );
+  }
+
   const bool picoquic = parseQuicStack(listener.quic_stack.value()) == QuicStack::Picoquic;
   if (picoquic && listener.tls.value().insecure.value()) {
     errors.push_back(
@@ -1514,49 +1522,6 @@ void validateMvfstConfig(
   }
 }
 
-// For pico listeners, h3zero routes WebTransport CONNECT by prefix-up-to-'?'
-// path matching. Only exact service paths can be registered as WT endpoints;
-// prefix-path service rules will not route any pico connections.
-void validatePicoServicePaths(
-    const std::string& listenerName,
-    const std::map<std::string, ParsedServiceConfig>& services,
-    const std::unordered_map<std::string, std::vector<std::string>>& serviceListeners,
-    std::vector<std::string>& warnings
-) {
-  auto listenerLabel = "Picoquic listener '" + listenerName + "'";
-
-  size_t exactPathCount = 0;
-  for (const auto& [svcName, svc] : services) {
-    const auto& bound = serviceListeners.at(svcName);
-    if (std::find(bound.begin(), bound.end(), listenerName) == bound.end()) {
-      continue;
-    }
-    const auto& matchRules = svc.match.value();
-    for (size_t j = 0; j < matchRules.size(); ++j) {
-      matchRules[j].path.value().visit([&](const auto& alt) {
-        using P = std::decay_t<decltype(alt)>;
-        if constexpr (std::is_same_v<P, ParsedServiceConfig::MatchRule::PrefixPath>) {
-          warnings.push_back(
-              listenerLabel + ": service '" + svcName + "' match[" + std::to_string(j) +
-              "] has prefix path '" + alt.prefix.value() +
-              "' — pico listeners only support exact path routing; "
-              "clients using this prefix may fail to connect."
-          );
-        } else {
-          ++exactPathCount;
-        }
-      });
-    }
-  }
-  if (exactPathCount == 0) {
-    warnings.push_back(
-        listenerLabel +
-        ": no exact-path service match rules found — "
-        "no WebTransport endpoints will be registered and all client connections will be rejected."
-    );
-  }
-}
-
 ListenerConfig resolveListener(
     const ParsedListenerConfig& listener,
     const QuicConfig& quic,
@@ -1579,7 +1544,6 @@ ListenerConfig resolveListener(
       .name = listener.name.value(),
       .address = folly::SocketAddress(sock.address.value(), sock.port.value()),
       .tlsMode = std::move(tlsMode),
-      .endpoint = listener.endpoint.value(),
       .moqtVersions = moqtVersionsToString(listener),
       .quicStack = quicStack,
       .quic = quic,
@@ -1675,7 +1639,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   std::vector<MvfstConfig> mergedMvfstConfigs;
   std::vector<std::optional<TlsMaterial>> listenerTlsMaterials;
   std::vector<std::string> listenerNames; // unique, in config.listeners order
-  std::unordered_set<std::string> picoListenerNames;
   if (config.listeners.value().listForm()) {
     warnings.push_back("listeners: the list form is deprecated; key each listener by its name");
   }
@@ -1690,9 +1653,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         errors.push_back(
             "Listener name '" + listener.name.value() + "' is used by several listeners"
         );
-      }
-      if (parseQuicStack(listener.quic_stack.value()) == QuicStack::Picoquic) {
-        picoListenerNames.insert(listener.name.value());
       }
       validateListener(listener, errors, warnings);
       // Transcode any PKCS#12 bundle now (skipped for insecure listeners) so a
@@ -1797,8 +1757,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       warnings.push_back(
           "Listener '" + name + "': no service is available on it; all sessions are rejected"
       );
-    } else if (picoListenerNames.contains(name)) {
-      validatePicoServicePaths(name, services, serviceListeners, warnings);
     }
   }
 
