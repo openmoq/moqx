@@ -11,6 +11,8 @@
 #include <proxygen/httpserver/ResponseBuilder.h>
 #include <proxygen/lib/http/HTTPMessage.h>
 
+#include "admin/AdminReloadState.h"
+#include "admin/AdminResponse.h"
 #include "admin/AdminServer.h"
 #include "admin/JsonWriter.h"
 #include "config/ConfigSerializer.h"
@@ -97,17 +99,22 @@ std::unique_ptr<folly::IOBuf> buildConfigBody(const config::Config& cfg) {
 
 } // namespace
 
-void registerConfigRoute(AdminServer& adminServer, std::shared_ptr<const config::Config> config) {
+void registerConfigRoute(AdminServer& adminServer, const AdminReloadState& state) {
   adminServer.addRoute(
       "GET",
       "/config",
-      [config = std::move(config)](
+      [&state](
           auto /*req*/,
           auto /*body*/,
           auto* downstream,
           auto /*cancelToken*/,
           const auto& /*egress*/
       ) {
+        const config::Config* config = state.config();
+        if (!config) {
+          sendError(downstream, 503, "config not ready\n");
+          return;
+        }
         proxygen::ResponseBuilder(downstream)
             .status(200, proxygen::HTTPMessage::getDefaultReason(200))
             .header("Content-Type", "application/json")

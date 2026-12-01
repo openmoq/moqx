@@ -6,12 +6,9 @@
 
 #pragma once
 
-#include <memory>
-
-#include "config/Config.h"
-
 namespace openmoq::moqx::admin {
 
+class AdminReloadState;
 class AdminServer;
 
 // Registers GET /config on the given admin server.
@@ -19,8 +16,9 @@ class AdminServer;
 // Dumps the resolved, active configuration as JSON: listeners (with merged
 // quic/mvfst tunables), services, admin, and top-level relay settings.
 // HMAC signing secrets are redacted — key ids are shown, secret values are
-// replaced with "<redacted>". The snapshot is captured at registration time
-// and never changes (moqx has no runtime config reload).
-void registerConfigRoute(AdminServer& adminServer, std::shared_ptr<const config::Config> config);
+// replaced with "<redacted>". It serves the copy held in `state`, which
+// reload replaces on the admin thread, so it shows the running config.
+// `state` must outlive the server.
+void registerConfigRoute(AdminServer& adminServer, const AdminReloadState& state);
 
 } // namespace openmoq::moqx::admin
