@@ -1443,7 +1443,7 @@ config::UpstreamConfig makeUpstream(std::string url, config::UpstreamTlsConfig t
   return config::UpstreamConfig{.url = std::move(url), .tls = std::move(tls)};
 }
 
-TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstream) {
+TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstreamByIndex) {
   config::ServiceConfig service;
   service.upstreams = {
       makeUpstream("moqt://one.example.com:4433/", {.insecure = true}),
@@ -1455,7 +1455,8 @@ TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstream) {
     FAIL() << "expected the constructor to throw";
   } catch (const std::runtime_error& e) {
     EXPECT_THAT(e.what(), testing::HasSubstr("upstreams[1]"));
-    EXPECT_THAT(e.what(), testing::HasSubstr("moqt://two.example.com:4433/"));
+    // The URL can hold a private query value, so it is not in the message.
+    EXPECT_THAT(e.what(), testing::Not(testing::HasSubstr("two.example.com")));
     EXPECT_THAT(e.what(), testing::HasSubstr("cannot load /nonexistent/ca.pem"));
   }
 }

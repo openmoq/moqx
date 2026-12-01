@@ -681,14 +681,16 @@ TEST_F(MoqxRelayContextTest, PurgeCache_TwoServicesRequireName) {
 TEST_F(MoqxRelayContextTest, UnreadableUpstreamCACertFailsStartup) {
   auto svc = makeService("a.example.com");
   svc.upstream = config::UpstreamConfig{
-      .url = "moqt://origin.example.com:4433/",
+      .url = "moqt://origin.example.com:4433/?token=secret-value",
       .tls = config::UpstreamTlsConfig{.caCertFile = "/nonexistent/ca.pem"},
   };
   EXPECT_THAT(
       [&] { MoqxRelayContext ctx({{"svc-a", svc}}, "test-relay"); },
       testing::ThrowsMessage<std::runtime_error>(testing::AllOf(
           testing::HasSubstr("service 'svc-a'"),
-          testing::HasSubstr("cannot load /nonexistent/ca.pem")
+          testing::HasSubstr("upstream:"),
+          testing::HasSubstr("cannot load /nonexistent/ca.pem"),
+          testing::Not(testing::HasSubstr("secret-value"))
       ))
   );
 }
@@ -773,8 +775,10 @@ std::pair<std::string, config::ServiceConfig> newService(std::string name, std::
 }
 
 config::ServiceConfig withBadCA(config::ServiceConfig svc) {
-  svc.upstream =
-      makeUpstream("moqt://origin.example.com:4433/", {.caCertFile = "/nonexistent/ca.pem"});
+  svc.upstream = makeUpstream(
+      "moqt://origin.example.com:4433/?token=secret-value",
+      {.caCertFile = "/nonexistent/ca.pem"}
+  );
   return svc;
 }
 
@@ -873,7 +877,10 @@ TEST_F(MoqxRelayContextTest, AddServices_BadCASkipsOneAndAppliesTheOther) {
   EXPECT_THAT(result.applied, ElementsAre("good"));
   ASSERT_EQ(result.errors.size(), 1u);
   EXPECT_EQ(result.errors[0].service, "bad");
-  EXPECT_THAT(result.errors[0].message, HasSubstr("upstreams[0]"));
+  EXPECT_THAT(result.errors[0].message, HasSubstr("upstream:"));
+  EXPECT_THAT(result.errors[0].message, HasSubstr("/nonexistent/ca.pem"));
+  EXPECT_THAT(result.errors[0].message, Not(HasSubstr("origin.example.com")));
+  EXPECT_THAT(result.errors[0].message, Not(HasSubstr("secret-value")));
   EXPECT_THAT(live.matchEverywhere("bad.example.com"), Each(Eq(std::nullopt)));
   EXPECT_THAT(live.matchEverywhere("good.example.com"), Each(RoutesTo("good")));
 }

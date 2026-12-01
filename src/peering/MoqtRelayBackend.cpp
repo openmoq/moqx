@@ -89,9 +89,13 @@ MoqtRelayBackend::MoqtRelayBackend(
     try {
       verifiers_.push_back(makeUpstreamVerifier(configs_[i].tls));
     } catch (const std::exception& e) {
-      throw std::runtime_error(
-          "upstreams[" + std::to_string(i) + "] (" + configs_[i].url + "): " + e.what()
-      );
+      // The index and reason only: the URL can carry a private query value, and this message
+      // reaches reload logs and HTTP responses.
+      std::string field = "upstream";
+      if (!service.upstream) {
+        field = "upstreams[" + std::to_string(i) + "]";
+      }
+      throw std::runtime_error(field + ": " + e.what());
     }
   }
 }
