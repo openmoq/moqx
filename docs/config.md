@@ -245,6 +245,10 @@ service available on every listener.
 - `listeners: []` is a warning: no incoming session can select the service.
   Its upstreams still connect.
 - A listener that no service is bound to is a warning: it rejects every session.
+- On [reload](#reloading), a new service binds only to listeners that are
+  running, and a `picoquic` listener also skips a service whose exact path it
+  did not register at startup. Those bindings are dropped; the service is
+  ignored if none remain.
 
 ```yaml
 listeners:
@@ -811,12 +815,39 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
 | `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
+| `POST` | `/config/reload` | Re-reads the `--config` file and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored or a new service failed to start (check `errors` and `ignored`). `400` with the same body when the file did not load. `409` while another reload runs. `503` while starting or shutting down. Takes no body. |
+
+The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever
+file is at the configured path, so bind the admin listener to loopback or a management network
+only.
 
 ---
 
 ## Reloading
 
-Config is read once at startup; every change requires a restart. Reload is
-planned ([#786](https://github.com/openmoq/moqx/issues/786),
-[design/hot-reloading.md](/design/hot-reloading.md)).
-On `SIGHUP` the relay logs a warning and keeps running.
+Send `SIGHUP` to re-read the file given by `--config`. The relay adds every service the file
+contains that is not already running, and new sessions can use it at once. Existing sessions,
+listeners and services are not touched, and the process keeps its PID.
+
+Everything else a reload finds is reported and ignored, never applied: a changed or removed
+service, a changed or added listener, and every global setting. A new service is ignored too if its
+route rules collide with a running service on a shared listener, as a renamed service's do, or if
+it names an access log sink that is not running. Each ignored change is logged
+as a warning naming its path and the reason, and stays in effect until the relay restarts. The
+file is compared with what is *running*, not with the previous file, so an ignored change is
+reported again on every reload until a restart. A new service that fails to start, for example
+because its upstream CA file cannot be read, is skipped and logged as an error; the other new
+services still apply, and the skipped one is tried again on the next reload. A `SIGHUP` that
+arrives during a reload runs one more reload after it.
+
+A file that does not load (a syntax or validation error, or a warning under `--strict_config`)
+changes nothing, and the error is logged. `GET /config` shows the running config, which differs
+from the file whenever something was ignored.
+
+To change a running relay, write the complete new file beside the active one, check it with
+`moqx validate-config`, rename it over the configured path, and send the signal. Do not edit the
+active file in place. Removing a service, or any other change in the list above, needs a restart.
+
+`POST /config/reload` on the admin server does the same and returns the result as JSON; see
+[Endpoints](#endpoints). It answers `409` while a reload is already running instead of queueing
+another.

@@ -436,6 +436,7 @@ add_library(moqx_core STATIC
   src/admin/TrackMetricsHandler.cpp
   src/admin/StateHandler.cpp
   src/admin/StateResponse.cpp
+  src/admin/ReloadHandler.cpp
   src/stats/StatsRegistry.cpp
   src/stats/TrackStatsRegistry.cpp
   src/stats/MoQStatsCollector.cpp
@@ -468,6 +469,7 @@ add_library(moqx_core STATIC
   src/logging/access/AccessLogSink.cpp
   src/logging/access/FileTransport.cpp
   src/stats/AccessLogPrometheus.cpp
+  src/reload/ConfigReloader.cpp
 )
 
 target_include_directories(moqx_core
@@ -479,6 +481,7 @@ target_link_libraries(moqx_core PUBLIC
   moqx_access_log_format
   moqx_cache
   moqx_hmac_key
+  moqx_config
   moxygen::moxygen_relay_moq_forwarder
   moxygen::moxygen_moq_relay_session
   moxygen::moxygen_moq_server
@@ -503,20 +506,25 @@ target_link_libraries(moqx_core PRIVATE moqx_warnings)
 # PUBLIC so dependents can include moqx/Version.h.
 target_link_libraries(moqx_core PUBLIC moqx_version)
 
-# --- Config types (resolved Config structs, header-only, no rfl dependency) ---
-# Library consumers that only need the Config API link this.
+# --- Config types and planReload (no rfl/yaml-cpp dependency) ---
+# Library consumers that only need the Config API, or to diff two resolved configs, link this.
+# The Config structs are header-only; only ConfigDiff.cpp is compiled here.
 
-add_library(moqx_config INTERFACE)
+add_library(moqx_config STATIC
+  src/config/ConfigDiff.cpp
+)
 
 target_include_directories(moqx_config
-  INTERFACE
+  PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
-target_link_libraries(moqx_config INTERFACE
+target_link_libraries(moqx_config PUBLIC
   Folly::folly_network_address
   Folly::folly_container_detail_f14_hash_detail
 )
+
+target_link_libraries(moqx_config PRIVATE moqx_warnings)
 
 # --- Config loader (YAML parsing + validation + resolution + init) ---
 # Pulls in rfl/yaml-cpp. Consumers that only need the resolved Config types can
@@ -528,7 +536,6 @@ add_library(moqx_config_loader STATIC
   src/config/ConfigResolver.cpp
   src/config/ConfigInit.cpp
   src/config/Pkcs12.cpp
-  src/config/ConfigDiff.cpp
 )
 
 target_include_directories(moqx_config_loader

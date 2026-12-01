@@ -106,4 +106,54 @@ if grep -q '"secret":"<redacted>"' <<<"$RESPONSE"; then
   echo "NOTE: redaction marker present (auth keys configured)"
 fi
 
+# SIGHUP adds a service from the file, and /config then shows it. The process is the same one, and
+# its generated relay_id is kept (a reload must not report it as a changed setting).
+if grep -q '"extra"' <<<"$RESPONSE"; then
+  echo "FAIL: service \"extra\" present before the reload" >&2
+  exit 1
+fi
+RELAY_ID_BEFORE=$(sed -n 's/.*"relay_id":"\([^"]*\)".*/\1/p' <<<"$RESPONSE")
+
+# Insert the new service before the admin section, then rename over the config so the relay never
+# reads a half-written file.
+cat > "$TMPDIR/extra.yaml" <<EOF
+  extra:
+    match:
+      - authority: {exact: "extra.test"}
+$(moq_service_path_yaml)
+    cache:
+      enabled: true
+      max_tracks: 100
+      max_groups_per_track: 3
+    max_subscription_buffer_kb: 51200
+EOF
+# The service is read from a file: BSD awk rejects newlines in -v values.
+awk -v extra_file="$TMPDIR/extra.yaml" \
+  '/^admin:/ { while ((getline line < extra_file) > 0) print line } { print }' \
+  "$TMPDIR/config.yaml" > "$TMPDIR/config.next.yaml"
+mv "$TMPDIR/config.next.yaml" "$TMPDIR/config.yaml"
+kill -HUP "$MOQX_PID"
+
+for i in $(seq 1 50); do
+  RESPONSE=$(curl -sf "$ADMIN_URL")
+  if grep -q '"extra"' <<<"$RESPONSE"; then
+    break
+  fi
+  sleep 0.1
+  if [[ $i -eq 50 ]]; then
+    echo "FAIL: service \"extra\" did not appear in /config after SIGHUP" >&2
+    exit 1
+  fi
+done
+
+if ! kill -0 "$MOQX_PID" 2>/dev/null; then
+  echo "FAIL: relay exited on SIGHUP" >&2
+  exit 1
+fi
+RELAY_ID_AFTER=$(sed -n 's/.*"relay_id":"\([^"]*\)".*/\1/p' <<<"$RESPONSE")
+if [[ -z "$RELAY_ID_BEFORE" || "$RELAY_ID_BEFORE" != "$RELAY_ID_AFTER" ]]; then
+  echo "FAIL: relay_id changed across the reload: '$RELAY_ID_BEFORE' -> '$RELAY_ID_AFTER'" >&2
+  exit 1
+fi
+
 echo "PASS"
