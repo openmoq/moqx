@@ -1,0 +1,1 @@
+- `SIGHUP` and [`POST /config/reload`](/docs/config.md#endpoints) add the services in the `--config` file that are not running yet, without a restart; other changes are ignored until a restart. See [Reloading](/docs/config.md#reloading). ([#1076](https://github.com/openmoq/moqx/pull/1076))
