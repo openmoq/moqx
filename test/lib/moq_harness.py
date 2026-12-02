@@ -244,7 +244,6 @@ $quic_stack_line
         address: "::"
         port: $listen
 $tls_block
-    endpoint: "/moq-relay"
     moqt_versions: $moqt_versions
 """
 )
@@ -254,8 +253,7 @@ _CONFIG_SERVICE = Template(
   $service:
 $service_listeners_line
     match:
-      - authority: {any: true}
-$service_path_line
+$match_lines
     cache:
       enabled: false
       max_tracks: 100
@@ -271,9 +269,12 @@ $service_path_line
 _QUIC_STACK = os.environ.get("MOQ_HARNESS_QUIC_STACK", "mvfst")
 
 
-def _tls_config(tmpdir: Path) -> tuple[str, str, str]:
+_DEFAULT_MATCH = '      - authority: {any: true}\n        path: {prefix: "/"}\n'
+
+
+def _tls_config(tmpdir: Path) -> tuple[str, str]:
     if _QUIC_STACK != "picoquic":
-        return "", "    tls:\n      insecure: true\n", '        path: {prefix: "/"}\n'
+        return "", "    tls:\n      insecure: true\n"
     cert = tmpdir / "harness-cert.pem"
     key = tmpdir / "harness-key.pem"
     if not cert.exists():
@@ -300,13 +301,9 @@ def _tls_config(tmpdir: Path) -> tuple[str, str, str]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    # picoquic's WebTransport endpoint table only matches exact paths
-    # (moxygen openmoq/moxygen#170-adjacent); a prefix match registers no
-    # endpoints at all and every connection is rejected.
     return (
         "    quic_stack: picoquic\n",
         f'    tls:\n      insecure: false\n      cert_file: "{cert}"\n      key_file: "{key}"\n',
-        '        path: {exact: "/moq-relay"}\n',
     )
 
 
@@ -339,6 +336,30 @@ admin:
 """
 )
 
+# Every relay writes an access log next to its config. --save-logs keeps it, along with
+# the relay's other logs.
+_CONFIG_ACCESS_LOG = Template(
+    """\
+logging:
+  access_log:
+    vars: { pop: $pop }
+    sinks:
+      - name: harness
+        file: "$path"
+        format:
+          session: "$$schema $$time pop=$$pop $$event $$relay_id $$session $$opened $$peer $$local $$peer_class $$service $$authority $$path $$upstream $$version $$status $$latency_ms $$error_class $$error_code $$reason $$duration_ms $$requests"
+          request: "$$schema $$time pop=$$pop $$event $$relay_id $$session $$version $$dir $$req $$ftn $$alias $$status $$latency_ms $$error_class $$error_code $$reason $$end_reason $$age_ms $$largest $$objects $$bytes $$groups $$ttfo_ms"
+          periodic: "$$schema $$time pop=$$pop $$event $$relay_id $$session $$dir $$req $$ftn $$interval_start $$interval_ms $$d_objects $$d_bytes $$d_groups $$d_subgroups $$d_datagrams $$objects $$bytes $$groups $$age_ms"
+          event:
+            FETCH: "$$schema $$time pop=$$pop $$event $$relay_id $$session $$version $$dir $$req $$ftn $$fetch_type $$start $$end $$status $$latency_ms $$error_code $$reason $$end_reason $$fetch_ms $$objects $$bytes $$ttfo_ms"
+service_defaults:
+  access_log:
+    periodic_interval_ms: 1000
+    sinks:
+      - { name: harness, events: [session, request, periodic, messages] }
+"""
+)
+
 
 @dataclass
 class Relay:
@@ -352,8 +373,10 @@ class Relay:
     listeners: dict[str, int]
     # Listener names the default service is bound to; None leaves it on all.
     service_listeners: list[str] | None = None
-    # Further service name -> the listeners it is bound to.
-    extra_services: dict[str, list[str]] = field(default_factory=dict)
+    # Further service name -> the listeners it is bound to (None = all).
+    extra_services: dict[str, list[str] | None] = field(default_factory=dict)
+    # Service name -> its (authority, path) match rules; absent = the default rule.
+    service_matches: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     proc: subprocess.Popen | None = None
     config_path: Path | None = None
     log_path: Path | None = None
@@ -374,6 +397,8 @@ class Actor:
     timeout: float
     out_path: Path
     listener: str | None = None  # None = the relay's first listener
+    host: str = "localhost"
+    path: str = "/moq-relay"
     proc: subprocess.Popen | None = None
     deadline: float | None = None
     # None until wait() or stop() ends the actor; False when either had to terminate it.
@@ -382,7 +407,7 @@ class Actor:
     def argv(self):
         relay = self.harness.relay_of(f"actor {self.name}", self.relay)
         port = relay.listeners[self.listener] if self.listener else relay.listen
-        url = f"https://localhost:{port}/moq-relay"
+        url = f"https://{self.host}:{port}{self.path}"
         moqbin = self.harness.moqbin
         if self.kind == "publisher":
             argv = [
@@ -551,6 +576,7 @@ class Harness:
         listeners=None,
         service_listeners=None,
         extra_services=None,
+        service_matches=None,
     ):
         """Declare a relay.
 
@@ -560,8 +586,12 @@ class Harness:
         - Peers, and actors without a listener, connect to the first listener.
         - Extra listeners take the ports after the admin port.
         - service_listeners: binds the default service to these listeners only.
-        - extra_services: service name -> listeners; each gets the default
-          service's match rule, so only the binding tells them apart.
+        - extra_services: service name -> listeners, or None for all of them.
+          Each gets the default service's match rule unless service_matches
+          gives it its own.
+        - service_matches: service name -> (authority, path) YAML flow
+          mappings, such as ('{exact: "127.0.0.1:{port}"}', '{prefix: "/"}').
+          "{port}" becomes the relay's first listener port.
         """
         if self.started:
             raise HarnessError(f"relay {name}: declared after start()")
@@ -573,22 +603,36 @@ class Harness:
         if len(set(names)) != len(names):
             raise HarnessError(f"relay {name}: duplicate listener name")
         bound = list(service_listeners or [])
-        extra = {svc: list(on) for svc, on in (extra_services or {}).items()}
+        extra = {
+            svc: None if on is None else list(on)
+            for svc, on in (extra_services or {}).items()
+        }
         if "default" in extra:
             raise HarnessError(f"relay {name}: extra_services may not name default")
+        matches = {svc: list(rules) for svc, rules in (service_matches or {}).items()}
+        unknown_matches = set(matches) - {"default"} - set(extra)
+        if unknown_matches:
+            raise HarnessError(
+                f"relay {name}: service_matches names unknown services "
+                f"{sorted(unknown_matches)}"
+            )
         for label, on in [("service_listeners", bound)] + [
-            (f"extra_services[{svc}]", on) for svc, on in extra.items()
+            (f"extra_services[{svc}]", on)
+            for svc, on in extra.items()
+            if on is not None
         ]:
             if len(set(on)) != len(on):
                 raise HarnessError(f"relay {name}: duplicate {label} name")
             unknown = set(on) - set(names)
             if unknown:
                 raise HarnessError(f"relay {name}: unknown {label} {sorted(unknown)}")
-        # Every service gets the same match rule, so two on one listener collide.
+        # Services on the default match rule collide when they share a listener.
         owner = {}
         default_on = names if service_listeners is None else bound
         for svc, on in [("default", default_on)] + list(extra.items()):
-            for listener in on:
+            if svc in matches:
+                continue
+            for listener in names if on is None else on:
                 if listener in owner:
                     raise HarnessError(
                         f"relay {name}: services {owner[listener]} and {svc} share "
@@ -613,11 +657,24 @@ class Harness:
             listeners=dict(zip(names, ports)),
             service_listeners=bound if service_listeners is not None else None,
             extra_services=extra,
+            service_matches=matches,
         )
         self.relays[name] = entry
         return entry
 
-    def actor(self, name, kind, relay, ns, track, flags=None, timeout=0, listener=None):
+    def actor(
+        self,
+        name,
+        kind,
+        relay,
+        ns,
+        track,
+        flags=None,
+        timeout=0,
+        listener=None,
+        host="localhost",
+        path="/moq-relay",
+    ):
         if name in self.actors:
             raise HarnessError(f"actor: duplicate actor '{name}'")
         if kind not in ("publisher", "subscriber"):
@@ -646,13 +703,15 @@ class Harness:
             timeout=float(timeout),
             out_path=self.tmpdir / f"actor-{name}.out",
             listener=listener,
+            host=host,
+            path=path,
         )
         self.actors[name] = entry
         return entry
 
     # ── Startup ────────────────────────────────────────────────────────────────
     def _write_config(self, relay):
-        quic_stack_line, tls_block, service_path_line = _tls_config(self.tmpdir)
+        quic_stack_line, tls_block = _tls_config(self.tmpdir)
         parts = [_CONFIG_HEAD.substitute(relay_id=relay.relay_id)]
         for listener_name, port in relay.listeners.items():
             parts.append(
@@ -669,10 +728,20 @@ class Harness:
             line = ""
             if listeners is not None:
                 line = f"    listeners: {json.dumps(listeners)}\n"
+            rules = relay.service_matches.get(name)
+            if rules is None:
+                match_lines = _DEFAULT_MATCH
+            else:
+                port = str(relay.listen)
+                match_lines = "".join(
+                    f"      - authority: {authority.replace('{port}', port)}\n"
+                    f"        path: {path.replace('{port}', port)}\n"
+                    for authority, path in rules
+                )
             return _CONFIG_SERVICE.substitute(
                 service=json.dumps(name),
                 service_listeners_line=line,
-                service_path_line=service_path_line,
+                match_lines=match_lines.rstrip("\n"),
             )
 
         parts.append("services:\n")
@@ -693,6 +762,11 @@ class Harness:
         for name, listeners in relay.extra_services.items():
             parts.append(service(name, listeners))
         parts.append(_CONFIG_ADMIN.substitute(port=relay.admin))
+        parts.append(
+            _CONFIG_ACCESS_LOG.substitute(
+                path=self.tmpdir / f"{relay.name}-access.log", pop=relay.name
+            )
+        )
         path = self.tmpdir / f"{relay.name}.yaml"
         path.write_text("".join(parts), encoding="utf-8")
         relay.config_path = path
@@ -1387,7 +1461,24 @@ class Harness:
                 self._dump_relay_log(relay.name)
                 relay_failed = True
 
+        for relay in self.relays.values():
+            if relay.proc is not None and not relay.killed:
+                self._check_access_log(relay)
         return relay_failed
+
+    def _check_access_log(self, relay):
+        """Each line of a relay's access log carries that relay's pop=<name>."""
+        path = self.tmpdir / f"{relay.name}-access.log"
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        if not lines:
+            self._fail(f"[{relay.name}] access log is empty or missing")
+            return
+        expected = f"pop={relay.name}"
+        wrong = [line for line in lines if line.split(" ")[2:3] != [expected]]
+        if wrong:
+            self._fail(
+                f"[{relay.name}] {len(wrong)} access log lines lack {expected}: {wrong[0]}"
+            )
 
 
 def _resolve_moqbin(binary):

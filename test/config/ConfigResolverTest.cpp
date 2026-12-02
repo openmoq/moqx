@@ -12,6 +12,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <folly/String.h>
+
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -19,6 +21,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <unistd.h>
 #include <variant>
 
@@ -147,7 +151,6 @@ ParsedConfig makeMinimalInsecureConfig(std::string name = "test") {
   ParsedListenerTlsConfig tls;
   tls.insecure = true;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc));
   cfg.services.value().emplace("default", makeDefaultService());
   cfg.service_defaults = std::optional<ParsedServiceDefaultsConfig>{makeServiceDefaults()};
@@ -1057,7 +1060,6 @@ TEST(ResolveConfig, MinimalInsecure) {
   EXPECT_EQ(resolved.listeners[0].name, "main");
   EXPECT_EQ(resolved.listeners[0].address.getPort(), 9668);
   EXPECT_TRUE(std::holds_alternative<Insecure>(resolved.listeners[0].tlsMode));
-  EXPECT_EQ(resolved.listeners[0].endpoint, "/moq-relay");
   EXPECT_EQ(resolved.listeners[0].moqtVersions, "16");
   EXPECT_THAT(result.value().warnings, IsEmpty());
 
@@ -1081,7 +1083,6 @@ TEST(ResolveConfig, FullTls) {
   tls.key_file = std::string("/etc/ssl/key.pem");
   tls.insecure = false;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/relay");
   lc.moqt_versions = std::vector<uint32_t>{16, 18, 22};
   cfg.listeners.value().push_back(std::move(lc));
   cfg.services.value().emplace("default", makeDefaultService());
@@ -1094,7 +1095,6 @@ TEST(ResolveConfig, FullTls) {
 
   EXPECT_EQ(resolved.listeners[0].name, "production");
   EXPECT_EQ(resolved.listeners[0].address.getPort(), 4443);
-  EXPECT_EQ(resolved.listeners[0].endpoint, "/relay");
   EXPECT_EQ(resolved.listeners[0].moqtVersions, "16,18,22");
 
   ASSERT_TRUE(std::holds_alternative<TlsConfig>(resolved.listeners[0].tlsMode));
@@ -1724,7 +1724,6 @@ TEST(ResolveConfig, MultipleListeners) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -1745,7 +1744,6 @@ TEST(ResolveConfig, MultipleListenersDuplicateAddress) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -1767,7 +1765,6 @@ TEST(ResolveConfig, MultipleListenersInvalidPort) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -1997,7 +1994,36 @@ TEST(ResolveConfig, QuicCcAlgoRoundTrips) {
   EXPECT_EQ(result.value().config.listeners[0].quic.ccAlgo, "cubic");
 }
 
-// --- Pico WebTransport path validation tests ---
+// mvfst listeners accept cc_algo bbr3 (mvfst's BBRv3).
+TEST(ResolveConfig, MvfstCcAlgoAcceptsBbr3) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedQuicConfig quicCfg;
+  quicCfg.cc_algo = std::optional<std::string>{"bbr3"};
+  cfg.listeners.value()[0].quic = std::optional<ParsedQuicConfig>{std::move(quicCfg)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.listeners[0].quicStack, QuicStack::Mvfst);
+  EXPECT_EQ(result.value().config.listeners[0].quic.ccAlgo, "bbr3");
+}
+
+// pacing_enabled: false is refused with bbr3, as with the other BBR versions.
+TEST(ResolveConfig, MvfstPacingDisabledRejectsBbr3) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedQuicConfig quicCfg;
+  quicCfg.cc_algo = std::optional<std::string>{"bbr3"};
+  cfg.listeners.value()[0].quic = std::optional<ParsedQuicConfig>{std::move(quicCfg)};
+  ParsedMvfstConfig mvfst;
+  mvfst.pacing_enabled = std::optional<bool>{false};
+  cfg.listeners.value()[0].mvfst = std::optional<ParsedMvfstConfig>{std::move(mvfst)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError()) << "bbr3 with pacing_enabled: false was accepted";
+  EXPECT_THAT(result.error(), HasSubstr("pacing_enabled"));
+  EXPECT_THAT(result.error(), HasSubstr("bbr3"));
+}
+
+// --- WebTransport paths ---
 
 // Helper: make a minimal pico listener config (TLS required for picoquic).
 ParsedConfig makeMinimalPicoConfig() {
@@ -2011,64 +2037,187 @@ ParsedConfig makeMinimalPicoConfig() {
   return cfg;
 }
 
-TEST(ResolveConfig, PicoPrefixPathServiceWarning) {
-  // The default service uses only a prefix path — pico warns about the prefix
-  // rule AND about having no exact-path endpoints registered.
+TEST(ResolveConfig, PicoPrefixPathServiceResolvesWithoutWarnings) {
   auto cfg = makeMinimalPicoConfig();
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  const auto& warnings = result.value().warnings;
-  EXPECT_THAT(warnings, ::testing::Contains(HasSubstr("prefix path")));
-  EXPECT_THAT(warnings, ::testing::Contains(HasSubstr("no WebTransport endpoints")));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, IsEmpty());
 }
 
-TEST(ResolveConfig, PicoNoExactPathsWarning) {
-  // A pico listener with no services at all that have exact paths should warn
-  // that no WT endpoints will be registered.
-  auto cfg = makeMinimalPicoConfig();
-  // Replace default service with one that has only a prefix path.
-  cfg.services.value().clear();
-  ParsedServiceConfig svc;
-  ParsedServiceConfig::MatchRule entry;
-  entry.authority = AuthMatch{ParsedServiceConfig::MatchRule::AnyAuthority{true}};
-  entry.path = PMatch{ParsedServiceConfig::MatchRule::PrefixPath{"/"}};
-  svc.match.value().push_back(std::move(entry));
-  svc.cache = makeDefaultCache();
-  cfg.services.value().emplace("prefix-only-svc", std::move(svc));
-
+TEST(ResolveConfig, ListenerEndpointIsDeprecated) {
+  auto cfg = makeMinimalInsecureConfig("main");
+  cfg.listeners.value()[0].endpoint = std::string("/moq-relay");
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  EXPECT_THAT(result.value().warnings, ::testing::Contains(HasSubstr("no WebTransport endpoints")));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(
+      result.value().warnings,
+      ElementsAre(HasSubstr("Listener 'main': endpoint is deprecated and ignored"))
+  );
 }
 
-TEST(ResolveConfig, PicoExactPathServiceNoWarning) {
-  auto cfg = makeMinimalPicoConfig();
-  // Replace the default prefix-path service with an exact-path one.
-  cfg.services.value().clear();
-  ParsedServiceConfig svc;
-  ParsedServiceConfig::MatchRule entry;
-  entry.authority = AuthMatch{ParsedServiceConfig::MatchRule::AnyAuthority{true}};
-  entry.path = PMatch{ParsedServiceConfig::MatchRule::ExactPath{"/moq-relay"}};
-  svc.match.value().push_back(std::move(entry));
-  svc.cache = makeDefaultCache();
-  cfg.services.value().emplace("exact-svc", std::move(svc));
+// --- Stateless reset secret tests ---
 
+constexpr std::string_view kResetSecretHex =
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+// HMAC-SHA256(kResetSecretHex bytes, ":::9668") and (..., ":::9669").
+constexpr std::string_view kDerivedSecretHex9668 =
+    "023893b2b74b1bc72873361234241b8e423946fcb9d0f3cd8b460d1ff99c35c2";
+constexpr std::string_view kDerivedSecretHex9669 =
+    "1ba9ee129319f27f097355c6015692abac946da689b7ecd166dda0d0baaf8102";
+
+ParsedQuicConfig quicWithResetSecretFile(std::string path) {
+  ParsedQuicConfig quic;
+  quic.stateless_reset_secret_file = std::optional<std::string>{std::move(path)};
+  return quic;
+}
+
+std::string secretHex(const QuicConfig& quic) {
+  if (!quic.statelessResetSecret) {
+    return "";
+  }
+  const auto& s = *quic.statelessResetSecret;
+  return folly::hexlify(folly::ByteRange(s.data(), s.size()));
+}
+
+TEST(ResolveConfig, StatelessResetSecretUnsetByDefault) {
+  auto cfg = makeMinimalInsecureConfig();
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasValue());
-  // No pico path warnings
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, ::testing::Not(HasSubstr("Picoquic listener")));
+  const auto& quic = result.value().config.listeners[0].quic;
+  EXPECT_TRUE(quic.statelessResetSecretFile.empty());
+  EXPECT_FALSE(quic.statelessResetSecret.has_value());
+}
+
+TEST(ResolveConfig, StatelessResetSecretReadFromFile) {
+  test::TempFile file(std::string(kResetSecretHex) + "\n", ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& quic = result.value().config.listeners[0].quic;
+  EXPECT_EQ(quic.statelessResetSecretFile, file.path());
+  EXPECT_EQ(secretHex(quic), kDerivedSecretHex9668);
+}
+
+TEST(ResolveConfig, StatelessResetSecretInheritedFromListenerDefaults) {
+  test::TempFile file(kResetSecretHex, ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedListenerDefaultsConfig ld;
+  ld.quic = std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+  cfg.listener_defaults = std::optional<ParsedListenerDefaultsConfig>{std::move(ld)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
+}
+
+TEST(ResolveConfig, StatelessResetSecretDiffersPerListener) {
+  test::TempFile file(kResetSecretHex, ".key");
+  auto cfg = makeMinimalInsecureConfig("first");
+  ParsedListenerConfig lc2;
+  lc2.name = std::string("second");
+  ParsedSocketConfig sock2;
+  sock2.address = std::string("::");
+  sock2.port = uint16_t{9669};
+  ParsedUdpConfig udp2;
+  udp2.socket = std::move(sock2);
+  lc2.udp = std::move(udp2);
+  ParsedListenerTlsConfig tls2;
+  tls2.insecure = true;
+  lc2.tls = std::move(tls2);
+  lc2.endpoint = std::string("/moq-relay");
+  cfg.listeners.value().push_back(std::move(lc2));
+  ParsedListenerDefaultsConfig ld;
+  ld.quic = std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+  cfg.listener_defaults = std::optional<ParsedListenerDefaultsConfig>{std::move(ld)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& listeners = result.value().config.listeners;
+  ASSERT_EQ(listeners.size(), 2u);
+  EXPECT_EQ(secretHex(listeners[0].quic), kDerivedSecretHex9668);
+  EXPECT_EQ(secretHex(listeners[1].quic), kDerivedSecretHex9669);
+}
+
+TEST(ResolveConfig, StatelessResetSecretMissingFileIsError) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile("/nonexistent/moqx-reset.key")};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("failed to read stateless_reset_secret_file"));
+}
+
+TEST(ResolveConfig, StatelessResetSecretMalformedFileIsError) {
+  const std::string hex(kResetSecretHex);
+  for (const std::string& contents :
+       {hex.substr(2), hex + "00", "zz" + hex.substr(2), std::string{}}) {
+    test::TempFile file(contents, ".key");
+    auto cfg = makeMinimalInsecureConfig();
+    cfg.listeners.value()[0].quic =
+        std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+    auto result = resolveConfig(cfg);
+    ASSERT_TRUE(result.hasError()) << "contents=" << contents;
+    EXPECT_THAT(result.error(), HasSubstr("must hold 64 hex digits"));
+    EXPECT_THAT(result.error(), Not(HasSubstr("0405060708090a0b")));
   }
 }
 
-TEST(ResolveConfig, MvfstPrefixPathServiceNoWarning) {
-  // Prefix paths on mvfst listeners are fine — no pico warning.
-  auto cfg = makeMinimalInsecureConfig(); // default stack = mvfst
+TEST(ResolveConfig, StatelessResetSecretFileOverCapIsError) {
+  std::string contents(kResetSecretHex);
+  contents.resize(4096, ' ');
+  contents += "zz";
+  test::TempFile file(contents, ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, ::testing::Not(HasSubstr("Picoquic listener")));
-  }
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("is larger than 4096 bytes"));
+  EXPECT_THAT(result.error(), Not(HasSubstr("0405060708090a0b")));
+}
+
+TEST(ResolveConfig, StatelessResetSecretFileAtCapIsRead) {
+  std::string contents(kResetSecretHex);
+  contents.resize(4096, ' ');
+  test::TempFile file(contents, ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
+}
+
+TEST(ResolveConfig, StatelessResetSecretOnPicoquic) {
+  test::TempFile file(kResetSecretHex, ".key");
+  auto cfg = makeMinimalPicoConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
+  EXPECT_THAT(
+      result.value().warnings,
+      ::testing::Not(::testing::Contains(HasSubstr("stateless_reset_secret_file")))
+  );
+}
+
+TEST(ResolveConfig, StatelessResetSecretMissingFileOnPicoquic) {
+  auto cfg = makeMinimalPicoConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile("/nonexistent/moqx-reset.key")};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("failed to read stateless_reset_secret_file"));
 }
 
 // --- maxCacheDuration tests ---
@@ -2490,7 +2639,6 @@ void addInsecureListener(ParsedConfig& cfg, std::string name, uint16_t port) {
   ParsedListenerTlsConfig tls;
   tls.insecure = true;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc));
 }
 
@@ -2917,23 +3065,380 @@ TEST(ResolveConfig, DuplicateRuleWithinUnboundServiceRejected) {
   );
 }
 
-TEST(ResolveConfig, PicoPathWarningsScopedToBoundServices) {
-  // The pico listener only serves the exact-path service, so the prefix-path
-  // service bound elsewhere must not trigger a pico warning.
-  auto cfg = makeMinimalPicoConfig();
-  addInsecureListener(cfg, "mvfst", 9670);
-  const auto picoName = cfg.listeners.value()[0].name.value();
-  cfg.services.value().at("default") = makeServiceOn({"mvfst"});
+ParsedAccessLogSinkConfig makeAccessSink(std::string name = "main") {
+  ParsedAccessLogSinkConfig sink;
+  sink.name = std::move(name);
+  sink.file = std::string("-");
+  return sink;
+}
 
-  auto exact = makeServiceOn({picoName});
-  exact.match.value()[0].path = PMatch{ParsedServiceConfig::MatchRule::ExactPath{"/moq-relay"}};
-  cfg.services.value().emplace("exact-svc", std::move(exact));
+ParsedConfig withAccessSinks(std::vector<ParsedAccessLogSinkConfig> sinks) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedAccessLogConfig access;
+  access.sinks = std::move(sinks);
+  ParsedLoggingConfig logging;
+  logging.access_log = std::move(access);
+  cfg.logging = std::move(logging);
+  return cfg;
+}
+
+TEST(ResolveConfig, AccessLogResolvesSinkAndDefaults) {
+  auto sink = makeAccessSink();
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$schema $time $event $req");
+  format.event = std::map<std::string, std::string>{{"FETCH", "$schema $time $event $fetch_ms"}};
+  sink.format = std::move(format);
+  auto cfg = withAccessSinks({std::move(sink)});
+  cfg.relay_id = std::string("edge-1");
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& access = result.value().config.logging->access;
+  ASSERT_TRUE(access.has_value());
+  EXPECT_EQ(access->queueLimit, 65536u);
+  ASSERT_EQ(access->sinks.size(), 1u);
+  const auto& resolved = access->sinks[0];
+  EXPECT_EQ(std::get<AccessLogFileOutput>(resolved.output).path, "-");
+  EXPECT_EQ(resolved.batchRecords, 256u);
+  EXPECT_EQ(resolved.classFormats.at("request"), "$schema $time $event $req");
+  EXPECT_EQ(resolved.eventFormats.at("FETCH"), "$schema $time $event $fetch_ms");
+  EXPECT_THAT(result.value().warnings, ::testing::Not(::testing::Contains(HasSubstr("relay_id"))));
+  // Without an access_log block, every sink takes every class.
+  const auto& serviceLog = result.value().config.services.at("default").accessLog;
+  for (const auto* accessLog : {&access->serviceDefaults, &serviceLog}) {
+    EXPECT_EQ(accessLog->sessionSample, 1.0);
+    EXPECT_EQ(accessLog->periodicSample, 1.0);
+    EXPECT_EQ(accessLog->periodicIntervalMs, 5000u);
+    ASSERT_EQ(accessLog->sinks.size(), 1u);
+    EXPECT_EQ(accessLog->sinks[0].name, "main");
+    EXPECT_TRUE(accessLog->sinks[0].events.empty());
+    EXPECT_FALSE(accessLog->sinks[0].errorsOnly);
+  }
+}
+
+ParsedAccessLogSinkSelection selectSink(std::string name) {
+  ParsedAccessLogSinkSelection selection;
+  selection.name = std::move(name);
+  return selection;
+}
+
+ParsedAccessLogSampleConfig
+samples(std::optional<double> session, std::optional<double> periodic = std::nullopt) {
+  ParsedAccessLogSampleConfig sample;
+  sample.session = session;
+  sample.periodic = periodic;
+  return sample;
+}
+
+ParsedAccessLogSampleConfig sessionSample(double rate) {
+  return samples(rate);
+}
+
+TEST(ResolveConfig, AccessLogServiceOverridesTheDefaults) {
+  auto cfg = withAccessSinks({makeAccessSink("control"), makeAccessSink("errors")});
+  ParsedAccessLogServiceConfig defaults;
+  defaults.sample = samples(0.1, 0.5);
+  defaults.periodic_interval_ms = 2000u;
+  auto errors = selectSink("errors");
+  errors.errors_only = true;
+  errors.unsampled_errors = false;
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("control"), errors};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+
+  auto acme = makeAuthorityService({makeExactAuthorityMatch("acme.example")});
+  ParsedAccessLogServiceConfig acmeLog;
+  acmeLog.sample = samples(std::nullopt, 0.25);
+  auto control = selectSink("control");
+  control.events = std::vector<std::string>{"session"};
+  control.peer_classes = std::vector<std::string>{"participant"};
+  acmeLog.sinks = std::vector<ParsedAccessLogSinkSelection>{control};
+  acme.access_log = std::move(acmeLog);
+  cfg.services.value().emplace("acme", std::move(acme));
 
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasValue()) << result.error();
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, Not(HasSubstr("Picoquic listener")));
+  const auto& config = result.value().config;
+  const auto& fallback = config.logging->access->serviceDefaults;
+  EXPECT_EQ(fallback.sessionSample, 0.1);
+  ASSERT_EQ(fallback.sinks.size(), 2u);
+  EXPECT_TRUE(fallback.sinks[1].errorsOnly);
+  EXPECT_TRUE(fallback.sinks[0].unsampledErrors);
+  EXPECT_FALSE(fallback.sinks[1].unsampledErrors);
+  EXPECT_EQ(config.services.at("default").accessLog.sinks.size(), 2u);
+  EXPECT_EQ(fallback.periodicSample, 0.5);
+  EXPECT_EQ(fallback.periodicIntervalMs, 2000u);
+  // acme keeps the default session sample and interval and replaces the default sinks.
+  const auto& acmeResolved = config.services.at("acme").accessLog;
+  EXPECT_EQ(acmeResolved.sessionSample, 0.1);
+  EXPECT_EQ(acmeResolved.periodicSample, 0.25);
+  EXPECT_EQ(acmeResolved.periodicIntervalMs, 2000u);
+  ASSERT_EQ(acmeResolved.sinks.size(), 1u);
+  EXPECT_EQ(acmeResolved.sinks[0].name, "control");
+  EXPECT_EQ(acmeResolved.sinks[0].events, (std::vector<std::string>{"session"}));
+  EXPECT_EQ(acmeResolved.sinks[0].peerClasses, (std::vector<std::string>{"participant"}));
+}
+
+TEST(ResolveConfig, AccessLogServiceInheritsTheDefaultSinksOrTurnsThemOff) {
+  auto cfg = withAccessSinks({makeAccessSink("control"), makeAccessSink("errors")});
+  ParsedAccessLogServiceConfig defaults;
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("errors")};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+  ParsedAccessLogServiceConfig sampleOnly;
+  sampleOnly.sample = sessionSample(0.5);
+  cfg.services.value().at("default").access_log = std::move(sampleOnly);
+  auto off = makeAuthorityService({makeExactAuthorityMatch("off.example")});
+  ParsedAccessLogServiceConfig offLog;
+  offLog.sinks = std::vector<ParsedAccessLogSinkSelection>{};
+  off.access_log = std::move(offLog);
+  cfg.services.value().emplace("off", std::move(off));
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& services = result.value().config.services;
+  const auto& inherited = services.at("default").accessLog;
+  EXPECT_EQ(inherited.sessionSample, 0.5);
+  ASSERT_EQ(inherited.sinks.size(), 1u);
+  EXPECT_EQ(inherited.sinks[0].name, "errors");
+  EXPECT_TRUE(services.at("off").accessLog.sinks.empty());
+}
+
+TEST(ResolveConfig, AccessLogServiceSinksNeedLoggingAccess) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedAccessLogServiceConfig serviceLog;
+  serviceLog.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("main")};
+  cfg.services.value().at("default").access_log = std::move(serviceLog);
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("sink 'main': not defined in logging.access_log.sinks"));
+}
+
+TEST(ResolveConfig, AccessLogRejectsBadServiceSelections) {
+  auto cfg = withAccessSinks({makeAccessSink()});
+  ParsedAccessLogServiceConfig defaults;
+  defaults.sample = samples(1.5, -1.0);
+  defaults.periodic_interval_ms = 0u;
+  auto bad = selectSink("main");
+  bad.events = std::vector<std::string>{"session", "nope", "internal", "LOG_DROPPED"};
+  bad.peer_classes = std::vector<std::string>{"participant", "relay_peer"};
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{bad, selectSink("main")};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+  ParsedAccessLogServiceConfig serviceLog;
+  serviceLog.sinks = std::vector<ParsedAccessLogSinkSelection>{selectSink("mian")};
+  cfg.services.value().at("default").access_log = std::move(serviceLog);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("service_defaults.access_log: sample.session must be in"));
+  EXPECT_THAT(result.error(), HasSubstr("sample.periodic must be in [0.0, 1.0]"));
+  EXPECT_THAT(result.error(), HasSubstr("periodic_interval_ms must be >= 1"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'nope'"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'internal'"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'LOG_DROPPED'"));
+  EXPECT_THAT(result.error(), HasSubstr("sink 'main': listed more than once"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown peer class 'relay_peer'"));
+  EXPECT_THAT(result.error(), Not(HasSubstr("unknown peer class 'participant'")));
+  EXPECT_THAT(
+      result.error(),
+      HasSubstr("service 'default' access_log sink 'mian': not defined in logging.access_log.sinks")
+  );
+}
+
+ParsedAdminAccessLogSink adminSink(std::string name, std::optional<bool> errorsOnly = {}) {
+  ParsedAdminAccessLogSink sink;
+  sink.name = std::move(name);
+  sink.errors_only = errorsOnly;
+  return sink;
+}
+
+TEST(ResolveConfig, AccessLogAdminSelectsSinksForTheAdminClass) {
+  auto cfg = withAccessSinks({makeAccessSink("main"), makeAccessSink("audit")});
+  ParsedAdminAccessLogConfig adminLog;
+  adminLog.sinks =
+      std::vector<ParsedAdminAccessLogSink>{adminSink("main"), adminSink("audit", true)};
+  cfg.admin.value()->access_log = std::move(adminLog);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& sinks = result.value().config.admin->accessLogSinks;
+  ASSERT_EQ(sinks.size(), 2u);
+  EXPECT_EQ(sinks[0].name, "main");
+  EXPECT_EQ(sinks[0].events, (std::vector<std::string>{"admin"}));
+  EXPECT_FALSE(sinks[0].errorsOnly);
+  EXPECT_EQ(sinks[1].name, "audit");
+  EXPECT_TRUE(sinks[1].errorsOnly);
+}
+
+TEST(ResolveConfig, AccessLogAdminSinksAreOffByDefault) {
+  auto result = resolveConfig(withAccessSinks({makeAccessSink()}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.admin->accessLogSinks.empty());
+}
+
+TEST(ResolveConfig, AccessLogRejectsBadAdminSelections) {
+  auto cfg = withAccessSinks({makeAccessSink()});
+  ParsedAdminAccessLogConfig adminLog;
+  adminLog.sinks = std::vector<ParsedAdminAccessLogSink>{
+      adminSink("main"),
+      adminSink("main"),
+      adminSink("mian")
+  };
+  cfg.admin.value()->access_log = std::move(adminLog);
+  ParsedAccessLogServiceConfig defaults;
+  auto selection = selectSink("main");
+  selection.events = std::vector<std::string>{"admin", "ADMIN"};
+  defaults.sinks = std::vector<ParsedAccessLogSinkSelection>{selection};
+  cfg.service_defaults.value()->access_log = std::move(defaults);
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("admin.access_log sink 'main': listed more than once"));
+  EXPECT_THAT(
+      result.error(),
+      HasSubstr("admin.access_log sink 'mian': not defined in logging.access_log.sinks")
+  );
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'admin'"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown event or class 'ADMIN'"));
+}
+
+TEST(ResolveConfig, AccessLogWarnsWithoutRelayId) {
+  auto result = resolveConfig(withAccessSinks({makeAccessSink()}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, ::testing::Contains(HasSubstr("relay_id is not set")));
+}
+
+TEST(ResolveConfig, AccessLogRejectsBadTemplatesAndNames) {
+  auto bad = makeAccessSink("bad");
+  ParsedAccessLogFormatConfig format;
+  format.session = std::string("$time $session");
+  format.event = std::map<std::string, std::string>{{"WHATEVER", "$event"}};
+  bad.format = std::move(format);
+  auto result = resolveConfig(withAccessSinks({std::move(bad), makeAccessSink("bad")}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("format.session: template must include $event"));
+  EXPECT_THAT(result.error(), HasSubstr("format.event: unknown event 'WHATEVER'"));
+  EXPECT_THAT(result.error(), HasSubstr("duplicate sink name"));
+}
+
+TEST(ResolveConfig, AccessLogVarsWorkInTemplates) {
+  auto sink = makeAccessSink();
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$schema $time $event $region $req");
+  sink.format = std::move(format);
+  auto cfg = withAccessSinks({std::move(sink)});
+  cfg.logging.value()->access_log.value()->vars =
+      std::map<std::string, std::string>{{"region", "us-east-1"}};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.logging->access->vars.at("region"), "us-east-1");
+
+  cfg.logging.value()->access_log.value()->vars =
+      std::map<std::string, std::string>{{"Region", "x"}, {"host", "y"}, {"pop", "a b"}};
+  result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("access_log.vars.Region: a name uses only a-z, 0-9 and _"));
+  EXPECT_THAT(result.error(), HasSubstr("access_log.vars.host: the name is a built-in variable"));
+  EXPECT_THAT(result.error(), HasSubstr("access_log.vars.pop: a value must be non-empty"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown variable $region"));
+}
+
+TEST(ResolveConfig, AccessLogRejectsTemplatesWithDifferentPrefixes) {
+  auto sink = makeAccessSink();
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$time $event $req");
+  sink.format = std::move(format);
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("must match up to and including $event"));
+}
+
+TEST(ResolveConfig, AccessLogRequiresAFile) {
+  auto sink = makeAccessSink();
+  sink.file = std::nullopt;
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("an output is required"));
+}
+
+ParsedAccessLogSinkConfig makeOtlpSink(
+    std::string endpoint = "http://collector:4318/v1/logs",
+    std::optional<std::vector<std::string>> fields = std::nullopt
+) {
+  auto sink = makeAccessSink();
+  sink.file = std::nullopt;
+  ParsedAccessLogOtlpConfig otlp;
+  otlp.endpoint = std::move(endpoint);
+  otlp.fields = std::move(fields);
+  sink.otlp = std::move(otlp);
+  return sink;
+}
+
+TEST(ResolveConfig, AccessLogResolvesAnOtlpSink) {
+  auto sink =
+      makeOtlpSink("http://collector:4318/v1/logs", std::vector<std::string>{"bytes", "status"});
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& output =
+      std::get<AccessLogOtlpOutput>(result.value().config.logging->access->sinks[0].output);
+  EXPECT_EQ(output.endpoint, "http://collector:4318/v1/logs");
+  EXPECT_EQ(output.timeoutMs, 5000u);
+  EXPECT_EQ(output.fields, (std::vector<std::string>{"bytes", "status"}));
+}
+
+TEST(ResolveConfig, AccessLogRejectsABadOtlpSink) {
+  auto both = makeOtlpSink();
+  both.file = std::string("-");
+  auto result = resolveConfig(withAccessSinks({std::move(both)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("set one output"));
+
+  auto sink = makeOtlpSink("collector:4318", std::vector<std::string>{"nope"});
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$event");
+  sink.format = std::move(format);
+  result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("otlp.endpoint must be"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown variable 'nope'"));
+  EXPECT_THAT(result.error(), HasSubstr("does not take a format"));
+
+  for (const char* endpoint : {"http://", "https://:4318/v1/logs", "http://[]/v1/logs"}) {
+    result = resolveConfig(withAccessSinks({makeOtlpSink(endpoint)}));
+    ASSERT_TRUE(result.hasError()) << endpoint;
+    EXPECT_THAT(result.error(), HasSubstr("otlp.endpoint must be"));
   }
+  EXPECT_TRUE(
+      resolveConfig(withAccessSinks({makeOtlpSink("https://[::1]:4318/v1/logs")})).hasValue()
+  );
+}
+
+TEST(ResolveConfig, AccessLogRejectsANanSampleRate) {
+  auto cfg = withAccessSinks({makeAccessSink()});
+  ParsedAccessLogServiceConfig serviceLog;
+  serviceLog.sample = sessionSample(std::numeric_limits<double>::quiet_NaN());
+  cfg.services.value().at("default").access_log = std::move(serviceLog);
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("sample.session must be in [0.0, 1.0]"));
+}
+
+TEST(ResolveConfig, AccessLogKeepsAQueueLimitWithoutSinks) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedAccessLogConfig access;
+  access.queue_limit = 1024u;
+  ParsedLoggingConfig logging;
+  logging.access_log = std::move(access);
+  cfg.logging = std::move(logging);
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  ASSERT_TRUE(result.value().config.logging->access.has_value());
+  EXPECT_EQ(result.value().config.logging->access->queueLimit, 1024u);
+}
+
+TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
+  auto sink = makeAccessSink();
+  sink.file = std::string("/nonexistent-moqx-dir/access.log");
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("does not exist"));
 }
 
 } // namespace

@@ -41,8 +41,8 @@ DOMAIN=relay.example.com ./scripts/moqx-run.sh --sudo
 # 3. Pin a single draft (e.g. force draft-18)
 ./scripts/moqx-run.sh --insecure --moqt-versions 18
 
-# 4. Different port / endpoint
-./scripts/moqx-run.sh --insecure --port 5433 --endpoint /relay
+# 4. Different port
+./scripts/moqx-run.sh --insecure --port 5433
 
 # 5. Validate the config without serving
 ./scripts/moqx-run.sh --subcmd validate-config
@@ -58,7 +58,6 @@ DOMAIN=relay.example.com ./scripts/moqx-run.sh --sudo
 | QUIC stack | mvfst | `--quic-stack mvfst\|picoquic` |
 | listen port | 4433 | `--port` |
 | admin port | 8000 | `--admin-port` |
-| endpoint | `/moq-relay` | `--endpoint` |
 | MoQT drafts | 16,18,22 (server-pref order) | `--moqt-versions` |
 | IO threads | 4 | `--threads` |
 | congestion control | bbr | `--cc` |

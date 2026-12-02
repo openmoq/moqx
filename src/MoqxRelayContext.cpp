@@ -5,6 +5,8 @@
  */
 
 #include "MoqxRelayContext.h"
+#include "MoqxRelaySession.h"
+#include "logging/access/MoQSessionAccessLog.h"
 #include "peering/MoqPeeringBackend.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/AuthFilters.h"
@@ -120,6 +122,12 @@ std::vector<std::shared_ptr<MoQExtension>> MoqxRelayContext::makeServerExtension
   return extensions;
 }
 
+std::string_view MoqxRelayContext::accessLogPeerClass(const ClientSetup& clientSetup) const {
+  return getRelayHopID() && clientSetup.params.hasParam(MoQClusterExtension::kHopIdOption)
+             ? logging::kAccessLogRelayPeer
+             : logging::kAccessLogParticipant;
+}
+
 void MoqxRelayContext::addService(
     const std::string& name,
     const config::ServiceConfig& svc,
@@ -182,7 +190,7 @@ makeUpstreamVerifier(const config::UpstreamTlsConfig& tls) {
 }
 
 void MoqxRelayContext::initUpstreams(folly::EventBase* workerEvb) {
-  CHECK(workerEvb) << "initUpstreams: workerEvb must not be null";
+  XCHECK(workerEvb) << "initUpstreams: workerEvb must not be null";
   workerEvb_ = workerEvb;
   for (auto& [name, entry] : services_) {
     entry.peering->start(workerEvb);
@@ -320,12 +328,60 @@ void MoqxRelayContext::initThreadStatsCollectors(
   }
 }
 
-void MoqxRelayContext::onNewSession(std::shared_ptr<MoQSession> clientSession) {
+void MoqxRelayContext::onNewSession(
+    const ListenerMatcher& listener,
+    std::shared_ptr<MoQSession> clientSession
+) {
   auto& collector = *tlStatsCollector_;
   if (collector) {
     clientSession->setPublisherStatsCallback(collector->publisherCallback());
     clientSession->setSubscriberStatsCallback(collector->subscriberCallback());
     collector->onSessionStart();
+  }
+  if (accessLog_) {
+    if (auto* session = dynamic_cast<MoqxRelaySession*>(clientSession.get())) {
+      auto context = std::make_shared<logging::AccessLogSessionContext>(
+          accessLog_,
+          logging::AccessLogOpenedBy::Peer
+      );
+      // Only a WebTransport session has a path before CLIENT_SETUP.
+      std::optional<std::string_view> matchedName;
+      if (!clientSession->getPath().empty()) {
+        matchedName = listener.match(clientSession->getAuthority(), clientSession->getPath());
+      }
+      context->setup(
+          logging::accessLogSource(clientSession, {}, session->localAddress()),
+          logging::accessLogSetup(
+              *clientSession,
+              std::string(matchedName.value_or("")),
+              std::string(logging::kAccessLogParticipant)
+          )
+      );
+      session->setAccessLogContext(std::move(context));
+    }
+  }
+}
+
+void MoqxRelayContext::setAccessLog(std::shared_ptr<logging::AccessLog> accessLog) {
+  accessLog_ = accessLog->enabled() ? std::move(accessLog) : nullptr;
+  for (auto& [name, entry] : services_) {
+    entry.peering->setAccessLog(accessLog_, name);
+  }
+}
+
+void MoqxRelayContext::onSetupRejected(
+    const ListenerMatcher& listener,
+    const std::shared_ptr<MoQSession>& session,
+    SessionCloseErrorCode error
+) {
+  if (auto accessLogContext = MoqxRelaySession::accessLogContextOf(*session)) {
+    auto matchedName = listener.match(session->getAuthority(), session->getPath());
+    accessLogContext->update(logging::accessLogSetup(
+        *session,
+        std::string(matchedName.value_or("")),
+        std::string(logging::kAccessLogParticipant)
+    ));
+    accessLogContext->writeSetup(logging::AccessLogStatus::Rejected, folly::to_underlying(error));
   }
 }
 
@@ -346,19 +402,15 @@ MoqxRelayContext::ListenerMatcher::match(std::string_view authority, std::string
   return matcher_->match(authority, path);
 }
 
-std::vector<std::string> MoqxRelayContext::ListenerMatcher::exactPaths() const {
-  if (!matcher_) {
-    return {};
-  }
-  return matcher_->allExactPaths();
-}
-
 void MoqxRelayContext::onSessionEnd(
     const ListenerMatcher& listener,
     std::shared_ptr<MoQSession> session
 ) {
   if (auto& collector = *tlStatsCollector_) {
     collector->onSessionEnd();
+  }
+  if (auto accessLogContext = MoqxRelaySession::accessLogContextOf(*session)) {
+    accessLogContext->writeSessionEnd(logging::accessLogCloseCode(*session));
   }
   // The session belongs to whichever service its authority+path matched at setup.
   if (auto name = listener.match(session->getAuthority(), session->getPath())) {
@@ -380,9 +432,38 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::validateAu
     std::shared_ptr<MoQSession> session
 ) {
   // Match service by authority + path
+  auto matchedName = listener.match(session->getAuthority(), session->getPath());
+  auto accessLogContext = MoqxRelaySession::accessLogContextOf(*session);
+  if (accessLogContext) {
+    accessLogContext->update(logging::accessLogSetup(
+        *session,
+        std::string(matchedName.value_or("")),
+        std::string(accessLogPeerClass(clientSetup))
+    ));
+  }
+  auto result = authorizeSession(listener, clientSetup, session, matchedName, accessLogContext);
+  if (accessLogContext) {
+    if (result.hasValue()) {
+      accessLogContext->writeSetup(logging::AccessLogStatus::Ok);
+    } else {
+      accessLogContext->writeSetup(
+          logging::AccessLogStatus::Rejected,
+          folly::to_underlying(result.error())
+      );
+    }
+  }
+  return result;
+}
+
+folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeSession(
+    const ListenerMatcher& listener,
+    const ClientSetup& clientSetup,
+    const std::shared_ptr<MoQSession>& session,
+    std::optional<std::string_view> matchedName,
+    std::shared_ptr<logging::AccessLogSessionContext> accessLogContext
+) {
   const auto& authority = session->getAuthority();
   const auto& path = session->getPath();
-  auto matchedName = listener.match(authority, path);
   if (!matchedName) {
     XLOG(ERR) << "No service matched on listener '" << listener.name()
               << "' authority=" << authority << " path=" << path;
@@ -393,7 +474,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::validateAu
   // createPublisher/SubscriberFilter wraps the relay in cross-exec filters when
   // the service runs on a dedicated relay thread.
   auto it = services_.find(*matchedName);
-  CHECK(it != services_.end()) << "Service '" << *matchedName << "' matched but no entry found";
+  XCHECK(it != services_.end()) << "Service '" << *matchedName << "' matched but no entry found";
   auto& entry = it->second;
   auto grants = auth::authenticateSetup(*entry.verifier, clientSetup.params);
   if (grants.hasError()) {
@@ -431,7 +512,8 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::validateAu
       std::move(pub),
       std::move(sub),
       entry.relay->getRelayExec(),
-      entry.peering.get()
+      entry.peering.get(),
+      std::move(accessLogContext)
   );
   session->setPublishHandler(participant);
   session->setSubscribeHandler(std::move(participant));

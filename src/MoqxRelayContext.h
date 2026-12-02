@@ -34,6 +34,11 @@
 
 namespace openmoq::moqx {
 
+namespace logging {
+class AccessLog;
+class AccessLogSessionContext;
+} // namespace logging
+
 class MoqPeeringCore;
 
 // Returns nullptr to use the system CAs. Throws if tls.ca_cert cannot be loaded.
@@ -90,9 +95,6 @@ public:
     // Matches only the services bound to this listener.
     std::optional<std::string_view> match(std::string_view authority, std::string_view path) const;
 
-    // Unique exact paths of the services bound to this listener.
-    std::vector<std::string> exactPaths() const;
-
   private:
     friend class MoqxRelayContext;
     ListenerMatcher(std::string name, const ServiceMatcher* matcher)
@@ -131,6 +133,10 @@ public:
   std::optional<uint64_t> getRelayHopID() const {
     return cluster_ ? std::optional<uint64_t>(cluster_->hopID) : std::nullopt;
   }
+
+  // The access log peer_class: relay-peer when this relay and clientSetup both declare a MoQ
+  // Cluster HOP_ID.
+  std::string_view accessLogPeerClass(const moxygen::ClientSetup& clientSetup) const;
 
   // The extensions every listener adds: MoQ Cluster when it is enabled, and Top
   // Tracks so subscribers may send TOP_TRACKS_FILTER.
@@ -197,8 +203,17 @@ public:
 
   // --- Delegation targets for MoqxRelayServer virtual overrides ---
 
-  void onNewSession(std::shared_ptr<moxygen::MoQSession> session);
+  void onNewSession(const ListenerMatcher& listener, std::shared_ptr<moxygen::MoQSession> session);
   void onSessionEnd(const ListenerMatcher& listener, std::shared_ptr<moxygen::MoQSession> session);
+  // The server rejected the setup before validateAuthority ran.
+  void onSetupRejected(
+      const ListenerMatcher& listener,
+      const std::shared_ptr<moxygen::MoQSession>& session,
+      moxygen::SessionCloseErrorCode error
+  );
+
+  // Must run before any listener accepts sessions.
+  void setAccessLog(std::shared_ptr<logging::AccessLog> accessLog);
 
   // Must run after setStatsRegistry and before any listener accepts sessions.
   // initTrackStats=false skips per-track counting entirely, leaving the
@@ -215,6 +230,14 @@ public:
   );
 
 private:
+  folly::Expected<folly::Unit, moxygen::SessionCloseErrorCode> authorizeSession(
+      const ListenerMatcher& listener,
+      const moxygen::ClientSetup& clientSetup,
+      const std::shared_ptr<moxygen::MoQSession>& session,
+      std::optional<std::string_view> matchedName,
+      std::shared_ptr<logging::AccessLogSessionContext> accessLogContext
+  );
+
   void addService(
       const std::string& name,
       const config::ServiceConfig& svc,
@@ -240,6 +263,7 @@ private:
   // Process-wide moq-fabric state. Null when the method is cluster.
   // The destructor disarms it while the relays in services_ are still alive.
   std::shared_ptr<MoqPeeringCore> moqPeering_;
+  std::shared_ptr<logging::AccessLog> accessLog_;
 };
 
 } // namespace openmoq::moqx

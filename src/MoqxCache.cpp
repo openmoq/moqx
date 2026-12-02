@@ -1560,6 +1560,16 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetch(
   auto lastMaybe = standalone->end.prev();
   XCHECK(lastMaybe) << "exclusive end must be > {0, 0}";
   AbsoluteLocation last = *lastMaybe;
+  // The cached Largest Object is final only after END_OF_TRACK. A live track is
+  // checked against the forwarder in MoqxRelay::fetchImpl.
+  if (track->endOfTrack && track->largestGroupAndObject &&
+      *track->largestGroupAndObject < standalone->start) {
+    co_return folly::makeUnexpected(FetchError{
+        fetch.requestID,
+        FetchErrorCode::INVALID_RANGE,
+        "Fetch starts after the Largest Object"
+    });
+  }
   if (track->largestGroupAndObject &&
       (track->liveWritebackCount > 0 || last <= *track->largestGroupAndObject)) {
     // we can immediately return fetch OK

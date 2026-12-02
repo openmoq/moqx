@@ -13,6 +13,8 @@
 #include <folly/logging/xlog.h>
 #include <moxygen/openmoq/transport/pico/PicoTransportConfig.h>
 
+#include <algorithm>
+
 using namespace moxygen;
 
 namespace openmoq::moqx {
@@ -20,7 +22,7 @@ namespace openmoq::moqx {
 namespace {
 
 moxygen::PicoTransportConfig picoTransportConfigFromQuicConfig(const config::QuicConfig& quic) {
-  return moxygen::PicoTransportConfig{
+  moxygen::PicoTransportConfig cfg{
       .maxData = quic.maxData,
       .maxStreamData = quic.maxStreamData,
       .maxUniStreams = quic.maxUniStreams,
@@ -33,6 +35,15 @@ moxygen::PicoTransportConfig picoTransportConfigFromQuicConfig(const config::Qui
       .defaultDatagramPriority = quic.defaultDatagramPriority,
       .ccAlgo = quic.ccAlgo,
   };
+  if (quic.statelessResetSecret) {
+    // picoquic takes a 16-byte seed: the first bytes of the listener's secret.
+    auto& seed = cfg.resetSeed.emplace();
+    static_assert(
+        std::tuple_size_v<std::decay_t<decltype(seed)>> <= config::kStatelessResetSecretBytes
+    );
+    std::copy_n(quic.statelessResetSecret->begin(), seed.size(), seed.begin());
+  }
+  return cfg;
 }
 
 std::string resolveCert(const config::ListenerConfig& cfg) {
@@ -73,13 +84,13 @@ MoqxPicoRelayServer::MoqxPicoRelayServer(
     : MoQPicoQuicShardedServer(
           resolveCert(listenerCfg),
           resolveKey(listenerCfg),
-          listenerCfg.endpoint,
+          std::string(kAnyEndpoint),
           listenerCfg.moqtVersions,
           picoTransportConfigFromQuicConfig(listenerCfg.quic),
           moxygen::PicoWebTransportConfig{
               .enableWebTransport = true,
               .enableQuicTransport = true,
-              .wtEndpoints = context->listenerMatcher(listenerCfg.name).exactPaths(),
+              .wtEndpoints = {std::string(kAnyEndpoint)},
               // pico doesn't support session flow control, so limit to one per connection
               .wtMaxSessions = 1,
           }
@@ -134,7 +145,7 @@ void MoqxPicoRelayServer::start(const folly::SocketAddress& /*addr*/) {
 }
 
 void MoqxPicoRelayServer::onNewSession(std::shared_ptr<MoQSession> clientSession) {
-  context_->onNewSession(std::move(clientSession));
+  context_->onNewSession(listenerMatcher_, std::move(clientSession));
 }
 
 void MoqxPicoRelayServer::terminateClientSession(std::shared_ptr<MoQSession> session) {
@@ -149,6 +160,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxPicoRelayServer::validat
 ) {
   auto base = MoQPicoQuicShardedServer::validateAuthority(clientSetup, negotiatedVersion, session);
   if (!base.hasValue()) {
+    context_->onSetupRejected(listenerMatcher_, session, base.error());
     return base;
   }
   return context_
@@ -157,11 +169,13 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxPicoRelayServer::validat
 
 std::shared_ptr<MoQSession> MoqxPicoRelayServer::createSession(
     folly::MaybeManagedPtr<proxygen::WebTransport> wt,
+    uint64_t negotiatedVersion,
     std::shared_ptr<MoQExecutor> executor
 ) {
-  return std::make_shared<MoqxRelaySession>(
+  return MoqxRelaySession::make(
       listenerMatcher_.name(),
       folly::MaybeManagedPtr<proxygen::WebTransport>(std::move(wt)),
+      negotiatedVersion,
       *this,
       std::move(executor)
   );

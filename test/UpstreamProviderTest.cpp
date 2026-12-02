@@ -274,7 +274,7 @@ TEST_F(UpstreamClusterTest, NegotiatesClusterOnDraft18) {
         auto session = provider_->currentSession();
         EXPECT_NE(session, nullptr);
         if (session) {
-          EXPECT_EQ(getDraftMajorVersion(*session->getNegotiatedVersion()), 18u);
+          EXPECT_EQ(getDraftMajorVersion(session->getNegotiatedVersion()), 18u);
           EXPECT_TRUE(moxygen::MoQClusterExtension::isNegotiated(*session));
           EXPECT_EQ(moxygen::MoQClusterExtension::peerHopID(*session), kServerHop);
         }
@@ -307,10 +307,8 @@ TEST_F(UpstreamProviderTest, ConnectsWithDraft18) {
         co_await provider_->start();
         auto session = provider_->currentSession();
         EXPECT_NE(session, nullptr);
-        auto version = session ? session->getNegotiatedVersion() : std::nullopt;
-        EXPECT_TRUE(version.has_value());
-        if (version) {
-          EXPECT_EQ(getDraftMajorVersion(*version), 18u);
+        if (session) {
+          EXPECT_EQ(getDraftMajorVersion(session->getNegotiatedVersion()), 18u);
         }
       }(),
       &clientEvb()
@@ -490,7 +488,8 @@ TEST_F(UpstreamProviderTest, PeerSubNsHandshakeOnConnect) {
       /*relayExec=*/nullptr,
       std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>(),
       /*onConnect=*/
-      [](std::shared_ptr<MoQSession> session) -> folly::coro::Task<void> {
+      [](std::shared_ptr<MoQSession> session,
+         std::shared_ptr<logging::AccessLogSessionContext>) -> folly::coro::Task<void> {
         auto result = co_await session->subscribeNamespace(makePeerSubNs("test-relay-id"), nullptr);
         EXPECT_TRUE(result.hasValue());
       }
@@ -745,7 +744,8 @@ TEST_F(UpstreamProviderTest, OnDisconnectHookFires) {
       /*relayExec=*/nullptr,
       std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>(),
       /*onConnect=*/
-      [state](std::shared_ptr<MoQSession>) -> folly::coro::Task<void> {
+      [state](std::shared_ptr<MoQSession>, std::shared_ptr<logging::AccessLogSessionContext>)
+          -> folly::coro::Task<void> {
         ++state->connects;
         co_return;
       },
@@ -890,7 +890,10 @@ TEST_F(UpstreamProviderTest, StopDuringOnConnectKeepsHookAlive) {
       /*relayExec=*/nullptr,
       std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>(),
       /*onConnect=*/
-      [marker, &entered, &release](std::shared_ptr<MoQSession>) -> folly::coro::Task<void> {
+      [marker,
+       &entered,
+       &release](std::shared_ptr<MoQSession>, std::shared_ptr<logging::AccessLogSessionContext>)
+          -> folly::coro::Task<void> {
         entered.post();
         co_await release;
         ++*marker;
@@ -921,7 +924,9 @@ TEST_F(UpstreamProviderTest, StopDuringOnConnectFailsSubscribe) {
       /*relayExec=*/nullptr,
       std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>(),
       /*onConnect=*/
-      [&entered, &release](std::shared_ptr<MoQSession>) -> folly::coro::Task<void> {
+      [&entered,
+       &release](std::shared_ptr<MoQSession>, std::shared_ptr<logging::AccessLogSessionContext>)
+          -> folly::coro::Task<void> {
         entered.post();
         co_await release;
       }
@@ -1071,9 +1076,11 @@ protected:
     relay_->setPeering(peering_.get());
     relay_->setReciprocalPeerHandler(peering_->reciprocalMoqtPeerHandler());
 
-    auto onConnect = [peering = peering_.get(),
-                      relayExec = relay_->getRelayExec()](std::shared_ptr<MoQSession> session
-                     ) -> folly::coro::Task<void> {
+    auto onConnect =
+        [peering = peering_.get(),
+         relayExec = relay_->getRelayExec(
+         )](std::shared_ptr<MoQSession> session,
+            std::shared_ptr<logging::AccessLogSessionContext>) -> folly::coro::Task<void> {
       co_await peering->onUpstreamConnect(SessionParticipant::makeParticipant(session, relayExec));
     };
     auto onDisconnect = [peering = peering_.get()](std::shared_ptr<MoQSession> session) {
@@ -1094,11 +1101,9 @@ protected:
 
     // Mock sessions representing two downstream subscribers.
     subSession1_ = std::make_shared<NiceMock<moxygen::test::MockMoQSession>>(clientExec());
-    ON_CALL(*subSession1_, getNegotiatedVersion())
-        .WillByDefault(Return(std::optional<uint64_t>(kVersionDraft16)));
+    ON_CALL(*subSession1_, getNegotiatedVersion()).WillByDefault(Return(kVersionDraft16));
     subSession2_ = std::make_shared<NiceMock<moxygen::test::MockMoQSession>>(clientExec());
-    ON_CALL(*subSession2_, getNegotiatedVersion())
-        .WillByDefault(Return(std::optional<uint64_t>(kVersionDraft16)));
+    ON_CALL(*subSession2_, getNegotiatedVersion()).WillByDefault(Return(kVersionDraft16));
   }
 
   void TearDown() override {

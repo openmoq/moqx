@@ -221,6 +221,8 @@ moxygen::SubscribeRequest makeUpstreamSubReq(
   if (moxygen::getDraftMajorVersion(upstream.version) >= 18) {
     base.params.eraseAllParamsOfType(moxygen::TrackRequestParamKey::RENDEZVOUS_TIMEOUT);
   }
+  // A downstream's SUBGROUP_DELIVERY_TIMEOUT applies to its own subscription only.
+  base.params.eraseAllParamsOfType(moxygen::TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT);
   base.priority = kDefaultUpstreamPriority;
   base.groupOrder.reset();
   base.filter = moxygen::LocationFilter::nextObject();
@@ -767,7 +769,7 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
   auto& localReg = localRegistry();
   auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
   auto crossExec =
-      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter));
+      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter), fwd);
   bool removeOnEmpty = kind == InstallKind::FromSubscribe;
   auto callback =
       std::make_shared<LocalForwarderCallback>(&localReg, ftn, std::move(crossExec), removeOnEmpty);
@@ -1310,7 +1312,8 @@ public:
   // letting in-flight this-capturing lambdas there run first (FIFO).
   void setFilter(std::shared_ptr<CrossExecFilter> filter) { crossExecFilter_ = std::move(filter); }
 
-  void onEmpty(const moxygen::FullTrackName& /*ftn*/) override {
+  void
+  onEmpty(const moxygen::FullTrackName& /*ftn*/, const moxygen::MoQForwarder* /*source*/) override {
     channelSub_.detach(channelId_);
     // handle_ pins the chain (localFwd → callbacks → handle_ → CrossExecFilter → localFwd).
     // removeChannelSubscriber drops the publisher's ref but not this; in the replace
@@ -1323,14 +1326,22 @@ public:
     }
   }
 
-  void forwardChanged(const moxygen::FullTrackName&, bool forward) override {
+  void forwardChanged(
+      const moxygen::FullTrackName&,
+      const moxygen::MoQForwarder* /*source*/,
+      bool forward
+  ) override {
     if (!handle_) {
       return;
     }
     launchUpdate(channelSub_.exec(), doSubscribeUpdate(handle_, forward));
   }
 
-  void newGroupRequested(const moxygen::FullTrackName&, uint64_t group) override {
+  void newGroupRequested(
+      const moxygen::FullTrackName&,
+      const moxygen::MoQForwarder* /*source*/,
+      uint64_t group
+  ) override {
     if (!handle_) {
       return;
     }
@@ -1627,11 +1638,10 @@ public:
   void unsubscribeTracks() override { release(); }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate reqUpdate) override {
-    // Draft-18 Section 10.9.2 allows REQUEST_UPDATE for SUBSCRIBE_TRACKS to update
-    // the TRACK_NAMESPACE_PREFIX parameter. However, moxygen's MoQSession::onRequestUpdate()
-    // only routes REQUEST_UPDATE to SUBSCRIBE and FETCH handles, not SUBSCRIBE_TRACKS.
-    // This is a moxygen limitation; when fixed upstream, we can implement prefix updates here
-    // by removing and re-adding the subscription with the new prefix, checking for overlaps.
+    // MOQT lets REQUEST_UPDATE change a SUBSCRIBE_TRACKS' TRACK_NAMESPACE_PREFIX, but
+    // MoQSession::onRequestUpdate() routes REQUEST_UPDATE only to SUBSCRIBE and FETCH.
+    // Once moxygen fixes that, remove and re-add the subscription with the new prefix,
+    // checking for overlaps.
     co_return folly::makeUnexpected(
         RequestError{
             reqUpdate.requestID,
@@ -3045,6 +3055,18 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
         FetchError({fetch.requestID, FetchErrorCode::DOES_NOT_EXIST, "no upstream for fetch"})
     );
   }
+  // A live track's Largest Object is the forwarder's; the cache can lag behind it.
+  if (standalone && fetchView && fetchView->isReady && fetchView->forwarder &&
+      !excludedFromSubscription(exclusion, fetch.fullTrackName)) {
+    auto largest = co_await fetchView->forwarder.co_with([](MoQForwarder& forwarder) {
+      return forwarder.largest();
+    });
+    if (largest && *largest && **largest < standalone->start) {
+      co_return folly::makeUnexpected(FetchError(
+          {fetch.requestID, FetchErrorCode::INVALID_RANGE, "Fetch starts after the Largest Object"}
+      ));
+    }
+  }
   fetch.priority = kDefaultUpstreamPriority;
 
   if (!cache_ || joining) {
@@ -3151,13 +3173,14 @@ MoqxRelay::trackStatusImpl(TrackStatus trackStatus) {
 }
 
 void MoqxRelay::onEmpty(MoQForwarder* forwarder) {
-  onEmptyImpl(forwarder->fullTrackName());
+  onEmptyImpl(forwarder->fullTrackName(), forwarder);
 }
 
-void MoqxRelay::onEmptyImpl(const FullTrackName& ftn) {
+void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  if (!upstreamView) {
+  // A replaced publication can empty after another has taken its name.
+  if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
 
@@ -3184,13 +3207,17 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn) {
 }
 
 void MoqxRelay::forwardChanged(MoQForwarder* forwarder, bool forward) {
-  forwardChangedImpl(forwarder->fullTrackName(), forward);
+  forwardChangedImpl(forwarder->fullTrackName(), forwarder, forward);
 }
 
-void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
+void MoqxRelay::forwardChangedImpl(
+    const FullTrackName& ftn,
+    const MoQForwarder* source,
+    bool forward
+) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  if (!upstreamView) {
+  if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
   // A subscribe still in flight already carries this forward value. A PUBLISH
@@ -3211,7 +3238,7 @@ void MoqxRelay::forwardChangedImpl(const FullTrackName& ftn, bool forward) {
 }
 
 void MoqxRelay::newGroupRequested(MoQForwarder* forwarder, uint64_t group) {
-  newGroupRequestedImpl(forwarder->fullTrackName(), group);
+  newGroupRequestedImpl(forwarder->fullTrackName(), forwarder, group);
 }
 
 // beginFill must run on the session's executor. Posting there keeps the fill stream
@@ -3251,11 +3278,15 @@ void MoqxRelay::serveFill(std::shared_ptr<TrackConsumer> consumer, Fetch fetch) 
   );
 }
 
-void MoqxRelay::newGroupRequestedImpl(const FullTrackName& ftn, uint64_t group) {
+void MoqxRelay::newGroupRequestedImpl(
+    const FullTrackName& ftn,
+    const MoQForwarder* source,
+    uint64_t group
+) {
   XDCHECK(onRelayExec());
   auto upstreamView = registry_.getUpstreamView(ftn);
-  // Check if handle is still valid (publisher may have terminated)
-  if (!upstreamView || !upstreamView->upstreamLive) {
+  // The publisher may have terminated, or another may have taken its name.
+  if (!upstreamView || !upstreamView->upstreamLive || !upstreamView->forwarder.refersTo(source)) {
     XLOG(DBG4) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - publisher terminated";
     return;
   }

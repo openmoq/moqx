@@ -1,3 +1,5 @@
+# yaml-language-server: $schema=config.schema.json
+# Outside the repo, replace the path above with https://raw.githubusercontent.com/openmoq/moqx/v<version>/config.schema.json
 # moqx relay configuration
 # See: moqx dump-config-schema | scripts/dev/config-schema-to-markdown.sh
 
@@ -19,11 +21,11 @@ listeners:                    # Map keyed by listener name
       # pkcs12_password_env: MOQX_PKCS12_PASSWORD    # Cloud-vault friendly: read the password from this env var
       # pkcs12_password: "inline-secret"             # Discouraged: persists in the config at rest
       insecure: true          # Skip TLS for local development
-    endpoint: "/moq-relay"    # WebTransport endpoint path
     # moqt_versions: [16, 18, 22] # MOQT draft versions, server preference order (empty = default [16])
     quic:                     # Per-listener QUIC overrides (optional; inherits listener_defaults.quic)
       cc_algo: bbr2           # Congestion control (default: bbr); names differ per stack, see docs/config.md
       # max_data: 33554432    # Override connection flow control window for this listener
+      # stateless_reset_secret_file: /etc/moqx/reset.key  # 64 hex digits (openssl rand -hex 32); clients notice a restart at their next packet
     # mvfst:                  # mvfst transport tunables (optional; picoquic listeners ignore them)
     #   adaptive_loss_time_threshold: true  # Raise the loss time threshold after spurious losses (default: false)
 
@@ -46,6 +48,13 @@ service_defaults:
     max_tokens_per_message: 4            # Caps AUTHORIZATION_TOKEN params of the service's token_type per
                                           # message; a message over the cap is rejected outright, not truncated.
   max_subscription_buffer_kb: 51200      # Required. 50 MB; see docs/config.md#services. 0 is unlimited.
+  # access_log:                          # Which access log records services write (optional)
+  #   sample: { session: 0.1, periodic: 1.0 }  # Fractions of sessions, and of their subscriptions
+  #                                      # with SUB_STATS lines; errors bypass sampling
+  #   periodic_interval_ms: 5000         # Interval between a subscription's SUB_STATS lines
+  #   sinks:                             # Default: every sink in logging.access_log.sinks, every class
+  #     - { name: main, events: [session, request, periodic] }
+  #     - { name: errors, errors_only: true }
 
 services:
   live-streaming:
@@ -66,6 +75,8 @@ services:
       # max_cache_duration_s: 3600         # Override: tighter max TTL for this service
       # default_max_cache_duration_s: 60   # Override: tighter default TTL for this service
       # default_max_cache_duration_s: 0    # Override: opt-in-only for this service
+    # access_log:                 # sample overrides service_defaults key by key; sinks replaces its list
+    #   sample: { session: 1.0 }
     # upstream:                   # Optional: enable relay chaining for this service
     #   url: "moqt://origin.example.com:4433/moq-relay"
     #   tls:
@@ -110,6 +121,9 @@ admin:
   #   # Or a PKCS#12 bundle (mutually exclusive with cert_file/key_file; decrypted in memory):
   #   # pkcs12_file: /path/to/bundle.p12
   #   # pkcs12_password_file: /path/to/password.txt
+  # access_log:               # ADMIN lines to access log sinks (default: only the relay's own log)
+  #   sinks:
+  #     - { name: main }
 
 logging:                    # Logging configuration (optional)
   mlog:                     # MoQ-level structured logging
@@ -119,6 +133,23 @@ logging:                    # Logging configuration (optional)
   qlog:                     # QUIC-level per-connection packet tracing (optional)
     dir: "/tmp/moqx-qlog"          # Output directory; files named <cid_hex>.qlog (mvfst)
     sample_rate: 1.0       # Fraction of connections to log (0.0–1.0, default: 0.0; mvfst only)
+
+  # access_log:             # Access log (optional); see docs/config.md#loggingaccess_log
+  #   vars:                 # Template variables (optional): $region, $pop, $tier
+  #     region: us-east-1
+  #     pop: iad3
+  #     tier: edge
+  #   queue_limit: 65536    # Records queued for the writer before new ones are dropped
+  #   sinks:
+  #     - name: main
+  #       file: "/tmp/moqx-access.log"   # "-" writes to stdout
+  #     - name: errors
+  #       file: "/tmp/moqx-access-errors.log"
+  #     - name: otel
+  #       otlp:                # OTLP/HTTP export to an OpenTelemetry collector, in place of file
+  #         endpoint: "http://localhost:4318/v1/logs"
+  #         timeout_ms: 5000   # Time limit for one POST
+  #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 

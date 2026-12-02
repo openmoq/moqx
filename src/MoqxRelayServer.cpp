@@ -40,8 +40,8 @@ quic::TransportSettings
 buildTransportSettings(const config::QuicConfig& quic, const config::MvfstConfig& mvfst) {
   // Start with MoQServer's optimized defaults, then apply config overrides.
   quic::TransportSettings ts;
-  // WebTransport over HTTP/3 draft-16 section 3.1 requires reset_stream_at.
-  // Advertising support is safe for native MoQT peers that do not enable it.
+  // WebTransport over HTTP/3 requires reset_stream_at; native MoQT peers
+  // that do not enable it are unaffected.
   ts.advertisedReliableResetStreamSupport = true;
   ts.defaultCongestionController = quic::CongestionControlType::Copa;
   ts.pacingEnabled = mvfst.pacingEnabled;
@@ -50,13 +50,16 @@ buildTransportSettings(const config::QuicConfig& quic, const config::MvfstConfig
                                     : quic::QuicBatchingMode::BATCHING_MODE_SENDMMSG;
   ts.maxBatchSize = mvfst.maxConnPacketsSentPerLoop;
   ts.writeConnectionDataPacketsLimit = mvfst.maxConnPacketsSentPerLoop;
-  ts.dataPathType = quic::DataPathType::ContinuousMemory;
   ts.shouldUseWrapperRecvmmsgForBatchRecv = mvfst.useRecvmmsg;
   ts.maxServerRecvPacketsPerLoop = mvfst.maxServerRecvPacketsPerLoop;
   ts.maxRecvBatchSize = mvfst.maxServerRecvPacketsPerLoop;
   ts.numGROBuffers_ = mvfst.numGROBuffers;
   ts.canIgnorePathMTU = mvfst.canIgnorePathMTU;
   ts.useAdaptiveLossTimeThresholds = mvfst.adaptiveLossTimeThreshold;
+  static_assert(config::kStatelessResetSecretBytes == quic::kStatelessResetTokenSecretLength);
+  if (quic.statelessResetSecret) {
+    ts.statelessResetTokenSecret = *quic.statelessResetSecret;
+  }
   ts.advertisedInitialConnectionFlowControlWindow = quic.maxData;
   ts.advertisedInitialBidiLocalStreamFlowControlWindow = quic.maxStreamData;
   ts.advertisedInitialBidiRemoteStreamFlowControlWindow = quic.maxStreamData;
@@ -131,7 +134,7 @@ MoqxRelayServer::MoqxRelayServer(
 )
     : MoQServer(
           buildFizzContext(listenerCfg),
-          listenerCfg.endpoint,
+          std::string(kAnyEndpoint),
           MoQServer::Options{
               .transportSettings = buildTransportSettings(listenerCfg.quic, listenerCfg.mvfst),
               .udpSendBufferBytes = listenerCfg.mvfst.udpSocketBufferBytes,
@@ -187,7 +190,7 @@ void MoqxRelayServer::start(const folly::SocketAddress& /*addr*/) {
 }
 
 void MoqxRelayServer::onNewSession(std::shared_ptr<MoQSession> clientSession) {
-  context_->onNewSession(std::move(clientSession));
+  context_->onNewSession(listenerMatcher_, std::move(clientSession));
 }
 
 void MoqxRelayServer::terminateClientSession(std::shared_ptr<MoQSession> session) {
@@ -203,6 +206,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayServer::validateAut
   // Base class format validation
   auto base = MoQServer::validateAuthority(clientSetup, negotiatedVersion, session);
   if (!base.hasValue()) {
+    context_->onSetupRejected(listenerMatcher_, session, base.error());
     return base;
   }
   return context_
@@ -211,11 +215,13 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayServer::validateAut
 
 std::shared_ptr<MoQSession> MoqxRelayServer::createSession(
     folly::MaybeManagedPtr<proxygen::WebTransport> wt,
+    uint64_t negotiatedVersion,
     std::shared_ptr<MoQExecutor> executor
 ) {
-  return std::make_shared<MoqxRelaySession>(
+  return MoqxRelaySession::make(
       listenerMatcher_.name(),
       folly::MaybeManagedPtr<proxygen::WebTransport>(std::move(wt)),
+      negotiatedVersion,
       *this,
       std::move(executor)
   );

@@ -114,9 +114,15 @@ struct ParsedQuicConfig {
   rfl::Description<
       "Congestion control algorithm (default: bbr). "
       "picoquic: bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno. "
-      "mvfst: bbr, bbr2, bbr2modular, copa, cubic, newreno, none.",
+      "mvfst: bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none.",
       std::optional<std::string>>
       cc_algo;
+  rfl::Description<
+      "File holding the stateless reset secret as 64 hex digits (32 bytes), e.g. from "
+      "`openssl rand -hex 32`. Keeps stateless resets valid across restarts, so clients "
+      "notice a restart at their next packet. Default: a random secret at each start.",
+      std::optional<std::string>>
+      stateless_reset_secret_file;
 };
 
 // mvfst-specific transport tunables organised by CC algorithm.
@@ -131,7 +137,7 @@ struct ParsedMvfstConfig {
       max_cwnd_in_mss;
   rfl::Description<
       "Enable pacing (default: true). "
-      "Required for bbr and bbr2; optional for copa and cubic; "
+      "Required for bbr, bbr2, bbr2modular and bbr3; optional for copa and cubic; "
       "ignored (always off) for newreno and none.",
       std::optional<bool>>
       pacing_enabled;
@@ -294,7 +300,11 @@ using ParsedQuicStack = rfl::Literal<"mvfst", "picoquic", "proxygen_qmux">;
 struct ParsedListenerEntry {
   rfl::Description<"UDP/QUIC transport config", ParsedUdpConfig> udp;
   rfl::Description<"TLS configuration", ParsedListenerTlsConfig> tls;
-  rfl::Description<"WebTransport endpoint path", std::string> endpoint;
+  rfl::Description<
+      "Deprecated and ignored: listeners accept WebTransport on every path, and services' match "
+      "rules route by path",
+      std::optional<std::string>>
+      endpoint;
   rfl::Description<
       "MOQT draft versions: any of 16, 18, 22 in server preference order (empty = default 16)",
       std::optional<std::vector<uint32_t>>>
@@ -374,6 +384,19 @@ struct ParsedCacheConfig {
       default_max_cache_duration_s;
 };
 
+struct ParsedAdminAccessLogSink {
+  rfl::Description<"Sink name, from logging.access_log.sinks", std::string> name;
+  rfl::Description<"Write only failed admin requests (default: false)", std::optional<bool>>
+      errors_only;
+};
+
+struct ParsedAdminAccessLogConfig {
+  rfl::Description<
+      "Access log sinks that admin requests go to",
+      std::vector<ParsedAdminAccessLogSink>>
+      sinks;
+};
+
 struct ParsedAdminConfig {
   rfl::Description<"HTTP admin server port, 1-65535", uint16_t> port;
   rfl::Description<"Bind address", std::string> address;
@@ -391,6 +414,10 @@ struct ParsedAdminConfig {
       "Ceiling on the limit parameter accepted by /metrics/track (default 1000)",
       std::optional<uint32_t>>
       track_metrics_endpoint_max_limit;
+  rfl::Description<
+      "Also write admin requests to access log sinks (default: only the relay's own log)",
+      std::optional<ParsedAdminAccessLogConfig>>
+      access_log;
 };
 
 struct ParsedUpstreamTlsConfig {
@@ -578,6 +605,48 @@ struct ParsedAuthConfig {
       max_tokens_per_message;
 };
 
+struct ParsedAccessLogSampleConfig {
+  rfl::Description<
+      "Fraction of sessions whose non-error records are written (0.0-1.0, default 1.0)",
+      std::optional<double>>
+      session;
+  rfl::Description<
+      "Fraction of a sampled session's subscriptions with SUB_STATS records (0.0-1.0, "
+      "default 1.0)",
+      std::optional<double>>
+      periodic;
+};
+
+struct ParsedAccessLogSinkSelection {
+  rfl::Description<"Sink name, from logging.access_log.sinks", std::string> name;
+  rfl::Description<
+      "Record classes (session, request, periodic), messages, and event names to write "
+      "(default: every class)",
+      std::optional<std::vector<std::string>>>
+      events;
+  rfl::Description<
+      "Only write sessions of these peer classes: participant, relay-peer (default: all)",
+      std::optional<std::vector<std::string>>>
+      peer_classes;
+  rfl::Description<"Write only error records (default: false)", std::optional<bool>> errors_only;
+  rfl::Description<
+      "Write error records from unsampled sessions (default: true)",
+      std::optional<bool>>
+      unsampled_errors;
+};
+
+struct ParsedAccessLogServiceConfig {
+  rfl::Description<"Sampling rates", std::optional<ParsedAccessLogSampleConfig>> sample;
+  rfl::Description<
+      "Interval between a subscription's SUB_STATS records, in ms (default 5000)",
+      std::optional<uint32_t>>
+      periodic_interval_ms;
+  rfl::Description<
+      "Access log sinks that the sessions' records go to (default: every sink, every class)",
+      std::optional<std::vector<ParsedAccessLogSinkSelection>>>
+      sinks;
+};
+
 struct ParsedServiceConfig {
   struct MatchRule {
     struct ExactAuthority {
@@ -641,6 +710,10 @@ struct ParsedServiceConfig {
       "Required here or in service_defaults; overrides service_defaults",
       std::optional<uint32_t>>
       max_subscription_buffer_kb;
+  rfl::Description<
+      "Access log settings; sample overrides service_defaults key by key, sinks replaces its list",
+      std::optional<ParsedAccessLogServiceConfig>>
+      access_log;
 };
 
 struct ParsedListenerDefaultsConfig {
@@ -668,6 +741,10 @@ struct ParsedServiceDefaultsConfig {
       "max_subscription_buffer_kb for services that do not set their own",
       std::optional<uint32_t>>
       max_subscription_buffer_kb;
+  rfl::Description<
+      "Access log settings for services, and for sessions without a service",
+      std::optional<ParsedAccessLogServiceConfig>>
+      access_log;
 };
 
 struct ParsedMLogConfig {
@@ -685,10 +762,66 @@ struct ParsedQLogConfig {
       sample_rate;
 };
 
+struct ParsedAccessLogBatchConfig {
+  rfl::Description<"Records per write (default 256)", std::optional<uint32_t>> records;
+  rfl::Description<
+      "Longest a record waits for a write, in ms (default 1000)",
+      std::optional<uint32_t>>
+      flush_ms;
+};
+
+struct ParsedAccessLogFormatConfig {
+  rfl::Description<"Template for session records", std::optional<std::string>> session;
+  rfl::Description<"Template for request records", std::optional<std::string>> request;
+  rfl::Description<"Template for periodic records", std::optional<std::string>> periodic;
+  rfl::Description<"Template for admin request records", std::optional<std::string>> admin;
+  rfl::Description<
+      "Per-event templates that replace the class template, keyed by event name",
+      std::optional<std::map<std::string, std::string>>>
+      event;
+};
+
+struct ParsedAccessLogOtlpConfig {
+  rfl::Description<"OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs", std::string>
+      endpoint;
+  rfl::Description<"Request timeout in ms (default 5000)", std::optional<uint32_t>> timeout_ms;
+  rfl::Description<
+      "Variables to send as attributes (default: every variable that applies)",
+      std::optional<std::vector<std::string>>>
+      fields;
+};
+
+struct ParsedAccessLogSinkConfig {
+  rfl::Description<"Sink name, unique across access log sinks", std::string> name;
+  rfl::Description<"Output file; \"-\" writes to stdout", std::optional<std::string>> file;
+  rfl::Description<
+      "Export to an OpenTelemetry collector over OTLP/HTTP",
+      std::optional<ParsedAccessLogOtlpConfig>>
+      otlp;
+  rfl::Description<"Write batching", std::optional<ParsedAccessLogBatchConfig>> batch;
+  rfl::Description<
+      "Line templates (default: one per class)",
+      std::optional<ParsedAccessLogFormatConfig>>
+      format;
+};
+
+struct ParsedAccessLogConfig {
+  rfl::Description<
+      "Template variables, such as region or pop, keyed by name",
+      std::optional<std::map<std::string, std::string>>>
+      vars;
+  rfl::Description<
+      "Records queued for the writer before new ones are dropped (default 65536)",
+      std::optional<uint32_t>>
+      queue_limit;
+  rfl::Description<"Access log sinks", std::optional<std::vector<ParsedAccessLogSinkConfig>>> sinks;
+};
+
 struct ParsedLoggingConfig {
   rfl::Description<"MoQ-level (mlog) per-session logging", std::optional<ParsedMLogConfig>> mlog;
   rfl::Description<"QUIC-level (qlog) per-connection logging", std::optional<ParsedQLogConfig>>
       qlog;
+  rfl::Description<"Operator-facing access log", std::optional<ParsedAccessLogConfig>> access_log;
 };
 
 struct ParsedConfig {

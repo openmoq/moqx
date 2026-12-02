@@ -15,14 +15,14 @@
 # on the next reconfigure of an existing build dir. A cached pin would silently
 # shadow the file's value.
 set(MOXYGEN_REPOSITORY "openmoq/moxygen")
-set(MOXYGEN_REV "b421f35d2ec1c9649c19efd04ec93043b4816af8")
+set(MOXYGEN_REV "9563fb1e7acb9c73cbaf405131a5ef932e8231a3")
 
 set(CATAPULT_REPOSITORY "Quicr/catapult")
 set(CATAPULT_REV "2bbf479fe2e65e425624316d335443a8c0fc0507")
 
 # Release tags, not shas — these projects publish stable tagged releases.
 set(YAMLCPP_VERSION "0.8.0")
-set(REFLECTCPP_VERSION "v0.18.0")
+set(REFLECTCPP_VERSION "v0.22.0")
 
 # moq-fabric vendors its own picoquic. libmoqx_peering is a static archive
 # whose copy of those symbols is local, so they do not collide with the

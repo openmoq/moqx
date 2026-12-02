@@ -9,9 +9,11 @@
 #include "auth/Action.h"
 #include "config/MoqPeeringConfig.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <variant>
@@ -61,6 +63,9 @@ struct CacheConfig {
 // ProxygenQmux carries MoQ over QMUX-on-TCP + Fizz TLS, not QUIC/UDP.
 enum class QuicStack { Mvfst, Picoquic, ProxygenQmux };
 
+// Matches quic::kStatelessResetTokenSecretLength.
+inline constexpr size_t kStatelessResetSecretBytes = 32;
+
 struct QuicConfig {
   // Flow control
   uint64_t maxData{67108864};       // connection flow control window (bytes)
@@ -75,6 +80,11 @@ struct QuicConfig {
   uint8_t defaultStreamPriority{2};   // default stream priority
   uint8_t defaultDatagramPriority{1}; // default datagram priority
   std::string ccAlgo{"bbr"};          // congestion control algorithm name
+
+  // This listener's stateless reset secret, derived from statelessResetSecretFile.
+  // Unset: the QUIC stack picks a random one at startup. Never log or serialize the bytes.
+  std::string statelessResetSecretFile;
+  std::optional<std::array<uint8_t, kStatelessResetSecretBytes>> statelessResetSecret;
 };
 
 // mvfst-specific transport tunables organised by congestion-control algorithm.
@@ -172,7 +182,6 @@ struct ListenerConfig {
   std::string name;
   folly::SocketAddress address;
   TlsMode tlsMode;
-  std::string endpoint;
   std::string moqtVersions; // comma-separated string
   QuicStack quicStack{QuicStack::Mvfst};
   QuicConfig quic;   // merged from listener_defaults.quic + per-listener quic override
@@ -226,6 +235,22 @@ struct AuthConfig {
   uint32_t maxTokensPerMessage{0};
 };
 
+// How one service's sessions reach one access log sink.
+struct AccessLogSinkSelectionConfig {
+  std::string name;
+  std::vector<std::string> events;      // class and event names; empty = every class
+  std::vector<std::string> peerClasses; // empty = all
+  bool errorsOnly{false};
+  bool unsampledErrors{true};
+};
+
+struct AccessLogServiceConfig {
+  double sessionSample{1.0};
+  double periodicSample{1.0};
+  uint32_t periodicIntervalMs{5000};
+  std::vector<AccessLogSinkSelectionConfig> sinks;
+};
+
 struct ServiceConfig {
   struct MatchEntry {
     struct ExactAuthority {
@@ -256,6 +281,7 @@ struct ServiceConfig {
   AuthConfig auth;
   std::vector<UpstreamConfig> upstreams; // exclusive with upstream
   uint32_t maxSubscriptionBufferKb{0};   // 0 = unlimited
+  AccessLogServiceConfig accessLog;
 };
 
 inline uint64_t subscriptionBufferBytes(const ServiceConfig& svc) {
@@ -268,6 +294,7 @@ struct AdminConfig {
   bool trackMetricsEnabled{false};
   uint32_t trackMetricsLimit{10};
   uint32_t trackMetricsMaxLimit{1000};
+  std::vector<AccessLogSinkSelectionConfig> accessLogSinks;
 };
 
 struct MLogConfig {
@@ -280,9 +307,39 @@ struct QLogConfig {
   float sampleRate{1.0f}; // fraction of connections to log (0.0–1.0); mvfst only
 };
 
+// Each output type is its own config key.
+struct AccessLogFileOutput {
+  std::string path; // "-" = stdout
+};
+struct AccessLogOtlpOutput {
+  std::string endpoint;
+  uint32_t timeoutMs{5000};
+  std::vector<std::string> fields; // empty = every variable that applies
+};
+using AccessLogOutput = std::variant<AccessLogFileOutput, AccessLogOtlpOutput>;
+
+// Template texts are validated by the resolver and parsed again when the sinks are built.
+struct AccessLogSinkConfig {
+  std::string name;
+  AccessLogOutput output;
+  uint32_t batchRecords{256};
+  uint32_t flushMs{1000};
+  std::map<std::string, std::string> classFormats; // class name -> template
+  std::map<std::string, std::string> eventFormats; // event name -> template
+};
+
+struct AccessLogConfig {
+  uint32_t queueLimit{65536};
+  std::map<std::string, std::string> vars; // name -> value, printed by $name
+  std::vector<AccessLogSinkConfig> sinks;
+  // For sessions without a service.
+  AccessLogServiceConfig serviceDefaults;
+};
+
 struct LoggingConfig {
   std::optional<MLogConfig> mlog;
   std::optional<QLogConfig> qlog;
+  std::optional<AccessLogConfig> access;
 };
 
 struct Config {

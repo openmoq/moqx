@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include <folly/FileUtil.h>
+#include <folly/ScopeGuard.h>
 #include <folly/SocketAddress.h>
 #include <folly/String.h>
 
@@ -25,12 +26,16 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
 #include "config/PeerEndpoint.h"
 #include "config/Pkcs12.h"
+#include "logging/access/AccessLogTemplate.h"
+#include "logging/access/TemplateEncoder.h"
 
 namespace openmoq::moqx::config {
 
@@ -375,6 +380,14 @@ void validateListener(
       errors,
       warnings
   );
+
+  if (listener.endpoint.value()) {
+    warnings.push_back(
+        "Listener '" + listener.name.value() +
+        "': endpoint is deprecated and ignored; the listener accepts WebTransport on every path, "
+        "and services' match rules route by path"
+    );
+  }
 
   const bool picoquic = parseQuicStack(listener.quic_stack.value()) == QuicStack::Picoquic;
   if (picoquic && listener.tls.value().insecure.value()) {
@@ -895,6 +908,320 @@ void validateService(
   validateServiceAuth(name, svc, config, mergedAuths, errors, warnings);
 }
 
+// A service's sessions do not write the admin or internal classes.
+bool isAccessLogEventOrClass(const std::string& name) {
+  if (name == logging::kAccessLogMessages) {
+    return true;
+  }
+  auto sessionClass = [](logging::AccessLogClass cls) {
+    return cls != logging::AccessLogClass::Admin && cls != logging::AccessLogClass::Internal;
+  };
+  if (auto event = logging::parseAccessLogEvent(name)) {
+    return sessionClass(logging::accessLogClass(*event));
+  }
+  auto cls = logging::parseAccessLogClass(name);
+  return cls && sessionClass(*cls);
+}
+
+void validateAccessLogTemplate(
+    const std::string& label,
+    const std::string& text,
+    const logging::AccessLogStaticVars& vars,
+    std::vector<std::string>& errors
+) {
+  auto tmpl = logging::AccessLogTemplate::parse(text, vars);
+  if (tmpl.hasError()) {
+    errors.push_back(label + ": " + tmpl.error());
+  }
+}
+
+const ParsedAccessLogConfig* accessLogSection(const ParsedLoggingConfig* logging) {
+  if (!logging || !logging->access_log.value()) {
+    return nullptr;
+  }
+  return &*logging->access_log.value();
+}
+
+void validateAccessLog(
+    const ParsedAccessLogConfig& access,
+    bool relayIdSet,
+    std::vector<std::string>& errors,
+    std::vector<std::string>& warnings
+) {
+  const auto vars = access.vars.value().value_or(logging::AccessLogStaticVars{});
+  for (const auto& [name, value] : vars) {
+    const std::string label = "logging.access_log.vars." + name;
+    if (name.empty() ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) {
+      errors.push_back(label + ": a name uses only a-z, 0-9 and _");
+    } else if (logging::findAccessLogVar(name)) {
+      errors.push_back(label + ": the name is a built-in variable");
+    }
+    // A value prints as literal text, so it must not split a field.
+    if (value.empty() || std::any_of(value.begin(), value.end(), [](unsigned char c) {
+          return c <= ' ' || c == 0x7f;
+        })) {
+      errors.push_back(label + ": a value must be non-empty, without spaces or control bytes");
+    }
+  }
+  if (access.queue_limit.value().value_or(1) == 0) {
+    errors.push_back("logging.access_log.queue_limit must be >= 1");
+  }
+  const auto& sinks = access.sinks.value();
+  if (!sinks || sinks->empty()) {
+    return;
+  }
+  if (sinks->size() > 64) {
+    errors.push_back("logging.access_log supports at most 64 sinks");
+  }
+  if (!relayIdSet) {
+    warnings.push_back(
+        "logging.access_log: relay_id is not set, so records carry a random relay_id per start"
+    );
+  }
+  std::unordered_set<std::string> names;
+  for (const auto& sink : *sinks) {
+    const auto& name = sink.name.value();
+    const std::string label = "logging.access_log sink '" + name + "'";
+    if (name.empty()) {
+      errors.push_back("logging.access_log: every sink needs a name");
+    } else if (!names.insert(name).second) {
+      errors.push_back(label + ": duplicate sink name");
+    }
+    const auto& file = sink.file.value();
+    const auto& otlp = sink.otlp.value();
+    if (file && otlp) {
+      errors.push_back(label + ": set one output (file or otlp)");
+    } else if (otlp) {
+      proxygen::URL url(otlp->endpoint.value());
+      if (!url.isValid() || !url.hasHost() ||
+          (url.getScheme() != "http" && url.getScheme() != "https")) {
+        errors.push_back(label + ": otlp.endpoint must be an http:// or https:// URL with a host");
+      }
+      if (otlp->timeout_ms.value().value_or(1) == 0) {
+        errors.push_back(label + ": otlp.timeout_ms must be >= 1");
+      }
+      for (const auto& field : otlp->fields.value().value_or(std::vector<std::string>{})) {
+        if (!logging::findAccessLogVar(field)) {
+          errors.push_back(label + ": otlp.fields: unknown variable '" + field + "'");
+        }
+      }
+      if (sink.format.value()) {
+        errors.push_back(label + ": an otlp sink does not take a format");
+      }
+    } else if (!file || file->empty()) {
+      errors.push_back(label + ": an output is required (file or otlp)");
+    } else if (*file != "-") {
+      auto parent = std::filesystem::path(*file).parent_path();
+      std::error_code ec;
+      if (!parent.empty() && !std::filesystem::is_directory(parent, ec)) {
+        errors.push_back(label + ": directory '" + parent.string() + "' does not exist");
+      }
+    }
+    if (auto batch = sink.batch.value()) {
+      if (batch->records.value().value_or(1) == 0) {
+        errors.push_back(label + ": batch.records must be >= 1");
+      }
+      if (batch->flush_ms.value().value_or(1) == 0) {
+        errors.push_back(label + ": batch.flush_ms must be >= 1");
+      }
+    }
+    if (auto format = sink.format.value()) {
+      auto errorsBefore = errors.size();
+      std::map<std::string, std::string> classFormats;
+      const std::pair<const char*, const std::optional<std::string>&> classes[] = {
+          {"session", format->session.value()},
+          {"request", format->request.value()},
+          {"periodic", format->periodic.value()},
+          {"admin", format->admin.value()},
+      };
+      for (const auto& [cls, text] : classes) {
+        if (text) {
+          validateAccessLogTemplate(label + " format." + cls, *text, vars, errors);
+          classFormats[cls] = *text;
+        }
+      }
+      const auto& eventFormats = format->event.value();
+      if (eventFormats) {
+        for (const auto& [event, text] : *eventFormats) {
+          if (!logging::parseAccessLogEvent(event)) {
+            errors.push_back(label + ": format.event: unknown event '" + event + "'");
+            continue;
+          }
+          validateAccessLogTemplate(label + " format.event." + event, text, vars, errors);
+        }
+      }
+      // With every template valid, check that they share one prefix through $event.
+      if (errors.size() == errorsBefore) {
+        auto encoder = logging::makeTemplateEncoder(
+            classFormats,
+            eventFormats.value_or(std::map<std::string, std::string>{}),
+            vars
+        );
+        if (encoder.hasError()) {
+          errors.push_back(label + ": format: " + encoder.error());
+        }
+      }
+    }
+  }
+}
+
+std::vector<std::string> accessLogSinkNames(const ParsedAccessLogConfig* access) {
+  std::vector<std::string> names;
+  if (access) {
+    for (const auto& sink :
+         access->sinks.value().value_or(std::vector<ParsedAccessLogSinkConfig>{})) {
+      names.push_back(sink.name.value());
+    }
+  }
+  return names;
+}
+
+// label is "service_defaults.access_log" or "service 'name' access_log".
+void validateAccessLogService(
+    const std::string& label,
+    const ParsedAccessLogServiceConfig& accessLog,
+    const std::vector<std::string>& sinkNames,
+    std::vector<std::string>& errors
+) {
+  if (auto sample = accessLog.sample.value()) {
+    if (auto rate = sample->session.value(); rate && !(*rate >= 0.0 && *rate <= 1.0)) {
+      errors.push_back(label + ": sample.session must be in [0.0, 1.0]");
+    }
+    if (auto rate = sample->periodic.value(); rate && !(*rate >= 0.0 && *rate <= 1.0)) {
+      errors.push_back(label + ": sample.periodic must be in [0.0, 1.0]");
+    }
+  }
+  if (accessLog.periodic_interval_ms.value().value_or(1) == 0) {
+    errors.push_back(label + ": periodic_interval_ms must be >= 1");
+  }
+  std::unordered_set<std::string> seen;
+  for (const auto& selection :
+       accessLog.sinks.value().value_or(std::vector<ParsedAccessLogSinkSelection>{})) {
+    const auto& name = selection.name.value();
+    const std::string sinkLabel = label + " sink '" + name + "'";
+    if (std::find(sinkNames.begin(), sinkNames.end(), name) == sinkNames.end()) {
+      errors.push_back(sinkLabel + ": not defined in logging.access_log.sinks");
+    } else if (!seen.insert(name).second) {
+      errors.push_back(sinkLabel + ": listed more than once");
+    }
+    for (const auto& event : selection.events.value().value_or(std::vector<std::string>{})) {
+      if (!isAccessLogEventOrClass(event)) {
+        errors.push_back(sinkLabel + ": unknown event or class '" + event + "'");
+      }
+    }
+    for (const auto& peerClass :
+         selection.peer_classes.value().value_or(std::vector<std::string>{})) {
+      if (peerClass != logging::kAccessLogParticipant &&
+          peerClass != logging::kAccessLogRelayPeer) {
+        errors.push_back(sinkLabel + ": unknown peer class '" + peerClass + "'");
+      }
+    }
+  }
+}
+
+// A service's sample and interval override the defaults key by key, and its sinks list
+// replaces theirs. Without a list anywhere, every sink takes every class of events.
+AccessLogServiceConfig resolveAccessLogService(
+    const ParsedAccessLogServiceConfig* defaults,
+    const ParsedAccessLogServiceConfig* service,
+    const std::vector<std::string>& sinkNames
+) {
+  AccessLogServiceConfig resolved;
+  const std::vector<ParsedAccessLogSinkSelection>* sinks = nullptr;
+  for (const auto* layer : {defaults, service}) {
+    if (!layer) {
+      continue;
+    }
+    if (auto sample = layer->sample.value()) {
+      resolved.sessionSample = sample->session.value().value_or(resolved.sessionSample);
+      resolved.periodicSample = sample->periodic.value().value_or(resolved.periodicSample);
+    }
+    resolved.periodicIntervalMs =
+        layer->periodic_interval_ms.value().value_or(resolved.periodicIntervalMs);
+    if (const auto& list = layer->sinks.value()) {
+      sinks = &*list;
+    }
+  }
+  if (!sinks) {
+    for (const auto& name : sinkNames) {
+      resolved.sinks.push_back(AccessLogSinkSelectionConfig{.name = name});
+    }
+    return resolved;
+  }
+  for (const auto& parsed : *sinks) {
+    resolved.sinks.push_back(AccessLogSinkSelectionConfig{
+        .name = parsed.name.value(),
+        .events = parsed.events.value().value_or(std::vector<std::string>{}),
+        .peerClasses = parsed.peer_classes.value().value_or(std::vector<std::string>{}),
+        .errorsOnly = parsed.errors_only.value().value_or(false),
+        .unsampledErrors = parsed.unsampled_errors.value().value_or(true),
+    });
+  }
+  return resolved;
+}
+
+const ParsedAccessLogServiceConfig* serviceDefaultsAccessLog(const ParsedConfig& config) {
+  const auto& defaults = config.service_defaults.value();
+  if (!defaults || !defaults->access_log.value()) {
+    return nullptr;
+  }
+  return &*defaults->access_log.value();
+}
+
+std::optional<AccessLogConfig> resolveAccessLog(
+    const ParsedAccessLogConfig* parsedAccess,
+    const ParsedAccessLogServiceConfig* serviceDefaults
+) {
+  if (!parsedAccess) {
+    return std::nullopt;
+  }
+  const auto& sinks = parsedAccess->sinks.value();
+  const auto& queueLimit = parsedAccess->queue_limit.value();
+  if ((!sinks || sinks->empty()) && !queueLimit) {
+    return std::nullopt;
+  }
+  AccessLogConfig access;
+  access.queueLimit = queueLimit.value_or(access.queueLimit);
+  access.vars = parsedAccess->vars.value().value_or(std::map<std::string, std::string>{});
+  for (const auto& parsed : sinks.value_or(std::vector<ParsedAccessLogSinkConfig>{})) {
+    AccessLogSinkConfig sink;
+    sink.name = parsed.name.value();
+    if (auto otlp = parsed.otlp.value()) {
+      AccessLogOtlpOutput output;
+      output.endpoint = otlp->endpoint.value();
+      output.timeoutMs = otlp->timeout_ms.value().value_or(output.timeoutMs);
+      output.fields = otlp->fields.value().value_or(std::vector<std::string>{});
+      sink.output = std::move(output);
+    } else {
+      sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};
+    }
+    if (auto batch = parsed.batch.value()) {
+      sink.batchRecords = batch->records.value().value_or(sink.batchRecords);
+      sink.flushMs = batch->flush_ms.value().value_or(sink.flushMs);
+    }
+    if (auto format = parsed.format.value()) {
+      if (auto t = format->session.value()) {
+        sink.classFormats["session"] = *t;
+      }
+      if (auto t = format->request.value()) {
+        sink.classFormats["request"] = *t;
+      }
+      if (auto t = format->periodic.value()) {
+        sink.classFormats["periodic"] = *t;
+      }
+      if (auto t = format->admin.value()) {
+        sink.classFormats["admin"] = *t;
+      }
+      sink.eventFormats = format->event.value().value_or(std::map<std::string, std::string>{});
+    }
+    access.sinks.push_back(std::move(sink));
+  }
+  access.serviceDefaults =
+      resolveAccessLogService(serviceDefaults, nullptr, accessLogSinkNames(parsedAccess));
+  return access;
+}
+
 std::string generateRelayID() {
   std::random_device rd;
   const uint64_t val = (static_cast<uint64_t>(rd()) << 32) | static_cast<uint64_t>(rd());
@@ -936,6 +1263,8 @@ void applyQuicOverride(QuicConfig& base, const ParsedQuicConfig& overlay) {
     base.defaultDatagramPriority = *v;
   if (auto v = overlay.cc_algo.value())
     base.ccAlgo = *v;
+  if (auto v = overlay.stateless_reset_secret_file.value())
+    base.statelessResetSecretFile = *v;
 }
 
 // Merge listener_defaults.quic and per-listener quic override into a resolved QuicConfig.
@@ -1085,11 +1414,11 @@ void validateQuicConfig(
   static const std::unordered_set<std::string> kPicoCcAlgos =
       {"bbr", "bbr1", "c4", "cubic", "dcubic", "fast", "newreno", "prague", "reno"};
   static const std::unordered_set<std::string> kMvfstCcAlgos =
-      {"bbr", "bbr2", "bbr2modular", "copa", "cubic", "newreno", "none"};
+      {"bbr", "bbr2", "bbr2modular", "bbr3", "copa", "cubic", "newreno", "none"};
   const auto& validAlgos = (stack == QuicStack::Picoquic) ? kPicoCcAlgos : kMvfstCcAlgos;
   const auto& validList = (stack == QuicStack::Picoquic)
                               ? "bbr, bbr1, c4, cubic, dcubic, fast, newreno, prague, reno"
-                              : "bbr, bbr2, bbr2modular, copa, cubic, newreno, none";
+                              : "bbr, bbr2, bbr2modular, bbr3, copa, cubic, newreno, none";
   if (!validAlgos.count(quic.ccAlgo)) {
     errors.push_back(
         context + " quic: cc_algo '" + quic.ccAlgo +
@@ -1097,6 +1426,65 @@ void validateQuicConfig(
         " (valid: " +
         validList + ")"
     );
+  }
+}
+
+// Sets quic.statelessResetSecret to HMAC-SHA256(file secret, listenerAddr).
+// Neither stack mixes the port into its tokens, so listeners sharing one file
+// would otherwise issue identical tokens. qmux runs over TCP and has no
+// stateless reset.
+void resolveStatelessResetSecret(
+    QuicConfig& quic,
+    QuicStack stack,
+    const std::string& listenerAddr,
+    const std::string& context,
+    std::vector<std::string>& errors
+) {
+  const auto& path = quic.statelessResetSecretFile;
+  if (path.empty() || stack == QuicStack::ProxygenQmux) {
+    return;
+  }
+  constexpr size_t kMaxSecretFileBytes = 4096;
+  std::string contents;
+  std::string bytes;
+  auto wipe = folly::makeGuard([&] {
+    OPENSSL_cleanse(contents.data(), contents.size());
+    OPENSSL_cleanse(bytes.data(), bytes.size());
+  });
+  // One byte past the cap tells a file that fits from a longer one.
+  if (!folly::readFile(path.c_str(), contents, kMaxSecretFileBytes + 1)) {
+    errors.push_back(context + " quic: failed to read stateless_reset_secret_file '" + path + "'");
+    return;
+  }
+  if (contents.size() > kMaxSecretFileBytes) {
+    errors.push_back(
+        context + " quic: stateless_reset_secret_file '" + path + "' is larger than " +
+        std::to_string(kMaxSecretFileBytes) + " bytes"
+    );
+    return;
+  }
+  auto hex = folly::trimWhitespace(contents);
+  if (hex.size() != 2 * kStatelessResetSecretBytes || !folly::unhexlify(hex, bytes)) {
+    errors.push_back(
+        context + " quic: stateless_reset_secret_file '" + path +
+        "' must hold 64 hex digits (32 bytes)"
+    );
+    return;
+  }
+  auto& secret = quic.statelessResetSecret.emplace();
+  unsigned int len = 0;
+  if (!HMAC(
+          EVP_sha256(),
+          bytes.data(),
+          static_cast<int>(bytes.size()),
+          reinterpret_cast<const unsigned char*>(listenerAddr.data()),
+          listenerAddr.size(),
+          secret.data(),
+          &len
+      ) ||
+      len != secret.size()) {
+    quic.statelessResetSecret.reset();
+    errors.push_back(context + " quic: failed to derive the stateless reset secret");
   }
 }
 
@@ -1141,49 +1529,6 @@ void validateMvfstConfig(
   }
 }
 
-// For pico listeners, h3zero routes WebTransport CONNECT by prefix-up-to-'?'
-// path matching. Only exact service paths can be registered as WT endpoints;
-// prefix-path service rules will not route any pico connections.
-void validatePicoServicePaths(
-    const std::string& listenerName,
-    const std::map<std::string, ParsedServiceConfig>& services,
-    const std::unordered_map<std::string, std::vector<std::string>>& serviceListeners,
-    std::vector<std::string>& warnings
-) {
-  auto listenerLabel = "Picoquic listener '" + listenerName + "'";
-
-  size_t exactPathCount = 0;
-  for (const auto& [svcName, svc] : services) {
-    const auto& bound = serviceListeners.at(svcName);
-    if (std::find(bound.begin(), bound.end(), listenerName) == bound.end()) {
-      continue;
-    }
-    const auto& matchRules = svc.match.value();
-    for (size_t j = 0; j < matchRules.size(); ++j) {
-      matchRules[j].path.value().visit([&](const auto& alt) {
-        using P = std::decay_t<decltype(alt)>;
-        if constexpr (std::is_same_v<P, ParsedServiceConfig::MatchRule::PrefixPath>) {
-          warnings.push_back(
-              listenerLabel + ": service '" + svcName + "' match[" + std::to_string(j) +
-              "] has prefix path '" + alt.prefix.value() +
-              "' — pico listeners only support exact path routing; "
-              "clients using this prefix may fail to connect."
-          );
-        } else {
-          ++exactPathCount;
-        }
-      });
-    }
-  }
-  if (exactPathCount == 0) {
-    warnings.push_back(
-        listenerLabel +
-        ": no exact-path service match rules found — "
-        "no WebTransport endpoints will be registered and all client connections will be rejected."
-    );
-  }
-}
-
 ListenerConfig resolveListener(
     const ParsedListenerConfig& listener,
     const QuicConfig& quic,
@@ -1206,7 +1551,6 @@ ListenerConfig resolveListener(
       .name = listener.name.value(),
       .address = folly::SocketAddress(sock.address.value(), sock.port.value()),
       .tlsMode = std::move(tlsMode),
-      .endpoint = listener.endpoint.value(),
       .moqtVersions = moqtVersionsToString(listener),
       .quicStack = quicStack,
       .quic = quic,
@@ -1249,7 +1593,8 @@ ServiceConfig resolveService(
     std::vector<std::string> listeners,
     const ParsedCacheConfig& cache,
     const std::optional<ParsedAuthConfig>& auth,
-    uint32_t maxSubscriptionBufferKb
+    uint32_t maxSubscriptionBufferKb,
+    AccessLogServiceConfig accessLog
 ) {
   std::vector<ServiceConfig::MatchEntry> entries;
   for (const auto& entry : svc.match.value()) {
@@ -1273,6 +1618,7 @@ ServiceConfig resolveService(
       .auth = resolveAuth(auth),
       .upstreams = std::move(upstreams),
       .maxSubscriptionBufferKb = maxSubscriptionBufferKb,
+      .accessLog = std::move(accessLog),
   };
 }
 
@@ -1623,7 +1969,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   std::vector<MvfstConfig> mergedMvfstConfigs;
   std::vector<std::optional<TlsMaterial>> listenerTlsMaterials;
   std::vector<std::string> listenerNames; // unique, in config.listeners order
-  std::unordered_set<std::string> picoListenerNames;
   if (config.listeners.value().listForm()) {
     warnings.push_back("listeners: the list form is deprecated; key each listener by its name");
   }
@@ -1638,9 +1983,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         errors.push_back(
             "Listener name '" + listener.name.value() + "' is used by several listeners"
         );
-      }
-      if (parseQuicStack(listener.quic_stack.value()) == QuicStack::Picoquic) {
-        picoListenerNames.insert(listener.name.value());
       }
       validateListener(listener, errors, warnings);
       // Transcode any PKCS#12 bundle now (skipped for insecure listeners) so a
@@ -1663,6 +2005,13 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       auto quic = mergeQuicConfig(quicDefaults, listener.quic.value());
       const auto stack = parseQuicStack(listener.quic_stack.value());
       validateQuicConfig(quic, stack, "Listener '" + listener.name.value() + "'", errors, warnings);
+      resolveStatelessResetSecret(
+          quic,
+          stack,
+          addr,
+          "Listener '" + listener.name.value() + "'",
+          errors
+      );
       mergedQuicConfigs.push_back(quic);
       mergedMvfstConfigs.push_back(mergeMvfstConfig(mvfstDefaults, listener.mvfst.value()));
       // mvfst tunables don't apply to picoquic (PicoTransportConfig) or qmux
@@ -1676,11 +2025,11 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         );
         if (!mergedMvfstConfigs.back().pacingEnabled) {
           const auto& cc = quic.ccAlgo;
-          if (cc == "bbr" || cc == "bbr2" || cc == "bbr2modular") {
+          if (cc == "bbr" || cc == "bbr2" || cc == "bbr2modular" || cc == "bbr3") {
             errors.push_back(
                 "Listener '" + listener.name.value() +
                 "': mvfst: pacing_enabled: false is incompatible with cc_algo '" + cc +
-                "' (bbr, bbr2, and bbr2modular require pacing)"
+                "' (bbr, bbr2, bbr2modular, and bbr3 require pacing)"
             );
           }
         }
@@ -1738,8 +2087,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       warnings.push_back(
           "Listener '" + name + "': no service is available on it; all sessions are rejected"
       );
-    } else if (picoListenerNames.contains(name)) {
-      validatePicoServicePaths(name, services, serviceListeners, warnings);
     }
   }
 
@@ -1775,6 +2122,43 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         }
       }
     }
+    if (const auto* access = accessLogSection(&logging)) {
+      validateAccessLog(*access, config.relay_id.value().has_value(), errors, warnings);
+    }
+  }
+  const ParsedLoggingConfig* loggingSection =
+      config.logging.value() ? &*config.logging.value() : nullptr;
+  const auto accessLogSinks = accessLogSinkNames(accessLogSection(loggingSection));
+  const auto* accessLogDefaults = serviceDefaultsAccessLog(config);
+  if (accessLogDefaults) {
+    validateAccessLogService(
+        "service_defaults.access_log",
+        *accessLogDefaults,
+        accessLogSinks,
+        errors
+    );
+  }
+  for (const auto& [name, svc] : config.services.value()) {
+    if (const auto& accessLog = svc.access_log.value()) {
+      validateAccessLogService(
+          "service '" + name + "' access_log",
+          *accessLog,
+          accessLogSinks,
+          errors
+      );
+    }
+  }
+  if (const auto& admin = config.admin.value(); admin && admin->access_log.value()) {
+    std::unordered_set<std::string> seen;
+    for (const auto& sink : admin->access_log.value()->sinks.value()) {
+      const auto& name = sink.name.value();
+      const std::string label = "admin.access_log sink '" + name + "'";
+      if (std::find(accessLogSinks.begin(), accessLogSinks.end(), name) == accessLogSinks.end()) {
+        errors.push_back(label + ": not defined in logging.access_log.sinks");
+      } else if (!seen.insert(name).second) {
+        errors.push_back(label + ": listed more than once");
+      }
+    }
   }
 
   validatePeeringSelection(config, errors, warnings);
@@ -1798,7 +2182,12 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
             std::move(serviceListeners.at(name)),
             mergedCaches.at(name),
             auth,
-            *mergedSubscriptionBufferKb(svc, config)
+            *mergedSubscriptionBufferKb(svc, config),
+            resolveAccessLogService(
+                accessLogDefaults,
+                svc.access_log.value() ? &*svc.access_log.value() : nullptr,
+                accessLogSinks
+            )
         )
     );
   }
@@ -1837,6 +2226,15 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         );
       }
       resolved.trackMetricsMaxLimit = *maxLimit;
+    }
+    if (const auto& accessLog = adminOptional->access_log.value()) {
+      for (const auto& sink : accessLog->sinks.value()) {
+        resolved.accessLogSinks.push_back(AccessLogSinkSelectionConfig{
+            .name = sink.name.value(),
+            .events = {std::string(logging::accessLogClassName(logging::AccessLogClass::Admin))},
+            .errorsOnly = sink.errors_only.value().value_or(false),
+        });
+      }
     }
     if (resolved.trackMetricsLimit > resolved.trackMetricsMaxLimit) {
       return folly::makeUnexpected(
@@ -1915,6 +2313,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
 
       resolved.qlog = std::move(qlogConfig);
     }
+    resolved.access = resolveAccessLog(accessLogSection(&parsedLogging), accessLogDefaults);
     loggingConfig = std::move(resolved);
   }
 

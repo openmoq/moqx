@@ -16,6 +16,14 @@ moqx --config <path> --strict_config    # reject unknown fields,
                                         # promote warnings to errors
 ```
 
+[`config.schema.json`](../config.schema.json) holds the schema.
+An editor with YAML schema support picks it up from the `yaml-language-server: $schema=` comment in [`config.example.yaml`](../config.example.yaml).
+A config outside the repo may use the following form:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/openmoq/moqx/v<version>/config.schema.json
+```
+
 ## Top-Level Structure
 
 ```yaml
@@ -40,6 +48,7 @@ service_defaults:          # optional; defaults inherited by all services
   cache: { ... }
   auth: { max_tokens_per_message: 4 }
   max_subscription_buffer_kb: 51200   # required here or on each service
+  access_log: { ... }      # see logging.access_log
 
 services:                  # required; at least one
   my-service:
@@ -47,6 +56,7 @@ services:                  # required; at least one
     match: [ ... ]
     cache: { ... }
     upstream: { ... }
+    access_log: { ... }
 
 admin:                     # optional; omit to disable the admin server
   { ... }
@@ -90,7 +100,6 @@ listeners:
     tls:
       cert_file: /etc/moqx/cert.pem
       key_file:  /etc/moqx/key.pem
-    endpoint: /moq-relay
     quic_stack: mvfst         # optional; mvfst (default), picoquic or proxygen_qmux
     moqt_versions: []         # optional; empty = default [16]
     quic: { ... }             # optional; overrides listener_defaults.quic
@@ -105,6 +114,10 @@ Draft 22 support is partial: moxygen implements only part of the draft,
 including the Location Filter and fill fetch.
 
 **Duplicate listeners** (same address+port combination) are rejected.
+
+**WebTransport paths:** a listener accepts a WebTransport session on any path,
+on every QUIC stack. The services' [match rules](#matching-rules) route it.
+The `endpoint` field is deprecated and ignored. Setting it is a warning.
 
 **WebTransport idle timeout (mvfst):** `mvfst.h3_txn_timeout_ms` (per listener
 or in `listener_defaults`) closes a WebTransport session after that many ms
@@ -128,11 +141,43 @@ Set under `listener_defaults.quic` (global defaults) or `listeners.<name>.quic`
 | `default_stream_priority` | 2 | Default stream priority. |
 | `default_datagram_priority` | 1 | Default datagram priority. |
 | `cc_algo` | `bbr` | Congestion control algorithm (see below). |
+| `stateless_reset_secret_file` | none | File holding the stateless reset secret (see below). qmux listeners ignore it. |
 
 **Congestion control algorithms by stack:**
-- `mvfst`: `bbr`, `bbr2`, `bbr2modular`, `copa`, `cubic`, `newreno`
+- `mvfst`: `bbr`, `bbr2`, `bbr2modular`, `bbr3`, `copa`, `cubic`, `newreno`
 - `picoquic`: `bbr`, `bbr1`, `c4`, `cubic`, `dcubic`, `fast`, `newreno`,
 `prague`, `reno`
+
+**Stateless reset secret:** a relay that has lost a connection's state, for
+example after a restart, answers the client's next packet with a stateless
+reset. The client accepts it only if the relay derives the same token as
+before, which needs the same secret. Without `stateless_reset_secret_file`,
+mvfst and picoquic pick a random secret at each start, so clients of a
+restarted relay wait for their idle timeout instead.
+
+```bash
+openssl rand -hex 32 > /etc/moqx/reset.key
+```
+
+- The file holds 64 hex digits (32 bytes); surrounding whitespace is ignored.
+  moqx reads it at load, and a missing or malformed file fails the load.
+- Each listener derives its own secret from the file and its configured
+  address and port, so several listeners can share one file. The restarted
+  relay must keep each listener's address and port.
+- picoquic listeners with `threads` above 1 give each thread its own secret,
+  and the kernel picks the thread from each packet's addresses and ports. The
+  restarted relay must run the same `threads` on the same host, without a
+  reboot and in the same network namespace (a restarted container usually
+  gets a new one), or the packet can reach a thread whose reset the client
+  rejects.
+- A client learns of the restart only when it next sends a packet. An idle
+  subscriber with no keepalive still waits for its idle timeout.
+- Anyone holding the secret and seeing a connection's packets can close that
+  connection. The secret plays no part in TLS, so it cannot decrypt or alter
+  traffic. Keep the file readable only by the relay's user.
+- Each stateless reset reveals its token, and a persistent secret keeps those
+  tokens valid until the secret changes. Replace the file now and then, for
+  example at upgrades; only the restart that follows loses valid resets.
 
 ### mvfst Settings
 
@@ -150,7 +195,7 @@ listeners use them; picoquic listeners ignore the block.
 | `ignore_path_mtu` | `false` | Send full-size packets without path MTU discovery. Only for networks with a known MTU. |
 | `adaptive_loss_time_threshold` | `false` | After a spurious loss, raise the loss time threshold past that packet's lateness. Helps on paths with delay jitter. |
 | `max_cwnd_in_mss` | 860000 | Congestion window cap, in MSS. |
-| `pacing_enabled` | `true` | Required for `bbr` and `bbr2`. |
+| `pacing_enabled` | `true` | Required for `bbr`, `bbr2`, `bbr2modular` and `bbr3`. |
 
 Congestion control tunables nest under `bbr`, `bbr2`, `cubic`, `copa` and `l4s`;
 `moqx dump-config-schema` lists them with descriptions.
@@ -221,9 +266,10 @@ any path
 Duplicate (authority, path) combinations within a service are rejected.
 Across services, they are rejected when the services share a listener.
 
-**picoquic limitation:** Only exact path matches work reliably with
-picoquic. Prefix path rules on a service bound to a picoquic listener generate
-a warning, and connections may fail to route correctly.
+Authority rules compare the authority as the client sent it: the `:authority`
+of a WebTransport CONNECT, or the AUTHORITY setup parameter of a raw QUIC
+session. Clients include a port other than the default, so an exact rule for
+clients of `https://live.example.com:4433/` is `{exact: "live.example.com:4433"}`.
 
 ### Listener Binding
 
@@ -256,9 +302,6 @@ services:
       - authority: {any: true}
         path: {exact: "/ops"}
 ```
-
-An mvfst listener accepts WebTransport sessions only on its `endpoint` path, so
-its WebTransport clients reach only the services that match that path.
 
 `/config` reports each service's resolved `listeners`. `/state` reports the
 listener each downstream peer connected on.
@@ -702,6 +745,212 @@ logging:
 | Field | Lifecycle |
 |---|---|
 | `dir`, `sample_rate` | Static — requires restart |
+
+### `logging.access_log`
+
+Writes an operator-facing access log: one line per session event and per request, written
+when the outcome is known. Each entry under `logging.access_log.sinks` is an output with its own templates.
+Each service's `access_log` block chooses which of its records go to which sinks.
+
+```yaml
+logging:
+  access_log:
+    vars: { region: us-east-1, pop: iad3, tier: edge }  # printed by $region, $pop, $tier
+    queue_limit: 65536              # records queued for the writer; overflow drops them
+    sinks:
+      - name: control
+        file: /var/log/moqx/control.log  # "-" writes to stdout
+        batch: { records: 256, flush_ms: 1000 }
+        format:
+          request: "$schema $time $event pop=$pop $session $dir $req $ftn $status $latency_ms"
+          event:
+            FETCH: "$schema $time $event pop=$pop $session $req $ftn $status $end_reason $fetch_ms"
+      - name: data
+        file: /var/log/moqx/data.log
+        batch: { records: 1024, flush_ms: 5000 }
+      - name: errors
+        file: /var/log/moqx/access-errors.log
+      - name: acme
+        file: /var/log/moqx/acme.log
+      - name: otel
+        otlp:
+          endpoint: http://otel-collector:4318/v1/logs
+          timeout_ms: 5000
+          fields: [session, peer, req, ftn, status, latency_ms, bytes]
+
+service_defaults:
+  access_log:
+    sample: { session: 0.05, periodic: 0.1 }
+    periodic_interval_ms: 5000
+    sinks:
+      - { name: control, events: [session, request] }
+      - { name: data, events: [periodic] }
+      - { name: errors, errors_only: true }
+      - { name: otel }
+
+services:
+  acme:
+    # match, cache, ...
+    access_log:
+      sample: { session: 1.0 }        # overrides service_defaults key by key
+      sinks:                          # replaces the service_defaults list
+        - { name: control, events: [session, request] }
+        - { name: errors, errors_only: true }
+        - { name: acme, events: [SETUP, SESSION_END, SUBSCRIBE], peer_classes: [participant] }
+        - { name: otel }
+```
+
+#### Sinks
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `vars` | `{string: string}` | none | Template variables that every sink can print, for fleet identity such as region or pop. `$name` prints the value as written. A name uses `a-z`, `0-9` and `_`, and must not be a built-in variable. A value must not contain spaces or control bytes. |
+| `queue_limit` | `uint32` | `65536` | Records waiting for the writer. A record that arrives when the queue is full is dropped and counted, and each sink later writes a `LOG_DROPPED` line. |
+| `sinks[].name` | `string` | required | Unique sink name. |
+| `sinks[].file` | `string` | one output required | Write lines to a file opened in append mode, or `-` for stdout. |
+| `sinks[].otlp.endpoint` | `string` | one output required | Export records to an OpenTelemetry collector, as OTLP/HTTP JSON POSTs to this `http://` or `https://` logs endpoint. See [OTLP sinks](#otlp-sinks). |
+| `sinks[].otlp.timeout_ms` | `uint32` | `5000` | Time limit for one POST, including the connection. A POST that runs out of time is retried. |
+| `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except two kinds. `path_raw` is left out because its query can include a token. `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
+| `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
+| `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
+| `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
+
+While a sink writes or waits to retry, records that arrive wait behind the write, up to
+64 MB per sink. Past that, the sink drops the oldest waiting records, and its next
+`LOG_DROPPED` line counts them.
+
+In a rendered line, `-` means the field does not apply to the record or is not known, and
+`0` is a real zero. Names use the `safeName()` form (`ns1-ns2--track`), and free text
+escapes space, `"`, `\` and non-printable bytes as `\xHH`.
+
+#### OTLP sinks
+
+An `otlp` sink sends each record as an OpenTelemetry log record. A sink with `otlp` does
+not take a `format`.
+
+- `eventName` is the event, such as `SUBSCRIBE`, and `timeUnixNano` is the record's time.
+- Every record of one request has the same `spanId`. A request and the requests that name it
+  in `parent_session` and `parent_req` have the same `traceId`. The IDs are hashes of the
+  boot ID, `session` and `req`, so they do not match across relays.
+- `severityText` is `INFO` for an `ok` status or a record without a status, `WARN` for
+  `rejected` and `LOG_DROPPED`, and `ERROR` for `error` and `aborted`.
+- Each variable in `fields` that applies to the record is an attribute with the variable's
+  name. Counts are `intValue`, flags are `boolValue`, and the rest are `stringValue`. Free
+  text prints a backslash and bytes outside printable ASCII as `\xHH`.
+- The resource carries `service.name` (`moqx`), `service.instance.id` (the relay ID),
+  `service.version`, `host.name`, `moqx.boot_id`, `moqx.schema` and the `vars`.
+
+Each POST carries at most `batch.records` records. A `429`, `502`, `503` or `504` response,
+a timeout or a connection error retries the batch, after a `Retry-After` delay in seconds
+when the collector sends one. Any other error response drops the batch. When a connection
+to the collector fails to open, the next POST looks up the collector's name again. Records
+that a `partialSuccess` response rejects count as dropped. Dropped records show up in the next
+`LOG_DROPPED` record and in `moqx_access_log_dropped_total`.
+
+#### Request links
+
+A request that the relay sends while it handles a peer's request names that request in
+`parent_session` and `parent_req`: an upstream `SUBSCRIBE`, each `FETCH` that fills a
+subscription or a cached `FETCH`, and each `PUBLISH` forwarded to a namespace subscriber. A
+`SUBSCRIBE` that joins an existing subscription does not cause an upstream `SUBSCRIBE`, so
+only its own fill names it.
+
+When the `rx` request's session is not logged to any sink, the parent session ID and request ID
+are empty. If sampling omits the parent's line, the `tx` request has a parent session ID and
+request ID that do not match any line in the log.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `parent_session`, `parent_req` | request, periodic | On a `tx` request, the `session` and `req` of the `rx` request that caused it. |
+
+#### Data and transport variables
+
+A request's end line, `FETCH` and `SUB_STATS` carry the request's data counts, and
+`SUB_STATS` adds the change over its interval. `SESSION_END` and `SUB_STATS` carry the
+session's QUIC transport stats.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `objects`, `bytes` | request, periodic | Data objects and their payload bytes, sent or received. Status objects do not count. |
+| `groups`, `subgroups`, `open_subgroups` | request, periodic | Groups and subgroups of the request's data, and the subgroup streams open now. |
+| `datagrams` | request, periodic | Data datagrams. A status datagram counts in `status_objects`. |
+| `status_objects` | request, periodic | Status objects, such as end of group. |
+| `resets`, `last_reset_code` | request, periodic | Subgroup and fetch streams that either side reset, and the last reset code. |
+| `ttfo_ms` | request, periodic | Time to the first object: from the reply for a subscription, and from the request for a `FETCH`. |
+| `age_ms` | request, periodic | Time since the reply. |
+| `namespace_msgs`, `namespace_done_msgs`, `publish_blocked_msgs` | request | `NAMESPACE`, `NAMESPACE_DONE` and `PUBLISH_BLOCKED` messages within a `SUBSCRIBE_NAMESPACE` or `SUBSCRIBE_TRACKS`, on its end line. They count every message, including those of sinks that do not write the message lines. |
+| `bytes_queued`, `payload_bytes_queued` | request, periodic | Stream bytes queued to send, headers included, and the payload within them. Send only. |
+| `bytes_written`, `bytes_acked` | request, periodic | Stream bytes written to QUIC, and the bytes the peer acked. Send only. |
+| `bytes_dropped` | request, periodic | Queued bytes discarded by a reset or a write error before they were written. Send only. |
+| `bytes_cancelled` | request, periodic | Written bytes cancelled by a reset before the peer acked them. Send only. |
+| `objects_written` | request, periodic | Data objects written, datagrams included. Send only. |
+| `objects_acked`, `ack_us_avg`, `ack_us_max` | request, periodic | Acked data objects, and the average and maximum time from queueing an object to its ack. They count only when the track has a delivery callback or a delivery timeout, or the session has an object-ack stats callback. Datagrams are not acked. Send only. |
+| `interval_start`, `interval_ms` | periodic | Start time and length of the `SUB_STATS` interval. The first interval starts at the reply, so it is shorter. |
+| `d_objects`, `d_bytes`, `d_groups`, `d_subgroups`, `d_datagrams`, `d_status_objects`, `d_resets` | periodic | Change in the matching count over the interval. |
+| `d_bytes_queued`, `d_payload_bytes_queued`, `d_bytes_written`, `d_bytes_acked`, `d_objects_written`, `d_objects_acked` | periodic | Change in the matching count over the interval. Send only. |
+| `d_ack_us_avg` | periodic | Average time from queueing to ack for the objects acked in the interval. Send only. |
+| `srtt_us`, `min_rtt_us`, `cwnd`, `inflight` | session, periodic | Smoothed and minimum RTT, congestion window and bytes in flight, when the line is written. |
+| `pkts_sent`, `pkts_lost`, `bytes_retx` | session, periodic | Packets sent and declared lost, and bytes retransmitted, over the session so far. |
+
+Send-only variables apply to data that the relay sends, such as the objects of a
+subscription that a peer made to the relay. They print `-` on data that the relay
+receives. The transport variables print `-` until the connection has an RTT sample.
+
+#### Choosing records per service
+
+`service_defaults.access_log` applies to every service, and to sessions that do not match a
+service. A service's own `access_log` overrides `sample` and `periodic_interval_ms` key by key,
+and its `sinks` list replaces the default list. Without a `sinks` list anywhere, every sink
+takes every class of events. An empty `sinks` list turns off the access log for the service.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `access_log.sample.session` | `double` | `1.0` | Fraction of sessions whose non-error records are written. The choice is a hash of the session ID, so a session sampled at one rate is also sampled at every higher rate. Errors bypass sampling, except on sinks that set `unsampled_errors: false`. |
+| `access_log.sample.periodic` | `double` | `1.0` | Fraction of a sampled session's subscriptions with `SUB_STATS` records. The choice is a hash of the session and request IDs. |
+| `access_log.periodic_interval_ms` | `uint32` | `5000` | Interval between a subscription's `SUB_STATS` records. Intervals end on wall-clock multiples of the interval. |
+| `access_log.sinks[].name` | `string` | required | A sink from `logging.access_log.sinks`, listed at most once. |
+| `access_log.sinks[].events` | `[string]` | every session class | Classes (`session`, `request`, `periodic`) and event names (`SETUP`, `SUBSCRIBE`, `FETCH`, ...). `NAMESPACE`, `NAMESPACE_DONE` and `PUBLISH_BLOCKED` are written only to sinks that list them by name or by `messages`. |
+| `access_log.sinks[].peer_classes` | `[string]` | all | Only sessions of these peer classes. A session is `relay-peer` when the relay opened it upstream, or when its CLIENT_SETUP carries a MoQ Cluster HOP_ID and [`cluster`](#cluster) is enabled. Every other session is `participant`. |
+| `access_log.sinks[].errors_only` | `bool` | `false` | Write only error records. |
+| `access_log.sinks[].unsampled_errors` | `bool` | `true` | Write error records from sessions that `sample.session` did not sample. With `false`, the sink does not write any record for those sessions. The relay does not install the access log filters on an unsampled session whose sinks all set `false`. |
+
+#### Admin requests
+
+`admin.access_log.sinks` writes one `ADMIN` line per [admin server](#admin-server) request
+to the listed sinks. A service cannot select the `admin` class. Admin requests are not
+sampled. A request that failed, or got a 4xx or 5xx status, is an error record. The relay's own
+log also gets one line per admin request.
+
+```yaml
+admin:
+  # address, port, ...
+  access_log:
+    sinks:
+      - { name: control }
+      - { name: errors, errors_only: true }
+```
+
+The default `admin` line is `$schema $time $event $peer $method $path $http_status $status
+$latency_ms $bytes_in $bytes_out $error_class`, with the sink's prefix up to `$event`.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `method`, `path` | admin | The HTTP method, and the path without its query. |
+| `http_status` | admin | The response status. proxygen answers a request that it could not read with 400, and one that timed out with 408. |
+| `status`, `latency_ms` | session, request, admin | On an `ADMIN` line, `ok` or `error`, and the time from the request headers to the end of the request. |
+| `bytes_in`, `bytes_out` | admin | Request and response body bytes. |
+| `error_class` | session, request, admin | On an `ADMIN` line, the proxygen error that ended the request, such as `Read` or `Timeout`. |
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `admin.access_log.sinks[].name` | `string` | required | A sink from `logging.access_log.sinks`, listed at most once. |
+| `admin.access_log.sinks[].errors_only` | `bool` | `false` | Write only error records. |
+
+#### Lifecycle
+
+| Field | Lifecycle |
+|---|---|
+| `logging.access_log`, `access_log`, `admin.access_log` | Static — requires restart |
 
 ---
 

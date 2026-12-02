@@ -39,14 +39,3 @@ moq_listener_stack_yaml() {
   printf '    quic_stack: picoquic\n    tls:\n      insecure: false\n      cert_file: "%s"\n      key_file: "%s"\n' \
     "$cert" "$key"
 }
-
-# Writes the services[].match path entry. Picoquic's WebTransport endpoint
-# table only matches exact paths; under a prefix it registers no endpoints at
-# all and rejects every connection.
-moq_service_path_yaml() {
-  if [[ "$MOQ_QUIC_STACK" = picoquic ]]; then
-    printf '        path: {exact: "/moq-relay"}\n'
-  else
-    printf '        path: {prefix: "/"}\n'
-  fi
-}

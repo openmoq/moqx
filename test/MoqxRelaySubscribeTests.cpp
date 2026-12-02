@@ -38,13 +38,11 @@ TEST_P(MoQRelayTest, SubscribeEmptyNamespaceAllowedV18) {
   FullTrackName emptyNsTrack{TrackNamespace{{}}, "track1"};
 
   auto publisherSession = createMockSession();
-  ON_CALL(*publisherSession, getNegotiatedVersion())
-      .WillByDefault(Return(std::optional<uint64_t>(kVersionDraft18)));
+  ON_CALL(*publisherSession, getNegotiatedVersion()).WillByDefault(Return(kVersionDraft18));
   doPublish(publisherSession, emptyNsTrack);
 
   auto subSession = createMockSession();
-  ON_CALL(*subSession, getNegotiatedVersion())
-      .WillByDefault(Return(std::optional<uint64_t>(kVersionDraft18)));
+  ON_CALL(*subSession, getNegotiatedVersion()).WillByDefault(Return(kVersionDraft18));
   auto consumer = createMockConsumer();
   auto handle = subscribeToTrack(subSession, emptyNsTrack, consumer, RequestID(0));
   ASSERT_NE(handle, nullptr);
@@ -243,6 +241,58 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
   EXPECT_TRUE(driveUntil([&] { return gotSubgroup.load(); }))
       << "downstream subscriber should receive the upstream subgroup in mode "
       << static_cast<int>(relayMode());
+
+  removeSession(publisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
+// A downstream's SUBGROUP_DELIVERY_TIMEOUT is not sent in the upstream SUBSCRIBE.
+TEST_P(MoQRelayTest, UpstreamSubscribeOmitsSubgroupDeliveryTimeout) {
+  auto publisherSession = createMockSession(kVersionDraft18);
+  auto subSession = createMockSession(kVersionDraft18);
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  std::atomic<bool> sawUpstream{false};
+  std::atomic<bool> upstreamHasTimeout{false};
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce([&sawUpstream,
+                 &upstreamHasTimeout,
+                 upstreamOk](const SubscribeRequest& req, std::shared_ptr<TrackConsumer>) {
+        upstreamHasTimeout.store(req.params.hasParam(
+            folly::to_underlying(TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT)
+        ));
+        sawUpstream.store(true);
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+        );
+      });
+
+  constexpr uint64_t kTimeoutMs = 500;
+  auto sub = makeSubscribeRequest(RequestID(0));
+  sub.params.setMajorVersion(getDraftMajorVersion(kVersionDraft18));
+  ASSERT_TRUE(sub.params
+                  .insertParam(Parameter(
+                      folly::to_underlying(TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT),
+                      kTimeoutMs
+                  ))
+                  .hasValue());
+  auto consumer = createMockConsumer();
+  auto result = withSessionContext(subSession, [&]() {
+    auto task = publisherInterface()->subscribe(std::move(sub), consumer);
+    return folly::coro::blockingWait(std::move(task), exec_.get());
+  });
+  ASSERT_TRUE(result.hasValue());
+  getOrCreateMockState(subSession)->subscribeHandles.push_back(*result);
+
+  ASSERT_TRUE(sawUpstream.load()) << "relay should have issued an upstream subscribe";
+  EXPECT_FALSE(upstreamHasTimeout.load());
 
   removeSession(publisherSession);
   removeSession(subSession);
@@ -518,8 +568,7 @@ TEST_P(MoQRelayTest, UpstreamSubscribeThrowDoesNotStrandGate) {
 
   auto makeSessionOnPubThread = [&] {
     auto session = std::make_shared<NiceMock<MockMoQSession>>(pubExec);
-    ON_CALL(*session, getNegotiatedVersion())
-        .WillByDefault(Return(std::optional<uint64_t>(kVersionDraft16)));
+    ON_CALL(*session, getNegotiatedVersion()).WillByDefault(Return(kVersionDraft16));
     getOrCreateMockState(session);
     return session;
   };
@@ -615,8 +664,7 @@ TEST_P(MoQRelayTest, CrossThreadSubsequentSubscriberSeedingRace) {
   auto& subAux = makeAuxExec("sub2-thread");
   auto subExec = subAux.exec;
   auto subSession2 = std::make_shared<NiceMock<MockMoQSession>>(subExec);
-  ON_CALL(*subSession2, getNegotiatedVersion())
-      .WillByDefault(Return(std::optional<uint64_t>(kVersionDraft16)));
+  ON_CALL(*subSession2, getNegotiatedVersion()).WillByDefault(Return(kVersionDraft16));
   getOrCreateMockState(subSession2);
 
   doPublishNamespace(publisherSession, kTestNamespace);
@@ -734,8 +782,7 @@ TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
   auto* pubEvb = pubAux.evb;
   auto pubExec = pubAux.exec;
   auto publisherSession = std::make_shared<NiceMock<MockMoQSession>>(pubExec);
-  ON_CALL(*publisherSession, getNegotiatedVersion())
-      .WillByDefault(Return(std::optional<uint64_t>(kVersionDraft16)));
+  ON_CALL(*publisherSession, getNegotiatedVersion()).WillByDefault(Return(kVersionDraft16));
   getOrCreateMockState(publisherSession);
 
   // One session on exec_ holding both the SUBSCRIBE_NAMESPACE that makes it a fanout

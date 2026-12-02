@@ -72,11 +72,6 @@ if ! grep -q '"name":"main"' <<<"$RESPONSE"; then
   exit 1
 fi
 
-if ! grep -q '"endpoint":"/moq-relay"' <<<"$RESPONSE"; then
-  echo "FAIL: listener endpoint not present in dump" >&2
-  exit 1
-fi
-
 # The dump must report the listener's real TLS mode. Picoquic rejects
 # `insecure: true`, so under that stack the listener serves a generated cert and
 # the dump has to name it.

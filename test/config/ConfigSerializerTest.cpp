@@ -41,7 +41,7 @@ static_assert(
     "MoqPeeringPeer changed — update serializeConfig()"
 );
 static_assert(
-    rfl::internal::num_fields<ListenerConfig> == 8,
+    rfl::internal::num_fields<ListenerConfig> == 7,
     "ListenerConfig changed — update serializeConfig()"
 );
 static_assert(
@@ -49,7 +49,7 @@ static_assert(
     "TlsConfig changed — update serializeTls()"
 );
 static_assert(
-    rfl::internal::num_fields<QuicConfig> == 10,
+    rfl::internal::num_fields<QuicConfig> == 12,
     "QuicConfig changed — update serializeQuic()"
 );
 static_assert(
@@ -77,7 +77,7 @@ static_assert(
     "MvfstConfig::L4S changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::internal::num_fields<ServiceConfig> == 7,
+    rfl::internal::num_fields<ServiceConfig> == 8,
     "ServiceConfig changed — update serializeConfig()"
 );
 static_assert(
@@ -109,12 +109,28 @@ static_assert(
     "UpstreamTlsConfig changed — update serializeUpstream()"
 );
 static_assert(
-    rfl::internal::num_fields<AdminConfig> == 5,
+    rfl::internal::num_fields<AdminConfig> == 6,
     "AdminConfig changed — update serializeConfig()"
 );
 static_assert(
-    rfl::internal::num_fields<LoggingConfig> == 2,
+    rfl::internal::num_fields<LoggingConfig> == 3,
     "LoggingConfig changed — update serializeLogging()"
+);
+static_assert(
+    rfl::internal::num_fields<AccessLogConfig> == 4,
+    "AccessLogConfig changed — update serializeLogging()"
+);
+static_assert(
+    rfl::internal::num_fields<AccessLogSinkConfig> == 6,
+    "AccessLogSinkConfig changed — update serializeLogging()"
+);
+static_assert(
+    rfl::internal::num_fields<AccessLogServiceConfig> == 4,
+    "AccessLogServiceConfig changed — update serializeAccessLogService()"
+);
+static_assert(
+    rfl::internal::num_fields<AccessLogSinkSelectionConfig> == 5,
+    "AccessLogSinkSelectionConfig changed — update serializeAccessLogService()"
 );
 static_assert(
     rfl::internal::num_fields<MLogConfig> == 2,
@@ -195,7 +211,6 @@ Config makeFullConfig() {
   l.name = "main";
   l.address = folly::SocketAddress("::", 4433);
   l.tlsMode = TlsConfig{"/etc/relay.crt", "/etc/relay.key", {}};
-  l.endpoint = "/moq-relay";
   l.moqtVersions = "16";
   l.quicStack = QuicStack::Mvfst;
   cfg.listeners.push_back(l);
@@ -213,11 +228,25 @@ Config makeFullConfig() {
   svc.upstream = UpstreamConfig{};
   svc.upstream->url = "https://upstream.example/relay";
   svc.upstream->tls.caCertFile = "/etc/ca.pem";
+  svc.accessLog.sessionSample = 0.25;
+  svc.accessLog.periodicIntervalMs = 2000;
+  svc.accessLog.sinks = {{.name = "main", .events = {"session"}, .errorsOnly = true}};
   cfg.services.emplace("default", std::move(svc));
 
   cfg.logging = LoggingConfig{};
   cfg.logging->mlog = MLogConfig{"/var/log/mlog", 0.5f};
   cfg.logging->qlog = QLogConfig{"/var/log/qlog", 1.0f};
+  AccessLogSinkConfig accessSink;
+  accessSink.name = "main";
+  accessSink.output = AccessLogFileOutput{"/var/log/moqx/access.log"};
+  accessSink.classFormats["session"] = "$event $session";
+  accessSink.eventFormats["FETCH"] = "$event $req";
+  cfg.logging->access = AccessLogConfig{
+      .queueLimit = 1024,
+      .vars = {{"tier", "edge"}},
+      .sinks = {accessSink},
+      .serviceDefaults = {.sessionSample = 0.5, .sinks = {{.name = "main"}}},
+  };
 
   return cfg;
 }
@@ -249,10 +278,26 @@ TEST(ConfigSerializerTest, VisitsAllSections) {
   EXPECT_EQ(sink.scalars["services.default.upstream.url"], "https://upstream.example/relay");
   EXPECT_EQ(sink.scalars["services.default.upstream.tls.ca_cert_file"], "/etc/ca.pem");
   EXPECT_EQ(sink.scalars["services.default.max_subscription_buffer_kb"], "51200");
+  EXPECT_EQ(sink.scalars["services.default.access_log.sample.session"], "0.250000");
+  EXPECT_EQ(sink.scalars["services.default.access_log.sample.periodic"], "1.000000");
+  EXPECT_EQ(sink.scalars["services.default.access_log.periodic_interval_ms"], "2000");
+  EXPECT_EQ(sink.scalars["services.default.access_log.sinks.*.name"], "main");
+  EXPECT_EQ(sink.scalars["services.default.access_log.sinks.*.events.[]"], "session");
+  EXPECT_EQ(sink.scalars["services.default.access_log.sinks.*.errors_only"], "true");
+  EXPECT_EQ(sink.scalars["services.default.access_log.sinks.*.unsampled_errors"], "true");
 
   EXPECT_EQ(sink.scalars["logging.mlog.dir"], "/var/log/mlog");
   EXPECT_EQ(sink.scalars["logging.mlog.sample_rate"], "0.500000");
   EXPECT_EQ(sink.scalars["logging.qlog.dir"], "/var/log/qlog");
+  EXPECT_EQ(sink.scalars["logging.access_log.vars.tier"], "edge");
+  EXPECT_EQ(sink.scalars["logging.access_log.queue_limit"], "1024");
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.name"], "main");
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.file"], "/var/log/moqx/access.log");
+  EXPECT_EQ(sink.scalars["logging.access_log.service_defaults.sample.session"], "0.500000");
+  EXPECT_EQ(sink.scalars["logging.access_log.service_defaults.sinks.*.name"], "main");
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.batch.flush_ms"], "1000");
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.format.session"], "$event $session");
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.format.event.FETCH"], "$event $req");
 }
 
 TEST(ConfigSerializerTest, DisabledClusterOmitsHopID) {
@@ -329,6 +374,22 @@ TEST(ConfigSerializerTest, SerializesUpstreamsList) {
   EXPECT_FALSE(sink.scalars.contains("services.default.upstream.url"));
   EXPECT_EQ(sink.scalars["services.default.upstreams.*.url"], "moqt://a:4433/");
   EXPECT_EQ(sink.scalars["services.default.upstreams.*.relay_cost"], "0");
+}
+
+TEST(ConfigSerializerTest, StatelessResetSecretShowsOnlyThePath) {
+  Config cfg = makeFullConfig();
+  auto& quic = cfg.listeners[0].quic;
+  quic.statelessResetSecretFile = "/etc/moqx/reset.key";
+  quic.statelessResetSecret.emplace();
+  quic.statelessResetSecret->fill(0xab);
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+
+  EXPECT_EQ(sink.scalars["listeners.*.quic.stateless_reset_secret_file"], "/etc/moqx/reset.key");
+  for (const auto& [path, value] : sink.scalars) {
+    EXPECT_EQ(value.find("abab"), std::string::npos) << "secret leaked as hex at " << path;
+    EXPECT_EQ(value.find("\xab\xab"), std::string::npos) << "secret leaked as bytes at " << path;
+  }
 }
 
 TEST(ConfigSerializerTest, RedactsHmacSecret) {

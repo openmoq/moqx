@@ -642,6 +642,27 @@ target_link_libraries(moqx_hmac_key PUBLIC OpenSSL::Crypto)
 
 target_link_libraries(moqx_hmac_key PRIVATE moqx_warnings)
 
+# --- Access log record, variables and templates (shared with the config resolver) ---
+
+add_library(moqx_access_log_format STATIC
+  src/SafeTrackName.cpp
+  src/logging/access/AccessLogTemplate.cpp
+  src/logging/access/AccessLogVars.cpp
+  src/logging/access/TemplateEncoder.cpp
+)
+
+target_include_directories(moqx_access_log_format
+  PUBLIC
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(moqx_access_log_format PUBLIC
+  moxygen::moxygen_moq_types
+  Folly::folly_expected
+)
+
+target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
+
 # --- Core library ---
 
 add_library(moqx_core STATIC
@@ -658,6 +679,7 @@ add_library(moqx_core STATIC
   src/MoqxQmuxRelayServer.cpp
   src/ServiceMatcher.cpp
   src/tls/FizzContextBuilder.cpp
+  src/admin/AdminRequestLog.cpp
   src/admin/AdminServer.cpp
   src/admin/BuiltinRoutes.cpp
   src/admin/CachePurgeHandler.cpp
@@ -682,7 +704,6 @@ add_library(moqx_core STATIC
   src/UpstreamProvider.cpp
   src/peering/MoqtRelayBackend.cpp
   src/relay/MoqClusterRouteCodec.cpp
-  src/SafeTrackName.cpp
   src/relay/AuthFilters.cpp
   src/relay/Participant.cpp
   src/relay/SessionParticipant.cpp
@@ -696,6 +717,19 @@ add_library(moqx_core STATIC
   src/relay/SubscriberCrossExecFilter.cpp
   src/logging/LogSetup.cpp
   src/logging/QLogCapture.cpp
+  src/logging/access/MoqxAccessLog.cpp
+  src/logging/access/AccessLogFilters.cpp
+  src/logging/access/AccessLogHandles.cpp
+  src/logging/access/AccessLogPeriodic.cpp
+  src/logging/access/AccessLogRequest.cpp
+  src/logging/access/AccessLogSessionContext.cpp
+  src/logging/access/MoQSessionAccessLog.cpp
+  src/logging/access/AccessLogSetup.cpp
+  src/logging/access/AccessLogSink.cpp
+  src/logging/access/LineSink.cpp
+  src/logging/access/OtlpSink.cpp
+  src/logging/access/FileTransport.cpp
+  src/stats/AccessLogPrometheus.cpp
 )
 
 target_include_directories(moqx_core
@@ -704,6 +738,7 @@ target_include_directories(moqx_core
 )
 
 target_link_libraries(moqx_core PUBLIC
+  moqx_access_log_format
   moqx_cache
   moqx_hmac_key
   moqx_peering
@@ -715,6 +750,12 @@ target_link_libraries(moqx_core PUBLIC
   moxygen::openmoq_pico_evb_sharded_server_transport
   moxygen::openmoq_extensions
   proxygen::proxygenhttpserver
+  proxygen::proxygen_http_coro_client_http_client_lib
+  proxygen::proxygen_http_coro_client_http_connpool
+  # Workaround: proxygen_utils_trace uses proxygen_utils_trace_event_types but omits this
+  # dep from its cmake config (meta/proxygen#677).
+  proxygen::proxygen_utils_trace
+  proxygen::proxygen_utils_trace_event_types
   # Workaround: wangle::wangle_acceptor_acceptor_core uses AsyncFdSocket from
   # FizzAcceptorHandshakeHelper but omits this dep from its cmake config.
   Folly::folly_io_async_fdsock_async_fd_socket
@@ -772,9 +813,12 @@ target_link_libraries(moqx_config_loader PUBLIC
 
 # PKCS#12 transcode (Pkcs12.cpp) + OPENSSL_cleanse in ConfigResolver.cpp;
 # folly cert utils supplies OpenSSLCertUtils::pemEncode.
+# proxygen's URL parser checks OTLP endpoints.
 target_link_libraries(moqx_config_loader PRIVATE
+  moqx_access_log_format
   OpenSSL::Crypto
   Folly::folly_ssl_openssl_cert_utils
+  proxygen::proxygen_utils_parse_url
 )
 
 target_link_libraries(moqx_config_loader PRIVATE moqx_warnings)

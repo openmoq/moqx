@@ -147,6 +147,7 @@ h.relay(
     listeners=None,
     service_listeners=None,
     extra_services=None,
+    service_matches=None,
 )
 ```
 
@@ -162,8 +163,12 @@ by `/state`.
 relay. Actors that name no listener connect to the first. `service_listeners`
 binds the default service to those listeners only; omitted, the service stays
 on all of them. `extra_services` maps further service names to the listeners
-each is bound to; every one gets the default service's match rule, so two
-services on one listener raise a `HarnessError`.
+each is bound to, or to `None` for all of them. Each gets the default service's
+match rule (any authority, prefix `/`), so two such services on one listener
+raise a `HarnessError`. `service_matches` gives a service its own rules instead:
+a list of (authority, path) YAML flow mappings, where `{port}` stands for the
+relay's first listener port, such as
+`[('{exact: "127.0.0.1:{port}"}', '{prefix: "/"}')]`.
 
 ```python
 h.start()
@@ -178,7 +183,7 @@ what `"+n"` is measured against later. Declaring a relay after `start()` is an
 error; declaring an actor after it is normal.
 
 The generated config is fixed: two threads, relay thread and local forwarders
-on, cache disabled, insecure TLS, endpoint `/moq-relay`, and `moqt_versions`
+on, cache disabled, insecure TLS, and `moqt_versions`
 read from [`test/test_versions.sh`](/test/test_versions.sh). A test that needs
 a different relay configuration needs a new knob on `h.relay()` and a matching
 `Template` fragment in the harness — that is the intended way to extend it,
@@ -187,7 +192,10 @@ rather than writing a config file beside the test.
 ## Actors
 
 ```python
-actor = h.actor(name, kind, relay, ns, track, flags=None, timeout=0, listener=None)
+actor = h.actor(
+    name, kind, relay, ns, track, flags=None, timeout=0, listener=None,
+    host="localhost", path="/moq-relay",
+)
 ```
 
 `kind` is `"publisher"` (`moqdateserver`) or `"subscriber"`
@@ -196,7 +204,8 @@ taken as-is (`flags="--jrfetch --join_start=1"`). `timeout` bounds how long
 `wait()` blocks; `0` means wait forever, which is what a long-lived publisher
 wants. `track` is required for both kinds but only reaches the command line for
 subscribers; on a publisher it is declaration only. `listener` picks one of the
-relay's listeners; the default is its first.
+relay's listeners; the default is its first. `host` and `path` build the URL the
+actor connects to, `https://<host>:<port><path>`.
 
 | Call | Effect |
 |---|---|
