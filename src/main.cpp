@@ -13,6 +13,7 @@
 #include "admin/ConnectionLogsHandler.h"
 #include "admin/MetricsHandler.h"
 #include "admin/QLogCaptureHandler.h"
+#include "admin/ReopenLogsHandler.h"
 #include "admin/StateHandler.h"
 #include "admin/TrackMetricsHandler.h"
 #include "bpf/QuicReuseportSteering.h"
@@ -64,12 +65,18 @@ constexpr std::string_view kServeCommand = "serve";
 
 class SignalHandler : public folly::AsyncSignalHandler {
 public:
-  static void ignoreHangup() { std::signal(SIGHUP, SIG_IGN); }
+  // A SIGUSR1 that arrives before the handler is registered would terminate the process.
+  static void ignoreUntilHandled() {
+    std::signal(SIGHUP, SIG_IGN);
+    std::signal(SIGUSR1, SIG_IGN);
+  }
 
-  explicit SignalHandler(folly::EventBase* evb) : AsyncSignalHandler(evb) {
+  SignalHandler(folly::EventBase* evb, std::shared_ptr<logging::MoqxAccessLog> accessLog)
+      : AsyncSignalHandler(evb), accessLog_(std::move(accessLog)) {
     registerSignalHandler(SIGTERM);
     registerSignalHandler(SIGINT);
     registerSignalHandler(SIGHUP);
+    registerSignalHandler(SIGUSR1);
   }
 
   void signalReceived(int signum) noexcept override {
@@ -77,15 +84,23 @@ public:
       XLOG(WARNING) << "Ignoring SIGHUP: config reload is not supported, restart to apply changes";
       return;
     }
+    if (signum == SIGUSR1) {
+      accessLog_->reopen();
+      XLOG(INFO) << "Received SIGUSR1, reopening the access log";
+      return;
+    }
     XLOG(INFO) << "Received signal " << signum << ", shutting down";
     getEventBase()->terminateLoopSoon();
   }
+
+private:
+  std::shared_ptr<logging::MoqxAccessLog> accessLog_;
 };
 
 } // namespace
 
 int main(int argc, char* argv[]) {
-  SignalHandler::ignoreHangup();
+  SignalHandler::ignoreUntilHandled();
   // A write to a pipe or socket whose reader closed, such as stdout or stderr, fails with EPIPE.
   std::signal(SIGPIPE, SIG_IGN);
 
@@ -163,7 +178,7 @@ int main(int argc, char* argv[]) {
 
   // === 3. Set up signal handling ===
   folly::EventBase evb;
-  SignalHandler signalHandler(&evb);
+  SignalHandler signalHandler(&evb, accessLog);
 
   // === 4. Initialize resources ===
   quicReuseportSetEnabled(config.mvfstBpfSteering);
@@ -240,6 +255,7 @@ int main(int argc, char* argv[]) {
   admin::registerConfigRoute(adminServer, std::make_shared<const cfg::Config>(config));
   admin::registerConnectionLogsRoutes(adminServer, config.logging);
   admin::registerQLogCaptureRoutes(adminServer, qlogCapture, qlogConfig ? qlogConfig->dir : "");
+  admin::registerReopenLogsRoute(adminServer, accessLog);
 
   // === 8. Start serving ===
   // The peering backends start before the servers accept, so a request does not see a backend

@@ -46,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -764,7 +765,7 @@ class Harness:
         parts.append(_CONFIG_ADMIN.substitute(port=relay.admin))
         parts.append(
             _CONFIG_ACCESS_LOG.substitute(
-                path=self.tmpdir / f"{relay.name}-access.log", pop=relay.name
+                path=self.access_log_path(relay.name), pop=relay.name
             )
         )
         path = self.tmpdir / f"{relay.name}.yaml"
@@ -1145,6 +1146,40 @@ class Harness:
             raise HarnessError(f"relay_signal: relay {name} is not running")
         relay.proc.send_signal(signum)
 
+    def expect_admin_post(self, name, path, want=200):
+        """POST an empty body to an admin endpoint and expect HTTP status <want>."""
+        relay = self.relay_of("expect_admin_post", name)
+        request = urllib.request.Request(
+            f"http://localhost:{relay.admin}/{path}", data=b"", method="POST"
+        )
+        try:
+            with _OPENER.open(request, timeout=ADMIN_TIMEOUT) as response:
+                got = response.status
+        except urllib.error.HTTPError as error:
+            got = error.code
+        except (OSError, http.client.HTTPException) as error:
+            self._fail(f"[{name}] POST /{path} failed: {type(error).__name__}: {error}")
+            return
+        if got == want:
+            self._pass(f"[{name}] POST /{path} returned {got}")
+        else:
+            self._fail(f"[{name}] POST /{path} returned {got}, want {want}")
+
+    def access_log_path(self, name):
+        relay = self.relay_of("access_log_path", name)
+        return self.tmpdir / f"{relay.name}-access.log"
+
+    def expect_access_log(self, name, pattern):
+        """Some line of the relay's access log file matches, within READY_TIMEOUT."""
+        path = self.access_log_path(name)
+        regex = re.compile(pattern)
+        # A sink writes a batch at most flush_ms after its first record.
+        for _ in _until(READY_TIMEOUT):
+            if any(regex.search(line) for line in _lines(path)):
+                self._pass(f"[{name} access log] matches /{pattern}/")
+                return
+        self._fail(f"[{name} access log] no line matches /{pattern}/ in {path}")
+
     # ── Assertions ─────────────────────────────────────────────────────────────
     def expect_received(self, actor):
         out = _lines(actor.out_path)
@@ -1468,7 +1503,7 @@ class Harness:
 
     def _check_access_log(self, relay):
         """Each line of a relay's access log carries that relay's pop=<name>."""
-        path = self.tmpdir / f"{relay.name}-access.log"
+        path = self.access_log_path(relay.name)
         lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
         if not lines:
             self._fail(f"[{relay.name}] access log is empty or missing")
