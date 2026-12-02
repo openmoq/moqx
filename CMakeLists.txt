@@ -434,6 +434,7 @@ add_library(moqx_core STATIC
   src/admin/ConnectionLogsHandler.cpp
   src/admin/MetricsHandler.cpp
   src/admin/QLogCaptureHandler.cpp
+  src/admin/ReopenLogsHandler.cpp
   src/admin/TrackMetricsHandler.cpp
   src/admin/StateHandler.cpp
   src/admin/StateResponse.cpp
