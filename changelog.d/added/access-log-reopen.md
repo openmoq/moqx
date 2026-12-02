@@ -1,0 +1,1 @@
+- Access log `file` sinks reopen their paths on `SIGUSR1` or `POST /reopen_logs`, so logrotate can move the files away. See [Rotation](/docs/config.md#rotation).

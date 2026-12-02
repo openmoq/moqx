@@ -237,6 +237,7 @@ A test should use these waits rather than `time.sleep`:
 | `h.wait_sessions_atleast(name, want)` | `moqActiveSessions >= want` — see below |
 | `h.wait_namespace(name, ns, service="default")` | `ns` appears in that service's `namespace_tree` on that relay |
 | `h.wait_relay_log(name, text)` | A line of that relay's log, since it started, contains `text` |
+| `h.wait_access_log(name, pattern)` | A line of that relay's access log file matches the regex |
 | `h.wait_namespace_route(name, ns, via)` | That relay's best route for `ns` runs through relay `via` |
 | `h.wait_routes(name, ns, want)` | That relay holds exactly `want` routes for `ns` |
 | `h.wait_subscription(name, ns, track)` | That relay's `subscriptions` include `ns`/`track` |
