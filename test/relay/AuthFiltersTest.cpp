@@ -5,7 +5,6 @@
  */
 
 #include "relay/AuthFilters.h"
-#include "relay/NamespaceRevocable.h"
 
 #include "MoqxRelay.h"
 #include "UpstreamProvider.h"
@@ -854,7 +853,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
   // unsubscribe() silences the publisher, so the relay has to be told the track ended.
   std::promise<void> ended;
   EXPECT_CALL(*consumer, publishDone(_)).WillOnce([&](PublishDone done) {
-    EXPECT_EQ(done.statusCode, PublishDoneStatusCode::TRACK_ENDED);
+    EXPECT_EQ(done.statusCode, PublishDoneStatusCode::INTERNAL_ERROR);
     ended.set_value();
     return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
   });
@@ -1115,48 +1114,68 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheActionInsideTheRequestContextThatStar
   EXPECT_TRUE(future.get());
 }
 
-namespace {
-// A namespace handle that, like the relay's, can also end the tracks under it.
-class RevocableNamespaceHandle : public NiceMock<MockPublishNamespaceHandle>,
-                                 public NamespaceRevocable {
-public:
-  using NiceMock<MockPublishNamespaceHandle>::NiceMock;
-  MOCK_METHOD(void, revokeNamespace, (), (override));
-};
-} // namespace
-
-TEST_F(AuthFiltersTest, RevalidationRevokesARevocableNamespaceInsteadOfJustWithdrawingIt) {
-  auto subscriber = makeSubscriberFilter({revalidatedGrants({Action::PublishNamespace})});
-  auto pubHandle = std::make_shared<RevocableNamespaceHandle>(PublishNamespaceOk{});
+// The relay's SUBSCRIBE under a lapsed publish_namespace ends before the namespace is withdrawn.
+TEST_F(AuthFiltersTest, RevalidationEndsTheSubscribesUnderARevokedNamespace) {
+  auto depTracker = std::make_shared<DependentRequestTracker>();
+  auto subscriber = std::make_shared<AuthSubscriberFilter>(
+      subscriberInner_,
+      verifier_,
+      std::make_shared<const std::vector<Grants>>(
+          std::vector<Grants>{revalidatedGrants({Action::PublishNamespace})}
+      ),
+      &exec_,
+      0,
+      depTracker
+  );
+  auto pubHandle = std::make_shared<NiceMock<MockPublishNamespaceHandle>>(PublishNamespaceOk{});
   auto callback = std::make_shared<NiceMock<MockPublishNamespaceCallback>>();
   EXPECT_CALL(*subscriberInner_, publishNamespace(_, _)).WillOnce([pubHandle](auto, auto) {
     return folly::coro::makeTask<Subscriber::PublishNamespaceResult>(
         std::shared_ptr<Subscriber::PublishNamespaceHandle>(pubHandle)
     );
   });
-  std::promise<void> revoked;
+  SubscribeOk ok;
+  ok.requestID = RequestID(9);
+  auto childHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto childConsumer = std::make_shared<NiceMock<MockTrackConsumer>>();
   std::promise<void> cancelled;
-  testing::InSequence order;
-  EXPECT_CALL(*pubHandle, revokeNamespace()).Times(1).WillOnce([&] { revoked.set_value(); });
-  EXPECT_CALL(*pubHandle, publishNamespaceDone(_)).Times(0);
-  EXPECT_CALL(
-      *callback,
-      publishNamespaceCancel(
-          std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)
-      )
-  )
-      .WillOnce([&] { cancelled.set_value(); });
+  {
+    testing::InSequence order;
+    EXPECT_CALL(*childHandle, unsubscribe(_));
+    EXPECT_CALL(
+        *childConsumer,
+        publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::INTERNAL_ERROR))
+    )
+        .WillOnce(testing::Return(folly::unit));
+    EXPECT_CALL(*pubHandle, publishNamespaceDone(_));
+    EXPECT_CALL(
+        *callback,
+        publishNamespaceCancel(
+            std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)
+        )
+    )
+        .WillOnce([&] { cancelled.set_value(); });
+  }
 
-  auto& eventBase = eventBase_;
+  auto* evb = eventBase_.getEventBase();
   PublishNamespace publish;
   publish.requestID = RequestID(5);
   publish.trackNamespace = TrackNamespace{{"live"}};
-  auto published = folly::coro::blockingWait(folly::coro::co_withExecutor(
-      eventBase.getEventBase(),
-      subscriber->publishNamespace(publish, callback)
-  ));
+  auto published = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(evb, subscriber->publishNamespace(publish, callback))
+  );
   ASSERT_TRUE(published.hasValue());
-  EXPECT_EQ(revoked.get_future().wait_for(kRevalWait), std::future_status::ready);
+  auto child = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      evb,
+      depTracker->sendSubscribe(
+          FullTrackName{TrackNamespace{{"live"}}, "video"},
+          childConsumer,
+          folly::coro::makeTask<Publisher::SubscribeResult>(
+              std::shared_ptr<Publisher::SubscriptionHandle>(childHandle)
+          )
+      )
+  ));
+  ASSERT_TRUE(child.hasValue());
   EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
 }
 

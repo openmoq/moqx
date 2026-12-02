@@ -8,7 +8,6 @@
 
 #include "relay/CrossExecFilter.h"
 #include "relay/ExecBound.h"
-#include "relay/NamespaceRevocable.h"
 
 namespace openmoq::moqx {
 
@@ -36,8 +35,7 @@ private:
 // Wraps a PublishNamespaceHandle so that publishNamespaceDone() and
 // requestUpdate() are dispatched to targetExec_ (the inner session's exec).
 // Held by the caller and invoked from the caller's executor.
-class CrossExecPublishNamespaceHandle : public moxygen::Subscriber::PublishNamespaceHandle,
-                                        public NamespaceRevocable {
+class CrossExecPublishNamespaceHandle : public moxygen::Subscriber::PublishNamespaceHandle {
 public:
   CrossExecPublishNamespaceHandle(
       std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle> inner,
@@ -47,16 +45,6 @@ public:
 
   void publishNamespaceDone(moxygen::ResetStreamErrorCode code) override {
     inner_.add([code](const auto& inner) { inner->publishNamespaceDone(code); });
-  }
-
-  void revokeNamespace() override {
-    inner_.add([](const auto& inner) {
-      if (auto revocable = std::dynamic_pointer_cast<NamespaceRevocable>(inner)) {
-        revocable->revokeNamespace();
-      } else {
-        inner->publishNamespaceDone();
-      }
-    });
   }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {

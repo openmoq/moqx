@@ -7,6 +7,7 @@
 #pragma once
 
 #include "auth/Auth.h"
+#include "relay/DependentRequestTracker.h"
 
 #include <moxygen/MoQVersions.h>
 #include <moxygen/Publisher.h>
@@ -31,11 +32,13 @@ public:
       const ReciprocalMoqtPeerHandler* reciprocal,
       moxygen::MoQExecutor* exec,
       uint64_t connectionId = 0,
-      uint64_t draftVersion = moxygen::kVersionDraft18
+      uint64_t draftVersion = moxygen::kVersionDraft18,
+      std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   )
       : downstream_(std::move(downstream)), verifier_(std::move(verifier)),
         grants_(std::move(grants)), reciprocal_(reciprocal), exec_(exec),
-        connectionId_(connectionId), draftVersion_(draftVersion) {}
+        connectionId_(connectionId), draftVersion_(draftVersion),
+        depTracker_(std::move(depTracker)) {}
 
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,
@@ -70,6 +73,7 @@ private:
   uint64_t connectionId_;
   // The session's negotiated version, which decides the reset codes it can carry.
   uint64_t draftVersion_;
+  std::shared_ptr<DependentRequestTracker> depTracker_;
 };
 
 // Per-session subscriber-side auth gate: authorizes PUBLISH/PUBLISH_NAMESPACE,
@@ -81,10 +85,12 @@ public:
       std::shared_ptr<const auth::AuthTokenVerifier> verifier,
       std::shared_ptr<const std::vector<auth::Grants>> grants,
       moxygen::MoQExecutor* exec,
-      uint64_t connectionId = 0
+      uint64_t connectionId = 0,
+      std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   )
       : downstream_(std::move(downstream)), verifier_(std::move(verifier)),
-        grants_(std::move(grants)), exec_(exec), connectionId_(connectionId) {}
+        grants_(std::move(grants)), exec_(exec), connectionId_(connectionId),
+        depTracker_(std::move(depTracker)) {}
 
   PublishResult publish(
       moxygen::PublishRequest pub,
@@ -105,6 +111,7 @@ private:
   // The session's executor, which runs revalidation timers.
   moxygen::MoQExecutor* exec_;
   uint64_t connectionId_;
+  std::shared_ptr<DependentRequestTracker> depTracker_;
 };
 
 } // namespace openmoq::moqx

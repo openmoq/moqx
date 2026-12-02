@@ -14,7 +14,6 @@
 #include "relay/CrossExecSubscriptionHandle.h"
 #include "relay/InitialTrackState.h"
 #include "relay/LocalForwarderCallback.h"
-#include "relay/NamespaceRevocable.h"
 #include "relay/NullConsumers.h"
 #include "relay/PublisherCrossExecFilter.h"
 #include "relay/SubscriberCrossExecFilter.h"
@@ -266,7 +265,7 @@ std::shared_ptr<moxygen::Subscriber> MoqxRelay::createSubscriberFilter() {
 
 namespace {
 // The PUBLISH_NAMESPACE handle for one route. Runs on the relay executor.
-class NamespaceRouteHandle : public Subscriber::PublishNamespaceHandle, public NamespaceRevocable {
+class NamespaceRouteHandle : public Subscriber::PublishNamespaceHandle {
 public:
   NamespaceRouteHandle(
       std::weak_ptr<MoqxRelay> relay,
@@ -281,12 +280,6 @@ public:
   void publishNamespaceDone(moxygen::ResetStreamErrorCode /*code*/) override {
     if (auto relay = relay_.lock()) {
       relay->doPublishNamespaceDone(ns_, sessionId_, requestID_);
-    }
-  }
-
-  void revokeNamespace() override {
-    if (auto relay = relay_.lock()) {
-      relay->doRevokeNamespace(ns_, sessionId_, requestID_);
     }
   }
 
@@ -587,7 +580,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> MoqxRelay::publishNamespac
   co_return result;
 }
 
-bool MoqxRelay::doPublishNamespaceDone(
+void MoqxRelay::doPublishNamespaceDone(
     const TrackNamespace& trackNamespace,
     SessionId sessionId,
     std::optional<RequestID> requestID
@@ -602,68 +595,11 @@ bool MoqxRelay::doPublishNamespaceDone(
       XLOG(DBG1) << "Ignoring publishNamespaceDone for ns=" << trackNamespace
                  << " (no owner or non-owner session)";
     }
-    return result.error() != NamespaceTree::Error::NotOwner;
+    return;
   }
   auto& node = *result.value().node;
   for (auto& [subscriber, info] : result.value().subscribers) {
     reconcileAdvertisement(node, *subscriber.info, info);
-  }
-  return true;
-}
-
-void MoqxRelay::doRevokeNamespace(
-    const TrackNamespace& trackNamespace,
-    SessionId sessionId,
-    std::optional<RequestID> requestID
-) {
-  XDCHECK(onRelayExec());
-  std::vector<FullTrackName> tracks;
-  registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
-    if (e.ftn.trackNamespace.startsWith(trackNamespace) && e.upstream &&
-        e.upstream->sessionId == sessionId) {
-      tracks.push_back(e.ftn);
-    }
-  });
-  // A request this session has since replaced withdraws nothing and ends nothing.
-  if (!doPublishNamespaceDone(trackNamespace, sessionId, requestID)) {
-    return;
-  }
-  auto pending = registry_.revokePending(trackNamespace, sessionId);
-  if (mode() == Mode::LocalForwarder) {
-    // Each of these is a thread's entry for the track, which others on that thread wait for. The
-    // publisher's thread would mark its own ready when the publisher accepts, and they would join
-    // it without asking the relay. Drop them, which fails those already waiting. Not publishDone:
-    // that reaches the relay chain, which removes by name.
-    for (const auto& ref : pending) {
-      ref.post([weak = weak_from_this(), ftn = ref.track().ftn](MoQForwarder& f) {
-        if (auto relay = weak.lock()) {
-          relay->localRegistry().remove(ftn, &f);
-        }
-      });
-    }
-  }
-  for (const auto& ftn : tracks) {
-    auto view = registry_.getUpstreamView(ftn);
-    if (!view || !view->upstreamLive) {
-      continue;
-    }
-    XLOG(INFO) << "Ending " << ftn << ": its publisher's authorization for the namespace ended";
-    // Stop the publisher, then end the track for its subscribers, as when a new publisher
-    // replaces this one. Both are posted to the executors that own them.
-    registry_.postToHandle(ftn, [](const auto& handle) { handle->unsubscribe(); });
-    // The publishDone below goes to the forwarder, past the filter that feeds the rankings.
-    if (auto topN = registry_.getTopNView(ftn); topN && topN->topNFilter) {
-      topN->topNFilter->retire();
-    }
-    view->forwarder.post([](MoQForwarder& f) {
-      f.publishDone(PublishDone{
-          RequestID(0),
-          PublishDoneStatusCode::TRACK_ENDED,
-          0, // filled in by session
-          "publisher authorization ended"
-      });
-    });
-    onPublishDone(ftn);
   }
 }
 
@@ -2221,11 +2157,11 @@ std::optional<SubscribeError> MoqxRelay::completeUpstreamSubscription(
           std::move(upstream),
           std::move(upstreamPublisher)
       )) {
-    XLOG(ERR) << "Subscription replaced or revoked during upstream subscribe: " << ftn;
+    XLOG(ERR) << "Subscription replaced by reconnecting publisher: " << ftn;
     return SubscribeError{
         clientRequestID,
         SubscribeErrorCode::INTERNAL_ERROR,
-        "publisher reconnected or lost authorization during subscribe"
+        "publisher reconnected during subscribe"
     };
   }
   // After complete(): the cache does not lower a replaced subscription's Largest.
@@ -2243,7 +2179,6 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
     const SubscribeRequest& subReq,
     LocalForwarderRegistry* subscriberReg,
     folly::Executor* subscriberExec,
-    ForwarderRef subscriberClaim,
     std::shared_ptr<CrossExecFilter> crossExecFilter,
     bool forward,
     SessionId subscriberId,
@@ -2265,8 +2200,6 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
   }
   std::shared_ptr<CrossExecFilter> relayChainFilter;
   if (sr.firstSetup) {
-    // Before anything suspends, so that a revocation finds it.
-    registry_.setPendingClaim(ftn, std::move(subscriberClaim));
     // Built with its downstream: a CrossExecFilter that reaches the forwarder without one
     // fails the first object, and the forwarder then drops it for the life of the track.
     auto topNView = registry_.getTopNView(ftn);
@@ -2465,7 +2398,6 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
   }
 
   if (auto* first = std::get_if<SubscriptionRegistry::FirstSubscriber>(&firstOrSubsequent)) {
-    registry_.setPendingUpstream(ftn, upstream->info);
     const auto clientRequestID = subReq.requestID;
     // forward updated to its real value in attachNewLocalForwarderOnRelayExec.
     SubscribeRequest upstreamSubReq =
@@ -2612,7 +2544,6 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
           subReq,
           localReg,
           subscriberExec,
-          ForwarderRef::remote(localFwd, folly::getKeepAliveToken(subscriberExec)),
           crossExecFilter,
           forward,
           subscriber.sessionId,
@@ -2744,7 +2675,6 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
   }
 
   if (auto* first = std::get_if<SubscriptionRegistry::FirstSubscriber>(&firstOrSubsequent)) {
-    registry_.setPendingUpstream(ftn, upstream->info);
     auto upstreamPublisher = upstream->publisher;
 
     // Add subscriber first (with the client's original request) in case objects

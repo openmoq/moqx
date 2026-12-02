@@ -457,6 +457,7 @@ add_library(moqx_core STATIC
   src/peering/MoqtRelayBackend.cpp
   src/relay/MoqClusterRouteCodec.cpp
   src/relay/AuthFilters.cpp
+  src/relay/DependentRequestTracker.cpp
   src/relay/Participant.cpp
   src/relay/SessionParticipant.cpp
   src/relay/TopNFilter.cpp
@@ -520,7 +521,7 @@ target_link_libraries(moqx_core PUBLIC
 )
 
 target_link_libraries(moqx_core PRIVATE moqx_warnings)
-# PUBLIC so dependents can include moqx/Version.h.
+# PUBLIC so dependentRequests can include moqx/Version.h.
 target_link_libraries(moqx_core PUBLIC moqx_version)
 
 # --- Config types (resolved Config structs, header-only, no rfl dependency) ---

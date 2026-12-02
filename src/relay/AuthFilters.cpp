@@ -7,7 +7,6 @@
 #include "relay/AuthFilters.h"
 
 #include "peering/PeeringBackend.h"
-#include "relay/NamespaceRevocable.h"
 
 #include <moxygen/MoQConsumers.h>
 
@@ -77,6 +76,10 @@ public:
   AuthUpdateHandle(std::shared_ptr<Handle> inner, std::optional<UpdateAuthorization> authorization)
       : inner_(std::move(inner)), authorization_(std::move(authorization)) {}
 
+  void setParentRequest(std::unique_ptr<DependentRequestTracker::ParentRequest> parent) {
+    parentRequest_ = std::move(parent);
+  }
+
   folly::coro::Task<typename Handle::RequestUpdateResult> requestUpdate(RequestUpdate update
   ) override {
     if (authorization_) {
@@ -126,11 +129,13 @@ public:
   }
 
 protected:
-  // Call when the peer ends the action. True when revalidation already ended it, so the inner
-  // handle must not be torn down a second time.
-  bool endedByRevalidation() {
+  // The peer ended the action. True when revalidation ended it first.
+  bool endAndCheckExpired() {
     ended_ = true;
     cancelTimerCallback();
+    if (parentRequest_) {
+      parentRequest_->done();
+    }
     return expired_;
   }
 
@@ -182,6 +187,10 @@ private:
     XLOG(INFO) << "revalidation: the token authorizing a " << action_
                << " is no longer acceptable; ending it";
     try {
+      // Revoked before the withdrawal, so the tracker refuses a child sent while it is in flight.
+      if (parentRequest_) {
+        parentRequest_->revoke();
+      }
       endAction(*inner);
     } catch (const std::exception& e) {
       XLOG(WARN) << "revalidation: ending the action failed: " << e.what();
@@ -191,6 +200,7 @@ private:
   void callbackCanceled() noexcept override {}
 
   std::optional<UpdateAuthorization> authorization_;
+  std::unique_ptr<DependentRequestTracker::ParentRequest> parentRequest_;
   const char* action_{""};
   folly::Function<void(Handle&)> endAction_;
   MoQExecutor* exec_{nullptr};
@@ -212,7 +222,7 @@ public:
     }
   }
   void unsubscribe(ResetStreamErrorCode code) override {
-    if (!endedByRevalidation()) {
+    if (!endAndCheckExpired()) {
       inner_->unsubscribe(code);
     }
   }
@@ -226,7 +236,7 @@ class AuthFetchHandle final : public AuthUpdateHandle<Publisher::FetchHandle> {
 public:
   using AuthUpdateHandle::AuthUpdateHandle;
   void fetchCancel(ResetStreamErrorCode code) override {
-    if (!endedByRevalidation()) {
+    if (!endAndCheckExpired()) {
       inner_->fetchCancel(code);
     }
   }
@@ -238,7 +248,7 @@ class AuthSubscribeNamespaceHandle final
 public:
   using AuthUpdateHandle::AuthUpdateHandle;
   void unsubscribeNamespace(ResetStreamErrorCode code) override {
-    if (!endedByRevalidation()) {
+    if (!endAndCheckExpired()) {
       inner_->unsubscribeNamespace(code);
     }
   }
@@ -251,7 +261,7 @@ class AuthSubscribeTracksHandle final : public AuthUpdateHandle<Publisher::Subsc
 public:
   using AuthUpdateHandle::AuthUpdateHandle;
   void unsubscribeTracks(ResetStreamErrorCode code) override {
-    if (!endedByRevalidation()) {
+    if (!endAndCheckExpired()) {
       inner_->unsubscribeTracks(code);
     }
   }
@@ -265,7 +275,7 @@ class AuthPublishNamespaceHandle final
 public:
   using AuthUpdateHandle::AuthUpdateHandle;
   void publishNamespaceDone(ResetStreamErrorCode code) override {
-    if (!endedByRevalidation()) {
+    if (!endAndCheckExpired()) {
       inner_->publishNamespaceDone(code);
     }
   }
@@ -273,6 +283,14 @@ public:
     return inner_->publishNamespaceOk();
   }
 };
+
+std::unique_ptr<DependentRequestTracker::ParentRequest> addParentRequest(
+    const std::shared_ptr<DependentRequestTracker>& depTracker,
+    ChildRequest::Type childType,
+    const TrackNamespace& prefix
+) {
+  return depTracker ? depTracker->addParent(childType, prefix) : nullptr;
+}
 
 using PublishReply = folly::coro::Task<folly::Expected<PublishOk, PublishError>>;
 
@@ -299,9 +317,10 @@ PublishReply expireAfterPublishOk(
             auto consumer = weakConsumer.lock();
             inner.unsubscribe();
             if (consumer) {
+              // The track's subscribers are still authorized, so they get INTERNAL_ERROR.
               consumer->publishDone(PublishDone{
                   RequestID(0),
-                  PublishDoneStatusCode::TRACK_ENDED,
+                  PublishDoneStatusCode::INTERNAL_ERROR,
                   0, // filled in by session
                   "publisher authorization ended"
               });
@@ -453,6 +472,9 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
   // Peer relays authenticate via their relay token, validated downstream;
   // only non-peer subscribers go through grant-based auth here.
   bool isPeer = reciprocal_ && reciprocal_->authorizePeer(subNs.params).has_value();
+  if (isPeer && depTracker_) {
+    depTracker_->exemptPeerSession();
+  }
   std::optional<auth::Revalidation> revalidation;
   if (!isPeer) {
     auto authResult = auth::authorize(
@@ -481,12 +503,18 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
       connectionId_,
       auth::Action::SubscribeNamespace
   };
+  std::unique_ptr<DependentRequestTracker::ParentRequest> parent;
+  if (!isPeer && (subNs.options == SubscribeNamespaceOptions::PUBLISH ||
+                  subNs.options == SubscribeNamespaceOptions::BOTH)) {
+    parent = addParentRequest(depTracker_, ChildRequest::Type::Publish, subNs.trackNamespacePrefix);
+  }
   auto result = co_await downstream_->subscribeNamespace(std::move(subNs), std::move(handle));
   if (result.hasValue() && !isPeer) {
     auto wrapped = std::make_shared<AuthSubscribeNamespaceHandle>(
         std::move(result.value()),
         std::move(target)
     );
+    wrapped->setParentRequest(std::move(parent));
     wrapped->expireAt(
         exec_,
         "subscribe_namespace",
@@ -508,6 +536,9 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
   // C4M gives SUBSCRIBE_TRACKS its own action, distinct from SUBSCRIBE_NAMESPACE.
   // Peer relays use their separate relay-token policy.
   if (reciprocal_ && reciprocal_->authorizePeer(subTracks.params).has_value()) {
+    if (depTracker_) {
+      depTracker_->exemptPeerSession();
+    }
     co_return co_await downstream_->subscribeTracks(
         std::move(subTracks),
         std::move(tracksPublishHandle)
@@ -537,11 +568,15 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
       connectionId_,
       auth::Action::SubscribeTracks
   };
+  // Added before the call, since the relay can send PUBLISHes under it before replying.
+  auto parent =
+      addParentRequest(depTracker_, ChildRequest::Type::Publish, subTracks.trackNamespacePrefix);
   auto result =
       co_await downstream_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
   if (result.hasValue()) {
     auto wrapped =
         std::make_shared<AuthSubscribeTracksHandle>(std::move(result.value()), std::move(target));
+    wrapped->setParentRequest(std::move(parent));
     wrapped->expireAt(
         exec_,
         "subscribe_tracks",
@@ -645,10 +680,13 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
       auth::Action::PublishNamespace
   };
   std::weak_ptr<PublishNamespaceCallback> weakCallback = callback;
+  // Added before the call, since the relay can send SUBSCRIBEs under it before replying.
+  auto parent = addParentRequest(depTracker_, ChildRequest::Type::Subscribe, pubNs.trackNamespace);
   auto result = co_await downstream_->publishNamespace(std::move(pubNs), std::move(callback));
   if (result.hasValue()) {
     auto wrapped =
         std::make_shared<AuthPublishNamespaceHandle>(std::move(result.value()), std::move(target));
+    wrapped->setParentRequest(std::move(parent));
     wrapped->expireAt(
         exec_,
         "publish_namespace",
@@ -658,12 +696,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
           // this namespace, which destroys the handle and would leave the relay's route behind.
           // Then tell the publisher its namespace was withdrawn.
           auto callback = weakCallback.lock();
-          // Also ends the tracks the publisher is already sending under the namespace.
-          if (auto* revocable = dynamic_cast<NamespaceRevocable*>(&inner)) {
-            revocable->revokeNamespace();
-          } else {
-            inner.publishNamespaceDone();
-          }
+          inner.publishNamespaceDone();
           if (callback) {
             callback->publishNamespaceCancel(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN);
           }
