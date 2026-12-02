@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <vector>
 
 #include <folly/Try.h>
@@ -57,12 +58,19 @@ public:
   void onSubscribe(const moxygen::FullTrackName& ftn);
   void onUnsubscribe(const moxygen::FullTrackName& ftn);
   void deliverObject(const moxygen::FullTrackName& ftn, const PeeringObject& object);
+  // sessionId is the ingress peering session. streamId is unique only on that session.
   void acceptEvent(
       const moxygen::FullTrackName& ftn,
+      uint64_t sessionId,
       uint64_t streamId,
       const PeeringStreamReader::Event& event
   );
-  void finishIngress(const moxygen::FullTrackName& ftn, uint64_t streamId, bool reset);
+  void finishIngress(
+      const moxygen::FullTrackName& ftn,
+      uint64_t sessionId,
+      uint64_t streamId,
+      bool reset
+  );
 
   void namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) override;
   void namespaceDoneMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) override;
@@ -141,6 +149,7 @@ private:
   // when the object is not the first, so a reopened stream does not claim object 0.
   bool openIngressSubgroup(
       const moxygen::FullTrackName& ftn,
+      uint64_t sessionId,
       uint64_t streamId,
       uint64_t objectId,
       bool firstObject
@@ -178,7 +187,17 @@ private:
     moxygen::BeginSubgroupOptions options{};
     std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> consumers;
   };
-  std::map<std::pair<moxygen::FullTrackName, uint64_t>, IngressSubgroup> ingressStreams_;
+  // QUIC stream ids are reused across peering sessions, so the session is part of the key.
+  struct IngressStreamKey {
+    uint64_t sessionId{0};
+    moxygen::FullTrackName name;
+    uint64_t streamId{0};
+    bool operator<(const IngressStreamKey& other) const {
+      return std::tie(sessionId, name, streamId) <
+          std::tie(other.sessionId, other.name, other.streamId);
+    }
+  };
+  std::map<IngressStreamKey, IngressSubgroup> ingressStreams_;
   std::map<moxygen::FullTrackName, uint64_t> ingressGeneration_;
   std::set<moxygen::FullTrackName> originated_;
   std::set<moxygen::FullTrackName> pulled_;

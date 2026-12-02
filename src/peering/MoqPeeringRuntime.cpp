@@ -197,13 +197,19 @@ public:
   void OnPeerUnsubscribe(std::uint64_t trackHash, bool subscribersRemain) override;
 
   void OnPeerData(
+      std::uint64_t sessionId,
       std::uint64_t trackHash,
       bool isNewStream,
       std::optional<std::uint64_t> streamId,
       std::shared_ptr<const std::vector<uint8_t>> data
   ) override;
 
-  void OnPeerStreamClosed(std::uint64_t trackHash, std::uint64_t streamId, bool reset) override;
+  void OnPeerStreamClosed(
+      std::uint64_t sessionId,
+      std::uint64_t trackHash,
+      std::uint64_t streamId,
+      bool reset
+  ) override;
 
 private:
   RuntimeState* state_;
@@ -304,6 +310,7 @@ void RelayDelegate::OnPeerUnsubscribe(std::uint64_t trackHash, bool subscribersR
 }
 
 void RelayDelegate::OnPeerData(
+    std::uint64_t sessionId,
     std::uint64_t trackHash,
     bool isNewStream,
     std::optional<std::uint64_t> streamId,
@@ -318,6 +325,7 @@ void RelayDelegate::OnPeerData(
   }
   if (PeeringEvents* events = state_->events.load(std::memory_order_acquire)) {
     events->onData(
+        sessionId,
         trackHash,
         isNewStream,
         streamId,
@@ -327,12 +335,13 @@ void RelayDelegate::OnPeerData(
 }
 
 void RelayDelegate::OnPeerStreamClosed(
+    std::uint64_t sessionId,
     std::uint64_t trackHash,
     std::uint64_t streamId,
     bool reset
 ) {
   if (PeeringEvents* events = state_->events.load(std::memory_order_acquire)) {
-    events->onStreamClosed(trackHash, streamId, reset);
+    events->onStreamClosed(sessionId, trackHash, streamId, reset);
   }
 }
 

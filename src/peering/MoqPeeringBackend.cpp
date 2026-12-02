@@ -567,7 +567,13 @@ void MoqPeeringCore::onPeerUp(uint64_t sessionId) {
 }
 
 void MoqPeeringCore::onPeerDown(uint64_t sessionId) {
-  std::vector<std::pair<moxygen::FullTrackName, uint64_t>> open;
+  struct OpenStream {
+    moxygen::FullTrackName ftn;
+    uint64_t sessionId{0};
+    uint64_t streamId{0};
+  };
+  std::vector<OpenStream> open;
+  bool last = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (sessionId == 0) {
@@ -580,29 +586,37 @@ void MoqPeeringCore::onPeerDown(uint64_t sessionId) {
     } else {
       peerSessions_.erase(sessionId);
     }
-    if (!peerSessions_.empty()) {
-      return;
+    last = peerSessions_.empty();
+    if (last) {
+      // Every remaining subgroup belonged to a session that is gone. The next
+      // object on each one has to carry the subgroup header on a new stream.
+      restartStreams_ = true;
+      writers_.clear();
     }
-    // Every open subgroup belonged to a session that is gone. The next object
-    // on each one has to carry the subgroup header on a new stream.
-    restartStreams_ = true;
-    writers_.clear();
-    for (const auto& [key, reader] : readers_) {
-      (void)reader;
-      auto pull = pulls_.find(key.first);
-      if (pull != pulls_.end()) {
-        open.emplace_back(pull->second, key.second);
+    for (auto it = readers_.begin(); it != readers_.end();) {
+      // A named session closes only its own streams. Stream ids are reused by
+      // the sessions that are still up. Session id 0 cannot be matched, so
+      // those streams stay until this node has no session left.
+      const bool drop = last || (sessionId != 0 && it->first.sessionId == sessionId);
+      if (!drop) {
+        ++it;
+        continue;
       }
+      auto pull = pulls_.find(it->first.hash);
+      if (pull != pulls_.end()) {
+        open.push_back(OpenStream{pull->second, it->first.sessionId, it->first.streamId});
+      }
+      it = readers_.erase(it);
     }
-    readers_.clear();
   }
   if (!open.empty()) {
     XLOG(INFO) << "moq-fabric closed " << open.size()
-               << " ingress streams after the last peer session";
+               << (last ? " ingress streams after the last peer session"
+                        : " ingress streams from a closed peer session");
   }
-  for (const auto& [ftn, streamId] : open) {
-    dispatch([ftn, streamId](MoqPeeringParticipant& participant) {
-      participant.finishIngress(ftn, streamId, true);
+  for (const auto& stream : open) {
+    dispatch([stream](MoqPeeringParticipant& participant) {
+      participant.finishIngress(stream.ftn, stream.sessionId, stream.streamId, true);
     });
   }
 }
@@ -677,6 +691,7 @@ void MoqPeeringCore::onUnsubscribe(uint64_t trackHash, bool subscribersRemain) {
 }
 
 void MoqPeeringCore::onData(
+    uint64_t sessionId,
     uint64_t trackHash,
     bool isNewStream,
     std::optional<uint64_t> streamId,
@@ -710,7 +725,7 @@ void MoqPeeringCore::onData(
         return;
       }
     } else {
-      const auto key = std::make_pair(trackHash, *streamId);
+      const ReaderKey key{sessionId, trackHash, *streamId};
       if (isNewStream) {
         replaced = readers_.contains(key);
         readers_[key] = std::make_unique<PeeringStreamReader>(*version);
@@ -731,8 +746,8 @@ void MoqPeeringCore::onData(
   }
   if (streamId && (replaced || broken)) {
     const uint64_t id = *streamId;
-    dispatch([ftn, id](MoqPeeringParticipant& participant) {
-      participant.finishIngress(ftn, id, true);
+    dispatch([ftn, sessionId, id](MoqPeeringParticipant& participant) {
+      participant.finishIngress(ftn, sessionId, id, true);
     });
     if (broken) {
       return;
@@ -748,13 +763,18 @@ void MoqPeeringCore::onData(
   }
   const uint64_t id = *streamId;
   for (auto& event : events) {
-    dispatch([ftn, id, event = std::move(event)](MoqPeeringParticipant& participant) {
-      participant.acceptEvent(ftn, id, event);
+    dispatch([ftn, sessionId, id, event = std::move(event)](MoqPeeringParticipant& participant) {
+      participant.acceptEvent(ftn, sessionId, id, event);
     });
   }
 }
 
-void MoqPeeringCore::onStreamClosed(uint64_t trackHash, uint64_t streamId, bool reset) {
+void MoqPeeringCore::onStreamClosed(
+    uint64_t sessionId,
+    uint64_t trackHash,
+    uint64_t streamId,
+    bool reset
+) {
   moxygen::FullTrackName ftn;
   std::vector<PeeringStreamReader::Event> events;
   bool known = false;
@@ -768,7 +788,7 @@ void MoqPeeringCore::onStreamClosed(uint64_t trackHash, uint64_t streamId, bool 
       return;
     }
     ftn = it->second;
-    auto reader = readers_.find(std::make_pair(trackHash, streamId));
+    auto reader = readers_.find(ReaderKey{sessionId, trackHash, streamId});
     if (reader == readers_.end()) {
       return;
     }
@@ -785,18 +805,18 @@ void MoqPeeringCore::onStreamClosed(uint64_t trackHash, uint64_t streamId, bool 
     return;
   }
   if (reset) {
-    dispatch([ftn, streamId](MoqPeeringParticipant& participant) {
-      participant.finishIngress(ftn, streamId, true);
+    dispatch([ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
+      participant.finishIngress(ftn, sessionId, streamId, true);
     });
     return;
   }
   for (auto& event : events) {
-    dispatch([ftn, streamId, event = std::move(event)](MoqPeeringParticipant& participant) {
-      participant.acceptEvent(ftn, streamId, event);
-    });
+    dispatch([ftn, sessionId, streamId, event = std::move(event)](
+                 MoqPeeringParticipant& participant
+             ) { participant.acceptEvent(ftn, sessionId, streamId, event); });
   }
-  dispatch([ftn, streamId](MoqPeeringParticipant& participant) {
-    participant.finishIngress(ftn, streamId, false);
+  dispatch([ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
+    participant.finishIngress(ftn, sessionId, streamId, false);
   });
 }
 

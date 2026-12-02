@@ -272,7 +272,7 @@ TEST_P(MoQRelayTest, PeeringAnnounceBeforeWithdrawKeepsTrack) {
   auto events = reader.take();
   verifyOnRelayExec([&] {
     for (const auto& event : events) {
-      peering->acceptEvent(kTestTrackName, 40, event);
+      peering->acceptEvent(kTestTrackName, 1, 40, event);
     }
   });
   ASSERT_TRUE(driveUntil([&] {
@@ -709,7 +709,7 @@ TEST_P(MoQRelayTest, PeeringDeliversObjectsToLocalSubscriber) {
   auto events = reader.take();
   verifyOnRelayExec([&] {
     for (const auto& event : events) {
-      peering->acceptEvent(kTestTrackName, 11, event);
+      peering->acceptEvent(kTestTrackName, 1, 11, event);
     }
   });
   ASSERT_TRUE(driveUntil([&] {
@@ -791,7 +791,7 @@ TEST_P(MoQRelayTest, PeeringResubscribeReceivesOpenSubgroup) {
     auto events = reader.take();
     verifyOnRelayExec([&] {
       for (const auto& event : events) {
-        peering->acceptEvent(kTestTrackName, 11, event);
+        peering->acceptEvent(kTestTrackName, 1, 11, event);
       }
     });
   };
@@ -928,7 +928,7 @@ TEST_P(MoQRelayTest, PeeringOldStreamDoesNotResetNewSubgroup) {
     auto events = reader.take();
     verifyOnRelayExec([&] {
       for (const auto& event : events) {
-        peering->acceptEvent(kTestTrackName, streamId, event);
+        peering->acceptEvent(kTestTrackName, 1, streamId, event);
       }
     });
   };
@@ -948,6 +948,149 @@ TEST_P(MoQRelayTest, PeeringOldStreamDoesNotResetNewSubgroup) {
     std::lock_guard<std::mutex> lock(gotMu);
     return got == "live";
   }));
+  removeSession(subscriber);
+  exec_->drive();
+}
+
+// The same QUIC stream id on two peering sessions is two subgroups. An object
+// still arriving on the first session must not write into the second, and
+// closing the first must not reset the second.
+TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makePeering(relay_, announcer);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  verifyOnRelayExec([&] {
+    peering->onNamespace(kTestNamespace, false);
+    peering->onTrack(kTestTrackName, false);
+  });
+  bool published = false;
+  for (int i = 0; i < (relayEvb_ ? 20 : 1) && !published; ++i) {
+    if (relayEvb_) {
+      exec_->drive();
+    }
+    verifyOnRelayExec([&] {
+      auto track = relay_->findPublishState(kTestTrackName);
+      published = track.publisher && *track.publisher == announcer->sessionId();
+    });
+  }
+  ASSERT_TRUE(published);
+
+  auto subscriber = createMockSession();
+  auto mock = createMockConsumer();
+  auto firstSg = createMockSubgroupConsumer();
+  auto secondSg = createMockSubgroupConsumer();
+  std::atomic<int> opened{0};
+  EXPECT_CALL(*mock, beginSubgroup(3, 1, 4, testing::_))
+      .WillOnce(
+          testing::DoAll(
+              testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
+              testing::Return(
+                  folly::makeExpected<MoQPublishError>(
+                      std::static_pointer_cast<SubgroupConsumer>(firstSg)
+                  )
+              )
+          )
+      )
+      .WillOnce(
+          testing::DoAll(
+              testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
+              testing::Return(
+                  folly::makeExpected<MoQPublishError>(
+                      std::static_pointer_cast<SubgroupConsumer>(secondSg)
+                  )
+              )
+          )
+      );
+  std::mutex gotMu;
+  std::string firstGot;
+  std::string secondGot;
+  auto remember = [&](std::string& dest, Payload payload) {
+    std::string bytes;
+    if (payload && payload->computeChainDataLength() > 0) {
+      auto copy = payload->cloneCoalesced();
+      bytes.assign(reinterpret_cast<const char*>(copy->data()), copy->length());
+    }
+    std::lock_guard<std::mutex> lock(gotMu);
+    dest = std::move(bytes);
+  };
+  EXPECT_CALL(*firstSg, object(testing::_, testing::_, testing::_, testing::_))
+      .WillRepeatedly(testing::Invoke([&](uint64_t, Payload payload, Extensions, bool) {
+        remember(firstGot, std::move(payload));
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      }));
+  EXPECT_CALL(*secondSg, object(testing::_, testing::_, testing::_, testing::_))
+      .WillRepeatedly(testing::Invoke([&](uint64_t, Payload payload, Extensions, bool) {
+        remember(secondGot, std::move(payload));
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      }));
+  EXPECT_CALL(*firstSg, endOfSubgroup())
+      .WillRepeatedly(testing::Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  EXPECT_CALL(*secondSg, endOfSubgroup())
+      .WillRepeatedly(testing::Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  std::atomic<int> firstResets{0};
+  std::atomic<int> secondResets{0};
+  EXPECT_CALL(*firstSg, reset(testing::_))
+      .WillRepeatedly(testing::Invoke([&](auto&&) { firstResets.fetch_add(1); }));
+  EXPECT_CALL(*secondSg, reset(testing::_))
+      .WillRepeatedly(testing::Invoke([&](auto&&) { secondResets.fetch_add(1); }));
+  subscribeToTrack(subscriber, kTestTrackName, mock, RequestID(1));
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->subscribed.size() == 1u;
+  }));
+
+  constexpr uint64_t kStreamId = 11;
+  auto deliver = [&](uint64_t sessionId,
+                     PeeringSubgroupWriter& writer,
+                     PeeringStreamReader& reader,
+                     uint64_t objectId,
+                     std::string bytes,
+                     bool start) {
+    PeeringObject object;
+    object.group = 3;
+    object.subgroup = 1;
+    object.objectId = objectId;
+    object.priority = 4;
+    object.payload.assign(bytes.begin(), bytes.end());
+    auto encoded = writer.write(object, start);
+    if (!encoded || !reader.ingest(encoded->data(), encoded->size(), false)) {
+      ADD_FAILURE() << "subgroup object did not encode";
+      return;
+    }
+    auto events = reader.take();
+    verifyOnRelayExec([&] {
+      for (const auto& event : events) {
+        peering->acceptEvent(kTestTrackName, sessionId, kStreamId, event);
+      }
+    });
+  };
+  PeeringSubgroupWriter firstWriter(1, moxygen::kVersionDraft18);
+  PeeringStreamReader firstReader(moxygen::kVersionDraft18);
+  PeeringSubgroupWriter secondWriter(1, moxygen::kVersionDraft18);
+  PeeringStreamReader secondReader(moxygen::kVersionDraft18);
+  deliver(7, firstWriter, firstReader, 1, "old1", true);
+  exec_->drive();
+  deliver(8, secondWriter, secondReader, 1, "new1", true);
+  ASSERT_TRUE(driveUntil([&] { return opened.load() == 2; }));
+  deliver(7, firstWriter, firstReader, 2, "late", false);
+  exec_->drive();
+  EXPECT_EQ(opened.load(), 2);
+  {
+    std::lock_guard<std::mutex> lock(gotMu);
+    EXPECT_EQ(firstGot, "late");
+    EXPECT_EQ(secondGot, "new1");
+  }
+  verifyOnRelayExec([&] { peering->finishIngress(kTestTrackName, 7, kStreamId, true); });
+  exec_->drive();
+  EXPECT_EQ(firstResets.load(), 1);
+  EXPECT_EQ(secondResets.load(), 0);
+  deliver(8, secondWriter, secondReader, 2, "live", false);
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(gotMu);
+    return secondGot == "live";
+  }));
+  EXPECT_EQ(opened.load(), 2);
+  EXPECT_EQ(secondResets.load(), 0);
   removeSession(subscriber);
   exec_->drive();
 }
@@ -1000,7 +1143,7 @@ TEST_P(MoQRelayTest, PeeringOpenSubgroupDisconnectUnpulls) {
   header.object.group = 3;
   header.object.subgroup = 1;
   header.object.priority = 4;
-  verifyOnRelayExec([&] { peering->acceptEvent(kTestTrackName, 11, header); });
+  verifyOnRelayExec([&] { peering->acceptEvent(kTestTrackName, 1, 11, header); });
   ASSERT_TRUE(driveUntil([&] { return opened.load(); }));
 
   removeSession(subscriber);

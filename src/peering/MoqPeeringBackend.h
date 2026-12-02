@@ -86,12 +86,14 @@ public:
   ) override;
   void onUnsubscribe(uint64_t trackHash, bool subscribersRemain) override;
   void onData(
+      uint64_t sessionId,
       uint64_t trackHash,
       bool isNewStream,
       std::optional<uint64_t> streamId,
       std::vector<uint8_t> bytes
   ) override;
-  void onStreamClosed(uint64_t trackHash, uint64_t streamId, bool reset) override;
+  void onStreamClosed(uint64_t sessionId, uint64_t trackHash, uint64_t streamId, bool reset)
+      override;
   void onPeerUp(uint64_t sessionId) override;
   void onPeerDown(uint64_t sessionId) override;
 
@@ -126,7 +128,17 @@ private:
     }
   };
   std::map<StreamKey, std::unique_ptr<PeeringSubgroupWriter>> writers_;
-  std::map<std::pair<uint64_t, uint64_t>, std::unique_ptr<PeeringStreamReader>> readers_;
+  // A QUIC stream id is unique only on the ingress session that carries it.
+  struct ReaderKey {
+    uint64_t sessionId{0};
+    uint64_t hash{0};
+    uint64_t streamId{0};
+    bool operator<(const ReaderKey& other) const {
+      return std::tie(sessionId, hash, streamId) <
+          std::tie(other.sessionId, other.hash, other.streamId);
+    }
+  };
+  std::map<ReaderKey, std::unique_ptr<PeeringStreamReader>> readers_;
   bool armed_{false};
   // Session ids that have reached connected. Empty means the next subgroup
   // object has to open a new stream: the previous one died with the session.

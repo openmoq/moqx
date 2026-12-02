@@ -92,16 +92,25 @@ public:
   ) {}
   virtual void onUnsubscribe(uint64_t /*trackHash*/, bool /*subscribersRemain*/) {}
 
-  // MoQT bytes for a track this node subscribed to. A datagram has no stream
-  // id. A new stream begins with the subgroup header. Later chunks on that
-  // stream are the following objects.
+  // MoQT bytes for a track this node subscribed to. sessionId is the ingress
+  // peering session. A datagram has no stream id. A QUIC stream id is unique
+  // only on that session. A new stream begins with the subgroup header. Later
+  // chunks on that stream are the following objects.
   virtual void onData(
+      uint64_t /*sessionId*/,
       uint64_t /*trackHash*/,
       bool /*isNewStream*/,
       std::optional<uint64_t> /*streamId*/,
       std::vector<uint8_t> /*bytes*/
   ) {}
-  virtual void onStreamClosed(uint64_t /*trackHash*/, uint64_t /*streamId*/, bool /*reset*/) {}
+  // reset is true when the peer reset the stream, and when the ingress session
+  // was purged before that stream could close on its own.
+  virtual void onStreamClosed(
+      uint64_t /*sessionId*/,
+      uint64_t /*trackHash*/,
+      uint64_t /*streamId*/,
+      bool /*reset*/
+  ) {}
 
   // A peering session connected or closed. sessionId is 0 when the dialer has
   // already dropped the connection and the id can no longer be read.

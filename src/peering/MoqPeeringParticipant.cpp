@@ -723,7 +723,7 @@ void MoqPeeringParticipant::withdrawPeerNamespace(const moxygen::TrackNamespace&
 void MoqPeeringParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
   auto streams = ingressStreams_.begin();
   while (streams != ingressStreams_.end()) {
-    if (streams->first.first == ftn) {
+    if (streams->first.name == ftn) {
       for (const auto& consumer : streams->second.consumers) {
         if (consumer) {
           consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
@@ -1266,11 +1266,12 @@ void MoqPeeringParticipant::deliverObject(
 
 bool MoqPeeringParticipant::openIngressSubgroup(
     const moxygen::FullTrackName& ftn,
+    uint64_t sessionId,
     uint64_t streamId,
     uint64_t objectId,
     bool firstObject
 ) {
-  const auto key = std::make_pair(ftn, streamId);
+  const IngressStreamKey key{sessionId, ftn, streamId};
   auto it = ingressStreams_.find(key);
   if (it == ingressStreams_.end()) {
     return false;
@@ -1306,12 +1307,13 @@ bool MoqPeeringParticipant::openIngressSubgroup(
 
 void MoqPeeringParticipant::acceptEvent(
     const moxygen::FullTrackName& ftn,
+    uint64_t sessionId,
     uint64_t streamId,
     const PeeringStreamReader::Event& event
 ) {
-  const auto key = std::make_pair(ftn, streamId);
+  const IngressStreamKey key{sessionId, ftn, streamId};
   if (event.kind == PeeringStreamReader::Event::Kind::End) {
-    finishIngress(ftn, streamId, false);
+    finishIngress(ftn, sessionId, streamId, false);
     return;
   }
   if (event.kind == PeeringStreamReader::Event::Kind::Subgroup) {
@@ -1385,7 +1387,13 @@ void MoqPeeringParticipant::acceptEvent(
   const bool current =
       generation != ingressGeneration_.end() && streams->second.generation == generation->second;
   if (!delivered && current &&
-      openIngressSubgroup(ftn, streamId, event.object.objectId, !streams->second.delivered)) {
+      openIngressSubgroup(
+          ftn,
+          sessionId,
+          streamId,
+          event.object.objectId,
+          !streams->second.delivered
+      )) {
     streams = ingressStreams_.find(key);
     if (streams != ingressStreams_.end()) {
       for (const auto& consumer : streams->second.consumers) {
@@ -1410,10 +1418,11 @@ void MoqPeeringParticipant::acceptEvent(
 
 void MoqPeeringParticipant::finishIngress(
     const moxygen::FullTrackName& ftn,
+    uint64_t sessionId,
     uint64_t streamId,
     bool reset
 ) {
-  auto it = ingressStreams_.find(std::make_pair(ftn, streamId));
+  auto it = ingressStreams_.find(IngressStreamKey{sessionId, ftn, streamId});
   if (it == ingressStreams_.end()) {
     return;
   }
