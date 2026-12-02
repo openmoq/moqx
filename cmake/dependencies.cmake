@@ -30,4 +30,4 @@ set(REFLECTCPP_VERSION "v0.22.0")
 set(MOQ_FABRIC_REPOSITORY "quicr/moq-fabric")
 # main after the session-scoped OnPeerData and OnPeerStreamClosed callbacks.
 # Move back to a release tag when moq-fabric publishes one that includes them.
-set(MOQ_FABRIC_REV "c628ebb9ee3b6b9fb392c5506e04830200c65ba2")
+set(MOQ_FABRIC_REV "v0.1.3")
