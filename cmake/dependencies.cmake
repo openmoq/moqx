@@ -28,4 +28,4 @@ set(REFLECTCPP_VERSION "v0.22.0")
 # whose copy of those symbols is local, so they do not collide with the
 # picoquic moxygen already links into moqx.
 set(MOQ_FABRIC_REPOSITORY "quicr/moq-fabric")
-set(MOQ_FABRIC_REV "f10e8bc5462cf5b34b8121b27e306d1f0756d62f")
+set(MOQ_FABRIC_REV "v0.1.2")
