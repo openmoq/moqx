@@ -792,6 +792,8 @@ bool MoqxRelay::trackServedBy(const FullTrackName& ftn, SessionId session) const
   }
   // No upstream yet: the first subscribe is in flight and is the one that will
   // pull this track. A different session is a publisher we still replace.
+  // Callers apply this only to the fabric participant. A client or cluster
+  // publish in that window replaces the forwarder and moves the subscribers over.
   auto upstream = registry_.upstreamSessionId(ftn);
   return !upstream || *upstream == session;
 }
@@ -801,7 +803,12 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
     std::shared_ptr<Publisher::SubscriptionHandle> handle,
     const Participant& publisher
 ) {
-  if (onRelayExec() && trackServedBy(pub.fullTrackName, publisher.info->sessionId)) {
+  // Only the fabric participant. Cluster peers also set fromPeering, and they
+  // negotiate relay hops; their PUBLISH still replaces. The fabric participant's
+  // injected PUBLISH must not evict the pull it just started.
+  const auto& routing = publisher.info->routing;
+  if (routing.fromPeering && !routing.relayHops && onRelayExec() &&
+      trackServedBy(pub.fullTrackName, publisher.info->sessionId)) {
     return folly::makeUnexpected(
         PublishError{
             pub.requestID,
@@ -938,7 +945,11 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     ForwarderRef publisherRef
 ) {
   const auto publisherId = publisher.info->sessionId;
-  if (trackServedBy(pub.fullTrackName, publisherId)) {
+  // Only the fabric participant. Cluster peers also set fromPeering, and they
+  // negotiate relay hops; their PUBLISH still replaces. The fabric participant's
+  // injected PUBLISH must not evict the pull it just started.
+  const auto& routing = publisher.info->routing;
+  if (routing.fromPeering && !routing.relayHops && trackServedBy(pub.fullTrackName, publisherId)) {
     return folly::makeUnexpected(
         PublishError{
             pub.requestID,

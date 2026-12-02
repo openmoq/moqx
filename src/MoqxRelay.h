@@ -670,8 +670,10 @@ private:
       ForwarderRef publisherRef
   );
 
-  // True when this session already has a subscribe or publish for the track, or a
-  // subscribe to it is still in flight. Relay executor only.
+  // True when this session must leave the track alone: a subscribe to it is still
+  // in flight, or this session already holds it. Consulted only for the fabric
+  // participant. A client or cluster publish still replaces the forwarder.
+  // Relay executor only.
   bool trackServedBy(const moxygen::FullTrackName& ftn, moxygen::SessionId session) const;
 
   std::shared_ptr<folly::Executor> ownedRelayExec_;
