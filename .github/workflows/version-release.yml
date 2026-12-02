@@ -433,7 +433,7 @@ jobs:
           TAG_ARG=()
           [ "$MOX_REF" != "snapshot-latest" ] && TAG_ARG=(-DMOXYGEN_RELEASE_TAG="$MOX_REF")
           # Linux: $ORIGIN/../lib plus the bundle step below make the tarball run
-          # on noble / RHEL 9 / AL2023 unaided.
+          # on noble / AL2023 / Oracle Linux 10 unaided. Not EL9: its libstdc++ is too old.
           LINUX_ARGS=()
           if [ "$RUNNER_OS" = Linux ]; then
             LINUX_ARGS=(
