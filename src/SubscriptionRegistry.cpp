@@ -106,18 +106,11 @@ bool SubscriptionRegistry::completeSubscription(
     std::shared_ptr<const ParticipantInfo> upstream,
     std::shared_ptr<moxygen::Publisher> publisher
 ) {
-  if (revokedEpochs_.erase(epoch) > 0) {
-    // The publisher accepted a subscription it may no longer serve.
-    handle.post([](const auto& upstreamHandle) { upstreamHandle->unsubscribe(); });
-    return false;
-  }
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end() || it->second.epoch != epoch) {
     return false;
   }
   auto& rsub = it->second;
-  rsub.pendingUpstream.reset();
-  rsub.pendingClaim = ForwarderRef{};
   rsub.handle = std::move(handle);
   rsub.requestID = requestID;
   rsub.upstream = std::move(upstream);
@@ -127,7 +120,6 @@ bool SubscriptionRegistry::completeSubscription(
 }
 
 void SubscriptionRegistry::failAndRemove(const moxygen::FullTrackName& ftn, EntryEpoch epoch) {
-  revokedEpochs_.erase(epoch);
   auto it = subscriptions_.find(ftn);
   if (it != subscriptions_.end() && it->second.epoch == epoch) {
     it->second.promise.setException(std::runtime_error("upstream subscribe failed"));
@@ -275,45 +267,6 @@ bool SubscriptionRegistry::isCurrentChain(
 ) const {
   auto it = subscriptions_.find(ftn);
   return it != subscriptions_.end() && it->second.ingest.get() == ingest;
-}
-
-void SubscriptionRegistry::setPendingUpstream(
-    const moxygen::FullTrackName& ftn,
-    std::shared_ptr<const ParticipantInfo> upstream
-) {
-  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
-    it->second.pendingUpstream = std::move(upstream);
-  }
-}
-
-void SubscriptionRegistry::setPendingClaim(const moxygen::FullTrackName& ftn, ForwarderRef claim) {
-  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
-    it->second.pendingClaim = std::move(claim);
-  }
-}
-
-std::vector<ForwarderRef> SubscriptionRegistry::revokePending(
-    const moxygen::TrackNamespace& trackNamespace,
-    moxygen::SessionId sessionId
-) {
-  std::vector<std::pair<moxygen::FullTrackName, EntryEpoch>> revoked;
-  std::vector<ForwarderRef> forwarders;
-  for (const auto& [ftn, rsub] : subscriptions_) {
-    if (rsub.pendingUpstream && !rsub.promise.isFulfilled() &&
-        rsub.pendingUpstream->sessionId == sessionId &&
-        ftn.trackNamespace.startsWith(trackNamespace)) {
-      revoked.emplace_back(ftn, rsub.epoch);
-      forwarders.push_back(rsub.forwarder);
-      if (rsub.pendingClaim) {
-        forwarders.push_back(rsub.pendingClaim);
-      }
-    }
-  }
-  for (const auto& [ftn, epoch] : revoked) {
-    failAndRemove(ftn, epoch);
-    revokedEpochs_.insert(epoch);
-  }
-  return forwarders;
 }
 
 namespace {

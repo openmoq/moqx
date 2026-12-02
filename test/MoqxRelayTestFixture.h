@@ -217,15 +217,35 @@ protected:
 
   // What the relay would hold for session.
   Participant participantOf(const std::shared_ptr<MoQSession>& session) {
-    return SessionParticipant::makeParticipant(session, relay_->getRelayExec(), peering_.get());
+    return SessionParticipant::makeParticipant(
+        session,
+        relay_->getRelayExec(),
+        peering_.get(),
+        nullptr,
+        depTrackerOf(session)
+    );
+  }
+
+  // Makes the relay's requests to session pass through a DependentRequestTracker, as with auth on.
+  std::shared_ptr<DependentRequestTracker> addDepTracker(const std::shared_ptr<MoQSession>& session
+  ) {
+    auto& depTracker = depTracker_[session.get()];
+    if (!depTracker) {
+      depTracker = std::make_shared<DependentRequestTracker>();
+    }
+    return depTracker;
+  }
+
+  std::shared_ptr<DependentRequestTracker> depTrackerOf(const std::shared_ptr<MoQSession>& session
+  ) const {
+    auto it = depTracker_.find(session.get());
+    return it == depTracker_.end() ? nullptr : it->second;
   }
 
   template <typename Func>
   auto withSessionContext(std::shared_ptr<MoQSession> session, Func&& func) -> decltype(func()) {
     folly::RequestContextScopeGuard guard;
-    attachParticipant(
-        SessionParticipant::makeParticipant(session, relay_->getRelayExec(), peering_.get())
-    );
+    attachParticipant(participantOf(session));
     folly::RequestContext::get()->setContextData(
         sessionRequestToken(),
         std::make_unique<MoQSession::MoQSessionRequestData>(std::move(session))
@@ -247,6 +267,7 @@ protected:
 
   std::map<MoQSession*, std::shared_ptr<MockSessionState>> mockSessions_;
   std::map<MoQSession*, std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> peerHandles_;
+  std::map<MoQSession*, std::shared_ptr<DependentRequestTracker>> depTracker_;
 
   std::shared_ptr<MockSessionState> getOrCreateMockState(std::shared_ptr<MoQSession> session);
   void cleanupMockSession(std::shared_ptr<MoQSession> session);

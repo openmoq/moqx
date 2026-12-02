@@ -266,17 +266,7 @@ public:
   );
 
   // Ends sessionId's route, if requestID is unset or names it.
-  // False when sessionId does not own the route, so nothing was withdrawn.
-  bool doPublishNamespaceDone(
-      const moxygen::TrackNamespace& trackNamespace,
-      moxygen::SessionId sessionId,
-      std::optional<moxygen::RequestID> requestID = std::nullopt
-  );
-
-  // Withdraws sessionId's route like doPublishNamespaceDone, then ends the tracks that session
-  // sends under trackNamespace: unsubscribes from the publisher and sends the track's subscribers
-  // PUBLISH_DONE TRACK_ENDED. For a publisher whose authorization for the namespace has lapsed.
-  void doRevokeNamespace(
+  void doPublishNamespaceDone(
       const moxygen::TrackNamespace& trackNamespace,
       moxygen::SessionId sessionId,
       std::optional<moxygen::RequestID> requestID = std::nullopt
@@ -580,7 +570,6 @@ private:
       const moxygen::SubscribeRequest& subReq,
       LocalForwarderRegistry* subscriberReg,
       folly::Executor* subscriberExec,
-      ForwarderRef subscriberClaim,
       std::shared_ptr<CrossExecFilter> crossExecFilter,
       bool forward,
       moxygen::SessionId subscriberId,

@@ -148,6 +148,7 @@ moqx_add_gtest(moqx_relay_unit_test
     TopNFilterTest.cpp
     TracksTreeTest.cpp
     relay/AuthFiltersTest.cpp
+    relay/DependentRequestTrackerTest.cpp
     relay/ExecBoundTest.cpp
     relay/RouteCodecTest.cpp
     relay/SessionParticipantTest.cpp

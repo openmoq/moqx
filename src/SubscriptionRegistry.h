@@ -13,7 +13,6 @@
 #include "relay/TopNFilter.h"
 #include <folly/Function.h>
 #include <folly/container/F14Map.h>
-#include <folly/container/F14Set.h>
 #include <folly/coro/SharedPromise.h>
 #include <folly/coro/Task.h>
 #include <moxygen/relay/MoQForwarder.h>
@@ -234,24 +233,6 @@ public:
   // publisher's chain outlives its entry and must not end the one that took its place.
   bool isCurrentChain(const moxygen::FullTrackName& ftn, const IngestCounters* ingest) const;
 
-  // === Revocation ===
-
-  // Records which publisher the entry's in-flight upstream SUBSCRIBE went to.
-  void setPendingUpstream(
-      const moxygen::FullTrackName& ftn,
-      std::shared_ptr<const ParticipantInfo> upstream
-  );
-
-  // LocalForwarder: records the forwarder the first subscriber's thread holds back while the
-  // upstream SUBSCRIBE is in flight, which others on that thread wait for.
-  void setPendingClaim(const moxygen::FullTrackName& ftn, ForwarderRef claim);
-
-  // Drops each entry still waiting on this session's SUBSCRIBE under the namespace and fails those
-  // waiting on it, so a later subscriber starts over. A late accept is unsubscribed. Returns the
-  // dropped entries' forwarders, and any claims recorded for them.
-  std::vector<ForwarderRef>
-  revokePending(const moxygen::TrackNamespace& trackNamespace, moxygen::SessionId sessionId);
-
   // === Iteration ===
 
   struct EntryView {
@@ -284,9 +265,6 @@ private:
     ForwarderRef forwarder;
     EntryEpoch epoch;
     std::shared_ptr<const ParticipantInfo> upstream;
-    // Set while the upstream SUBSCRIBE is in flight, before upstream is.
-    std::shared_ptr<const ParticipantInfo> pendingUpstream;
-    ForwarderRef pendingClaim;
     std::shared_ptr<moxygen::Publisher> publisher;
     moxygen::RequestID requestID{0};
     // Bound to upstream->executor: the handle keeps the publisher's session alive.
@@ -325,8 +303,6 @@ private:
 
   folly::F14NodeMap<moxygen::FullTrackName, RelaySubscription, moxygen::FullTrackName::hash>
       subscriptions_;
-  // Entries revoked while their SUBSCRIBE was in flight, until that SUBSCRIBE ends.
-  folly::F14FastSet<EntryEpoch> revokedEpochs_;
   // Confined to the relay executor, so a plain counter.
   uint64_t epochCounter_{0};
 };
