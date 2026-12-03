@@ -12,6 +12,7 @@
 #include "config/Config.h"
 #include "logging/QLogCapture.h"
 #include "stats/StatsRegistry.h"
+#include "tls/FizzContextBuilder.h"
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <moxygen/MoQServer.h>
 #include <moxygen/mlog/MLoggerFactory.h>
@@ -32,6 +33,10 @@ public:
   void stop() override;
 
   void setStatsRegistry(std::shared_ptr<stats::StatsRegistry> registry);
+
+  std::shared_ptr<tls::ReloadableCertManager> getCertificateManager() const {
+    return certificateManager_;
+  }
 
   void setMLoggerFactory(std::shared_ptr<moxygen::MLoggerFactory> factory) {
     moxygen::MoQServerBase::setMLoggerFactory(std::move(factory));
@@ -72,6 +77,14 @@ protected:
   std::shared_ptr<quic::QLogger> makeQLogger(quic::VantagePoint vantagePoint) override;
 
 private:
+  MoqxRelayServer(
+      const config::ListenerConfig& listenerCfg,
+      std::shared_ptr<MoqxRelayContext> context,
+      folly::IOThreadPoolExecutor* ioExecutor,
+      tls::FizzContextBundle tlsContext
+  );
+
+  std::shared_ptr<tls::ReloadableCertManager> certificateManager_;
   config::ListenerConfig listenerCfg_;
   std::shared_ptr<MoqxRelayContext> context_;
   MoqxRelayContext::ListenerMatcher listenerMatcher_;

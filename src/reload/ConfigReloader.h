@@ -24,9 +24,9 @@
 
 namespace openmoq::moqx::reload {
 
-// Re-reads the config file and adds the services it contains that are not running yet.
-// Owned by main and driven from the main EventBase; the running config and the shutdown flag are
-// the only state other threads touch, behind one lock that only main writes.
+// Re-reads the config file, reloads supported certificates and adds new services.
+// Owned by main and driven from the main EventBase; config and reload status
+// are read by admin threads behind one lock that only main writes.
 // Admin holds a reference for as long as it serves, so destroy it after the admin server stops
 // (and after drain()).
 class ConfigReloader {
@@ -38,6 +38,7 @@ public:
   struct Deps {
     folly::EventBase* mainEvb;
     MoqxRelayContext* context;
+    CertificateReloader* certificates{nullptr};
   };
 
   // `current` is the startup ResolvedConfig. Keep its relayIdGenerated/hopIdGenerated flags, which
@@ -46,8 +47,8 @@ public:
       : deps_(std::move(deps)), shared_{Shared{std::move(current), false}},
         loader_(std::move(loader)) {}
 
-  // SIGHUP. Returns at once; the result is only logged. Same rule as reload(): a request that
-  // arrives while a run is in flight is dropped and logged, never queued.
+  // SIGHUP. Returns at once; the result is logged and retained. Same rule as reload(): a request
+  // that arrives while a run is in flight is dropped and logged, never queued.
   void requestReload();
 
   // POST /config/reload. Does not queue: if a run is in flight the outcome is Busy, and once
@@ -62,8 +63,8 @@ public:
   std::optional<folly::SemiFuture<ReloadResult>> submit();
 
   // Any thread. Calls f with the running config under the read lock and returns its result.
-  // f must not block or suspend. Main replaces the config only when a reload applies services,
-  // under the write lock, before that reload's result is reported.
+  // f must not block or suspend. Main updates the config when a reload applies certificates or
+  // services, under the write lock, before that reload's result is reported.
   template <typename F> auto withConfig(F&& f) const {
     auto locked = shared_.rlock();
     return std::forward<F>(f)(locked->current.config);
@@ -74,8 +75,12 @@ public:
   // for it.
   void beginShutdown();
   void drain();
-  // A run is in flight.
-  bool inFlight() const { return inFlight_; }
+  // Both methods are safe from admin threads.
+  bool inFlight() const { return shared_.rlock()->inFlight; }
+  ReloadStatus status() const {
+    auto locked = shared_.rlock();
+    return {locked->inFlight, locked->shuttingDown, locked->lastResult};
+  }
 
   folly::EventBase* mainEvb() const { return deps_.mainEvb; }
 
@@ -86,6 +91,8 @@ private:
   struct Shared {
     config::ResolvedConfig current; // the currently running config
     bool shuttingDown;              // set by beginShutdown(); read by submit()
+    bool inFlight{false};
+    std::optional<ReloadResult> lastResult;
   };
 
   Deps deps_;
@@ -95,7 +102,6 @@ private:
   // Reads, parses and resolves the candidate config. Runs on the main EventBase
   LoaderFn loader_;
   uint64_t generation_{1}; // 1 is the startup config; advances only when a service is applied
-  bool inFlight_{false};
 };
 
 } // namespace openmoq::moqx::reload

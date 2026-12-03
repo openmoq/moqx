@@ -426,6 +426,7 @@ add_library(moqx_core STATIC
   src/MoqxQmuxRelayServer.cpp
   src/ServiceMatcher.cpp
   src/tls/FizzContextBuilder.cpp
+  src/tls/ReloadableCertManager.cpp
   src/admin/AdminRequestLog.cpp
   src/admin/AdminServer.cpp
   src/admin/BuiltinRoutes.cpp
@@ -475,6 +476,7 @@ add_library(moqx_core STATIC
   src/logging/access/FileTransport.cpp
   src/stats/AccessLogPrometheus.cpp
   src/reload/ConfigReloader.cpp
+  src/reload/CertificateReloader.cpp
 )
 
 target_include_directories(moqx_core

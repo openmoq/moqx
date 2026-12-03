@@ -18,7 +18,22 @@ namespace openmoq::moqx::reload {
 namespace {
 
 void logResult(const ReloadResult& r) {
-  // The headline comes first: how the reload ended.
+  if (r.certificates) {
+    XLOG(INFO) << "TLS certificate reload attempt " << r.certificates->attempt << ": "
+               << r.certificates->status;
+    for (const auto& listener : r.certificates->listeners) {
+      XLOG(INFO) << "TLS certificate listener " << listener.listener << " (" << listener.backend
+                 << "): " << listener.status
+                 << (listener.error.empty() ? "" : ", reason=" + listener.error);
+      if (listener.applied) {
+        XLOG(INFO) << "TLS certificate listener " << listener.listener
+                   << " applied generation=" << listener.applied->generation
+                   << " fingerprint_sha256=" << listener.applied->fingerprintSha256
+                   << " expires_at=" << listener.applied->expiresAt;
+      }
+    }
+  }
+  // Service/configuration result, separate from certificate generations.
   switch (r.outcome) {
   case Outcome::LoadFailed:
     for (const auto& e : r.errors) {
@@ -32,6 +47,10 @@ void logResult(const ReloadResult& r) {
     if (!r.applied.empty()) {
       XLOG(INFO) << "Config reload applied: generation " << r.generation << ", added "
                  << folly::join(", ", r.applied);
+    } else if (r.certificates && r.certificates->status != "unchanged" &&
+               r.certificates->status != "not_applicable") {
+      XLOG(INFO) << "Config reload certificates: " << r.certificates->status << " (attempt "
+                 << r.certificates->attempt << ")";
     } else if (r.ignored.empty() && r.errors.empty()) {
       XLOG(INFO) << "Config reload: no changes (generation " << r.generation << ")";
     } else {
@@ -69,7 +88,7 @@ void ConfigReloader::requestReload() {
   // start() queues the run, so reload()'s own check happens a loop turn later. Checked here too,
   // so a signal that arrives during a run is dropped now and cannot start a second run if the
   // first ends before this one would have run.
-  if (inFlight_) {
+  if (shared_.unsafeGetUnlocked().inFlight) {
     XLOG(ERR) << kSignalDropped;
     return;
   }
@@ -87,19 +106,25 @@ void ConfigReloader::requestReload() {
 
 folly::coro::Task<ReloadResult> ConfigReloader::reload() {
   XDCHECK(deps_.mainEvb->isInEventBaseThread());
-  const bool shuttingDown = shared_.unsafeGetUnlocked().shuttingDown;
-  if (shuttingDown || inFlight_) {
-    // Refused before anything ran, so this result is not logged as a run.
-    ReloadResult refused;
-    refused.generation = generation_;
-    refused.outcome = shuttingDown ? Outcome::ShuttingDown : Outcome::Busy;
-    co_return refused;
+  {
+    auto locked = shared_.wlock();
+    if (locked->shuttingDown || locked->inFlight) {
+      // Refusals are not attempts and do not overwrite the retained result.
+      ReloadResult refused;
+      refused.generation = generation_;
+      refused.outcome = locked->shuttingDown ? Outcome::ShuttingDown : Outcome::Busy;
+      co_return refused;
+    }
+    locked->inFlight = true;
   }
-  inFlight_ = true;
   XLOG(INFO) << "Config reload requested";
   auto result = co_await runOnce();
   logResult(result);
-  inFlight_ = false;
+  {
+    auto locked = shared_.wlock();
+    locked->lastResult = result;
+    locked->inFlight = false;
+  }
   co_return std::move(result);
 }
 
@@ -121,6 +146,9 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
 
     if (loaded.hasError()) {
       out.outcome = Outcome::LoadFailed;
+      if (deps_.certificates) {
+        out.certificates = deps_.certificates->loadFailed();
+      }
       for (auto& line : loaded.error()) {
         out.errors.push_back({"", std::move(line)});
       }
@@ -129,8 +157,15 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
     auto candidate = std::move(*loaded);
     out.warnings = std::move(candidate.warnings);
 
-    // Compare against what is running; Only new services are applied; every
-    // other difference is reported in `ignored`.
+    if (deps_.certificates) {
+      out.certificates = deps_.certificates->reload(candidate.config);
+      auto locked = shared_.wlock();
+      deps_.certificates->applyConfig(locked->current.config, candidate.config, *out.certificates);
+    }
+
+    // Compare against the updated running TLS fields, so successfully applied
+    // certificate changes are not also described as ignored listener changes.
+    // New services can then be applied; remaining differences are ignored.
     // Read unlocked: main is the only writer.
     auto plan = config::planReload(shared_.unsafeGetUnlocked().current, candidate);
     out.ignored = std::move(plan.ignored);
@@ -194,7 +229,7 @@ void ConfigReloader::drain() {
   // The queue is FIFO, so once the sentinel has run, every callback queued before drain() has too.
   bool sentinel = false;
   deps_.mainEvb->runInEventBaseThread([&sentinel]() { sentinel = true; });
-  while (!sentinel || inFlight_) {
+  while (!sentinel || inFlight()) {
     deps_.mainEvb->loopOnce();
   }
 }

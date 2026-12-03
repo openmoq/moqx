@@ -1,0 +1,1 @@
+- [`SIGHUP` and `POST /config/reload`](/docs/config.md#certificate-reload-results) reload mvfst/QMUX listener certificates and report per-listener outcomes with the applied generation, SHA-256 fingerprint and expiry; `GET /config/reload` retains the last result, including rejected updates and unsupported backends.
