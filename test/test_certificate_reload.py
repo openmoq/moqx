@@ -79,7 +79,9 @@ class LiveReload:
         if self.relay.poll() is not None:
             raise AssertionError(f"relay exited early: {self.relay.returncode}")
         try:
-            status, _ = self.request(path="/info")
+            # Admin starts before the reloader is attached. Wait for the reload
+            # endpoint itself so a fast /info cannot race the first POST.
+            status, _ = self.request()
             return status == 200
         except (OSError, http.client.HTTPException):
             return False
@@ -136,7 +138,7 @@ class LiveReload:
             listeners.append(
                 f"  {name}:\n    quic_stack: {stack}\n"
                 f'    udp:\n      socket:\n        address: "127.0.0.1"\n        port: {self.base + index}\n'
-                f"    tls:\n      insecure: false\n{tls}    moqt_versions: 18\n"
+                f"    tls:\n      insecure: false\n{tls}    moqt_versions: [18]\n"
             )
         pending = self.config.with_suffix(".next")
         pending.write_text(
@@ -145,6 +147,7 @@ class LiveReload:
             + "services:\n  default:\n    match:\n"
             '      - authority: {any: true}\n        path: {prefix: "/"}\n'
             "    cache:\n      enabled: false\n      max_tracks: 100\n      max_groups_per_track: 3\n"
+            "    max_subscription_buffer_kb: 51200\n"
             + f'admin:\n  address: "127.0.0.1"\n  port: {self.base + 2}\n  plaintext: true\n'
         )
         pending.replace(self.config)
