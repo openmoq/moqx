@@ -686,7 +686,7 @@ TEST_F(MoqxRelayContextTest, UnreadableUpstreamCACertFailsStartup) {
       [&] { MoqxRelayContext ctx({{"svc-a", svc}}, "test-relay"); },
       testing::ThrowsMessage<std::runtime_error>(testing::AllOf(
           testing::HasSubstr("service 'svc-a'"),
-          testing::HasSubstr("upstream:"),
+          testing::HasSubstr("upstream (moqt://origin.example.com:4433/):"),
           testing::HasSubstr("cannot load /nonexistent/ca.pem"),
           testing::Not(testing::HasSubstr("secret-value"))
       ))
@@ -872,9 +872,8 @@ TEST_F(MoqxRelayContextTest, AddServices_BadCASkipsOneAndAppliesTheOther) {
   EXPECT_THAT(result.applied, ElementsAre("good"));
   ASSERT_EQ(result.errors.size(), 1u);
   EXPECT_EQ(result.errors[0].service, "bad");
-  EXPECT_THAT(result.errors[0].message, HasSubstr("upstream:"));
+  EXPECT_THAT(result.errors[0].message, HasSubstr("upstream (moqt://origin.example.com:4433/)"));
   EXPECT_THAT(result.errors[0].message, HasSubstr("/nonexistent/ca.pem"));
-  EXPECT_THAT(result.errors[0].message, Not(HasSubstr("origin.example.com")));
   EXPECT_THAT(result.errors[0].message, Not(HasSubstr("secret-value")));
   EXPECT_THAT(live.matchEverywhere("bad.example.com"), Each(Eq(std::nullopt)));
   EXPECT_THAT(live.matchEverywhere("good.example.com"), Each(RoutesTo("good")));

@@ -6,6 +6,10 @@
 
 #include "admin/ReloadHandler.h"
 
+#include <cstdint>
+#include <memory>
+#include <string_view>
+
 #include <folly/Executor.h>
 #include <folly/coro/Task.h>
 #include <folly/io/IOBuf.h>
@@ -22,6 +26,11 @@
 namespace openmoq::moqx::admin {
 
 namespace {
+
+struct ReloadHttpResponse {
+  uint16_t status{500};
+  std::unique_ptr<folly::IOBuf> body; // JSON, newline-terminated
+};
 
 template <typename F> std::unique_ptr<folly::IOBuf> jsonBody(F&& write) {
   folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
@@ -88,8 +97,6 @@ ReloadHttpResponse resultResponse(uint16_t status, const reload::ReloadResult& r
           })};
 }
 
-} // namespace
-
 ReloadHttpResponse reloadResponse(const reload::ReloadResult& result) {
   switch (result.outcome) {
   case reload::Outcome::Completed:
@@ -101,16 +108,10 @@ ReloadHttpResponse reloadResponse(const reload::ReloadResult& result) {
   case reload::Outcome::ShuttingDown:
     return errorResponse(503, "shutting down");
   }
-  return reloadInternalError();
-}
-
-ReloadHttpResponse reloadUnavailable(std::string_view reason) {
-  return errorResponse(503, reason);
-}
-
-ReloadHttpResponse reloadInternalError() {
   return errorResponse(500, "internal error");
 }
+
+} // namespace
 
 folly::coro::Task<void> respondToReload(
     reload::ConfigReloader& reloader,
@@ -118,32 +119,21 @@ folly::coro::Task<void> respondToReload(
     folly::CancellationToken cancelToken
 ) {
   ReloadHttpResponse resp;
-  // Set when the request was refused rather than run: the reloader logs a run, not a refusal.
-  std::string_view refused;
   try {
-    // The run is already queued on main when submit() returns, and no lock is held while we wait.
-    // No token is passed: we don't want to cancel the reload mid way.
+    // The client's token is not passed on: a client that goes away does not cancel the reload.
     if (auto run = reloader.submit(); !run) {
-      refused = "shutting down";
-      resp = reloadUnavailable(refused);
+      XLOG(INFO) << "Config reload refused: shutting down";
+      resp = errorResponse(503, "shutting down");
     } else {
-      auto result = co_await std::move(*run);
-      if (result.outcome == reload::Outcome::Busy) {
-        refused = "reload in progress";
-      } else if (result.outcome == reload::Outcome::ShuttingDown) {
-        refused = "shutting down";
-      }
-      resp = reloadResponse(result);
+      resp = reloadResponse(co_await std::move(*run));
     }
   } catch (const std::exception& ex) {
     XLOG(ERR) << "Config reload request failed: " << ex.what();
-    resp = reloadInternalError();
+    resp = errorResponse(500, "internal error");
   }
-  if (!refused.empty()) {
-    XLOG(INFO) << "Config reload request refused: " << refused;
-  }
-  if (cancelToken.isCancellationRequested())
+  if (cancelToken.isCancellationRequested()) {
     co_return;
+  }
   proxygen::ResponseBuilder(downstream)
       .status(resp.status, proxygen::HTTPMessage::getDefaultReason(resp.status))
       .header("Content-Type", "application/json")

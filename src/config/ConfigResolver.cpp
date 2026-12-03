@@ -465,10 +465,14 @@ std::optional<AuthorityInfo> validateAuthority(
       const auto& pat = alt.wildcard.value();
       if (pat.size() < 3 || pat[0] != '*' || pat[1] != '.') {
         errors.push_back(
-            prefix + ".authority: wildcard must start with '*.' (e.g. '*.example.com')"
+            prefix + ".authority: wildcard must start with '*.' (e.g. '*.example.com'), got '" +
+            pat + "'"
         );
       } else if (pat.substr(2).find('*') != std::string::npos) {
-        errors.push_back(prefix + ".authority: wildcard must contain exactly one '*' at the start");
+        errors.push_back(
+            prefix + ".authority: wildcard must contain exactly one '*' at the start, got '" + pat +
+            "'"
+        );
       } else {
         result = AuthorityInfo{"wildcard", pat};
       }
@@ -505,7 +509,7 @@ bool validatePath(
       errors.push_back(prefix + ".path: value must be non-empty");
       valid = false;
     } else if (pathVal[0] != '/') {
-      errors.push_back(prefix + ".path: value must start with '/'");
+      errors.push_back(prefix + ".path: value must start with '/', got '" + pathVal + "'");
       valid = false;
     }
   });
@@ -781,18 +785,12 @@ std::vector<std::string> resolveServiceListeners(
   return resolved;
 }
 
-// The service and match[] index that hold a rule.
-struct RuleOwner {
-  std::string service;
-  size_t match;
-};
-
 void validateService(
     const std::string& name,
     const ParsedServiceConfig& svc,
     const ParsedConfig& config,
     const std::vector<std::string>& serviceListeners,
-    std::map<std::pair<std::string, std::string>, RuleOwner>& ruleOwners,
+    std::map<std::pair<std::string, std::string>, std::string>& ruleOwners,
     std::unordered_map<std::string, ParsedCacheConfig>& mergedCaches,
     std::unordered_map<std::string, ParsedAuthConfig>& mergedAuths,
     std::vector<std::string>& errors,
@@ -800,7 +798,7 @@ void validateService(
 ) {
 
   // Validate each match entry
-  std::unordered_map<std::string, size_t> ownKeys; // rule key → first match[] index
+  std::unordered_set<std::string> ownKeys;
   const auto& matchEntries = svc.match.value();
   for (size_t j = 0; j < matchEntries.size(); ++j) {
     const auto& entry = matchEntries[j];
@@ -816,28 +814,23 @@ void validateService(
     }
 
     auto key = makeCompositeKey(authInfo->type, authInfo->value, entry.path.value());
-    if (auto [first, inserted] = ownKeys.try_emplace(key, j); !inserted) {
-      errors.push_back(
-          "Duplicate (authority, path) combination in service '" + name + "': match[" +
-          std::to_string(j) + "] repeats match[" + std::to_string(first->second) + "]"
-      );
+    if (!ownKeys.insert(key).second) {
+      errors.push_back("Duplicate (authority, path) combination in service '" + name + "': " + key);
       continue;
     }
     // Rules of different services only collide when both are reachable on the same listener.
-    // other service and its rule → shared listeners
-    std::map<std::pair<std::string, size_t>, std::vector<std::string>> clashes;
+    std::map<std::string, std::vector<std::string>> clashes; // other service → shared listeners
     for (const auto& listener : serviceListeners) {
-      auto [it, inserted] = ruleOwners.try_emplace({listener, key}, RuleOwner{name, j});
+      auto [it, inserted] = ruleOwners.try_emplace({listener, key}, name);
       if (!inserted) {
-        clashes[{it->second.service, it->second.match}].push_back(listener);
+        clashes[it->second].push_back(listener);
       }
     }
     for (const auto& [other, shared] : clashes) {
       errors.push_back(
           "Duplicate (authority, path) combination on listener" +
           std::string(shared.size() > 1 ? "s" : "") + " '" + folly::join("', '", shared) +
-          "' in services '" + other.first + "' (match[" + std::to_string(other.second) +
-          "]) and '" + name + "' (match[" + std::to_string(j) + "])"
+          "' in services '" + other + "' and '" + name + "': " + key
       );
     }
   }
@@ -1735,8 +1728,8 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     errors.push_back("At least one service is required");
   }
 
-  // (listener, rule key) → the service and match[] index that hold the rule there
-  std::map<std::pair<std::string, std::string>, RuleOwner> ruleOwners;
+  // (listener, rule key) → the service that holds the rule there
+  std::map<std::pair<std::string, std::string>, std::string> ruleOwners;
   std::unordered_map<std::string, std::vector<std::string>> serviceListeners;
   std::unordered_set<std::string> boundListeners;
   std::unordered_map<std::string, ParsedCacheConfig> mergedCaches;
