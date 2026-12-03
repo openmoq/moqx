@@ -148,9 +148,11 @@ public:
 
   const moxygen::SubscribeOk& subscribeOk() const override { return inner_->subscribeOk(); }
 
-  void unsubscribe() override { inner_->unsubscribe(); }
+  void unsubscribe(moxygen::ResetStreamErrorCode code) override { inner_->unsubscribe(code); }
 
-  void cancelFill(moxygen::RequestID requestID) override { inner_->cancelFill(requestID); }
+  void cancelFill(moxygen::RequestID requestID, moxygen::ResetStreamErrorCode code) override {
+    inner_->cancelFill(requestID, code);
+  }
 
   // A coroutine, so the participant attaches to the context that runs the update.
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {

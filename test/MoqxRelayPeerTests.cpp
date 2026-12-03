@@ -438,7 +438,7 @@ public:
   }
 
   folly::coro::Task<Publisher::SubscribeTracksResult>
-  subscribeTracks(SubscribeTracks subTracks, std::shared_ptr<Publisher::PublishBlockedHandle>)
+  subscribeTracks(SubscribeTracks subTracks, std::shared_ptr<Publisher::TracksPublishHandle>)
       override {
     tracksRequests.push_back(subTracks);
     SubscribeTracksOk ok;

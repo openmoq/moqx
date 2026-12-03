@@ -28,10 +28,20 @@ bool publishDoneIsError(moxygen::PublishDoneStatusCode code) {
          code != Code::GOING_AWAY && code != Code::EXPIRED;
 }
 
-// A draft-18 peer cancels by resetting the stream, which arrives as CANCELLED.
-bool namespaceCancelIsError(moxygen::PublishNamespaceErrorCode code) {
-  using Code = moxygen::RequestErrorCode;
-  return code != Code::CANCELLED && code != Code::UNINTERESTED && code != Code::GOING_AWAY;
+// CANCELLED logs as a plain cancel, without an error or a code. GOING_AWAY
+// logs its code without an error, as it does in PUBLISH_DONE.
+void endedWithCode(
+    AccessLogRequest& request,
+    AccessLogEvent event,
+    AccessLogEndReason endReason,
+    moxygen::ResetStreamErrorCode code
+) {
+  using Code = moxygen::ResetStreamErrorCode;
+  if (code == Code::CANCELLED) {
+    request.ended(event, endReason, false);
+  } else {
+    request.ended(event, endReason, code != Code::GOING_AWAY, folly::to_underlying(code));
+  }
 }
 
 // Tells the request when the session releases the wrapper that it holds.
@@ -148,12 +158,19 @@ public:
 
   const moxygen::SubscribeOk& subscribeOk() const override { return inner_->subscribeOk(); }
 
-  void unsubscribe() override {
-    logRequest_->ended(AccessLogEvent::UNSUBSCRIBE, AccessLogEndReason::Unsubscribed, false);
-    inner_->unsubscribe();
+  void unsubscribe(moxygen::ResetStreamErrorCode code) override {
+    endedWithCode(
+        *logRequest_,
+        AccessLogEvent::UNSUBSCRIBE,
+        AccessLogEndReason::Unsubscribed,
+        code
+    );
+    inner_->unsubscribe(code);
   }
 
-  void cancelFill(moxygen::RequestID requestID) override { inner_->cancelFill(requestID); }
+  void cancelFill(moxygen::RequestID requestID, moxygen::ResetStreamErrorCode code) override {
+    inner_->cancelFill(requestID, code);
+  }
 };
 
 class LoggedTrackConsumer : public moxygen::TrackConsumerFilter {
@@ -206,9 +223,9 @@ public:
 
   const moxygen::FetchOk& fetchOk() const override { return inner_->fetchOk(); }
 
-  void fetchCancel() override {
-    logRequest_->ended(AccessLogEvent::FETCH, AccessLogEndReason::Cancelled, false);
-    inner_->fetchCancel();
+  void fetchCancel(moxygen::ResetStreamErrorCode code) override {
+    endedWithCode(*logRequest_, AccessLogEvent::FETCH, AccessLogEndReason::Cancelled, code);
+    inner_->fetchCancel(code);
   }
 };
 
@@ -333,16 +350,22 @@ class LoggedSubscribeNamespaceHandle
 public:
   using LoggedUpdatable::LoggedUpdatable;
   // The inner handle ends the request the same way when it is destroyed.
-  ~LoggedSubscribeNamespaceHandle() override { unsubscribeNamespace(); }
+  ~LoggedSubscribeNamespaceHandle() override {
+    unsubscribeNamespace(moxygen::ResetStreamErrorCode::CANCELLED);
+  }
 
   const moxygen::SubscribeNamespaceOk& subscribeNamespaceOk() const override {
     return inner_->subscribeNamespaceOk();
   }
 
-  void unsubscribeNamespace() override {
-    logRequest_
-        ->ended(AccessLogEvent::UNSUBSCRIBE_NAMESPACE, AccessLogEndReason::Unsubscribed, false);
-    inner_->unsubscribeNamespace();
+  void unsubscribeNamespace(moxygen::ResetStreamErrorCode code) override {
+    endedWithCode(
+        *logRequest_,
+        AccessLogEvent::UNSUBSCRIBE_NAMESPACE,
+        AccessLogEndReason::Unsubscribed,
+        code
+    );
+    inner_->unsubscribeNamespace(code);
   }
 };
 
@@ -369,6 +392,11 @@ public:
       inner_->namespaceDoneMsg(suffix);
     }
   }
+  void subscribeNamespaceDone(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    if (inner_) {
+      inner_->subscribeNamespaceDone(error);
+    }
+  }
 };
 
 class LoggedSubscribeTracksHandle
@@ -376,19 +404,26 @@ class LoggedSubscribeTracksHandle
 public:
   using LoggedUpdatable::LoggedUpdatable;
   // The inner handle ends the request the same way when it is destroyed.
-  ~LoggedSubscribeTracksHandle() override { unsubscribeTracks(); }
+  ~LoggedSubscribeTracksHandle() override {
+    unsubscribeTracks(moxygen::ResetStreamErrorCode::CANCELLED);
+  }
 
   const moxygen::SubscribeTracksOk& subscribeTracksOk() const override {
     return inner_->subscribeTracksOk();
   }
 
-  void unsubscribeTracks() override {
-    logRequest_->ended(AccessLogEvent::UNSUBSCRIBE_TRACKS, AccessLogEndReason::Unsubscribed, false);
-    inner_->unsubscribeTracks();
+  void unsubscribeTracks(moxygen::ResetStreamErrorCode code) override {
+    endedWithCode(
+        *logRequest_,
+        AccessLogEvent::UNSUBSCRIBE_TRACKS,
+        AccessLogEndReason::Unsubscribed,
+        code
+    );
+    inner_->unsubscribeTracks(code);
   }
 };
 
-class LoggedPublishBlockedHandle : public LoggedHandle<moxygen::Publisher::PublishBlockedHandle> {
+class LoggedTracksPublishHandle : public LoggedHandle<moxygen::Publisher::TracksPublishHandle> {
 public:
   using LoggedHandle::LoggedHandle;
 
@@ -399,6 +434,11 @@ public:
       inner_->publishBlocked(suffix, trackName);
     }
   }
+  void subscribeTracksDone(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    if (inner_) {
+      inner_->subscribeTracksDone(error);
+    }
+  }
 };
 
 class LoggedPublishNamespaceHandle
@@ -406,15 +446,22 @@ class LoggedPublishNamespaceHandle
 public:
   using LoggedUpdatable::LoggedUpdatable;
   // The inner handle ends the request the same way when it is destroyed.
-  ~LoggedPublishNamespaceHandle() override { publishNamespaceDone(); }
+  ~LoggedPublishNamespaceHandle() override {
+    publishNamespaceDone(moxygen::ResetStreamErrorCode::CANCELLED);
+  }
 
   const moxygen::PublishNamespaceOk& publishNamespaceOk() const override {
     return inner_->publishNamespaceOk();
   }
 
-  void publishNamespaceDone() override {
-    logRequest_->ended(AccessLogEvent::PUBLISH_NAMESPACE_DONE, AccessLogEndReason::Done, false);
-    inner_->publishNamespaceDone();
+  void publishNamespaceDone(moxygen::ResetStreamErrorCode code) override {
+    endedWithCode(
+        *logRequest_,
+        AccessLogEvent::PUBLISH_NAMESPACE_DONE,
+        AccessLogEndReason::Done,
+        code
+    );
+    inner_->publishNamespaceDone(code);
   }
 };
 
@@ -423,17 +470,21 @@ class LoggedPublishNamespaceCallback
 public:
   using LoggedHandle::LoggedHandle;
 
-  void publishNamespaceCancel(moxygen::PublishNamespaceErrorCode errorCode, std::string reason)
-      override {
-    logRequest_->ended(
-        AccessLogEvent::PUBLISH_NAMESPACE_CANCEL,
-        AccessLogEndReason::Cancelled,
-        namespaceCancelIsError(errorCode),
-        folly::to_underlying(errorCode),
-        reason
-    );
+  // nullopt is a clean end.
+  void publishNamespaceCancel(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    if (error) {
+      endedWithCode(
+          *logRequest_,
+          AccessLogEvent::PUBLISH_NAMESPACE_CANCEL,
+          AccessLogEndReason::Cancelled,
+          *error
+      );
+    } else {
+      logRequest_
+          ->ended(AccessLogEvent::PUBLISH_NAMESPACE_CANCEL, AccessLogEndReason::Cancelled, false);
+    }
     if (inner_) {
-      inner_->publishNamespaceCancel(errorCode, std::move(reason));
+      inner_->publishNamespaceCancel(error);
     }
   }
 };
@@ -463,8 +514,8 @@ template <> struct LoggedFor<moxygen::Publisher::NamespacePublishHandle> {
 template <> struct LoggedFor<moxygen::Publisher::SubscribeTracksHandle> {
   using type = LoggedSubscribeTracksHandle;
 };
-template <> struct LoggedFor<moxygen::Publisher::PublishBlockedHandle> {
-  using type = LoggedPublishBlockedHandle;
+template <> struct LoggedFor<moxygen::Publisher::TracksPublishHandle> {
+  using type = LoggedTracksPublishHandle;
   static constexpr bool kWrapNull = true;
 };
 template <> struct LoggedFor<moxygen::Subscriber::PublishNamespaceHandle> {
@@ -557,7 +608,7 @@ MOQX_LOGGED(moxygen::FetchConsumer)
 MOQX_LOGGED(moxygen::Publisher::SubscribeNamespaceHandle)
 MOQX_LOGGED(moxygen::Publisher::NamespacePublishHandle)
 MOQX_LOGGED(moxygen::Publisher::SubscribeTracksHandle)
-MOQX_LOGGED(moxygen::Publisher::PublishBlockedHandle)
+MOQX_LOGGED(moxygen::Publisher::TracksPublishHandle)
 MOQX_LOGGED(moxygen::Subscriber::PublishNamespaceHandle)
 MOQX_LOGGED(moxygen::Subscriber::PublishNamespaceCallback)
 #undef MOQX_LOGGED

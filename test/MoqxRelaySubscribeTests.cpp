@@ -930,7 +930,7 @@ TEST_P(MoQRelayTest, PeerUnsubscribeDefersOnEmptyToRelayExec) {
   EXPECT_TRUE(peerHandle(subSession)->hasSubscribeOk());
 
   std::atomic<bool> upstreamTornDown{false};
-  EXPECT_CALL(*publishHandle, unsubscribe()).WillRepeatedly([&upstreamTornDown] {
+  EXPECT_CALL(*publishHandle, unsubscribe(_)).WillRepeatedly([&upstreamTornDown] {
     upstreamTornDown = true;
   });
   EXPECT_CALL(*publishHandle, requestUpdateCalled(_))

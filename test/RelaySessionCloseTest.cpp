@@ -68,7 +68,7 @@ protected:
               ok.expires = std::chrono::milliseconds(0);
               ok.groupOrder = GroupOrder::OldestFirst;
               upstreamHandle_ = std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
-              ON_CALL(*upstreamHandle_, unsubscribe()).WillByDefault([this] {
+              ON_CALL(*upstreamHandle_, unsubscribe(_)).WillByDefault([this] {
                 unsubscribed_ = true;
               });
               co_return upstreamHandle_;

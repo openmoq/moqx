@@ -272,17 +272,17 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle
   ) override {
     auto logRequest = startRequest(context_, AccessLogEvent::SUBSCRIBE_TRACKS, kDir, [&] {
       return namespaceLogRecord(subTracks.trackNamespacePrefix, subTracks.requestID, kDir);
     });
     if (logRequest) {
-      publishBlockedHandle =
-          logged(std::move(publishBlockedHandle), logRequest, kSessionHoldsArgument<kDir>);
+      tracksPublishHandle =
+          logged(std::move(tracksPublishHandle), logRequest, kSessionHoldsArgument<kDir>);
     }
     return maybeLogReply<kDir>(
-        inner_->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle)),
+        inner_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle)),
         logRequest,
         [](const std::shared_ptr<SubscribeTracksHandle>& handle) {
           return txRequestID(handle->subscribeTracksOk().requestID);

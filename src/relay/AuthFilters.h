@@ -46,7 +46,7 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle = nullptr
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle = nullptr
   ) override;
 
   folly::coro::Task<TrackStatusResult> trackStatus(const moxygen::TrackStatus req) override;
