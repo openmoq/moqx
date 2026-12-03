@@ -28,6 +28,10 @@ public:
   explicit WeakRelayForwarderCallback(std::weak_ptr<MoqxRelay> relay) : relay_(std::move(relay)) {}
 
   void onEmpty(moxygen::MoQForwarder* forwarder) override;
+  void onPublishDone(moxygen::MoQForwarder* forwarder) override;
+  // The two-argument override handles the change. This one stays empty so the
+  // track-name overload does not hide it.
+  void forwardChanged(moxygen::MoQForwarder* /*forwarder*/) override {}
   void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override;
   void fillRequested(

@@ -72,6 +72,7 @@ public:
       bool reset
   );
 
+  using moxygen::Publisher::NamespacePublishHandle::namespaceMsg;
   void namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) override;
   void namespaceDoneMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) override;
 

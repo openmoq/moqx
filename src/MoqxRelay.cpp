@@ -79,18 +79,18 @@ class ClearForwardOnUnsubscribe : public moxygen::SubscriptionHandle {
     }
   }
 
-  void unsubscribe() override {
+  void unsubscribe(moxygen::ResetStreamErrorCode code) override {
     if (!inner_) {
       return;
     }
     auto inner = std::move(inner_);
     dropForward(inner);
-    inner->unsubscribe();
+    inner->unsubscribe(code);
   }
 
-  void cancelFill(moxygen::RequestID id) override {
+  void cancelFill(moxygen::RequestID id, moxygen::ResetStreamErrorCode code) override {
     if (inner_) {
-      inner_->cancelFill(id);
+      inner_->cancelFill(id, code);
     }
   }
 

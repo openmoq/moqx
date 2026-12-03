@@ -14,6 +14,10 @@ void WeakRelayForwarderCallback::onEmpty(moxygen::MoQForwarder* forwarder) {
   onEmpty(forwarder->fullTrackName(), forwarder);
 }
 
+void WeakRelayForwarderCallback::onPublishDone(moxygen::MoQForwarder* forwarder) {
+  onPublishDone(forwarder->fullTrackName());
+}
+
 void WeakRelayForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
   forwardChanged(forwarder->fullTrackName(), forwarder, forward);
 }

@@ -95,7 +95,7 @@ public:
     setSubscribeOk(std::move(ok));
   }
 
-  void unsubscribe() override {
+  void unsubscribe(moxygen::ResetStreamErrorCode /*code*/) override {
     if (auto owner = owner_.lock()) {
       owner->unpull(ftn_);
     }
@@ -136,7 +136,7 @@ public:
     }
   }
 
-  void unsubscribe() override {
+  void unsubscribe(moxygen::ResetStreamErrorCode /*code*/) override {
     auto owner = owner_.lock();
     if (!owner) {
       return;
