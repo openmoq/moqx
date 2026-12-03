@@ -1443,20 +1443,22 @@ config::UpstreamConfig makeUpstream(std::string url, config::UpstreamTlsConfig t
   return config::UpstreamConfig{.url = std::move(url), .tls = std::move(tls)};
 }
 
-TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstreamByIndex) {
+TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstream) {
   config::ServiceConfig service;
   service.upstreams = {
       makeUpstream("moqt://one.example.com:4433/", {.insecure = true}),
-      makeUpstream("moqt://two.example.com:4433/", {.caCertFile = "/nonexistent/ca.pem"}),
+      makeUpstream(
+          "moqt://user:secret-pass@two.example.com:4433/relay?token=secret-value",
+          {.caCertFile = "/nonexistent/ca.pem"}
+      ),
   };
   auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
   try {
     MoqtRelayBackend backend(relay, service, /*hopID=*/std::nullopt);
     FAIL() << "expected the constructor to throw";
   } catch (const std::runtime_error& e) {
-    EXPECT_THAT(e.what(), testing::HasSubstr("upstreams[1]"));
-    // The URL can hold a private query value, so it is not in the message.
-    EXPECT_THAT(e.what(), testing::Not(testing::HasSubstr("two.example.com")));
+    EXPECT_THAT(e.what(), testing::HasSubstr("upstreams[1] (moqt://two.example.com:4433/relay):"));
+    EXPECT_THAT(e.what(), testing::Not(testing::HasSubstr("secret")));
     EXPECT_THAT(e.what(), testing::HasSubstr("cannot load /nonexistent/ca.pem"));
   }
 }

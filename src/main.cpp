@@ -83,10 +83,10 @@ public:
 
   void signalReceived(int signum) noexcept override {
     if (signum == SIGHUP) {
-      if (reloader_) {
-        reloader_->requestReload();
-      } else {
+      if (!reloader_) {
         XLOG(WARNING) << "Ignoring SIGHUP: relay is not ready to reload";
+      } else if (!reloader_->submit()) { // an accepted run logs its own result
+        XLOG(INFO) << "Config reload refused: shutting down";
       }
       return;
     }
@@ -258,11 +258,10 @@ int main(int argc, char* argv[]) {
   }
 
   // === 7. Start health checks / admin endpoints ===
-  // Declared before the admin server so it outlives it: the /config and /config/reload handlers
-  // hold a reference. It is only state until a reload runs, so it is built before anything starts.
+  // Declared before the admin server, whose /config handlers hold a reference to it.
   auto reloader = std::make_unique<reload::ConfigReloader>(
       reload::ConfigReloader::Deps{&evb, context.get()},
-      resolvedConfig.value(), // a copy: the reloader owns the running config from here on
+      resolvedConfig.value(),
       [path = FLAGS_config, strict = FLAGS_strict_config] {
         return cfg::loadAndResolveConfig(path, strict);
       }
@@ -308,8 +307,7 @@ int main(int argc, char* argv[]) {
     }
   }
 
-  // A reload needs the I/O views and upstreams from above. Without them (startup failed, or no
-  // listeners) refuse it before admin can forward one: requests get 503 "shutting down".
+  // A reload needs the I/O views and upstreams set up above. Without them, refuse every request.
   if (exitCode == 0 && !servers.empty()) {
     signalHandler.setReloader(reloader.get());
   } else {
@@ -345,9 +343,7 @@ int main(int argc, char* argv[]) {
   // ============================================
   // Teardown (reverse order, on signal/shutdown)
   // ============================================
-  // Finish or abort any reload before anything it uses is stopped. The reloader holds a raw
-  // pointer to the context, so it drains first. It is destroyed only after the admin server stops,
-  // since admin handlers hold a reference to it.
+  // Before the context stops: a run in flight uses it.
   reloader->drain();
   signalHandler.setReloader(nullptr);
 

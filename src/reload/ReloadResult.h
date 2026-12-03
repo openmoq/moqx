@@ -28,7 +28,6 @@ enum class Outcome {
   ShuttingDown, // shutdown began, so this request did not run
 };
 
-// Paths, service names and reasons only, never configured values.
 struct ReloadResult {
   std::vector<std::string> applied; // services now routable
   std::vector<config::IgnoredChange> ignored;

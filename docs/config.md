@@ -974,7 +974,8 @@ listeners and services are not touched, and the process keeps its PID.
 Everything else a reload finds is reported and ignored, never applied: a changed or removed
 service, a changed or added listener, and every global setting. A new service is ignored too if its
 route rules collide with a running service on a shared listener, as a renamed service's do, or if
-it names an access log sink that is not running. Each ignored change is logged
+it names an access log sink that is not running, or if its access log settings differ from the
+running `service_defaults`. Each ignored change is logged
 as a warning naming its path and the reason. The running value, for example `threads`, stays in
 effect until the relay restarts. The file is compared with what is *running*, not with the
 previous file, so an ignored change is reported again on every reload until a restart. A new

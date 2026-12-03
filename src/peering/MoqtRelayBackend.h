@@ -33,8 +33,7 @@ std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::Up
 // reciprocates a peer relay's SUBSCRIBE_NAMESPACE.
 class MoqtRelayBackend : public PeeringBackend, public ReciprocalMoqtPeerHandler {
 public:
-  // Throws std::runtime_error naming the upstream by index (not URL) if its TLS settings cannot
-  // be loaded.
+  // Throws std::runtime_error naming the upstream if its TLS settings cannot be loaded.
   MoqtRelayBackend(
       std::shared_ptr<MoqxRelay> relay,
       const config::ServiceConfig& service,

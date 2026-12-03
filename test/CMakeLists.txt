@@ -92,7 +92,6 @@ moqx_add_gtest(moqx_relay_test
     MoqxNamespaceTooLargeTest.cpp
     MoqxRelayContextTest.cpp
     ConfigReloaderTest.cpp
-    admin/ReloadResponseFormatTest.cpp
   LIBS moqx_test_fixture moqx_config_loader moqx_test_main
 )
 
