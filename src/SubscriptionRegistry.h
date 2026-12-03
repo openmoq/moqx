@@ -227,6 +227,10 @@ public:
   // a publisher-terminated entry's forwarder goes empty.
   void remove(const moxygen::FullTrackName& ftn);
 
+  // True while ftn's entry is the one whose filter chain counts into ingest. A replaced
+  // publisher's chain outlives its entry and must not end the one that took its place.
+  bool isCurrentChain(const moxygen::FullTrackName& ftn, const IngestCounters* ingest) const;
+
   // === Iteration ===
 
   struct EntryView {

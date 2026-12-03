@@ -257,6 +257,14 @@ void SubscriptionRegistry::remove(const moxygen::FullTrackName& ftn) {
   subscriptions_.erase(ftn);
 }
 
+bool SubscriptionRegistry::isCurrentChain(
+    const moxygen::FullTrackName& ftn,
+    const IngestCounters* ingest
+) const {
+  auto it = subscriptions_.find(ftn);
+  return it != subscriptions_.end() && it->second.ingest.get() == ingest;
+}
+
 namespace {
 // An entry whose chain predates ingest counting reports zeros rather than
 // forcing every caller to null-check.

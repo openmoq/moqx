@@ -1122,4 +1122,30 @@ TEST_P(MoQRelayTest, RejectedPublishReleasesConsumerWithOpenSubgroup) {
   driveIfMultiThread();
 }
 
+// The replaced publisher finishing late must not take the track from its replacement.
+TEST_P(MoQRelayTest, LatePublishDoneFromAReplacedPublisherLeavesTheReplacement) {
+  auto oldPublisher = createMockSession();
+  auto newPublisher = createMockSession();
+  auto subSession = createMockSession();
+  auto oldConsumer = doPublish(oldPublisher, kTestTrackName);
+  doPublish(newPublisher, kTestTrackName);
+
+  oldConsumer->publishDone(PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+
+  EXPECT_NE(
+      subscribeToTrack(subSession, kTestTrackName, createMockConsumer(), RequestID(0)),
+      nullptr
+  );
+
+  removeSession(oldPublisher);
+  removeSession(newPublisher);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
 } // namespace openmoq::moqx::test
