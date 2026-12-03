@@ -11,6 +11,7 @@
 #include "admin/CachePurgeHandler.h"
 #include "admin/ConfigHandler.h"
 #include "admin/ConnectionLogsHandler.h"
+#include "admin/DrainHandler.h"
 #include "admin/MetricsHandler.h"
 #include "admin/QLogCaptureHandler.h"
 #include "admin/ReopenLogsHandler.h"
@@ -242,6 +243,7 @@ int main(int argc, char* argv[]) {
   admin::registerBuiltinRoutes(adminServer);
   admin::registerMetricsRoute(adminServer, statsRegistry);
   admin::registerCachePurgeRoute(adminServer, context);
+  admin::registerDrainRoutes(adminServer, context);
   admin::registerStateRoute(adminServer, context);
   admin::TrackMetricsLimits trackLimits;
   if (config.admin) {

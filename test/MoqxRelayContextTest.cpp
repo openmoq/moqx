@@ -431,4 +431,56 @@ TEST_F(MoqxRelayContextTest, UnreadableUpstreamCACertFailsStartup) {
   );
 }
 
+TEST_F(MoqxRelayContextTest, DrainCountsIdleSessionsAndRefusesSetupAcrossListeners) {
+  MoqxRelayContext ctx(
+      {{"live", makeService("live.example.com", {"public", "internal"})}},
+      "test-relay",
+      /*useRelayThread=*/false
+  );
+  auto idle = makeSession(exec_, "live.example.com");
+  auto publicListener = ctx.listenerMatcher("public");
+  auto internalListener = ctx.listenerMatcher("internal");
+  ASSERT_TRUE(ctx.validateAuthority(publicListener, emptySetup_, anyVersion_, idle).hasValue());
+  auto initial = ctx.drainStatus("");
+  ASSERT_TRUE(initial.hasValue());
+  EXPECT_EQ(initial->service, "live");
+  EXPECT_FALSE(initial->admission.draining);
+  EXPECT_EQ(initial->admission.admittedSessions, 1);
+
+  auto drained = ctx.beginDrain("live");
+  ASSERT_TRUE(drained.hasValue());
+  EXPECT_TRUE(drained->admission.draining);
+  EXPECT_EQ(drained->admission.admittedSessions, 1);
+  EXPECT_EQ(ctx.beginDrain("")->admission.admittedSessions, 1);
+  auto refused = makeSession(exec_, "live.example.com");
+  auto setup = ctx.validateAuthority(internalListener, emptySetup_, anyVersion_, refused);
+  ASSERT_TRUE(setup.hasError());
+  EXPECT_EQ(setup.error(), SessionCloseErrorCode::NO_ERROR);
+  ctx.onSessionEnd(internalListener, refused);
+  EXPECT_EQ(ctx.drainStatus("")->admission.admittedSessions, 1);
+  ctx.onSessionEnd(publicListener, idle);
+  EXPECT_EQ(ctx.drainStatus("")->admission.admittedSessions, 0);
+  EXPECT_TRUE(ctx.drainStatus("")->admission.draining);
+}
+
+TEST_F(MoqxRelayContextTest, DrainSelectsOneServiceAndLeavesOthersAccepting) {
+  MoqxRelayContext ctx(
+      {{"a", makeService("a.example.com")}, {"b", makeService("b.example.com")}},
+      "test-relay",
+      /*useRelayThread=*/false
+  );
+  ASSERT_TRUE(ctx.beginDrain("").hasError());
+  EXPECT_EQ(ctx.beginDrain("").error(), MoqxRelayContext::DrainError::ServiceRequired);
+  ASSERT_TRUE(ctx.drainStatus("missing").hasError());
+  EXPECT_EQ(ctx.drainStatus("missing").error(), MoqxRelayContext::DrainError::UnknownService);
+  EXPECT_TRUE(ctx.beginDrain("missing").hasError());
+  ASSERT_TRUE(ctx.beginDrain("a").hasValue());
+  EXPECT_FALSE(ctx.drainStatus("b")->admission.draining);
+  auto session = makeSession(exec_, "b.example.com");
+  auto listener = ctx.listenerMatcher(kListener);
+  EXPECT_TRUE(ctx.validateAuthority(listener, emptySetup_, anyVersion_, session).hasValue());
+  EXPECT_EQ(ctx.drainStatus("b")->admission.admittedSessions, 1);
+  ctx.onSessionEnd(listener, session);
+}
+
 } // namespace

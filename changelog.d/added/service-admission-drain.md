@@ -1,0 +1,1 @@
+- [The admin `/drain` endpoint](/docs/config.md#service-admission-drain) closes new inbound session and request admission for a selected service while existing request handles continue operating.

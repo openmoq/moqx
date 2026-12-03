@@ -432,6 +432,7 @@ add_library(moqx_core STATIC
   src/admin/CachePurgeHandler.cpp
   src/admin/ConfigHandler.cpp
   src/admin/ConnectionLogsHandler.cpp
+  src/admin/DrainHandler.cpp
   src/admin/MetricsHandler.cpp
   src/admin/QLogCaptureHandler.cpp
   src/admin/ReopenLogsHandler.cpp
@@ -449,6 +450,7 @@ add_library(moqx_core STATIC
   src/relay/MoqClusterRouteCodec.cpp
   src/relay/AuthFilters.cpp
   src/relay/Participant.cpp
+  src/relay/ServiceAdmission.cpp
   src/relay/SessionParticipant.cpp
   src/relay/TopNFilter.cpp
   src/relay/TrackStatsFilter.cpp

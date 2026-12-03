@@ -14,6 +14,7 @@
 #include "UpstreamProvider.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
+#include "relay/ServiceAdmission.h"
 #include "stats/MoQStatsCollector.h"
 #include "stats/StatsRegistry.h"
 #include <moxygen/MoQExtension.h>
@@ -77,6 +78,7 @@ public:
     std::unique_ptr<PeeringBackend> peering;
     std::shared_ptr<MoqxRelay> relay;
     std::shared_ptr<const auth::AuthTokenVerifier> verifier;
+    std::shared_ptr<ServiceAdmission> admission = std::make_shared<ServiceAdmission>();
   };
 
   // Matches services bound to one listener.
@@ -150,6 +152,18 @@ public:
 
   // Stops the peering backends' own threads. Call after drainExecs().
   void join();
+
+  enum class DrainError { ServiceRequired, UnknownService };
+  struct DrainStatus {
+    std::string service;
+    ServiceAdmission::Status admission;
+  };
+
+  // Thread-safe, synchronous admission control. Services and listener matching
+  // are immutable after construction. Empty serviceName selects the only service. This does not
+  // stop upstream peering or certify work completion.
+  folly::Expected<DrainStatus, DrainError> beginDrain(std::string_view serviceName);
+  folly::Expected<DrainStatus, DrainError> drainStatus(std::string_view serviceName) const;
 
   enum class PurgeError { ServiceRequired, UnknownService };
 

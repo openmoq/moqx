@@ -219,6 +219,32 @@ void MoqxRelayContext::drainExecs(
   }
 }
 
+folly::Expected<MoqxRelayContext::DrainStatus, MoqxRelayContext::DrainError>
+MoqxRelayContext::drainStatus(std::string_view serviceName) const {
+  auto it = services_.end();
+  if (serviceName.empty()) {
+    if (services_.size() != 1) {
+      return folly::makeUnexpected(DrainError::ServiceRequired);
+    }
+    it = services_.begin();
+  } else {
+    it = services_.find(serviceName);
+    if (it == services_.end()) {
+      return folly::makeUnexpected(DrainError::UnknownService);
+    }
+  }
+  return DrainStatus{it->first, it->second.admission->status()};
+}
+
+folly::Expected<MoqxRelayContext::DrainStatus, MoqxRelayContext::DrainError>
+MoqxRelayContext::beginDrain(std::string_view serviceName) {
+  auto result = drainStatus(serviceName);
+  if (result) {
+    result->admission = services_.at(result->service).admission->beginDrain();
+  }
+  return result;
+}
+
 folly::coro::Task<folly::Expected<size_t, MoqxRelayContext::PurgeError>>
 MoqxRelayContext::purgeCache(
     std::string_view serviceName,
@@ -374,6 +400,7 @@ void MoqxRelayContext::onSessionEnd(
   // The session belongs to whichever service its authority+path matched at setup.
   if (auto name = listener.match(session->getAuthority(), session->getPath())) {
     if (auto it = services_.find(*name); it != services_.end()) {
+      it->second.admission->end(session->sessionId());
       auto relay = it->second.relay;
       runOnExec(relay->getRelayExec(), [relay, sessionId = session->sessionId()] {
         relay->onSessionEnd(sessionId);
@@ -467,6 +494,13 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     );
     sub = std::make_shared<AuthSubscriberFilter>(std::move(sub), entry.verifier, grants.value());
   }
+  // SETUP admission and beginDrain share a lock. Even an admitted session that
+  // has never sent a request is counted, and its future requests see this gate.
+  if (!entry.admission->accept(session->sessionId())) {
+    return folly::makeUnexpected(SessionCloseErrorCode::NO_ERROR);
+  }
+  pub = std::make_shared<AdmissionPublisherFilter>(std::move(pub), entry.admission);
+  sub = std::make_shared<AdmissionSubscriberFilter>(std::move(sub), entry.admission);
   auto participant = std::make_shared<SessionParticipant>(
       std::move(pub),
       std::move(sub),
