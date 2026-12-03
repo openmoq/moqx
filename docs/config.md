@@ -30,12 +30,14 @@ A config outside the repo may use the following form:
 relay_id: "my-relay"       # optional; auto-generated if absent
 threads: 1                 # optional; IO worker threads, default 1 (see Threading)
 
-cluster:                   # optional; MoQ Cluster negotiation and Hop ID
-  { ... }                # used when peering.method is cluster (the default)
+cluster:                   # optional; MoQ Cluster when peering.method is cluster (the default)
+  { ... }
+
+fabric:                    # required when peering.method is fabric
+  { ... }                  # see moq-fabric.md
 
 peering:                   # optional; which interconnect starts with the process
-  method: cluster          # cluster (default) or moq-fabric; only one is used
-  moq_fabric: { ... }     # required when method is moq-fabric
+  method: cluster          # cluster (default) or fabric; only one is used
 
 listener_defaults:         # optional; QUIC defaults inherited by all listeners
   quic: { ... }
@@ -617,59 +619,18 @@ advertisement.
 
 ### Peering method
 
-A process starts one interconnect. `peering.method` selects it:
+A process starts one interconnect. `peering.method` selects it. MoQ Cluster and
+fabric do not run together.
 
 | Method | What starts |
 |---|---|
-| `cluster` | MoQ Cluster on draft 18+ links. This is the default, including when `peering` is omitted. |
-| `moq-fabric` | A [moq-fabric](https://github.com/Quicr/moq-fabric) node. MoQ Cluster is not negotiated. |
+| `cluster` | MoQ Cluster on draft 18+ links. This is the default, including when `peering` is omitted. Settings are the top-level [`cluster`](#cluster) block. |
+| `fabric` | A [moq-fabric](https://github.com/Quicr/moq-fabric) node. MoQ Cluster is not negotiated. Settings are the top-level [`fabric`](moq-fabric.md) block, which is required for this method. |
 
-Setting both an enabled `cluster` block and `peering.method: moq-fabric` is rejected. With `moq-fabric`, omit `cluster` or set `cluster.enabled: false`. A `peering.moq_fabric` block is rejected when the method is `cluster`.
-
-`moq-fabric` binds a UDP port and dials the configured peers when the process starts. The settings follow `moq::fabric::Config`:
-
-```yaml
-peering:
-  method: moq-fabric
-  moq_fabric:
-    node_id: edge-sea-1       # optional; defaults to relay_id. Hashed as the node id.
-    node_type: edge           # edge (default), via, or stub
-    node_metric: 100          # cost advertised for this node. Lower path sums are preferred.
-    listen_port: 33434        # UDP port for inbound peering
-    tls:
-      cert_file: /etc/moqx/cert.pem
-      key_file: /etc/moqx/key.pem
-    peers:                    # optional; omit to only accept connections
-      - host: 192.0.2.10
-        port: 33440
-        metric: 150           # optional session metric, used when greater than node_metric
-    object_ttl_ms: 5000
-    check_interval_ms: 5000   # reconnect interval; minimum 2000
-    init_queue_size: 5000     # accepted by the library and not read by the current library
-    debug: false
-```
-
-MoQ Peering does not make a client request wait for a peer connection or for
-its announcements. A request can therefore arrive before a route from a peer
-is known. When a peer connects or reconnects, MoQ Peering refreshes the
-announcement and subscription information for that session; routes and object
-delivery become available as that information is exchanged. This lets the
-relay start serving from learned routes without holding requests open for peer
-connectivity.
-
-`node_id` is a contact label. The numeric node id is the hash of that string, printed by the admin API as `high.high:low.low`. Give every node a distinct label.
-
-`tls.cert_file` and `tls.key_file` are paths. The key must be an unencrypted PEM private key. moqx checks that the certificate is currently valid, that its key is RSA of at least 2048 bits or EC of at least 256 bits, that the signature is not MD5 or SHA-1, and that the key matches the certificate. A key that is readable by group or others produces a warning; restrict it to the relay user (`0600`). The private key is not written into the admin `/config` dump.
-
-moq-fabric does not validate the peer's certificate. Treat the peering network as trusted, or terminate it where the packets are already authenticated. The admin routes that dial a peer belong on the existing admin listener; keep that listener on a trusted address. `add-peer` accepts a hostname or an IP literal, including private addresses, and rejects a URL.
-
-Service `upstream` entries are not dialed when `moq-fabric` is selected. The load warns when any service has an upstream.
-
-The admin API can add, remove, and restart a peer after startup, and can read each session. See [Admin Server](#admin-server).
-
-With `moq-fabric`, a client's `PUBLISH_NAMESPACE` is announced to peers as a namespace, and a client's `PUBLISH` is announced as a track. The announcement carries that client's MoQT draft (`moqt-16`, `moqt-18`, or `moqt-22`). A publish keeps the first draft. Objects sent to peers and objects received from peers use that draft. An announcement encoded as `moqt-23` is ignored. The relay that received `PUBLISH_NAMESPACE` subscribes matching tracks from that client when a local subscribe or a peered subscribe covers the namespace, and does not forward the `PUBLISH_NAMESPACE`. Withdrawing either message withdraws the announcement. A peer's namespace announcement is published into every service relay, so a local `SUBSCRIBE_NAMESPACE` receives it. A peer's track announcement is published the same way, so a local `SUBSCRIBE_TRACKS` receives the `PUBLISH`. Names learned from a peer are not announced back.
-
-Objects use that same split. When a peer subscribes to a locally published track, each object the publisher writes is sent on the peering session with the same MoQT framing a client session uses. A new subgroup stream starts with the subgroup header, and each following object on that stream is a MoQT object. A datagram is a MoQT datagram. When a local subscriber wants a track a peer announced, moqx subscribes on the peering session, parses those bytes with the client stream parser, and writes them into that publish, so the local subscriber gets them. A QUIC stream id is unique only on the peering session that carries it. Closing one session resets the subgroups that session was delivering. A later session that reuses the same stream id starts a new subgroup. Objects that arrived from a peer are not sent back out. The payload cap is 1MiB. `FETCH` stays on MoQT sessions.
+`peering` holds only `method`. With `fabric`, omit `cluster` or set
+`cluster.enabled: false`. A `fabric` block is rejected when the method is
+`cluster`. Peer lists, TLS, and the admin routes that read or change peers are
+in [moq-fabric.md](moq-fabric.md).
 
 ### Cluster
 
@@ -680,6 +641,9 @@ cluster:
   enabled: true   # optional; default true
   hop_id: 1001    # optional; random if absent, 0 is anonymous
 ```
+
+Do not combine an enabled `cluster` block with `peering.method: fabric`.
+See [moq-fabric.md](moq-fabric.md#cluster-and-fabric).
 
 With `enabled: false`, listeners and upstream connections do not declare
 `HOP_ID`, so no link negotiates MoQ Cluster. This lets the relay peer with a
@@ -993,14 +957,14 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/info` | Returns `{"service":"moqx","version":"...","start_time":<epoch seconds>,"uptime_seconds":<n>}`. |
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
-| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method; for `cluster`, service state includes downstream peers and upstream links, and for `moq-fabric`, `peering` includes the node and peer session details also returned by `/peering`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
-| `GET` | `/peering` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `moq-fabric` returns the local node id and each session from `PeerManager::Peers`: origin, link status, smoothed RTT, session and node metrics, subscribe and publish counts, and open streams. |
-| `POST` | `/peering/add-peer` | Dial a peer, or remember the address when that peer is already accepted. Body: `{"host":"...","port":33434,"metric":150}`. `metric` is optional. |
-| `POST` | `/peering/remove-peer` | Disconnect `{"host":"...","port":33434}` and drop its forwarding state. |
-| `POST` | `/peering/restart-peer` | Drop the connection and its forwarding state. A dialed peer is connected again. Body: `{"host":"...","port":33434}`. |
-| `POST` | `/peering/set-peer-metric` | Set the metric advertised on one session when it is greater than the node metric. Body: `{"host":"...","port":33434,"metric":200}`. |
+| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node and peer sessions also returned by `/peering`. Always `Transfer-Encoding: chunked`. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`); for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
+| `GET` | `/peering` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node and each peer session. |
+| `POST` | `/peering/add-peer` | fabric only. Dial a peer, or remember the address when that peer is already accepted. |
+| `POST` | `/peering/remove-peer` | fabric only. Disconnect a peer and drop its forwarding state. |
+| `POST` | `/peering/restart-peer` | fabric only. Drop the connection and its forwarding state. A dialed peer is connected again. |
+| `POST` | `/peering/set-peer-metric` | fabric only. Set the metric advertised on one session when it is greater than the node metric. |
 
-A peering POST that names the method which is not running answers `409`. A duplicate or missing peer answers `409` with the moq-fabric result (`ok`, `action`, `message`). A host that is not a hostname or IP literal answers `400`. The body is at most 4096 bytes.
+Request bodies, status codes, and curl examples for the moq-fabric routes are in [moq-fabric.md](moq-fabric.md#admin-api). A peering POST while the method is `cluster` answers `409`.
 
 ---
 

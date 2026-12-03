@@ -762,24 +762,24 @@ services:
       - authority: {any: true}
         path: {prefix: "/"}
 peering:
-  method: moq-fabric
-  moq_fabric:
-    node_type: via
-    listen_port: 33434
-    tls:
-      cert_file: /tmp/moqx-cert.pem
-      key_file: /tmp/moqx-key.pem
-    peers:
-      - host: 192.0.2.10
-        port: 33440
-        metric: 150
+  method: fabric
+fabric:
+  node_type: via
+  listen_port: 33434
+  tls:
+    cert_file: /tmp/moqx-cert.pem
+    key_file: /tmp/moqx-key.pem
+  peers:
+    - host: 192.0.2.10
+      port: 33440
+      metric: 150
 )");
 
   auto cfg = loadConfig(yaml.path(), /*strict=*/true);
   ASSERT_TRUE(cfg.peering.value());
-  EXPECT_EQ(cfg.peering.value()->method.value()->str(), "moq-fabric");
-  ASSERT_TRUE(cfg.peering.value()->moq_fabric.value());
-  EXPECT_EQ(cfg.peering.value()->moq_fabric.value()->node_type.value()->str(), "via");
+  EXPECT_EQ(cfg.peering.value()->method.value()->str(), "fabric");
+  ASSERT_TRUE(cfg.fabric.value());
+  EXPECT_EQ(cfg.fabric.value()->node_type.value()->str(), "via");
 }
 
 TEST(ConfigLoader, UnknownPeeringMethodRejected) {

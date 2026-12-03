@@ -188,7 +188,7 @@ int main(int argc, char* argv[]) {
   std::shared_ptr<peering::MoqPeeringRuntime> peeringRuntime;
   if (config.peeringMethod == cfg::PeeringMethod::MoqPeering) {
     if (!config.moqPeering) {
-      std::cerr << "Error: peering.method is moq-fabric but it has no configuration\n";
+      std::cerr << "Error: peering.method is fabric but it has no configuration\n";
       return 1;
     }
     peering::MoqPeeringRuntime::setLogger(&logPeering);

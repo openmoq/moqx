@@ -362,7 +362,7 @@ inline std::string_view peeringMethodName(PeeringMethod method) {
   case PeeringMethod::Cluster:
     return "cluster";
   case PeeringMethod::MoqPeering:
-    return "moq-fabric";
+    return "fabric";
   }
   return "cluster";
 }
@@ -442,15 +442,15 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.uintField("hop_id", cfg.cluster->hopID);
   }
   s.endObject();
-  s.beginObject("peering");
-  s.stringField("method", peeringMethodName(cfg.peeringMethod));
   if (cfg.moqPeering) {
-    s.beginObject("moq_fabric");
+    s.beginObject("fabric");
     serializeMoqPeering(s, *cfg.moqPeering);
     s.endObject();
   } else {
-    s.nullField("moq_fabric");
+    s.nullField("fabric");
   }
+  s.beginObject("peering");
+  s.stringField("method", peeringMethodName(cfg.peeringMethod));
   s.endObject();
 
   if (cfg.admin) {
