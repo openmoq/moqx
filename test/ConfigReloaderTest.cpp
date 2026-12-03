@@ -110,7 +110,8 @@ struct CertificateFiles {
     yaml.replace(
         yaml.find(insecure),
         insecure.size(),
-        "      cert_file: \"" + certificate.path() + "\"\n      key_file: \"" + key.path() + "\""
+        "      insecure: false\n      cert_file: \"" + certificate.path() +
+            "\"\n      key_file: \"" + key.path() + "\""
     );
     return yaml;
   }
