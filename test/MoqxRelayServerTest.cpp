@@ -9,9 +9,12 @@
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Sleep.h>
 #include <folly/io/IOBuf.h>
+#include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
+#include <moxygen/MoQClient.h>
 #include <moxygen/MoQWebTransportClient.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
+#include <moxygen/test/Mocks.h>
 #include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
 #include <moxygen/util/QuicConnector.h>
 #include <quic/client/QuicClientTransport.h>
@@ -65,6 +68,7 @@ protected:
   }
 
   void TearDown() override {
+    moqClient_.reset();
     wtClient_.reset();
     if (client_) {
       client_->closeNow({});
@@ -111,12 +115,93 @@ protected:
     );
   }
 
+  void connectNativeMoQ() {
+    moqClient_ = std::make_unique<moxygen::MoQClient>(
+        std::make_shared<moxygen::MoQFollyExecutorImpl>(&clientEvb_),
+        proxygen::URL(
+            folly::to<std::string>("moqt://localhost:", server_->getAddress().getPort(), "/moq")
+        ),
+        std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>()
+    );
+    folly::coro::blockingWait(
+        moqClient_->setupMoQSession(
+            std::chrono::seconds(5),
+            std::chrono::seconds(5),
+            nullptr,
+            nullptr,
+            quic::TransportSettings(),
+            moxygen::getMoqtProtocols("18", true)
+        ),
+        &clientEvb_
+    );
+  }
+
+  void expectIdleSessionRequestsRefused(const std::shared_ptr<moxygen::MoQSession>& session) {
+    using namespace moxygen;
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->isClosed());
+    auto status = context_->beginDrain("default");
+    ASSERT_TRUE(status.hasValue());
+    EXPECT_EQ(status->admission.admittedSessions, 1);
+    FullTrackName track{TrackNamespace{{"live"}}, "video"};
+    auto sub = folly::coro::blockingWait(
+        session->subscribe(
+            SubscribeRequest::make(
+                track,
+                kDefaultPriority,
+                GroupOrder::OldestFirst,
+                true,
+                LocationType::LargestObject
+            ),
+            std::make_shared<testing::NiceMock<MockTrackConsumer>>()
+        ),
+        &clientEvb_
+    );
+    ASSERT_TRUE(sub.hasError());
+    EXPECT_EQ(sub.error().errorCode, RequestErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(sub.error().reasonPhrase, "Service is draining");
+
+    Fetch fetch(RequestID(0), track, AbsoluteLocation{0, 0}, AbsoluteLocation{1, 0});
+    auto fetched = folly::coro::blockingWait(
+        session->fetch(std::move(fetch), std::make_shared<testing::NiceMock<MockFetchConsumer>>()),
+        &clientEvb_
+    );
+    ASSERT_TRUE(fetched.hasError());
+    EXPECT_EQ(fetched.error().errorCode, RequestErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(fetched.error().reasonPhrase, "Service is draining");
+
+    PublishRequest pub;
+    pub.fullTrackName = track;
+    auto published = session->publish(
+        std::move(pub),
+        std::make_shared<testing::NiceMock<MockSubscriptionHandle>>(SubscribeOk{})
+    );
+    ASSERT_TRUE(published.hasValue());
+    auto reply = folly::coro::blockingWait(std::move(published->reply), &clientEvb_);
+    ASSERT_TRUE(reply.hasError());
+    EXPECT_EQ(reply.error().errorCode, RequestErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(reply.error().reasonPhrase, "Service is draining");
+    EXPECT_FALSE(session->isClosed());
+    EXPECT_FALSE(session->isDraining());
+    EXPECT_EQ(context_->drainStatus("default")->admission.admittedSessions, 1);
+
+    session->close(SessionCloseErrorCode::NO_ERROR);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (context_->drainStatus("default")->admission.admittedSessions != 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+      folly::coro::blockingWait(folly::coro::sleep(std::chrono::milliseconds(10)), &clientEvb_);
+    }
+    EXPECT_EQ(context_->drainStatus("default")->admission.admittedSessions, 0);
+    EXPECT_TRUE(context_->drainStatus("default")->admission.draining);
+  }
+
   folly::EventBase clientEvb_;
   folly::IOThreadPoolExecutor ioExecutor_{1};
   std::shared_ptr<MoqxRelayContext> context_;
   std::unique_ptr<MoqxRelayServer> server_;
   std::shared_ptr<quic::QuicClientTransport> client_;
   std::unique_ptr<moxygen::MoQWebTransportClient> wtClient_;
+  std::unique_ptr<moxygen::MoQClient> moqClient_;
 };
 
 TEST_F(MoqxRelayServerTest, AdvertisesReliableResetSupportForWebTransport) {
@@ -176,6 +261,16 @@ TEST_F(MoqxRelayServerTest, H3TxnTimeoutEndsIdleWebTransportSession) {
   }
   EXPECT_TRUE(session->isClosed());
   EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(500));
+}
+
+TEST_F(MoqxRelayServerTest, IdleNativeSessionCannotStartWorkAfterDrain) {
+  connectNativeMoQ();
+  expectIdleSessionRequestsRefused(moqClient_->moqSession_);
+}
+
+TEST_F(MoqxRelayServerTest, IdleWebTransportSessionCannotStartWorkAfterDrain) {
+  connectWebTransport();
+  expectIdleSessionRequestsRefused(wtClient_->moqSession_);
 }
 
 } // namespace

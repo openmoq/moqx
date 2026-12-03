@@ -954,7 +954,71 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
 | `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
+| `POST` | `/drain` | Permanently close new inbound session and request admission for one service; see [Service admission drain](#service-admission-drain). |
+| `GET` | `/drain?service=NAME` | Read admission state and the number of admitted inbound sessions not yet ended. |
 | `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
+
+### Service admission drain
+
+`POST /drain` with `{"service":"live"}` closes admission for that service on
+all its listeners. `GET /drain?service=live` reads the same state. The service
+name may be omitted only when exactly one service is configured; an ambiguous
+selection returns HTTP 400 and an unknown service returns HTTP 404. POST accepts
+an empty body or a JSON object containing only the optional string `service`.
+Malformed bodies return HTTP 400 without changing admission.
+
+```sh
+curl -X POST http://localhost:8080/drain \
+  -H 'Content-Type: application/json' -d '{"service":"live"}'
+curl 'http://localhost:8080/drain?service=live'
+```
+
+Both return HTTP 200 and a snapshot such as:
+
+```json
+{"service":"live","state":"draining","admitted_sessions":2}
+```
+
+State starts as `accepting` and changes once to `draining`. Repeating POST is
+idempotent. Disconnecting the admin client leaves the state in effect. Admission
+can reopen only by restarting the process; other services and the admin server
+continue operating.
+
+This is an **inbound admission drain**. All supported transports and drafts
+share the same refusal policy. A new session passing authority and
+authentication checks for the service is closed during SETUP with `NO_ERROR`.
+For supported requests reaching the relay
+handlers, existing sessions receive `INTERNAL_ERROR` (0x0), with reason
+`Service is draining`, for new SUBSCRIBE, FETCH, TRACK_STATUS,
+SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS, PUBLISH,
+and PUBLISH_NAMESPACE requests. This is the implementation-specific/generic
+request failure defined by each supported draft; `GOING_AWAY` is reserved for
+GOAWAY-based shutdown. No retry interval is advertised. Requests already
+admitted can finish, and existing request handles continue to carry media,
+updates and cancellation.
+Requests racing with POST are admitted if they pass the gate before admission
+closes. Listening sockets remain open so other services on the listener are
+still reachable.
+
+`admitted_sessions` counts inbound sessions that passed authority/authentication
+and the admission gate, until the session-end callback runs. It includes SETUP
+handshakes still in progress as well as established idle sessions that have
+never issued a request; it is not a count of successful SETUP exchanges. A
+session refused by the admission gate does not increment it. The request gate
+also applies to previously idle sessions, so they cannot start new work after
+POST.
+
+The endpoint does not send GOAWAY, redirect clients, stop outbound peering,
+force-close established sessions, set a deadline, or change signal shutdown.
+Runtime tests cover native QUIC and WebTransport on mvfst, and WebTransport
+on picoquic for drafts 16, 18 and 22. Native QUIC SETUP refusal on picoquic is
+excluded because of [moxygen#583](https://github.com/openmoq/moxygen/issues/583);
+that backend/path is not yet qualified for this operation. QMUX has not been
+runtime-qualified for this operation.
+
+A zero session count does not certify that relay work or peering has completed:
+the state remains `draining`, and there is no completion indication. Operators
+must account for those separately before terminating the process.
 
 ---
 

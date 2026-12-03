@@ -142,6 +142,7 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/AuthFiltersTest.cpp
     relay/ExecBoundTest.cpp
     relay/RouteCodecTest.cpp
+    relay/ServiceAdmissionTest.cpp
     relay/SessionParticipantTest.cpp
   LIBS
     moqx_core
@@ -322,6 +323,13 @@ endforeach()
 add_test(
   NAME validate_config
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
+)
+
+moqx_add_dual_stack_test(admin_drain_endpoint
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_admin_drain.py $<TARGET_FILE:moqx>
+  TIMEOUT 90
+  MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(admin_info_endpoint
