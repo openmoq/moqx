@@ -787,6 +787,28 @@ In a rendered line, `-` means the field does not apply to the record or is not k
 `0` is a real zero. Names use the `safeName()` form (`ns1-ns2--track`), and free text
 escapes space, `"`, `\` and non-printable bytes as `\xHH`.
 
+#### Rotation
+
+The relay does not rotate the access log. Every `file` sink reopens its path when the relay
+receives `SIGUSR1` or a `POST /reopen_logs` on the [admin server](#admin-server). The
+reopen creates a new file when logrotate has moved the old one away. Stdout and OTLP sinks
+do not change. A logrotate config:
+
+```
+/var/log/moqx/*.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    postrotate
+        kill -USR1 $(pidof moqx)
+    endscript
+}
+```
+
+`delaycompress` keeps the newest rotated file uncompressed. The relay can write one more
+batch to that file before the reopen.
+
 #### OTLP sinks
 
 An `otlp` sink sends each record as an OpenTelemetry log record. A sink with `otlp` does
@@ -957,7 +979,8 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/info` | Returns `{"service":"moqx","version":"...","start_time":<epoch seconds>,"uptime_seconds":<n>}`. |
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
-| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node and peer sessions also returned by `/peering`. Always `Transfer-Encoding: chunked`. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`); for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
+| `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
+| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node and peer sessions also returned by `/peering`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
 | `GET` | `/peering` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node and each peer session. |
 | `POST` | `/peering/add-peer` | fabric only. Dial a peer, or remember the address when that peer is already accepted. |
 | `POST` | `/peering/remove-peer` | fabric only. Disconnect a peer and drop its forwarding state. |
@@ -973,4 +996,5 @@ Request bodies, status codes, and curl examples for the moq-fabric routes are in
 Config is read once at startup; every change requires a restart. Reload is
 planned ([#786](https://github.com/openmoq/moqx/issues/786),
 [design/hot-reloading.md](/design/hot-reloading.md)).
-On `SIGHUP` the relay logs a warning and keeps running.
+On `SIGHUP` the relay logs a warning and keeps running. `SIGUSR1` reopens the access log
+files, as [Rotation](#rotation) describes.

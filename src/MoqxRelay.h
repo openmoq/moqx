@@ -244,7 +244,7 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle = nullptr
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle = nullptr
   ) override;
 
   folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult> publishNamespace(

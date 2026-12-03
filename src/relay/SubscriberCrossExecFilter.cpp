@@ -24,13 +24,8 @@ public:
   )
       : inner_(std::move(inner), exec) {}
 
-  void publishNamespaceCancel(
-      moxygen::PublishNamespaceErrorCode errorCode,
-      std::string reasonPhrase
-  ) override {
-    inner_.add([errorCode, reason = std::move(reasonPhrase)](const auto& inner) mutable {
-      inner->publishNamespaceCancel(errorCode, std::move(reason));
-    });
+  void publishNamespaceCancel(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    inner_.add([error](const auto& inner) { inner->publishNamespaceCancel(error); });
   }
 
 private:
@@ -48,8 +43,8 @@ public:
   )
       : PublishNamespaceHandle(inner->publishNamespaceOk()), inner_(std::move(inner), exec) {}
 
-  void publishNamespaceDone() override {
-    inner_.add([](const auto& inner) { inner->publishNamespaceDone(); });
+  void publishNamespaceDone(moxygen::ResetStreamErrorCode code) override {
+    inner_.add([code](const auto& inner) { inner->publishNamespaceDone(code); });
   }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {

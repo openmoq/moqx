@@ -259,11 +259,11 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> UpstreamProvider::coSubsc
 
 folly::coro::Task<Publisher::SubscribeTracksResult> UpstreamProvider::subscribeTracks(
     SubscribeTracks subTracks,
-    std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+    std::shared_ptr<TracksPublishHandle> tracksPublishHandle
 ) {
   XLOG(DBG1) << "UpstreamProvider::subscribeTracks nsp=" << subTracks.trackNamespacePrefix;
   auto sess = co_await getOrConnectSession();
-  co_return co_await sess->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
+  co_return co_await sess->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
 }
 
 // --- Subscriber interface ---

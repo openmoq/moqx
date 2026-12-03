@@ -408,7 +408,7 @@ TEST_F(PublisherCrossExecFilterTest, UnsubscribeNamespaceRunsOnTheTargetExecutor
   recorded.wait();
   std::optional<std::thread::id> unsubscribedOn;
   folly::Baton<> unsubscribed;
-  EXPECT_CALL(*handle, unsubscribeNamespace()).WillOnce([&] {
+  EXPECT_CALL(*handle, unsubscribeNamespace(_)).WillOnce([&] {
     unsubscribedOn = std::this_thread::get_id();
     unsubscribed.post();
   });

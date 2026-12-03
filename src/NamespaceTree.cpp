@@ -211,10 +211,7 @@ NamespaceTree::SetPublisherResult NamespaceTree::setPublisher(
   if (existing != node->routes_.end()) {
     result.replacedPublisher = existing->participant.info->sessionId;
     if (existing->callback) {
-      existing->callback->publishNamespaceCancel(
-          PublishNamespaceErrorCode::CANCELLED,
-          "New publisher"
-      );
+      existing->callback->publishNamespaceCancel(moxygen::ResetStreamErrorCode::CANCELLED);
     }
     node->routes_.erase(existing);
   }

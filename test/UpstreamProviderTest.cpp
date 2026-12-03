@@ -429,7 +429,7 @@ TEST_F(UpstreamProviderTest, SubscribeTracksForwardsToUpstream) {
   EXPECT_CALL(*serverPublisher_, subscribeNamespace(_, _)).Times(0);
   EXPECT_CALL(*serverPublisher_, subscribeTracks(_, _))
       .WillOnce(
-          [](SubscribeTracks subTracks, std::shared_ptr<Publisher::PublishBlockedHandle>)
+          [](SubscribeTracks subTracks, std::shared_ptr<Publisher::TracksPublishHandle>)
               -> folly::coro::Task<Publisher::SubscribeTracksResult> {
             EXPECT_EQ(subTracks.trackNamespacePrefix, kTestNamespace);
             co_return std::make_shared<NiceMock<MockSubscribeTracksHandle>>(
@@ -1057,7 +1057,7 @@ protected:
     // The peering handshake waits for this reply.
     ON_CALL(*serverPublisher_, subscribeTracks(_, _))
         .WillByDefault(
-            [](SubscribeTracks subTracks, std::shared_ptr<Publisher::PublishBlockedHandle>)
+            [](SubscribeTracks subTracks, std::shared_ptr<Publisher::TracksPublishHandle>)
                 -> folly::coro::Task<Publisher::SubscribeTracksResult> {
               SubscribeTracksOk ok;
               ok.requestID = subTracks.requestID;
