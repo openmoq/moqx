@@ -160,11 +160,9 @@ public:
 
   // True if sessionId's route at any node from the root through ns matches pred.
   template <typename Pred>
-  bool hasRouteAlongPath(
-      const moxygen::TrackNamespace& ns,
-      moxygen::SessionId sessionId,
-      Pred&& pred
-  ) const {
+  bool
+  hasRouteAlongPath(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId, Pred&& pred)
+      const {
     const NamespaceNode* node = &root_;
     for (size_t i = 0;; i++) {
       if (const auto* route = node->findRoute(sessionId); route && pred(*route)) {

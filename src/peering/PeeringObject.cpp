@@ -287,7 +287,8 @@ void PeeringStreamReader::onConnectionError(moxygen::ErrorCode) {
   failed_ = true;
 }
 
-std::optional<PeeringObject> decodePeeringDatagram(const uint8_t* data, size_t size, uint64_t version) {
+std::optional<PeeringObject>
+decodePeeringDatagram(const uint8_t* data, size_t size, uint64_t version) {
   if (data == nullptr || size == 0 || size > kMaxFrameBytes) {
     return std::nullopt;
   }

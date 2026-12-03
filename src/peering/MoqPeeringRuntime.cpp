@@ -182,11 +182,9 @@ public:
       bool withdrawn
   ) override;
 
-  void OnPeerTrack(
-      const moq::fabric::TrackName& name,
-      moq::fabric::Encoding encoding,
-      bool withdrawn
-  ) override;
+  void
+  OnPeerTrack(const moq::fabric::TrackName& name, moq::fabric::Encoding encoding, bool withdrawn)
+      override;
 
   void OnPeerSubscribe(
       const moq::fabric::TrackName& name,
@@ -250,7 +248,10 @@ void RelayDelegate::OnPeerNamespace(
     return;
   }
   if (!supportedMoqtEncoding(static_cast<uint8_t>(encoding))) {
-    emitLog(PeeringLogLevel::Warning, "moq-fabric ignored a namespace announce with an unsupported draft");
+    emitLog(
+        PeeringLogLevel::Warning,
+        "moq-fabric ignored a namespace announce with an unsupported draft"
+    );
     return;
   }
   if (PeeringEvents* events = state_->events.load(std::memory_order_acquire)) {
@@ -269,7 +270,10 @@ void RelayDelegate::OnPeerTrack(
     return;
   }
   if (!supportedMoqtEncoding(static_cast<uint8_t>(encoding))) {
-    emitLog(PeeringLogLevel::Warning, "moq-fabric ignored a track announce with an unsupported draft");
+    emitLog(
+        PeeringLogLevel::Warning,
+        "moq-fabric ignored a track announce with an unsupported draft"
+    );
     return;
   }
   if (PeeringEvents* events = state_->events.load(std::memory_order_acquire)) {

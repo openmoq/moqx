@@ -132,11 +132,8 @@ private:
       uint64_t subgroup,
       bool reset
   );
-  void announceNamespaceOnce(
-      const moxygen::TrackNamespace& ns,
-      bool fromSubscription,
-      uint8_t encoding
-  );
+  void
+  announceNamespaceOnce(const moxygen::TrackNamespace& ns, bool fromSubscription, uint8_t encoding);
   // Draft of an announced namespace that covers ns. The longest match wins.
   std::optional<uint8_t> announcedEncoding(const moxygen::TrackNamespace& ns) const;
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
@@ -195,7 +192,7 @@ private:
     uint64_t streamId{0};
     bool operator<(const IngressStreamKey& other) const {
       return std::tie(sessionId, name, streamId) <
-          std::tie(other.sessionId, other.name, other.streamId);
+             std::tie(other.sessionId, other.name, other.streamId);
     }
   };
   std::map<IngressStreamKey, IngressSubgroup> ingressStreams_;

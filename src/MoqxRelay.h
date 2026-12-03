@@ -188,11 +188,9 @@ public:
   };
 
   // Must run on the relay exec.
-  TrackMatch matchTracks(
-      const moxygen::TrackNamespace& nsPrefix,
-      const std::string* trackName,
-      size_t limit
-  ) const;
+  TrackMatch
+  matchTracks(const moxygen::TrackNamespace& nsPrefix, const std::string* trackName, size_t limit)
+      const;
 
   void setAllowedNamespacePrefix(moxygen::TrackNamespace allowed) {
     allowedNamespacePrefix_ = std::move(allowed);
@@ -247,10 +245,9 @@ public:
       std::shared_ptr<TracksPublishHandle> tracksPublishHandle = nullptr
   ) override;
 
-  folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult> publishNamespace(
-      moxygen::PublishNamespace pubNs,
-      std::shared_ptr<moxygen::Subscriber::PublishNamespaceCallback>
-  ) override;
+  folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult>
+  publishNamespace(moxygen::PublishNamespace pubNs, std::shared_ptr<moxygen::Subscriber::PublishNamespaceCallback>)
+      override;
 
   PublishResult publish(
       moxygen::PublishRequest pubReq,
@@ -261,8 +258,8 @@ public:
     XLOG(INFO) << "Processing goaway uri=" << goaway.newSessionUri;
   }
 
-  folly::coro::Task<moxygen::Publisher::TrackStatusResult>
-  trackStatus(moxygen::TrackStatus req) override;
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult> trackStatus(moxygen::TrackStatus req
+  ) override;
 
   // Test accessors: the session of the best route, and the sessions of all routes, at the deepest
   // node covering ns.
@@ -647,8 +644,8 @@ private:
       moxygen::PublishNamespace pubNs,
       std::shared_ptr<moxygen::Subscriber::PublishNamespaceCallback> callback
   );
-  folly::coro::Task<moxygen::Publisher::TrackStatusResult>
-  trackStatusImpl(moxygen::TrackStatus req);
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult> trackStatusImpl(moxygen::TrackStatus req
+  );
   // Must be scheduled on the publisher exec; looks the forwarder up in tlForwarders_ by FTN.
   // nullopt means no active sub, defer upstream.
   folly::coro::Task<std::optional<moxygen::TrackStatusOk>>

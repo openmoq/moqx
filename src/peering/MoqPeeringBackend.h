@@ -60,23 +60,16 @@ public:
   void announceTrack(const moxygen::FullTrackName& ftn, uint8_t encoding) override;
   void withdrawTrack(const moxygen::FullTrackName& ftn) override;
   void sendObject(const moxygen::FullTrackName& ftn, PeeringObject object) override;
-  void endSubgroup(
-      const moxygen::FullTrackName& ftn,
-      uint64_t group,
-      uint64_t subgroup,
-      bool reset
-  ) override;
+  void endSubgroup(const moxygen::FullTrackName& ftn, uint64_t group, uint64_t subgroup, bool reset)
+      override;
   void subscribeTrack(const moxygen::FullTrackName& ftn) override;
   void unsubscribeTrack(const moxygen::FullTrackName& ftn) override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
 
   void onNamespace(std::vector<std::string> nameSpace, uint8_t encoding, bool withdrawn) override;
-  void onTrack(
-      std::vector<std::string> nameSpace,
-      std::string track,
-      uint8_t encoding,
-      bool withdrawn
-  ) override;
+  void
+  onTrack(std::vector<std::string> nameSpace, std::string track, uint8_t encoding, bool withdrawn)
+      override;
   void onSubscribe(
       std::vector<std::string> nameSpace,
       std::string track,
@@ -92,8 +85,8 @@ public:
       std::optional<uint64_t> streamId,
       std::vector<uint8_t> bytes
   ) override;
-  void onStreamClosed(uint64_t sessionId, uint64_t trackHash, uint64_t streamId, bool reset)
-      override;
+  void
+  onStreamClosed(uint64_t sessionId, uint64_t trackHash, uint64_t streamId, bool reset) override;
   void onPeerUp(uint64_t sessionId) override;
   void onPeerDown(uint64_t sessionId) override;
 
@@ -135,7 +128,7 @@ private:
     uint64_t streamId{0};
     bool operator<(const ReaderKey& other) const {
       return std::tie(sessionId, hash, streamId) <
-          std::tie(other.sessionId, other.hash, other.streamId);
+             std::tie(other.sessionId, other.hash, other.streamId);
     }
   };
   std::map<ReaderKey, std::unique_ptr<PeeringStreamReader>> readers_;

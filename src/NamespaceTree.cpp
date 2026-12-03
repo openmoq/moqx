@@ -215,18 +215,16 @@ NamespaceTree::SetPublisherResult NamespaceTree::setPublisher(
     }
     node->routes_.erase(existing);
   }
-  node->routes_.push_back(
-      NamespaceNode::Route{
-          .participant = std::move(publisher),
-          .callback = std::move(callback),
-          .peerID = std::move(peerID),
-          .requestID = requestID,
-          .path = std::move(relayHopPath),
-          .cost = routeCost,
-          .seq = ++nextRouteSeq_,
-          .fromPeering = fromPeering,
-      }
-  );
+  node->routes_.push_back(NamespaceNode::Route{
+      .participant = std::move(publisher),
+      .callback = std::move(callback),
+      .peerID = std::move(peerID),
+      .requestID = requestID,
+      .path = std::move(relayHopPath),
+      .cost = routeCost,
+      .seq = ++nextRouteSeq_,
+      .fromPeering = fromPeering,
+  });
   node->trackNamespace = ns;
   return result;
 }

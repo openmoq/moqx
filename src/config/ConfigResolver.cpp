@@ -708,12 +708,10 @@ AuthConfig resolveAuth(const std::optional<ParsedAuthConfig>& parsed) {
   out.maxTokensPerMessage = parsed->max_tokens_per_message.value().value_or(0);
   if (parsed->hmac_keys.value()) {
     for (const auto& key : *parsed->hmac_keys.value()) {
-      out.hmacKeys.push_back(
-          AuthConfig::HmacKey{
-              .id = key.id.value(),
-              .secret = key.secret.value(),
-          }
-      );
+      out.hmacKeys.push_back(AuthConfig::HmacKey{
+          .id = key.id.value(),
+          .secret = key.secret.value(),
+      });
     }
   }
   if (parsed->anonymous_claim.value()) {
@@ -1695,9 +1693,7 @@ void validatePeeringMaterial(
       certBio ? PEM_read_bio_X509(certBio.get(), nullptr, nullptr, nullptr) : nullptr
   );
   if (!cert) {
-    errors.push_back(
-        "fabric.tls.cert_file: not a PEM certificate (" + opensslError() + ")"
-    );
+    errors.push_back("fabric.tls.cert_file: not a PEM certificate (" + opensslError() + ")");
     return;
   }
   ERR_clear_error();
@@ -1739,16 +1735,13 @@ void validatePeeringMaterial(
   );
   if (!privateKey) {
     errors.push_back(
-        "fabric.tls.key_file: key is encrypted or not a PEM private key (" +
-        opensslError() + ")"
+        "fabric.tls.key_file: key is encrypted or not a PEM private key (" + opensslError() + ")"
     );
     return;
   }
   ERR_clear_error();
   if (X509_check_private_key(cert.get(), privateKey.get()) != 1) {
-    errors.push_back(
-        "fabric.tls.key_file: private key does not match the certificate"
-    );
+    errors.push_back("fabric.tls.key_file: private key does not match the certificate");
     ERR_clear_error();
   }
 
@@ -1795,8 +1788,8 @@ void validateMoqPeering(
     for (const auto& listener : config.listeners.value()) {
       if (listener.udp.value().socket.value().port.value() == listenPort) {
         warnings.push_back(
-            "fabric.listen_port " + std::to_string(listenPort) +
-            " is also a MoQT listener port (" + listener.name.value() + ")"
+            "fabric.listen_port " + std::to_string(listenPort) + " is also a MoQT listener port (" +
+            listener.name.value() + ")"
         );
       }
     }
@@ -1882,8 +1875,7 @@ void validatePeeringSelection(
   const auto method = peeringMethodOf(config);
   const bool hasFabric = config.fabric.value().has_value();
   if (method == PeeringMethod::Cluster && hasFabric) {
-    errors.push_back(
-        "fabric is set, but peering.method is cluster. Only one peering method is used"
+    errors.push_back("fabric is set, but peering.method is cluster. Only one peering method is used"
     );
   }
   if (method == PeeringMethod::MoqPeering && !hasFabric) {
@@ -1891,10 +1883,8 @@ void validatePeeringSelection(
   }
   if (method == PeeringMethod::MoqPeering && config.cluster.value() &&
       config.cluster.value()->enabled.value().value_or(true)) {
-    errors.push_back(
-        "cluster is enabled, but peering.method is fabric. Omit cluster or set "
-        "cluster.enabled: false. Only one peering method is used"
-    );
+    errors.push_back("cluster is enabled, but peering.method is fabric. Omit cluster or set "
+                     "cluster.enabled: false. Only one peering method is used");
   }
   if (method == PeeringMethod::MoqPeering && hasFabric) {
     validateMoqPeering(config, *config.fabric.value(), errors, warnings);
@@ -2217,12 +2207,10 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     }
     if (auto maxLimit = adminOptional->track_metrics_endpoint_max_limit.value()) {
       if (*maxLimit <= 0) {
-        return folly::makeUnexpected(
-            folly::to<std::string>(
-                "admin.track_metrics_endpoint_max_limit must be greater than 0, got ",
-                *maxLimit
-            )
-        );
+        return folly::makeUnexpected(folly::to<std::string>(
+            "admin.track_metrics_endpoint_max_limit must be greater than 0, got ",
+            *maxLimit
+        ));
       }
       resolved.trackMetricsMaxLimit = *maxLimit;
     }
@@ -2236,15 +2224,13 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       }
     }
     if (resolved.trackMetricsLimit > resolved.trackMetricsMaxLimit) {
-      return folly::makeUnexpected(
-          folly::to<std::string>(
-              "admin.track_metrics_endpoint_default_limit (",
-              resolved.trackMetricsLimit,
-              ") exceeds admin.track_metrics_endpoint_max_limit (",
-              resolved.trackMetricsMaxLimit,
-              ")"
-          )
-      );
+      return folly::makeUnexpected(folly::to<std::string>(
+          "admin.track_metrics_endpoint_default_limit (",
+          resolved.trackMetricsLimit,
+          ") exceeds admin.track_metrics_endpoint_max_limit (",
+          resolved.trackMetricsMaxLimit,
+          ")"
+      ));
     }
     adminConfig = std::move(resolved);
   }

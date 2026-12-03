@@ -85,9 +85,8 @@ Publisher::SubscribeResult acceptNamespaceSubscribe(SubscribeRequest sub) {
 
 void allowPublisherSubscribe(MockMoQSession& session) {
   ON_CALL(session, subscribe(_, _)).WillByDefault([](SubscribeRequest sub, auto) {
-    return folly::coro::makeTask<Publisher::SubscribeResult>(
-        acceptNamespaceSubscribe(std::move(sub))
-    );
+    return folly::coro::makeTask<Publisher::SubscribeResult>(acceptNamespaceSubscribe(std::move(sub)
+    ));
   });
 }
 
@@ -234,13 +233,9 @@ TEST_P(MoQRelayTest, PeeringAnnounceBeforeWithdrawKeepsTrack) {
   std::mutex gotMu;
   std::string got;
   EXPECT_CALL(*mock, beginSubgroup(9, 1, 4, testing::_))
-      .WillOnce(
-          testing::Return(
-              folly::makeExpected<MoQPublishError>(
-                  std::static_pointer_cast<SubgroupConsumer>(mockSg)
-              )
-          )
-      );
+      .WillOnce(testing::Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(mockSg))
+      ));
   EXPECT_CALL(*mockSg, object(1, testing::_, testing::_, testing::_))
       .WillOnce(testing::Invoke([&](uint64_t, Payload payload, Extensions, bool) {
         std::string bytes;
@@ -372,9 +367,8 @@ TEST_P(MoQRelayTest, PeeringNamespaceSubscribePullsPublisher) {
   verifyOnRelayExec([&] { peering->onSubscribe(kTestTrackName); });
   ASSERT_TRUE(driveUntil([&] { return pulls.load() == 1; }));
 
-  verifyOnRelayExec([&] {
-    peering->onSubscribe(FullTrackName{TrackNamespace{{"other"}}, "track"});
-  });
+  verifyOnRelayExec([&] { peering->onSubscribe(FullTrackName{TrackNamespace{{"other"}}, "track"}); }
+  );
   int turns = 0;
   driveUntil([&] { return ++turns > (relayEvb_ ? 4 : 0); });
   EXPECT_EQ(pulls.load(), 1);
@@ -450,9 +444,13 @@ TEST_P(MoQRelayTest, PeeringNamespaceSubscribeRetriesAfterTrackPublish) {
       .WillOnce([&](SubscribeRequest sub, std::shared_ptr<TrackConsumer>) {
         EXPECT_EQ(sub.fullTrackName, kTestTrackName);
         pulls.fetch_add(1);
-        return folly::coro::makeTask<Publisher::SubscribeResult>(folly::makeUnexpected(
-            SubscribeError{sub.requestID, SubscribeErrorCode::DOES_NOT_EXIST, "Published track not found"}
-        ));
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::makeUnexpected(SubscribeError{
+                sub.requestID,
+                SubscribeErrorCode::DOES_NOT_EXIST,
+                "Published track not found"
+            })
+        );
       })
       .WillOnce([&](SubscribeRequest sub, std::shared_ptr<TrackConsumer>) {
         EXPECT_EQ(sub.fullTrackName, kTestTrackName);
@@ -541,9 +539,8 @@ TEST_P(MoQRelayTest, PeeringSubscribeBeforePublisherResumes) {
 
   auto session = createMockSession();
   ON_CALL(*session, subscribe(_, _)).WillByDefault([](SubscribeRequest sub, auto) {
-    return folly::coro::makeTask<Publisher::SubscribeResult>(
-        acceptNamespaceSubscribe(std::move(sub))
-    );
+    return folly::coro::makeTask<Publisher::SubscribeResult>(acceptNamespaceSubscribe(std::move(sub)
+    ));
   });
   doPublishNamespace(session, kTestNamespace);
   auto handle = makePublishHandle();
@@ -609,11 +606,9 @@ TEST_P(MoQRelayTest, PeeringUnsubscribeKeepsForwardingClient) {
   auto subscriber = createMockSession();
   auto mock = createMockConsumer();
   EXPECT_CALL(*mock, beginSubgroup(_, _, _, _))
-      .WillRepeatedly(Return(
-          folly::makeExpected<MoQPublishError>(
-              std::static_pointer_cast<SubgroupConsumer>(createMockSubgroupConsumer())
-          )
-      ));
+      .WillRepeatedly(Return(folly::makeExpected<MoQPublishError>(
+          std::static_pointer_cast<SubgroupConsumer>(createMockSubgroupConsumer())
+      )));
   bool forwarding = false;
   EXPECT_CALL(*handle, requestUpdateCalled(_)).WillRepeatedly([&](const RequestUpdate& update) {
     if (update.forward.has_value() && *update.forward) {
@@ -669,13 +664,9 @@ TEST_P(MoQRelayTest, PeeringDeliversObjectsToLocalSubscriber) {
   std::mutex gotMu;
   std::string got;
   EXPECT_CALL(*mock, beginSubgroup(3, 1, 4, testing::_))
-      .WillOnce(
-          testing::Return(
-              folly::makeExpected<MoQPublishError>(
-                  std::static_pointer_cast<SubgroupConsumer>(mockSg)
-              )
-          )
-      );
+      .WillOnce(testing::Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(mockSg))
+      ));
   EXPECT_CALL(*mockSg, object(8, testing::_, testing::_, testing::_))
       .WillOnce(testing::Invoke([&](uint64_t, Payload payload, Extensions, bool) {
         std::string bytes;
@@ -756,13 +747,9 @@ TEST_P(MoQRelayTest, PeeringResubscribeReceivesOpenSubgroup) {
   auto mock = createMockConsumer();
   auto mockSg = createMockSubgroupConsumer();
   EXPECT_CALL(*mock, beginSubgroup(3, 1, 4, testing::_))
-      .WillOnce(
-          testing::Return(
-              folly::makeExpected<MoQPublishError>(
-                  std::static_pointer_cast<SubgroupConsumer>(mockSg)
-              )
-          )
-      );
+      .WillOnce(testing::Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(mockSg))
+      ));
   EXPECT_CALL(*mockSg, object(testing::_, testing::_, testing::_, testing::_))
       .WillRepeatedly(testing::Return(folly::makeExpected<MoQPublishError>(folly::unit)));
   EXPECT_CALL(*mockSg, endOfSubgroup())
@@ -813,13 +800,9 @@ TEST_P(MoQRelayTest, PeeringResubscribeReceivesOpenSubgroup) {
   std::mutex gotMu;
   std::string got;
   EXPECT_CALL(*mockAgain, beginSubgroup(3, 1, 4, testing::_))
-      .WillOnce(
-          testing::Return(
-              folly::makeExpected<MoQPublishError>(
-                  std::static_pointer_cast<SubgroupConsumer>(sgAgain)
-              )
-          )
-      );
+      .WillOnce(testing::Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(sgAgain))
+      ));
   EXPECT_CALL(*sgAgain, object(10, testing::_, testing::_, testing::_))
       .WillOnce(testing::Invoke([&](uint64_t, Payload payload, Extensions, bool) {
         std::string bytes;
@@ -876,16 +859,12 @@ TEST_P(MoQRelayTest, PeeringOldStreamDoesNotResetNewSubgroup) {
   auto mockSg = createMockSubgroupConsumer();
   std::atomic<int> opened{0};
   EXPECT_CALL(*mock, beginSubgroup(3, 1, 4, testing::_))
-      .WillRepeatedly(
-          testing::DoAll(
-              testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
-              testing::Return(
-                  folly::makeExpected<MoQPublishError>(
-                      std::static_pointer_cast<SubgroupConsumer>(mockSg)
-                  )
-              )
-          )
-      );
+      .WillRepeatedly(testing::DoAll(
+          testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
+          testing::Return(folly::makeExpected<MoQPublishError>(
+              std::static_pointer_cast<SubgroupConsumer>(mockSg)
+          ))
+      ));
   std::mutex gotMu;
   std::string got;
   EXPECT_CALL(*mockSg, object(testing::_, testing::_, testing::_, testing::_))
@@ -981,26 +960,18 @@ TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
   auto secondSg = createMockSubgroupConsumer();
   std::atomic<int> opened{0};
   EXPECT_CALL(*mock, beginSubgroup(3, 1, 4, testing::_))
-      .WillOnce(
-          testing::DoAll(
-              testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
-              testing::Return(
-                  folly::makeExpected<MoQPublishError>(
-                      std::static_pointer_cast<SubgroupConsumer>(firstSg)
-                  )
-              )
-          )
-      )
-      .WillOnce(
-          testing::DoAll(
-              testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
-              testing::Return(
-                  folly::makeExpected<MoQPublishError>(
-                      std::static_pointer_cast<SubgroupConsumer>(secondSg)
-                  )
-              )
-          )
-      );
+      .WillOnce(testing::DoAll(
+          testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
+          testing::Return(folly::makeExpected<MoQPublishError>(
+              std::static_pointer_cast<SubgroupConsumer>(firstSg)
+          ))
+      ))
+      .WillOnce(testing::DoAll(
+          testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
+          testing::Return(folly::makeExpected<MoQPublishError>(
+              std::static_pointer_cast<SubgroupConsumer>(secondSg)
+          ))
+      ));
   std::mutex gotMu;
   std::string firstGot;
   std::string secondGot;
@@ -1029,10 +1000,12 @@ TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
       .WillRepeatedly(testing::Return(folly::makeExpected<MoQPublishError>(folly::unit)));
   std::atomic<int> firstResets{0};
   std::atomic<int> secondResets{0};
-  EXPECT_CALL(*firstSg, reset(testing::_))
-      .WillRepeatedly(testing::Invoke([&](auto&&) { firstResets.fetch_add(1); }));
-  EXPECT_CALL(*secondSg, reset(testing::_))
-      .WillRepeatedly(testing::Invoke([&](auto&&) { secondResets.fetch_add(1); }));
+  EXPECT_CALL(*firstSg, reset(testing::_)).WillRepeatedly(testing::Invoke([&](auto&&) {
+    firstResets.fetch_add(1);
+  }));
+  EXPECT_CALL(*secondSg, reset(testing::_)).WillRepeatedly(testing::Invoke([&](auto&&) {
+    secondResets.fetch_add(1);
+  }));
   subscribeToTrack(subscriber, kTestTrackName, mock, RequestID(1));
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(announcer->mu);
@@ -1122,16 +1095,12 @@ TEST_P(MoQRelayTest, PeeringOpenSubgroupDisconnectUnpulls) {
   auto mockSg = createMockSubgroupConsumer();
   std::atomic<bool> opened{false};
   EXPECT_CALL(*mock, beginSubgroup(3, 1, 4, testing::_))
-      .WillOnce(
-          testing::DoAll(
-              testing::InvokeWithoutArgs([&] { opened = true; }),
-              testing::Return(
-                  folly::makeExpected<MoQPublishError>(
-                      std::static_pointer_cast<SubgroupConsumer>(mockSg)
-                  )
-              )
-          )
-      );
+      .WillOnce(testing::DoAll(
+          testing::InvokeWithoutArgs([&] { opened = true; }),
+          testing::Return(folly::makeExpected<MoQPublishError>(
+              std::static_pointer_cast<SubgroupConsumer>(mockSg)
+          ))
+      ));
   subscribeToTrack(subscriber, kTestTrackName, mock, RequestID(1));
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(announcer->mu);
@@ -1158,13 +1127,9 @@ TEST_P(MoQRelayTest, PeeringOpenSubgroupDisconnectUnpulls) {
   auto mock2 = createMockConsumer();
   auto mockSg2 = createMockSubgroupConsumer();
   ON_CALL(*mock2, beginSubgroup(testing::_, testing::_, testing::_, testing::_))
-      .WillByDefault(
-          testing::Return(
-              folly::makeExpected<MoQPublishError>(
-                  std::static_pointer_cast<SubgroupConsumer>(mockSg2)
-              )
-          )
-      );
+      .WillByDefault(testing::Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(mockSg2))
+      ));
   subscribeToTrack(subscriber2, kTestTrackName, mock2, RequestID(2));
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(announcer->mu);

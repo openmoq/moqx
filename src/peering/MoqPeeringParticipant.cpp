@@ -270,8 +270,8 @@ public:
     return folly::unit;
   }
 
-  folly::Expected<folly::Unit, moxygen::MoQPublishError>
-  endOfTrackAndGroup(uint64_t objectID) override {
+  folly::Expected<folly::Unit, moxygen::MoQPublishError> endOfTrackAndGroup(uint64_t objectID
+  ) override {
     moxygen::Payload empty;
     send(objectID, static_cast<uint8_t>(moxygen::ObjectStatus::END_OF_TRACK), true, empty, {});
     end(false);
@@ -372,8 +372,8 @@ public:
   )
       : owner_(std::move(owner)), ftn_(std::move(ftn)), pulled_(pulled) {}
 
-  folly::Expected<folly::Unit, moxygen::MoQPublishError>
-  setTrackAlias(moxygen::TrackAlias) override {
+  folly::Expected<folly::Unit, moxygen::MoQPublishError> setTrackAlias(moxygen::TrackAlias
+  ) override {
     return folly::unit;
   }
 
@@ -408,16 +408,14 @@ public:
     return send(header, std::move(payload), lastInGroup, false);
   }
 
-  folly::Expected<folly::Unit, moxygen::MoQPublishError> datagram(
-      const moxygen::ObjectHeader& header,
-      moxygen::Payload payload,
-      bool lastInGroup = false
-  ) override {
+  folly::Expected<folly::Unit, moxygen::MoQPublishError>
+  datagram(const moxygen::ObjectHeader& header, moxygen::Payload payload, bool lastInGroup = false)
+      override {
     return send(header, std::move(payload), lastInGroup, true);
   }
 
-  folly::Expected<folly::Unit, moxygen::MoQPublishError>
-  publishDone(moxygen::PublishDone) override {
+  folly::Expected<folly::Unit, moxygen::MoQPublishError> publishDone(moxygen::PublishDone
+  ) override {
     if (auto owner = owner_.lock()) {
       if (pulled_) {
         owner->postPullFinished(ftn_);
@@ -904,8 +902,8 @@ void MoqPeeringParticipant::finishNamespacePull(
     }
     // The client rejects SUBSCRIBE until it has published the track. Try once
     // more after that PUBLISH is in place.
-    const bool retry = current && failed && !it->second.cancel && !it->second.retried &&
-                       egress_.contains(ftn);
+    const bool retry =
+        current && failed && !it->second.cancel && !it->second.retried && egress_.contains(ftn);
     if (current) {
       if (result.hasException()) {
         XLOG(INFO) << "moq-fabric namespace subscribe failed ftn=" << safeName(ftn);
@@ -928,13 +926,12 @@ void MoqPeeringParticipant::postPulledObject(moxygen::FullTrackName ftn, Peering
   if (!relay) {
     return;
   }
-  relay->deferOnRelay(
-      [self = weak_from_this(), ftn = std::move(ftn), object = std::move(object)]() mutable {
-        if (auto owner = self.lock()) {
-          owner->deliverPulledObject(ftn, std::move(object));
-        }
-      }
-  );
+  relay->deferOnRelay([self = weak_from_this(), ftn = std::move(ftn), object = std::move(object)](
+                      ) mutable {
+    if (auto owner = self.lock()) {
+      owner->deliverPulledObject(ftn, std::move(object));
+    }
+  });
 }
 
 void MoqPeeringParticipant::postPulledEnd(
@@ -947,21 +944,20 @@ void MoqPeeringParticipant::postPulledEnd(
   if (!relay) {
     return;
   }
-  relay->deferOnRelay(
-      [self = weak_from_this(), ftn = std::move(ftn), group, subgroup, reset]() mutable {
-        auto owner = self.lock();
-        if (!owner) {
-          return;
-        }
-        auto it = owner->namespacePulls_.find(ftn);
-        if (it == owner->namespacePulls_.end() || it->second.cancel) {
-          return;
-        }
-        if (owner->peerTracks_.contains(ftn)) {
-          owner->endLocalSubgroup(ftn, group, subgroup, reset);
-        }
-      }
-  );
+  relay->deferOnRelay([self = weak_from_this(), ftn = std::move(ftn), group, subgroup, reset](
+                      ) mutable {
+    auto owner = self.lock();
+    if (!owner) {
+      return;
+    }
+    auto it = owner->namespacePulls_.find(ftn);
+    if (it == owner->namespacePulls_.end() || it->second.cancel) {
+      return;
+    }
+    if (owner->peerTracks_.contains(ftn)) {
+      owner->endLocalSubgroup(ftn, group, subgroup, reset);
+    }
+  });
 }
 
 void MoqPeeringParticipant::postPullFinished(moxygen::FullTrackName ftn) {
@@ -1023,8 +1019,8 @@ void MoqPeeringParticipant::endLocalSubgroup(
   announcer_->endSubgroup(ftn, group, subgroup, reset);
 }
 
-std::optional<uint8_t>
-MoqPeeringParticipant::announcedEncoding(const moxygen::TrackNamespace& ns) const {
+std::optional<uint8_t> MoqPeeringParticipant::announcedEncoding(const moxygen::TrackNamespace& ns
+) const {
   std::optional<uint8_t> found;
   size_t best = 0;
   for (const auto& [announced, state] : announcedNamespaces_) {
@@ -1051,7 +1047,8 @@ void MoqPeeringParticipant::announceNamespaceOnce(
   }
   state.announced = true;
   state.encoding = encoding;
-  XLOG(INFO) << "moq-fabric announce namespace ns=" << safeName(ns) << " encoding=" << int(encoding);
+  XLOG(INFO) << "moq-fabric announce namespace ns=" << safeName(ns)
+             << " encoding=" << int(encoding);
   announcer_->announceNamespace(ns, encoding);
 }
 
@@ -1069,7 +1066,8 @@ void MoqPeeringParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNames
 void MoqPeeringParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) {
   auto relay = relay_.lock();
   auto publisher = relay ? relay->localNamespacePublisher(trackNamespaceSuffix) : std::nullopt;
-  auto encoding = publisher && publisher->info ? encodingOf(publisher->info->version) : std::nullopt;
+  auto encoding =
+      publisher && publisher->info ? encodingOf(publisher->info->version) : std::nullopt;
   if (!encoding) {
     encoding = announcedEncoding(trackNamespaceSuffix);
   }
@@ -1157,13 +1155,11 @@ moxygen::Subscriber::PublishResult MoqPeeringParticipant::publish(
     std::shared_ptr<moxygen::SubscriptionHandle> handle
 ) {
   if (originated_.contains(pub.fullTrackName)) {
-    return folly::makeUnexpected(
-        moxygen::PublishError{
-            pub.requestID,
-            moxygen::PublishErrorCode::INTERNAL_ERROR,
-            "moq-fabric does not subscribe to its own publish"
-        }
-    );
+    return folly::makeUnexpected(moxygen::PublishError{
+        pub.requestID,
+        moxygen::PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric does not subscribe to its own publish"
+    });
   }
   auto encoding = announcedEncoding(pub.fullTrackName.trackNamespace);
   if (!encoding) {

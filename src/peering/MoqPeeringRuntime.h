@@ -75,10 +75,14 @@ public:
   virtual ~PeeringEvents() = default;
   // encoding is the publisher draft from the announcement: 16, 18, or 22.
   // moqt-23 is not supported yet and is not delivered.
-  virtual void onNamespace(std::vector<std::string> nameSpace, uint8_t encoding, bool withdrawn) = 0;
   virtual void
-  onTrack(std::vector<std::string> nameSpace, std::string track, uint8_t encoding, bool withdrawn) =
-      0;
+  onNamespace(std::vector<std::string> nameSpace, uint8_t encoding, bool withdrawn) = 0;
+  virtual void onTrack(
+      std::vector<std::string> nameSpace,
+      std::string track,
+      uint8_t encoding,
+      bool withdrawn
+  ) = 0;
 
   // A peer subscribed to a local name. forward is 0 when the peer asked not
   // to receive objects; the relay still resumes a paused local publisher.

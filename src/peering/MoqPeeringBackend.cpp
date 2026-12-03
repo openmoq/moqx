@@ -811,8 +811,7 @@ void MoqPeeringCore::onStreamClosed(
     return;
   }
   for (auto& event : events) {
-    dispatch([ftn, sessionId, streamId, event = std::move(event)](
-                 MoqPeeringParticipant& participant
+    dispatch([ftn, sessionId, streamId, event = std::move(event)](MoqPeeringParticipant& participant
              ) { participant.acceptEvent(ftn, sessionId, streamId, event); });
   }
   dispatch([ftn, sessionId, streamId](MoqPeeringParticipant& participant) {

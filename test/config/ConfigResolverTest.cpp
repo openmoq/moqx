@@ -1039,9 +1039,9 @@ TEST(ResolveConfig, AuthAnonymousClaimRejectsEmptyActionsList) {
   cfg.services.value().clear();
 
   auto auth = makeAuthConfig();
-  auth.anonymous_claim = std::optional<std::vector<AnonymousScope>>{
-      std::vector<AnonymousScope>{makeAnonymousScope({})}
-  };
+  auth.anonymous_claim =
+      std::optional<std::vector<AnonymousScope>>{std::vector<AnonymousScope>{makeAnonymousScope({})}
+      };
   cfg.services.value().emplace("svc", makeAuthService(std::move(auth)));
 
   auto result = resolveConfig(cfg);
@@ -1239,9 +1239,8 @@ TEST(ResolveConfig, ResolveExactAuthority) {
   ASSERT_TRUE(result.hasValue());
   const auto& entries = result.value().config.services.at("exact-svc").match;
   ASSERT_EQ(entries.size(), 1);
-  ASSERT_TRUE(
-      std::holds_alternative<ServiceConfig::MatchEntry::ExactAuthority>(entries[0].authority)
-  );
+  ASSERT_TRUE(std::holds_alternative<ServiceConfig::MatchEntry::ExactAuthority>(entries[0].authority
+  ));
   EXPECT_EQ(
       std::get<ServiceConfig::MatchEntry::ExactAuthority>(entries[0].authority).value,
       "live.example.com"

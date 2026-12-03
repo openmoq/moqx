@@ -91,8 +91,8 @@ public:
   // Returns the peer's relay ID when params carry a relay token, and unset otherwise.
   // Unset for every request when this relay does not have a relay ID. Pure, so any
   // executor may call it.
-  virtual std::optional<std::string>
-  authorizePeer(const moxygen::TrackRequestParameters& params) const = 0;
+  virtual std::optional<std::string> authorizePeer(const moxygen::TrackRequestParameters& params
+  ) const = 0;
 
   // The relay calls this on its executor when an authorized peer sends SUBSCRIBE_NAMESPACE for
   // the empty prefix. Returns false, sending nothing, while the session already has one open.

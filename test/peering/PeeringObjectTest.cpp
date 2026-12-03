@@ -114,12 +114,17 @@ TEST(PeeringObjectTest, RejectsMalformed) {
   object.payload = {'a'};
   auto encoded = encodePeeringDatagram(1, object, moxygen::kVersionDraft18);
   ASSERT_TRUE(encoded.has_value());
-  EXPECT_FALSE(decodePeeringDatagram(nullptr, encoded->size(), moxygen::kVersionDraft18).has_value());
+  EXPECT_FALSE(decodePeeringDatagram(nullptr, encoded->size(), moxygen::kVersionDraft18).has_value()
+  );
   EXPECT_FALSE(decodePeeringDatagram(encoded->data(), 0, moxygen::kVersionDraft18).has_value());
   auto badType = *encoded;
   badType[0] = 0xff;
-  EXPECT_FALSE(decodePeeringDatagram(badType.data(), badType.size(), moxygen::kVersionDraft18).has_value());
+  EXPECT_FALSE(
+      decodePeeringDatagram(badType.data(), badType.size(), moxygen::kVersionDraft18).has_value()
+  );
 
   std::vector<uint8_t> garbage{0x00, 0x01, 0x02};
-  EXPECT_FALSE(decodePeeringDatagram(garbage.data(), garbage.size(), moxygen::kVersionDraft18).has_value());
+  EXPECT_FALSE(
+      decodePeeringDatagram(garbage.data(), garbage.size(), moxygen::kVersionDraft18).has_value()
+  );
 }

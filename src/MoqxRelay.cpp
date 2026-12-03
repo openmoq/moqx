@@ -44,7 +44,7 @@ void launchUpdate(folly::Executor* exec, folly::coro::Task<void> task) {
 // finishes before start() returns, so a subscriber can be paused before it is
 // removed.
 class CallingThreadExecutor final : public folly::Executor {
- public:
+public:
   void add(folly::Func func) override { func(); }
 };
 
@@ -71,7 +71,7 @@ void dropForward(const std::shared_ptr<moxygen::MoQForwarder::Subscriber>& subsc
 }
 
 class ClearForwardOnUnsubscribe : public moxygen::SubscriptionHandle {
- public:
+public:
   explicit ClearForwardOnUnsubscribe(std::shared_ptr<moxygen::MoQForwarder::Subscriber> inner)
       : inner_(std::move(inner)) {
     if (inner_ && inner_->hasSubscribeOk()) {
@@ -96,18 +96,16 @@ class ClearForwardOnUnsubscribe : public moxygen::SubscriptionHandle {
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
     if (!inner_) {
-      co_return folly::makeUnexpected(
-          moxygen::RequestError{
-              update.requestID,
-              moxygen::RequestErrorCode::INTERNAL_ERROR,
-              "unsubscribed"
-          }
-      );
+      co_return folly::makeUnexpected(moxygen::RequestError{
+          update.requestID,
+          moxygen::RequestErrorCode::INTERNAL_ERROR,
+          "unsubscribed"
+      });
     }
     co_return co_await inner_->requestUpdate(std::move(update));
   }
 
- private:
+private:
   std::shared_ptr<moxygen::MoQForwarder::Subscriber> inner_;
 };
 
@@ -127,13 +125,11 @@ doSubscribeUpdate(std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle
   if (!handle || !handle->hasSubscribeOk()) {
     co_return;
   }
-  auto res = co_await handle->requestUpdate(
-      moxygen::RequestUpdate{
-          .requestID = moxygen::RequestID(0),
-          .existingRequestID = handle->subscribeOk().requestID,
-          .forward = forward
-      }
-  );
+  auto res = co_await handle->requestUpdate(moxygen::RequestUpdate{
+      .requestID = moxygen::RequestID(0),
+      .existingRequestID = handle->subscribeOk().requestID,
+      .forward = forward
+  });
   if (res.hasError()) {
     XLOG(ERR) << "requestUpdate failed: " << res.error().reasonPhrase;
   }
@@ -150,12 +146,10 @@ folly::coro::Task<void> doNewGroupRequestUpdate(
   moxygen::RequestUpdate update;
   update.requestID = moxygen::RequestID(0);
   update.existingRequestID = handle->subscribeOk().requestID;
-  update.params.insertParam(
-      moxygen::Parameter(
-          folly::to_underlying(moxygen::TrackRequestParamKey::NEW_GROUP_REQUEST),
-          group
-      )
-  );
+  update.params.insertParam(moxygen::Parameter(
+      folly::to_underlying(moxygen::TrackRequestParamKey::NEW_GROUP_REQUEST),
+      group
+  ));
   auto res = co_await handle->requestUpdate(std::move(update));
   if (res.hasError()) {
     XLOG(ERR) << "NEW_GROUP_REQUEST update failed: " << res.error().reasonPhrase;
@@ -255,13 +249,11 @@ public:
     const auto& subscriber = *requestParticipant().info;
     if (subReq.fullTrackName.trackNamespace.empty() &&
         !MoqxRelay::emptyNamespaceAllowed(subscriber)) {
-      co_return folly::makeUnexpected(
-          moxygen::SubscribeError{
-              subReq.requestID,
-              moxygen::SubscribeErrorCode::DOES_NOT_EXIST,
-              "namespace required"
-          }
-      );
+      co_return folly::makeUnexpected(moxygen::SubscribeError{
+          subReq.requestID,
+          moxygen::SubscribeErrorCode::DOES_NOT_EXIST,
+          "namespace required"
+      });
     }
     // No executor hop: subscribeFromSubscriberExec starts on the subscriber's executor.
     co_return co_await relay_
@@ -431,10 +423,8 @@ public:
     }
     runOnExec(
         relayExec_,
-        [relay = relay_,
-         pubNs = std::move(pubNs),
-         publisher = publisher_,
-         peerID = peerID_]() mutable {
+        [relay = relay_, pubNs = std::move(pubNs), publisher = publisher_, peerID = peerID_](
+        ) mutable {
           if (auto r = relay.lock()) {
             r->doPublishNamespace(std::move(pubNs), publisher, nullptr, peerID);
           }
@@ -809,13 +799,11 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
   const auto& routing = publisher.info->routing;
   if (routing.fromPeering && !routing.relayHops && onRelayExec() &&
       trackServedBy(pub.fullTrackName, publisher.info->sessionId)) {
-    return folly::makeUnexpected(
-        PublishError{
-            pub.requestID,
-            PublishErrorCode::INTERNAL_ERROR,
-            "moq-fabric track already served"
-        }
-    );
+    return folly::makeUnexpected(PublishError{
+        pub.requestID,
+        PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric track already served"
+    });
   }
   if (auto err = validatePublishNamespace(
           pub.fullTrackName,
@@ -853,18 +841,16 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
        publisher,
        publisherRef = std::move(publisherRef),
        crossExecFilter]() mutable -> folly::coro::Task<folly::Expected<PublishOk, PublishError>> {
-        auto result = co_await folly::coro::co_awaitTry(
-            folly::coro::co_withExecutor(
-                folly::getKeepAliveToken(exec),
-                relay->registerPublishOnRelayExec(
-                    std::move(pub),
-                    std::move(handle),
-                    std::move(publisher),
-                    std::move(publisherRef),
-                    std::move(crossExecFilter)
-                )
+        auto result = co_await folly::coro::co_awaitTry(folly::coro::co_withExecutor(
+            folly::getKeepAliveToken(exec),
+            relay->registerPublishOnRelayExec(
+                std::move(pub),
+                std::move(handle),
+                std::move(publisher),
+                std::move(publisherRef),
+                std::move(crossExecFilter)
             )
-        );
+        ));
         // Now that the new forwarder has been registered on relayExec_, it's safe to discard the
         // last strong reference to a displaced entry.
         (void)relay->localRegistry().takeDisplaced(ftn, std::move(displacedTicket));
@@ -950,13 +936,11 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   // injected PUBLISH must not evict the pull it just started.
   const auto& routing = publisher.info->routing;
   if (routing.fromPeering && !routing.relayHops && trackServedBy(pub.fullTrackName, publisherId)) {
-    return folly::makeUnexpected(
-        PublishError{
-            pub.requestID,
-            PublishErrorCode::INTERNAL_ERROR,
-            "moq-fabric track already served"
-        }
-    );
+    return folly::makeUnexpected(PublishError{
+        pub.requestID,
+        PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric track already served"
+    });
   }
   std::shared_ptr<MoQForwarder> chainForwarder;
   if (mode() != Mode::LocalForwarder) {
@@ -1008,8 +992,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
         topNFilter->registerObserver(
             propertyType,
             PropertyObserver{
-                .onValueChanged = [ranking, ftn = pub.fullTrackName](
-                                      uint64_t value
+                .onValueChanged = [ranking, ftn = pub.fullTrackName](uint64_t value
                                   ) { ranking->updateSortValue(ftn, value); },
                 .onTrackEnded = [ranking, ftn = pub.fullTrackName]() { ranking->removeTrack(ftn); },
                 .onActivity = [ranking]() { ranking->sweepIdle(); }
@@ -1208,14 +1191,12 @@ void teardownLocalForwarderOnFailure(
     });
   }
   if (subscriberLocalFwd) {
-    subscriberLocalFwd->publishDone(
-        PublishDone{
-            RequestID(0),
-            PublishDoneStatusCode::INTERNAL_ERROR,
-            0,
-            std::move(publishDoneReason)
-        }
-    );
+    subscriberLocalFwd->publishDone(PublishDone{
+        RequestID(0),
+        PublishDoneStatusCode::INTERNAL_ERROR,
+        0,
+        std::move(publishDoneReason)
+    });
   }
 }
 
@@ -1607,13 +1588,11 @@ public:
   void unsubscribeNamespace(moxygen::ResetStreamErrorCode /*code*/) override { release(); }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate reqUpdate) override {
-    co_return folly::makeUnexpected(
-        RequestError{
-            reqUpdate.requestID,
-            RequestErrorCode::NOT_SUPPORTED,
-            "REQUEST_UPDATE not supported for relay SUBSCRIBE_NAMESPACE"
-        }
-    );
+    co_return folly::makeUnexpected(RequestError{
+        reqUpdate.requestID,
+        RequestErrorCode::NOT_SUPPORTED,
+        "REQUEST_UPDATE not supported for relay SUBSCRIBE_NAMESPACE"
+    });
   }
 
 private:
@@ -1653,13 +1632,11 @@ public:
     // MoQSession::onRequestUpdate() routes REQUEST_UPDATE only to SUBSCRIBE and FETCH.
     // Once moxygen fixes that, remove and re-add the subscription with the new prefix,
     // checking for overlaps.
-    co_return folly::makeUnexpected(
-        RequestError{
-            reqUpdate.requestID,
-            RequestErrorCode::NOT_SUPPORTED,
-            "REQUEST_UPDATE not supported for relay SUBSCRIBE_TRACKS (moxygen limitation)"
-        }
-    );
+    co_return folly::makeUnexpected(RequestError{
+        reqUpdate.requestID,
+        RequestErrorCode::NOT_SUPPORTED,
+        "REQUEST_UPDATE not supported for relay SUBSCRIBE_TRACKS (moxygen limitation)"
+    });
   }
 
 private:
@@ -1724,8 +1701,8 @@ public:
     return moxygen::SubgroupConsumerFilter::endOfGroup(endOfGroupObjectID);
   }
 
-  folly::Expected<folly::Unit, MoQPublishError>
-  endOfTrackAndGroup(uint64_t endOfTrackObjectID) override {
+  folly::Expected<folly::Unit, MoQPublishError> endOfTrackAndGroup(uint64_t endOfTrackObjectID
+  ) override {
     ingest_->record(groupID_, endOfTrackObjectID);
     return moxygen::SubgroupConsumerFilter::endOfTrackAndGroup(endOfTrackObjectID);
   }
@@ -1887,13 +1864,11 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
           subscriber.sessionId,
           TrackSubscriptionSource::SubscribeNamespace
       )) {
-    co_return folly::makeUnexpected(
-        SubscribeNamespaceError{
-            subNs.requestID,
-            SubscribeNamespaceErrorCode::DUPLICATE_SUBSCRIPTION,
-            "The session already has a SUBSCRIBE_NAMESPACE at this prefix"
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeNamespaceError{
+        subNs.requestID,
+        SubscribeNamespaceErrorCode::DUPLICATE_SUBSCRIPTION,
+        "The session already has a SUBSCRIBE_NAMESPACE at this prefix"
+    });
   }
 
   std::string incomingPeerID;
@@ -1904,13 +1879,11 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
                  << ", reciprocating peer subNs";
       const bool accepted = co_await reciprocal_->onPeerConnected(requester, *peerID);
       if (!accepted) {
-        co_return folly::makeUnexpected(
-            SubscribeNamespaceError{
-                subNs.requestID,
-                SubscribeNamespaceErrorCode::DUPLICATE_SUBSCRIPTION,
-                "The session already has a peering SUBSCRIBE_NAMESPACE"
-            }
-        );
+        co_return folly::makeUnexpected(SubscribeNamespaceError{
+            subNs.requestID,
+            SubscribeNamespaceErrorCode::DUPLICATE_SUBSCRIPTION,
+            "The session already has a peering SUBSCRIBE_NAMESPACE"
+        });
       }
       incomingPeerID = std::move(*peerID);
     }
@@ -2003,13 +1976,11 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
   }
 
   if (overLimit()) {
-    co_return folly::makeUnexpected(
-        SubscribeNamespaceError{
-            subNs.requestID,
-            SubscribeNamespaceErrorCode::NAMESPACE_TOO_LARGE,
-            "Namespace prefix matches too many entries"
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeNamespaceError{
+        subNs.requestID,
+        SubscribeNamespaceErrorCode::NAMESPACE_TOO_LARGE,
+        "Namespace prefix matches too many entries"
+    });
   }
 
   if (wantNamespaces) {
@@ -2092,23 +2063,19 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
   const Participant requester = requestParticipant();
   const auto session = requester.info->sessionId;
   if (getDraftMajorVersion(requester.info->version) < 18) {
-    co_return folly::makeUnexpected(
-        SubscribeTracksError{
-            subTracks.requestID,
-            SubscribeTracksErrorCode::NOT_SUPPORTED,
-            "SUBSCRIBE_TRACKS requires draft 18+"
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeTracksError{
+        subTracks.requestID,
+        SubscribeTracksErrorCode::NOT_SUPPORTED,
+        "SUBSCRIBE_TRACKS requires draft 18+"
+    });
   }
 
   if (tracksTree_.hasOverlap(subTracks.trackNamespacePrefix, session)) {
-    co_return folly::makeUnexpected(
-        SubscribeTracksError{
-            subTracks.requestID,
-            SubscribeTracksErrorCode::PREFIX_OVERLAP,
-            "Overlapping SUBSCRIBE_TRACKS exists in this session"
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeTracksError{
+        subTracks.requestID,
+        SubscribeTracksErrorCode::PREFIX_OVERLAP,
+        "Overlapping SUBSCRIBE_TRACKS exists in this session"
+    });
   }
 
   struct TrackMatch {
@@ -2169,13 +2136,11 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
   }
 
   if (overLimit()) {
-    co_return folly::makeUnexpected(
-        SubscribeTracksError{
-            subTracks.requestID,
-            SubscribeTracksErrorCode::NAMESPACE_TOO_LARGE,
-            "Namespace prefix matches too many entries"
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeTracksError{
+        subTracks.requestID,
+        SubscribeTracksErrorCode::NAMESPACE_TOO_LARGE,
+        "Namespace prefix matches too many entries"
+    });
   }
 
   addTrackSubscriber(
@@ -2286,13 +2251,11 @@ MoqxRelay::subscribeUpstreamAndApplyOk(
   auto params = upstreamSubReq.params; // copy before upstreamSubReq is moved
   auto subRes = co_await upstream.subscribe(std::move(upstreamSubReq), std::move(upstreamConsumer));
   if (subRes.hasError()) {
-    co_return folly::makeUnexpected(
-        SubscribeError{
-            clientRequestID,
-            subRes.error().errorCode,
-            folly::to<std::string>("upstream subscribe failed: ", subRes.error().reasonPhrase)
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeError{
+        clientRequestID,
+        subRes.error().errorCode,
+        folly::to<std::string>("upstream subscribe failed: ", subRes.error().reasonPhrase)
+    });
   }
   // Apply the OK to the forwarder; the NGR rides the outgoing SUBSCRIBE (record, don't fire).
   const auto& ok = subRes.value()->subscribeOk();
@@ -2542,8 +2505,8 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
       // a relay-direct callback would run there and touch registry_ off relayExec_.
       std::shared_ptr<MoQForwarder::Callback>(nullptr),
       [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
-      [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f)
-          -> std::optional<ForwarderRef> {
+      [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f
+      ) -> std::optional<ForwarderRef> {
         upstream = resolvePublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
         if (!upstream) {
           return std::nullopt;
@@ -2555,13 +2518,11 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
   if (std::get_if<SubscriptionRegistry::NoPublisher>(&firstOrSubsequent)) {
     co_return StatefulSubscribeResult{
         nullptr,
-        folly::makeUnexpected(
-            SubscribeError{
-                subReq.requestID,
-                SubscribeErrorCode::DOES_NOT_EXIST,
-                "no such namespace or track"
-            }
-        ),
+        folly::makeUnexpected(SubscribeError{
+            subReq.requestID,
+            SubscribeErrorCode::DOES_NOT_EXIST,
+            "no such namespace or track"
+        }),
         std::nullopt
     };
   }
@@ -2576,16 +2537,14 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
     // executor). No cross-exec wrapping — upstream delivers on that executor directly.
     auto upstreamConsumer = first->consumer;
     StatefulSubscribeResult result{upstream->info->executor, std::nullopt, std::nullopt};
-    result.firstSetup.emplace(
-        StatefulSubscribeResult::FirstSubscriberSetup{
-            first->forwarder,
-            *upstream,
-            std::move(upstreamSubReq),
-            std::move(upstreamConsumer),
-            std::move(first->pending),
-            clientRequestID
-        }
-    );
+    result.firstSetup.emplace(StatefulSubscribeResult::FirstSubscriberSetup{
+        first->forwarder,
+        *upstream,
+        std::move(upstreamSubReq),
+        std::move(upstreamConsumer),
+        std::move(first->pending),
+        clientRequestID
+    });
     co_return result;
 
   } else {
@@ -2596,13 +2555,11 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
     if (excludedFromSubscription(exclusion, ftn)) {
       co_return StatefulSubscribeResult{
           nullptr,
-          folly::makeUnexpected(
-              SubscribeError{
-                  subReq.requestID,
-                  SubscribeErrorCode::DOES_NOT_EXIST,
-                  "track is served through the requester"
-              }
-          ),
+          folly::makeUnexpected(SubscribeError{
+              subReq.requestID,
+              SubscribeErrorCode::DOES_NOT_EXIST,
+              "track is served through the requester"
+          }),
           std::nullopt
       };
     }
@@ -2646,13 +2603,11 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
                        folly::getKeepAliveToken(relayExec_),
                        refusedByExclusion(*exclusion, ftn)
                    )) {
-    co_return folly::makeUnexpected(
-        SubscribeError{
-            subReq.requestID,
-            SubscribeErrorCode::DOES_NOT_EXIST,
-            "track is served through the requester"
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeError{
+        subReq.requestID,
+        SubscribeErrorCode::DOES_NOT_EXIST,
+        "track is served through the requester"
+    });
   }
 
   // Join before the relay hop: serializes same-iothread races.
@@ -2672,13 +2627,11 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     } else if (auto* reclaimed = std::get_if<LocalForwarderRegistry::Pending>(&state)) {
       joined = std::move(*reclaimed);
     } else {
-      co_return folly::makeUnexpected(
-          SubscribeError{
-              subReq.requestID,
-              SubscribeErrorCode::INTERNAL_ERROR,
-              "local forwarder setup failed"
-          }
-      );
+      co_return folly::makeUnexpected(SubscribeError{
+          subReq.requestID,
+          SubscribeErrorCode::INTERNAL_ERROR,
+          "local forwarder setup failed"
+      });
     }
   }
 
@@ -2751,13 +2704,11 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
         localReg->channelId(),
         attach.ownsRelayChain ? std::optional(relayChannelId_) : std::nullopt
     );
-    co_return folly::makeUnexpected(
-        SubscribeError{
-            subReq.requestID,
-            SubscribeErrorCode::INTERNAL_ERROR,
-            "all subscribers cancelled during setup"
-        }
-    );
+    co_return folly::makeUnexpected(SubscribeError{
+        subReq.requestID,
+        SubscribeErrorCode::INTERNAL_ERROR,
+        "all subscribers cancelled during setup"
+    });
   }
 
   if (attach.error) {
@@ -2843,8 +2794,8 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
       ftn,
       shared_from_this(),
       [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
-      [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f)
-          -> std::optional<ForwarderRef> {
+      [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f
+      ) -> std::optional<ForwarderRef> {
         upstream = resolvePublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
         if (!upstream) {
           return std::nullopt;
@@ -2988,13 +2939,11 @@ MoqxRelay::resolveJoiningFetchOnSubscriberExec(Fetch& fetch, const ParticipantIn
   }
   auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&state);
   if (!ready) {
-    return folly::makeUnexpected(
-        FetchError{
-            fetch.requestID,
-            FetchErrorCode::DOES_NOT_EXIST,
-            "No subscription for joining fetch"
-        }
-    );
+    return folly::makeUnexpected(FetchError{
+        fetch.requestID,
+        FetchErrorCode::DOES_NOT_EXIST,
+        "No subscription for joining fetch"
+    });
   }
   auto res = ready->forwarder->resolveJoiningFetch(subscriber.sessionId, *joining);
   if (res.hasError()) {
@@ -3108,8 +3057,8 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatus(TrackStat
   return trackStatusImpl(std::move(trackStatus));
 }
 
-folly::coro::Task<Publisher::TrackStatusResult>
-MoqxRelay::trackStatusImpl(TrackStatus trackStatus) {
+folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(TrackStatus trackStatus
+) {
   XDCHECK(onRelayExec());
   XLOG(DBG1) << __func__ << " ftn=" << trackStatus.fullTrackName;
 
@@ -3164,13 +3113,11 @@ MoqxRelay::trackStatusImpl(TrackStatus trackStatus) {
     }
     if (!upstreamPublisher) {
       XLOG(DBG1) << "No upstream for track: " << trackStatus.fullTrackName;
-      co_return folly::makeUnexpected(
-          TrackStatusError{
-              trackStatus.requestID,
-              TrackStatusErrorCode::DOES_NOT_EXIST,
-              "no such namespace or track"
-          }
-      );
+      co_return folly::makeUnexpected(TrackStatusError{
+          trackStatus.requestID,
+          TrackStatusErrorCode::DOES_NOT_EXIST,
+          "no such namespace or track"
+      });
     }
     auto result = co_await upstreamPublisher->trackStatus(std::move(trackStatus));
 
@@ -3388,8 +3335,7 @@ std::shared_ptr<PropertyRanking> MoqxRelay::getOrCreateRanking(
                 topNView->topNFilter->registerObserver(
                     propertyType,
                     PropertyObserver{
-                        .onValueChanged = [rankingPtr, ftn](
-                                              uint64_t value
+                        .onValueChanged = [rankingPtr, ftn](uint64_t value
                                           ) { rankingPtr->updateSortValue(ftn, value); },
                         .onTrackEnded = [rankingPtr, ftn]() { rankingPtr->removeTrack(ftn); },
                         .onActivity = [rankingPtr]() { rankingPtr->sweepIdle(); }
@@ -3493,11 +3439,9 @@ void MoqxRelay::onTrackEvicted(const FullTrackName& ftn, const Participant& subs
   }
 }
 
-MoqxRelay::TrackMatch MoqxRelay::matchTracks(
-    const TrackNamespace& nsPrefix,
-    const std::string* trackName,
-    size_t limit
-) const {
+MoqxRelay::TrackMatch
+MoqxRelay::matchTracks(const TrackNamespace& nsPrefix, const std::string* trackName, size_t limit)
+    const {
   TrackMatch match;
   registry_.forEachName([&](const FullTrackName& ftn) {
     if (!ftn.trackNamespace.startsWith(nsPrefix)) {
@@ -3573,10 +3517,8 @@ void MoqxRelay::dumpState(RelayStateVisitor& visitor) const {
   }
 }
 
-std::optional<Participant> MoqxRelay::resolvePublisher(
-    const TrackNamespace& ns,
-    const RouteExclusion& exclusion
-) {
+std::optional<Participant>
+MoqxRelay::resolvePublisher(const TrackNamespace& ns, const RouteExclusion& exclusion) {
   if (auto publisher = namespaceTree_.findPublisher(ns, exclusion)) {
     return publisher;
   }
