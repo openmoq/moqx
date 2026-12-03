@@ -78,12 +78,12 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
 
 folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscribeTracks(
     SubscribeTracks subTracks,
-    std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+    std::shared_ptr<TracksPublishHandle> tracksPublishHandle
 ) {
   // SUBSCRIBE_TRACKS is namespace-level, like SUBSCRIBE_NAMESPACE; gate on the
   // prefix. Peer relays skip grant checks, as for SUBSCRIBE_NAMESPACE.
   if (reciprocal_ && reciprocal_->authorizePeer(subTracks.params).has_value()) {
-    return downstream_->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
+    return downstream_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
   }
   auto ok = auth::authorize(
       *verifier_,
@@ -101,7 +101,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
         })
     );
   }
-  return downstream_->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
+  return downstream_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
 }
 
 folly::coro::Task<Publisher::TrackStatusResult>

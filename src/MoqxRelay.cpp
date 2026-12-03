@@ -277,7 +277,7 @@ public:
     setPublishNamespaceOk({.requestID = requestID, .requestSpecificParams = {}});
   }
 
-  void publishNamespaceDone() override {
+  void publishNamespaceDone(moxygen::ResetStreamErrorCode /*code*/) override {
     if (auto relay = relay_.lock()) {
       relay->doPublishNamespaceDone(ns_, sessionId_, requestID_);
     }
@@ -1448,7 +1448,7 @@ public:
   // A caller cancelled after registration drops the handle without unsubscribing.
   ~NamespaceSubscription() override { release(); }
 
-  void unsubscribeNamespace() override { release(); }
+  void unsubscribeNamespace(moxygen::ResetStreamErrorCode /*code*/) override { release(); }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate reqUpdate) override {
     co_return folly::makeUnexpected(RequestError{
@@ -1488,7 +1488,7 @@ public:
 
   ~TracksSubscription() override { release(); }
 
-  void unsubscribeTracks() override { release(); }
+  void unsubscribeTracks(moxygen::ResetStreamErrorCode /*code*/) override { release(); }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate reqUpdate) override {
     // MOQT lets REQUEST_UPDATE change a SUBSCRIBE_TRACKS' TRACK_NAMESPACE_PREFIX, but
@@ -1919,7 +1919,7 @@ void MoqxRelay::unsubscribeNamespace(
 // Draft 18+
 folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
     SubscribeTracks subTracks,
-    std::shared_ptr<PublishBlockedHandle> /*publishBlockedHandle*/
+    std::shared_ptr<TracksPublishHandle> /*tracksPublishHandle*/
 ) {
   XDCHECK(onRelayExec());
   XLOG(DBG1) << __func__ << " nsp=" << subTracks.trackNamespacePrefix;
