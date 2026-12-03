@@ -30,9 +30,12 @@ struct ReloadHttpResponse {
   std::unique_ptr<folly::IOBuf> body; // always JSON, newline-terminated
 };
 
-// Completed -> 200 (applied, ignored, or per-service errors), LoadFailed -> 400, Busy -> 409,
-// ShuttingDown -> 503.
+// Completed -> 200 (including certificate rejection/partial/unsupported results
+// and per-service errors), LoadFailed -> 400, Busy -> 409, ShuttingDown -> 503.
 ReloadHttpResponse reloadResponse(const reload::ReloadResult& result);
+
+// GET always returns 200 with the current state and last completed attempt.
+ReloadHttpResponse reloadStatusResponse(const reload::ReloadStatus& status);
 
 // 503 from the admin side, where there is no ReloadResult: "shutting down".
 ReloadHttpResponse reloadUnavailable(std::string_view reason);
@@ -40,7 +43,7 @@ ReloadHttpResponse reloadUnavailable(std::string_view reason);
 // 500 for an exception that escaped the hop or the reload.
 ReloadHttpResponse reloadInternalError();
 
-// POST /config/reload. `reloader` must outlive the server.
+// GET and POST /config/reload. `reloader` must outlive the server.
 void registerConfigReloadRoute(AdminServer& adminServer, reload::ConfigReloader& reloader);
 
 // The whole request, driven by the route and by tests with a fake `downstream`. Run it on the

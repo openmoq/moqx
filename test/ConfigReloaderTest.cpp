@@ -9,6 +9,8 @@
 #include "MoqxRelayContext.h"
 #include "admin/FakeResponseHandler.h"
 #include "admin/ReloadHandler.h"
+#include "config/Pkcs12.h"
+#include "config/Pkcs12TestUtils.h"
 #include "config/loader/ConfigInit.h"
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <thread>
 
 #include <folly/CancellationToken.h>
@@ -84,6 +87,36 @@ std::string withExtra(const std::string& topLevel = "") {
   return configYaml(kOld + serviceYaml("extra", "extra.test"), topLevel);
 }
 
+struct CertificateFiles {
+  static config::TlsMaterial makeMaterial() {
+    auto material = config::transcodePkcs12(config::test::makeSelfSignedPkcs12Der("pw"), "pw");
+    if (material.hasError()) {
+      throw std::runtime_error(material.error());
+    }
+    return std::move(*material);
+  }
+
+  config::TlsMaterial material{makeMaterial()};
+  config::test::TempFile certificate{material.certChainPem, ".crt"};
+  config::test::TempFile key{material.keyPem, ".key"};
+
+  config::TlsMode mode() const {
+    return config::TlsConfig{.certFile = certificate.path(), .keyFile = key.path()};
+  }
+
+  std::string yaml() const {
+    auto yaml = baseYaml();
+    const std::string insecure = "      insecure: true";
+    yaml.replace(
+        yaml.find(insecure),
+        insecure.size(),
+        "      insecure: false\n      cert_file: \"" + certificate.path() +
+            "\"\n      key_file: \"" + key.path() + "\""
+    );
+    return yaml;
+  }
+};
+
 // Counts how often the read is entered.
 struct LoaderControl {
   std::atomic<int> calls{0};
@@ -103,7 +136,11 @@ class ReloaderHarness {
 public:
   // With `trackStats`, adding a service suspends until every I/O thread has bound its track stats,
   // so hold() can keep a run in flight before anything becomes routable.
-  explicit ReloaderHarness(const std::string& yaml, bool trackStats = false) {
+  explicit ReloaderHarness(
+      const std::string& yaml,
+      bool trackStats = false,
+      reload::CertificateReloader* certificates = nullptr
+  ) {
     static std::atomic<int> counter{0};
     path_ = std::filesystem::temp_directory_path() / ("moqx_reload_" + std::to_string(::getpid()) +
                                                       "_" + std::to_string(counter++) + ".yaml");
@@ -127,7 +164,7 @@ public:
     ctx_->installServiceViews(io_.getAllEventBases());
 
     reloader_ = std::make_unique<ConfigReloader>(
-        ConfigReloader::Deps{&mainEvb_, ctx_.get()},
+        ConfigReloader::Deps{&mainEvb_, ctx_.get(), certificates},
         std::move(resolved),
         [this] { return load(); }
     );
@@ -157,6 +194,10 @@ public:
 
   ConfigReloader& reloader() { return *reloader_; }
   LoaderControl& control() { return control_; }
+
+  reload::ReloadStatus adminStatus() {
+    return folly::via(admin_.getEventBase(), [this] { return reloader_->status(); }).get();
+  }
 
   // Blocks an I/O thread, so a run that adds a service stays in flight, after its read and before
   // it commits, until release(). Needs a harness built with trackStats, and a file that adds a
@@ -335,6 +376,111 @@ TEST(ConfigReloader, UnchangedFileIsANoop) {
   EXPECT_THAT(r.ignored, IsEmpty());
   EXPECT_THAT(r.errors, IsEmpty());
   EXPECT_EQ(r.generation, 1u);
+}
+
+TEST(ConfigReloader, SignalResultIsRetainedForAdminReaders) {
+  ReloaderHarness h(baseYaml());
+  auto initial = h.adminStatus();
+  EXPECT_FALSE(initial.inProgress);
+  EXPECT_FALSE(initial.lastResult.has_value());
+
+  h.writeYaml(withExtra());
+  h.reloader().requestReload();
+  ASSERT_TRUE(h.pump([&] { return h.reloader().status().lastResult.has_value(); }));
+
+  const auto status = h.adminStatus();
+  EXPECT_FALSE(status.inProgress);
+  ASSERT_TRUE(status.lastResult.has_value());
+  EXPECT_EQ(status.lastResult->outcome, Outcome::Completed);
+  EXPECT_THAT(status.lastResult->applied, ElementsAre("extra"));
+  EXPECT_EQ(status.lastResult->generation, 2u);
+}
+
+TEST(ConfigReloader, BusyDoesNotReplaceLastTerminalResult) {
+  ReloaderHarness h(baseYaml(), /*trackStats=*/true);
+  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::Completed);
+  h.writeYaml(withExtra());
+  h.hold();
+  auto first = h.post();
+  ASSERT_TRUE(h.pump([&] { return h.control().calls == 2 && h.reloader().inFlight(); }));
+
+  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::Busy);
+  const auto during = h.adminStatus();
+  EXPECT_TRUE(during.inProgress);
+  ASSERT_TRUE(during.lastResult.has_value());
+  EXPECT_EQ(during.lastResult->outcome, Outcome::Completed);
+  EXPECT_EQ(during.lastResult->generation, 1u);
+
+  h.release();
+  EXPECT_EQ(h.wait(std::move(first)).outcome, Outcome::Completed);
+  const auto after = h.adminStatus();
+  EXPECT_FALSE(after.inProgress);
+  ASSERT_TRUE(after.lastResult.has_value());
+  EXPECT_EQ(after.lastResult->generation, 2u);
+}
+
+TEST(ConfigReloader, LoadFailureIsRetainedAcrossShutdownRefusal) {
+  ReloaderHarness h(baseYaml());
+  h.writeYaml("not: [valid yaml");
+  auto failed = h.wait(h.post());
+  ASSERT_EQ(failed.outcome, Outcome::LoadFailed);
+
+  h.reloader().beginShutdown();
+  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::ShuttingDown);
+  const auto status = h.adminStatus();
+  EXPECT_TRUE(status.shuttingDown);
+  EXPECT_FALSE(status.inProgress);
+  ASSERT_TRUE(status.lastResult.has_value());
+  EXPECT_EQ(status.lastResult->outcome, Outcome::LoadFailed);
+  EXPECT_EQ(status.lastResult->errors.size(), failed.errors.size());
+  EXPECT_EQ(h.control().calls, 1);
+}
+
+TEST(ConfigReloader, ConfigLoadFailureReplacesCertificateAttemptButKeepsAppliedIdentity) {
+  CertificateFiles files;
+  auto manager = std::make_shared<tls::ReloadableCertManager>(files.mode());
+  reload::CertificateReloader certificates({{"main", config::QuicStack::Mvfst, true, manager}});
+  ReloaderHarness h(files.yaml(), false, &certificates);
+
+  auto first = h.wait(h.post());
+  ASSERT_TRUE(first.certificates.has_value());
+  EXPECT_EQ(first.certificates->attempt, 1u);
+  EXPECT_EQ(first.certificates->status, "unchanged");
+
+  h.writeYaml("not: [valid yaml");
+  auto failed = h.wait(h.post());
+  EXPECT_EQ(failed.outcome, Outcome::LoadFailed);
+  const auto status = h.adminStatus();
+  ASSERT_TRUE(status.lastResult.has_value());
+  ASSERT_TRUE(status.lastResult->certificates.has_value());
+  const auto& retained = *status.lastResult->certificates;
+  EXPECT_EQ(retained.attempt, 2u);
+  EXPECT_EQ(retained.status, "rejected");
+  ASSERT_EQ(retained.listeners.size(), 1u);
+  EXPECT_EQ(retained.listeners[0].error, "configuration_load_failed");
+  ASSERT_TRUE(retained.listeners[0].applied.has_value());
+  EXPECT_EQ(*retained.listeners[0].applied, manager->metadata());
+  EXPECT_EQ(retained.listeners[0].applied->generation, 1u);
+}
+
+TEST(ConfigReloader, AppliedCertificateSourceUpdatesRunningConfigWithoutIgnoredListenerChange) {
+  CertificateFiles original;
+  CertificateFiles replacement;
+  auto manager = std::make_shared<tls::ReloadableCertManager>(original.mode());
+  reload::CertificateReloader certificates({{"main", config::QuicStack::Mvfst, true, manager}});
+  ReloaderHarness h(original.yaml(), false, &certificates);
+
+  h.writeYaml(replacement.yaml());
+  const auto result = h.wait(h.post());
+  ASSERT_TRUE(result.certificates.has_value());
+  EXPECT_EQ(result.certificates->status, "applied");
+  EXPECT_EQ(manager->metadata().generation, 2u);
+  EXPECT_EQ(result.generation, 1u); // Service generation is independent.
+  EXPECT_THAT(result.ignored, IsEmpty());
+  const auto runningSource = h.reloader().withConfig([](const config::Config& running) {
+    return std::get<config::TlsConfig>(running.listeners.front().tlsMode).certFile;
+  });
+  EXPECT_EQ(runningSource, replacement.certificate.path());
 }
 
 TEST(ConfigReloader, AddsAServiceOnEveryIoThreadAndInTheRunningConfig) {

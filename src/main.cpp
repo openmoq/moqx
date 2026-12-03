@@ -22,6 +22,7 @@
 #include "logging/LogSetup.h"
 #include "logging/access/AccessLogSetup.h"
 #include "moqx/Version.h"
+#include "reload/CertificateReloader.h"
 #include "reload/ConfigReloader.h"
 #include "stats/StatsRegistry.h"
 
@@ -231,6 +232,7 @@ int main(int argc, char* argv[]) {
   auto statsRegistry = std::make_shared<stats::StatsRegistry>();
 
   std::vector<std::shared_ptr<moxygen::MoQServerBase>> servers;
+  std::vector<reload::CertificateListener> certificateListeners;
   try {
     for (const auto& listenerCfg : config.listeners) {
       servers.emplace_back(makeRelayServer(
@@ -242,6 +244,18 @@ int main(int argc, char* argv[]) {
           qlogConfig,
           qlogCapture
       ));
+      std::shared_ptr<tls::ReloadableCertManager> certificateManager;
+      if (auto server = std::dynamic_pointer_cast<MoqxRelayServer>(servers.back())) {
+        certificateManager = server->getCertificateManager();
+      } else if (auto server = std::dynamic_pointer_cast<MoqxQmuxRelayServer>(servers.back())) {
+        certificateManager = server->getCertificateManager();
+      }
+      certificateListeners.push_back({
+          listenerCfg.name,
+          listenerCfg.quicStack,
+          std::holds_alternative<cfg::TlsConfig>(listenerCfg.tlsMode),
+          std::move(certificateManager),
+      });
     }
   } catch (const std::exception& e) {
     // Listener setup (e.g. TLS cert loading) can throw. Report cleanly and exit
@@ -260,8 +274,9 @@ int main(int argc, char* argv[]) {
   // === 7. Start health checks / admin endpoints ===
   // Declared before the admin server so it outlives it: the /config and /config/reload handlers
   // hold a reference. It is only state until a reload runs, so it is built before anything starts.
+  reload::CertificateReloader certificateReloader(std::move(certificateListeners));
   auto reloader = std::make_unique<reload::ConfigReloader>(
-      reload::ConfigReloader::Deps{&evb, context.get()},
+      reload::ConfigReloader::Deps{&evb, context.get(), &certificateReloader},
       resolvedConfig.value(), // a copy: the reloader owns the running config from here on
       [path = FLAGS_config, strict = FLAGS_strict_config] {
         return cfg::loadAndResolveConfig(path, strict);

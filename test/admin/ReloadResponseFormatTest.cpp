@@ -76,6 +76,68 @@ TEST(ReloadResponseFormatTest, NothingChangedKeepsEveryKeyWithEmptyArrays) {
   );
 }
 
+TEST(ReloadResponseFormatTest, CertificateOutcomesIncludeAppliedStateAndNullableErrors) {
+  ReloadResult r;
+  r.generation = 4;
+  r.certificates = reload::CertificateReloadResult{
+      7,
+      "partial",
+      {
+          {"main",
+           "mvfst",
+           "applied",
+           "",
+           tls::CertificateMetadata{2, "abcd", "2027-12-03T00:00:00Z"}},
+          {"fallback", "picoquic", "unsupported", "backend does not support reload", std::nullopt},
+          {"qmux",
+           "qmux",
+           "rejected",
+           "invalid certificate",
+           tls::CertificateMetadata{1, "ef01", "2027-01-01T00:00:00Z"}},
+      },
+  };
+
+  auto response = reloadResponse(r);
+  // HTTP 200 means the attempt ran; callers inspect certificate statuses.
+  EXPECT_EQ(response.status, 200);
+  auto certificates = parse(response)["certificates"];
+  EXPECT_EQ(certificates["attempt"], 7);
+  EXPECT_EQ(certificates["status"], "partial");
+  const auto& listeners = certificates["listeners"];
+  ASSERT_EQ(listeners.size(), 3u);
+  EXPECT_EQ(listeners[0]["listener"], "main");
+  EXPECT_EQ(listeners[0]["backend"], "mvfst");
+  EXPECT_TRUE(listeners[0]["error"].isNull());
+  EXPECT_EQ(listeners[0]["applied"]["generation"], 2);
+  EXPECT_EQ(listeners[0]["applied"]["fingerprint_sha256"], "abcd");
+  EXPECT_EQ(listeners[0]["applied"]["expires_at"], "2027-12-03T00:00:00Z");
+  EXPECT_TRUE(listeners[1]["applied"].isNull());
+  EXPECT_EQ(listeners[1]["status"], "unsupported");
+  EXPECT_EQ(listeners[2]["status"], "rejected");
+  EXPECT_EQ(listeners[2]["applied"]["generation"], 1);
+}
+
+TEST(ReloadResponseFormatTest, StatusBeforeAnyAttemptHasNullLastResult) {
+  auto response = reloadStatusResponse({});
+  EXPECT_EQ(response.status, 200);
+  EXPECT_EQ(parse(response), folly::parseJson(R"({
+    "in_progress":false,"shutting_down":false,"last_result":null
+  })"));
+}
+
+TEST(ReloadResponseFormatTest, StatusUsesSameResultSchemaAsPost) {
+  ReloadResult result;
+  result.generation = 3;
+  result.certificates = reload::CertificateReloadResult{2, "unchanged", {}};
+  const auto posted = parse(reloadResponse(result));
+  auto response = reloadStatusResponse({true, true, result});
+  EXPECT_EQ(response.status, 200);
+  const auto status = parse(response);
+  EXPECT_TRUE(status["in_progress"].asBool());
+  EXPECT_TRUE(status["shutting_down"].asBool());
+  EXPECT_EQ(status["last_result"], posted);
+}
+
 TEST(ReloadResponseFormatTest, ALoadFailureIs400WithEveryLoadLine) {
   ReloadResult r;
   r.outcome = Outcome::LoadFailed;
