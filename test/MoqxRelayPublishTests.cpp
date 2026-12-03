@@ -10,6 +10,7 @@
 #include <atomic>
 
 #include <folly/coro/Baton.h>
+#include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
 namespace openmoq::moqx::test {
 
@@ -1119,6 +1120,79 @@ TEST_P(MoQRelayTest, RejectedPublishReleasesConsumerWithOpenSubgroup) {
 
   removeSession(subscriberSession);
   removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+namespace {
+
+Subscriber::PublishResult
+acceptPublish(const PublishRequest& pub, std::shared_ptr<TrackConsumer> consumer) {
+  PublishOk ok{pub.requestID, true, 128, GroupOrder::OldestFirst, LocationFilter::nextObject()};
+  return Subscriber::PublishConsumerAndReplyTask{
+      std::move(consumer),
+      folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok))
+  };
+}
+
+// SUBSCRIBE_NAMESPACE for the single highest-ranked track under "test".
+SubscribeNamespace topOneSubscription() {
+  SubscribeNamespace subNs;
+  subNs.trackNamespacePrefix = TrackNamespace{{"test"}};
+  subNs.options = SubscribeNamespaceOptions::PUBLISH;
+  subNs.forward = true;
+  subNs.params.insertParam(TopTracksExtension::encode(
+      TrackFilter{/*propertyType=*/0x100, /*maxSelected=*/1},
+      kVersionDraft16
+  ));
+  return subNs;
+}
+
+} // namespace
+
+// A replacement is a new track to the rankings: top-N subscribers of the old one are offered it,
+// and the replaced publisher finishing late does not take it out again.
+TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
+  auto publisherSession = createMockSession();
+  auto replacementSession = createMockSession();
+  auto otherPublisherSession = createMockSession();
+  auto viewer = createMockSession();
+  const FullTrackName otherTrack{TrackNamespace{{"test", "other"}}, "track1"};
+
+  std::atomic<int> offeredFirst{0};
+  std::atomic<int> offeredOther{0};
+  ON_CALL(*viewer, publish(testing::_, testing::_))
+      .WillByDefault([&](const PublishRequest& pub, auto) {
+        ++(pub.fullTrackName == otherTrack ? offeredOther : offeredFirst);
+        return acceptPublish(pub, createMockConsumer());
+      });
+  auto viewerHandle = withSessionContext(viewer, [&]() {
+    return folly::coro::blockingWait(
+        publisherInterface()->subscribeNamespace(topOneSubscription(), nullptr),
+        exec_.get()
+    );
+  });
+  ASSERT_TRUE(viewerHandle.hasValue());
+
+  auto replacedConsumer = doPublish(publisherSession, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return offeredFirst == 1; }));
+  doPublish(replacementSession, kTestTrackName);
+  EXPECT_TRUE(driveUntil([&] { return offeredFirst == 2; })) << "never offered the replacement";
+
+  doPublish(otherPublisherSession, otherTrack);
+  replacedConsumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(offeredOther, 0) << "the replacement still holds the only top-1 place";
+
+  (*viewerHandle)->unsubscribeNamespace();
+  removeSession(publisherSession);
+  removeSession(replacementSession);
+  removeSession(otherPublisherSession);
+  removeSession(viewer);
   driveIfMultiThread();
 }
 
