@@ -1629,7 +1629,7 @@ public:
     // Notify relay that publisher is done - this will:
     // 1. Remove from nodePtr->publishes
     // 2. Clear subscription.handle
-    if (auto relay = relay_.lock()) {
+    if (auto relay = relay_.lock(); relay && relay->registry_.isCurrentChain(ftn_, ingest_.get())) {
       relay->onPublishDone(ftn_);
     }
     // Change the downstream code to something like "upstream ended"?
