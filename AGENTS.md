@@ -44,8 +44,10 @@ scripts/test.sh                                        # all tests through ctest
 scripts/test.sh default -R Cache                       # tests matching a pattern
 ```
 
-The profiles `san` and `tsan` go first on each script's command line. Other
-ways to get moxygen are in [BUILD.md](BUILD.md#how-dependencies-work).
+`--moxygen` picks where moxygen comes from: `prebuilt` downloads it and never
+compiles it, `prebuilt-with-fallback` compiles it only when no prebuilt fits,
+and `from-source` always compiles it ([BUILD.md](BUILD.md#how-dependencies-work)).
+The profiles `san` and `tsan` go first on each script's command line.
 
 Before opening a PR, run `scripts/dev/format.sh` (clang-format 19 and ruff).
 A bug fix includes a regression test.
