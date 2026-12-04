@@ -13,65 +13,15 @@
 #include <folly/io/async/EventBase.h>
 #include <proxygen/httpserver/RequestHandler.h>
 
+#include "admin/FakeResponseHandler.h"
 #include "admin/StateResponse.h"
 
 namespace openmoq::moqx::admin {
 
 namespace {
 
+using test_util::FakeResponseHandler;
 using ChunkPipe = folly::coro::AsyncPipe<std::unique_ptr<folly::IOBuf>>;
-
-class NoopRequestHandler : public proxygen::RequestHandler {
-public:
-  void onRequest(std::unique_ptr<proxygen::HTTPMessage>) noexcept override {}
-  void onBody(std::unique_ptr<folly::IOBuf>) noexcept override {}
-  void onUpgrade(proxygen::UpgradeProtocol) noexcept override {}
-  void onEOM() noexcept override {}
-  void requestComplete() noexcept override {}
-  void onError(proxygen::ProxygenError) noexcept override {}
-};
-
-// Records what proxygen would have put on the wire.
-class FakeResponseHandler : public proxygen::ResponseHandler {
-public:
-  FakeResponseHandler() : proxygen::ResponseHandler(&upstream_) {}
-
-  void sendHeaders(proxygen::HTTPMessage& msg) noexcept override {
-    status = msg.getStatusCode();
-    chunked = msg.getIsChunked();
-    contentLength = msg.getHeaders().getSingleOrEmpty(proxygen::HTTP_HEADER_CONTENT_LENGTH);
-    ++headerSends;
-  }
-  void sendChunkHeader(size_t) noexcept override { ++chunkHeaders; }
-  void sendBody(std::unique_ptr<folly::IOBuf> b) noexcept override {
-    if (b) {
-      body += b->moveToFbString().toStdString();
-    }
-    ++bodySends;
-  }
-  void sendChunkTerminator() noexcept override {}
-  void sendEOM() noexcept override { ++eoms; }
-  void sendAbort(folly::Optional<proxygen::ErrorCode>) noexcept override { ++aborts; }
-  void refreshTimeout() noexcept override {}
-  void pauseIngress() noexcept override {}
-  void resumeIngress() noexcept override {}
-  const wangle::TransportInfo& getSetupTransportInfo() const noexcept override { return info_; }
-  void getCurrentTransportInfo(wangle::TransportInfo*) const override {}
-
-  uint16_t status{0};
-  bool chunked{false};
-  std::string contentLength;
-  std::string body;
-  int headerSends{0};
-  int bodySends{0};
-  int chunkHeaders{0};
-  int eoms{0};
-  int aborts{0};
-
-private:
-  NoopRequestHandler upstream_;
-  wangle::TransportInfo info_;
-};
 
 std::unique_ptr<folly::IOBuf> buf(const std::string& s) {
   return folly::IOBuf::copyBuffer(s);

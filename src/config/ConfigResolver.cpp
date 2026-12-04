@@ -2236,20 +2236,26 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   }
 
   // Resolve relayID: use configured value or generate a random hex string
-  std::string relayID = config.relay_id.value().value_or(generateRelayID());
+  const auto& configuredRelayID = config.relay_id.value();
+  const bool relayIdGenerated = !configuredRelayID.has_value();
+  std::string relayID = configuredRelayID.value_or(generateRelayID());
 
   const auto peeringMethod = peeringMethodOf(config);
   std::optional<MoqPeeringConfig> moqPeering;
   std::optional<ClusterConfig> cluster;
+  bool hopIdGenerated = false;
   if (peeringMethod == PeeringMethod::MoqPeering) {
     // The cluster method stays off even when the cluster block is absent.
     moqPeering = resolveMoqPeering(*config.fabric.value(), relayID);
   } else {
     const auto& parsedCluster = config.cluster.value();
     if (!parsedCluster) {
+      hopIdGenerated = true;
       cluster = ClusterConfig{.hopID = generateHopID()};
     } else if (parsedCluster->enabled.value().value_or(true)) {
-      cluster = ClusterConfig{.hopID = parsedCluster->hop_id.value().value_or(generateHopID())};
+      const auto& configuredHopID = parsedCluster->hop_id.value();
+      hopIdGenerated = !configuredHopID.has_value();
+      cluster = ClusterConfig{.hopID = configuredHopID.value_or(generateHopID())};
     }
   }
 
@@ -2333,6 +2339,8 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .moqPeering = std::move(moqPeering),
           },
       .warnings = std::move(warnings),
+      .relayIdGenerated = relayIdGenerated,
+      .hopIdGenerated = hopIdGenerated,
   };
 }
 

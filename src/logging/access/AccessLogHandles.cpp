@@ -110,10 +110,41 @@ folly::coro::Task<RequestUpdateResult> loggedUpdate(
   co_return std::move(*result);
 }
 
-// Holds the inner object and the request for one wrapper.
-template <typename Interface> class LoggedHandle : public Interface {
+// A wrapper on a moxygen filter, which forwards each method that the wrapper does not log.
+template <typename Filter> class LoggedFilter : public Filter {
 public:
-  LoggedHandle(
+  template <typename Interface>
+  LoggedFilter(
+      std::shared_ptr<Interface> inner,
+      std::shared_ptr<AccessLogRequest> logRequest,
+      bool sessionHeld
+  )
+      : Filter(std::move(inner)), logRequest_(std::move(logRequest), sessionHeld) {}
+
+protected:
+  RequestRef logRequest_;
+};
+
+// A handle that carries REQUEST_UPDATE.
+template <typename Filter> class LoggedUpdatable : public LoggedFilter<Filter> {
+public:
+  using LoggedFilter<Filter>::LoggedFilter;
+
+  folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate update) override {
+    return loggedUpdate(
+        this->downstream_,
+        this->logRequest_.get(),
+        this->logRequest_.updateDir(),
+        std::move(update)
+    );
+  }
+};
+
+// A callback that can wrap a null inner. It derives from the interface, so a method that the
+// wrapper does not override gets the interface's default.
+template <typename Interface> class LoggedCallback : public Interface {
+public:
+  LoggedCallback(
       std::shared_ptr<Interface> inner,
       std::shared_ptr<AccessLogRequest> logRequest,
       bool sessionHeld
@@ -125,22 +156,7 @@ protected:
   RequestRef logRequest_;
 };
 
-// A handle that carries REQUEST_UPDATE.
-template <typename Interface> class LoggedUpdatable : public LoggedHandle<Interface> {
-public:
-  using LoggedHandle<Interface>::LoggedHandle;
-
-  folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate update) override {
-    return loggedUpdate(
-        this->inner_,
-        this->logRequest_.get(),
-        this->logRequest_.updateDir(),
-        std::move(update)
-    );
-  }
-};
-
-class LoggedSubscriptionHandle : public LoggedUpdatable<moxygen::SubscriptionHandle> {
+class LoggedSubscriptionHandle : public LoggedUpdatable<moxygen::SubscriptionHandleFilter> {
 public:
   LoggedSubscriptionHandle(
       std::shared_ptr<moxygen::SubscriptionHandle> inner,
@@ -148,15 +164,10 @@ public:
       bool sessionHeld
   )
       : LoggedUpdatable(std::move(inner), std::move(logRequest), sessionHeld) {
-    if (inner_->hasSubscribeOk()) {
-      setSubscribeOk(inner_->subscribeOk());
-    }
     if (!sessionHeld) {
-      logRequest_->setStats(moxygen::trackStatsOf(*inner_), /*sending=*/false);
+      logRequest_->setStats(moxygen::trackStatsOf(*downstream_), /*sending=*/false);
     }
   }
-
-  const moxygen::SubscribeOk& subscribeOk() const override { return inner_->subscribeOk(); }
 
   void unsubscribe(moxygen::ResetStreamErrorCode code) override {
     endedWithCode(
@@ -165,11 +176,7 @@ public:
         AccessLogEndReason::Unsubscribed,
         code
     );
-    inner_->unsubscribe(code);
-  }
-
-  void cancelFill(moxygen::RequestID requestID, moxygen::ResetStreamErrorCode code) override {
-    inner_->cancelFill(requestID, code);
+    downstream_->unsubscribe(code);
   }
 };
 
@@ -186,13 +193,6 @@ public:
     }
   }
 
-  folly::Expected<std::shared_ptr<moxygen::FetchConsumer>, MoQPublishError>
-  beginFill(moxygen::RequestID requestID) override {
-    return downstream_->beginFill(requestID);
-  }
-
-  void goaway(moxygen::Goaway goaway) override { downstream_->goaway(std::move(goaway)); }
-
   folly::Expected<folly::Unit, MoQPublishError> publishDone(moxygen::PublishDone pubDone) override {
     logRequest_->ended(
         AccessLogEvent::PUBLISH_DONE,
@@ -208,7 +208,7 @@ private:
   RequestRef logRequest_;
 };
 
-class LoggedFetchHandle : public LoggedUpdatable<moxygen::Publisher::FetchHandle> {
+class LoggedFetchHandle : public LoggedUpdatable<moxygen::FetchHandleFilter> {
 public:
   LoggedFetchHandle(
       std::shared_ptr<moxygen::Publisher::FetchHandle> inner,
@@ -217,28 +217,26 @@ public:
   )
       : LoggedUpdatable(std::move(inner), std::move(logRequest), sessionHeld) {
     if (!sessionHeld) {
-      logRequest_->setStats(moxygen::trackStatsOf(*inner_), /*sending=*/false);
+      logRequest_->setStats(moxygen::trackStatsOf(*downstream_), /*sending=*/false);
     }
   }
 
-  const moxygen::FetchOk& fetchOk() const override { return inner_->fetchOk(); }
-
   void fetchCancel(moxygen::ResetStreamErrorCode code) override {
     endedWithCode(*logRequest_, AccessLogEvent::FETCH, AccessLogEndReason::Cancelled, code);
-    inner_->fetchCancel(code);
+    downstream_->fetchCancel(code);
   }
 };
 
-class LoggedFetchConsumer : public LoggedHandle<moxygen::FetchConsumer> {
+class LoggedFetchConsumer : public LoggedFilter<moxygen::FetchConsumerFilter> {
 public:
   LoggedFetchConsumer(
       std::shared_ptr<moxygen::FetchConsumer> inner,
       std::shared_ptr<AccessLogRequest> logRequest,
       bool sessionHeld
   )
-      : LoggedHandle(std::move(inner), std::move(logRequest), sessionHeld) {
+      : LoggedFilter(std::move(inner), std::move(logRequest), sessionHeld) {
     if (!sessionHeld) {
-      logRequest_->setStats(moxygen::trackStatsOf(*inner_), /*sending=*/true);
+      logRequest_->setStats(moxygen::trackStatsOf(*downstream_), /*sending=*/true);
     }
   }
 
@@ -252,7 +250,7 @@ public:
       bool forwardingPreferenceIsDatagram
   ) override {
     return finAfter(finFetch, [&] {
-      return inner_->object(
+      return downstream_->object(
           groupID,
           subgroupID,
           objectID,
@@ -264,47 +262,29 @@ public:
     });
   }
 
-  void checkpoint() override { inner_->checkpoint(); }
-
-  folly::Expected<folly::Unit, MoQPublishError> beginObject(
-      uint64_t groupID,
-      uint64_t subgroupID,
-      uint64_t objectID,
-      uint64_t length,
-      moxygen::Payload initialPayload,
-      moxygen::Extensions extensions
-  ) override {
-    return inner_->beginObject(
-        groupID,
-        subgroupID,
-        objectID,
-        length,
-        std::move(initialPayload),
-        std::move(extensions)
-    );
-  }
-
   folly::Expected<moxygen::ObjectPublishStatus, MoQPublishError>
   objectPayload(moxygen::Payload payload, bool finFetch) override {
-    return finAfter(finFetch, [&] { return inner_->objectPayload(std::move(payload), finFetch); });
+    return finAfter(finFetch, [&] {
+      return downstream_->objectPayload(std::move(payload), finFetch);
+    });
   }
 
   folly::Expected<folly::Unit, MoQPublishError>
   endOfGroup(uint64_t groupID, uint64_t subgroupID, uint64_t objectID, bool finFetch) override {
     return finAfter(finFetch, [&] {
-      return inner_->endOfGroup(groupID, subgroupID, objectID, finFetch);
+      return downstream_->endOfGroup(groupID, subgroupID, objectID, finFetch);
     });
   }
 
   folly::Expected<folly::Unit, MoQPublishError>
   endOfTrackAndGroup(uint64_t groupID, uint64_t subgroupID, uint64_t objectID) override {
     return finAfter(true, [&] {
-      return inner_->endOfTrackAndGroup(groupID, subgroupID, objectID);
+      return downstream_->endOfTrackAndGroup(groupID, subgroupID, objectID);
     });
   }
 
   folly::Expected<folly::Unit, MoQPublishError> endOfFetch() override {
-    return finAfter(true, [&] { return inner_->endOfFetch(); });
+    return finAfter(true, [&] { return downstream_->endOfFetch(); });
   }
 
   void reset(moxygen::ResetStreamErrorCode error) override {
@@ -314,19 +294,13 @@ public:
         true,
         folly::to_underlying(error)
     );
-    inner_->reset(error);
-  }
-
-  void goaway(moxygen::Goaway goaway) override { inner_->goaway(std::move(goaway)); }
-
-  folly::Expected<folly::SemiFuture<uint64_t>, MoQPublishError> awaitReadyToConsume() override {
-    return inner_->awaitReadyToConsume();
+    downstream_->reset(error);
   }
 
   folly::Expected<folly::Unit, MoQPublishError>
   endOfUnknownRange(uint64_t groupID, uint64_t objectID, bool finFetch) override {
     return finAfter(finFetch, [&] {
-      return inner_->endOfUnknownRange(groupID, objectID, finFetch);
+      return downstream_->endOfUnknownRange(groupID, objectID, finFetch);
     });
   }
 
@@ -346,16 +320,12 @@ private:
 };
 
 class LoggedSubscribeNamespaceHandle
-    : public LoggedUpdatable<moxygen::Publisher::SubscribeNamespaceHandle> {
+    : public LoggedUpdatable<moxygen::SubscribeNamespaceHandleFilter> {
 public:
   using LoggedUpdatable::LoggedUpdatable;
   // The inner handle ends the request the same way when it is destroyed.
   ~LoggedSubscribeNamespaceHandle() override {
     unsubscribeNamespace(moxygen::ResetStreamErrorCode::CANCELLED);
-  }
-
-  const moxygen::SubscribeNamespaceOk& subscribeNamespaceOk() const override {
-    return inner_->subscribeNamespaceOk();
   }
 
   void unsubscribeNamespace(moxygen::ResetStreamErrorCode code) override {
@@ -365,14 +335,14 @@ public:
         AccessLogEndReason::Unsubscribed,
         code
     );
-    inner_->unsubscribeNamespace(code);
+    downstream_->unsubscribeNamespace(code);
   }
 };
 
 class LoggedNamespacePublishHandle
-    : public LoggedHandle<moxygen::Publisher::NamespacePublishHandle> {
+    : public LoggedCallback<moxygen::Publisher::NamespacePublishHandle> {
 public:
-  using LoggedHandle::LoggedHandle;
+  using LoggedCallback::LoggedCallback;
 
   void namespaceMsg(const moxygen::Namespace& ns) override {
     logRequest_->writeMessage(AccessLogEvent::NAMESPACE, ns.trackNamespaceSuffix);
@@ -399,17 +369,12 @@ public:
   }
 };
 
-class LoggedSubscribeTracksHandle
-    : public LoggedUpdatable<moxygen::Publisher::SubscribeTracksHandle> {
+class LoggedSubscribeTracksHandle : public LoggedUpdatable<moxygen::SubscribeTracksHandleFilter> {
 public:
   using LoggedUpdatable::LoggedUpdatable;
   // The inner handle ends the request the same way when it is destroyed.
   ~LoggedSubscribeTracksHandle() override {
     unsubscribeTracks(moxygen::ResetStreamErrorCode::CANCELLED);
-  }
-
-  const moxygen::SubscribeTracksOk& subscribeTracksOk() const override {
-    return inner_->subscribeTracksOk();
   }
 
   void unsubscribeTracks(moxygen::ResetStreamErrorCode code) override {
@@ -419,13 +384,13 @@ public:
         AccessLogEndReason::Unsubscribed,
         code
     );
-    inner_->unsubscribeTracks(code);
+    downstream_->unsubscribeTracks(code);
   }
 };
 
-class LoggedTracksPublishHandle : public LoggedHandle<moxygen::Publisher::TracksPublishHandle> {
+class LoggedTracksPublishHandle : public LoggedCallback<moxygen::Publisher::TracksPublishHandle> {
 public:
-  using LoggedHandle::LoggedHandle;
+  using LoggedCallback::LoggedCallback;
 
   void
   publishBlocked(const moxygen::TrackNamespace& suffix, const std::string& trackName) override {
@@ -441,17 +406,12 @@ public:
   }
 };
 
-class LoggedPublishNamespaceHandle
-    : public LoggedUpdatable<moxygen::Subscriber::PublishNamespaceHandle> {
+class LoggedPublishNamespaceHandle : public LoggedUpdatable<moxygen::PublishNamespaceHandleFilter> {
 public:
   using LoggedUpdatable::LoggedUpdatable;
   // The inner handle ends the request the same way when it is destroyed.
   ~LoggedPublishNamespaceHandle() override {
     publishNamespaceDone(moxygen::ResetStreamErrorCode::CANCELLED);
-  }
-
-  const moxygen::PublishNamespaceOk& publishNamespaceOk() const override {
-    return inner_->publishNamespaceOk();
   }
 
   void publishNamespaceDone(moxygen::ResetStreamErrorCode code) override {
@@ -461,14 +421,14 @@ public:
         AccessLogEndReason::Done,
         code
     );
-    inner_->publishNamespaceDone(code);
+    downstream_->publishNamespaceDone(code);
   }
 };
 
 class LoggedPublishNamespaceCallback
-    : public LoggedHandle<moxygen::Subscriber::PublishNamespaceCallback> {
+    : public LoggedCallback<moxygen::Subscriber::PublishNamespaceCallback> {
 public:
-  using LoggedHandle::LoggedHandle;
+  using LoggedCallback::LoggedCallback;
 
   // nullopt is a clean end.
   void publishNamespaceCancel(std::optional<moxygen::ResetStreamErrorCode> error) override {

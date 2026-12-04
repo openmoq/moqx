@@ -128,8 +128,17 @@ void MoqPeeringCore::addRelay(const std::shared_ptr<MoqxRelay>& relay) {
     return;
   }
   auto participant = std::make_shared<MoqPeeringParticipant>(shared_from_this(), relay);
-  std::lock_guard<std::mutex> lock(mu_);
-  participants_.push_back(std::move(participant));
+  bool attachNow = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    participants_.push_back(participant);
+    // arm() attaches the relays it already has and then returns. A service added
+    // later, such as by config reload, has to attach itself.
+    attachNow = armed_;
+  }
+  if (attachNow) {
+    participant->attach();
+  }
 }
 
 void MoqPeeringCore::arm() {

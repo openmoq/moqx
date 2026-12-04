@@ -49,6 +49,7 @@ protected:
         },
         "test-relay"
     );
+    context_->installServiceViews(ioExecutor_.getAllEventBases());
     server_ = std::make_unique<MoqxRelayServer>(listener, context_, &ioExecutor_);
     server_->start();
   }
