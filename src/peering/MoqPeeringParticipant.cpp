@@ -15,10 +15,42 @@
 #include <folly/Executor.h>
 #include <folly/io/IOBuf.h>
 #include <folly/logging/xlog.h>
+#include <mutex>
+
 #include <moxygen/MoQConsumers.h>
 #include <moxygen/MoQVersions.h>
 
 namespace openmoq::moqx {
+namespace {
+
+std::mutex deliveryMu;
+std::vector<folly::EventBase*> deliveryEvbs;
+
+void registerDelivery(folly::EventBase* evb) {
+  std::lock_guard<std::mutex> lock(deliveryMu);
+  deliveryEvbs.push_back(evb);
+}
+
+void unregisterDelivery(folly::EventBase* evb) {
+  std::lock_guard<std::mutex> lock(deliveryMu);
+  std::erase(deliveryEvbs, evb);
+}
+
+} // namespace
+
+void drainFabricDelivery() {
+  std::vector<folly::EventBase*> evbs;
+  {
+    std::lock_guard<std::mutex> lock(deliveryMu);
+    evbs = deliveryEvbs;
+  }
+  for (auto* evb : evbs) {
+    if (evb) {
+      evb->runInEventBaseThreadAndWait([] {});
+    }
+  }
+}
+
 namespace {
 
 // Runs a queued function on the calling thread. Single-thread relays have no
@@ -145,16 +177,19 @@ public:
       pulling_ = false;
       owner->unpull(ftn_);
     }
-    auto consumers = owner->pullConsumers_.find(ftn_);
-    if (consumers == owner->pullConsumers_.end()) {
-      return;
-    }
-    if (consumer_) {
-      std::erase(consumers->second, consumer_);
-    }
-    if (consumers->second.empty()) {
-      owner->pullConsumers_.erase(consumers);
-    }
+    auto consumer = consumer_;
+    owner->runOnPublisher([owner, ftn = ftn_, consumer] {
+      auto consumers = owner->pullConsumers_.find(ftn);
+      if (consumers == owner->pullConsumers_.end()) {
+        return;
+      }
+      if (consumer) {
+        std::erase(consumers->second, consumer);
+      }
+      if (consumers->second.empty()) {
+        owner->pullConsumers_.erase(consumers);
+      }
+    });
   }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
@@ -487,6 +522,64 @@ MoqPeeringParticipant::MoqPeeringParticipant(
 )
     : announcer_(std::move(announcer)), relay_(std::move(relay)) {}
 
+MoqPeeringParticipant::~MoqPeeringParticipant() {
+  stopDeliveryThread();
+}
+
+void MoqPeeringParticipant::startDeliveryThread() {
+  std::lock_guard<std::mutex> lock(deliveryMu_);
+  if (deliveryThread_) {
+    return;
+  }
+  deliveryThread_ = std::make_unique<folly::ScopedEventBaseThread>("moqx-fabric");
+  auto* evb = deliveryThread_->getEventBase();
+  deliveryExec_ = std::make_shared<moxygen::MoQFollyExecutorImpl>(evb);
+  registerDelivery(evb);
+  deliveryEvb_.store(evb, std::memory_order_release);
+}
+
+void MoqPeeringParticipant::stopDeliveryThread() {
+  folly::EventBase* evb = nullptr;
+  std::unique_ptr<folly::ScopedEventBaseThread> thread;
+  std::shared_ptr<moxygen::MoQFollyExecutorImpl> exec;
+  {
+    std::lock_guard<std::mutex> lock(deliveryMu_);
+    evb = deliveryEvb_.exchange(nullptr, std::memory_order_acq_rel);
+    thread = std::move(deliveryThread_);
+    exec = std::move(deliveryExec_);
+  }
+  if (!thread) {
+    return;
+  }
+  if (evb) {
+    unregisterDelivery(evb);
+    if (!evb->isInEventBaseThread()) {
+      evb->runInEventBaseThreadAndWait([] {});
+    }
+  }
+  exec.reset();
+  thread.reset();
+}
+
+bool MoqPeeringParticipant::postPublisher(folly::Function<void()> fn) {
+  std::lock_guard<std::mutex> lock(deliveryMu_);
+  auto* evb = deliveryEvb_.load(std::memory_order_relaxed);
+  if (!evb) {
+    return false;
+  }
+  evb->runInEventBaseThread(std::move(fn));
+  return true;
+}
+
+void MoqPeeringParticipant::runOnPublisher(folly::Function<void()> fn) {
+  auto* evb = publisherEvb();
+  if (!evb || evb->isInEventBaseThread()) {
+    fn();
+    return;
+  }
+  evb->runInEventBaseThreadAndWait(std::move(fn));
+}
+
 void MoqPeeringParticipant::prepare() {
   if (info_) {
     return;
@@ -494,7 +587,9 @@ void MoqPeeringParticipant::prepare() {
   auto info = std::make_shared<ParticipantInfo>();
   info->sessionId = announcer_->sessionId();
   info->version = moxygen::kVersionDraft18;
-  info->executor = executor_;
+  // The ingress forwarder is owned by this executor. In local-forwarder mode that
+  // is not relayExec_, so object fan-out stays off the relay executor.
+  info->executor = deliveryExec_ ? static_cast<folly::Executor*>(deliveryExec_.get()) : executor_;
   info->address = "moq-fabric";
   info->routing = plainRouting({});
   info->routing.fromPeering = true;
@@ -518,6 +613,9 @@ void MoqPeeringParticipant::attach() {
   relay->deferOnRelay([self = shared_from_this()] {
     if (auto relay = self->relay_.lock(); relay && relay->getRelayExec()) {
       self->executor_ = relay->getRelayExec();
+      if (relay->usesLocalForwarders()) {
+        self->startDeliveryThread();
+      }
     } else {
       self->executor_ = &callingThreadExecutor();
     }
@@ -532,6 +630,13 @@ void MoqPeeringParticipant::detach() {
     return;
   }
   relay->deferOnRelay([self = shared_from_this()] {
+    self->runOnPublisher([self] {
+      self->ingress_.clear();
+      self->pullConsumers_.clear();
+      self->ingressStreams_.clear();
+      self->ingressGeneration_.clear();
+    });
+    self->stopDeliveryThread();
     if (auto relay = self->relay_.lock()) {
       relay->clearPeeringFallback();
     }
@@ -657,7 +762,8 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerNamespace(moxygen::Tra
 }
 
 folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTrackName ftn) {
-  if (ingress_.contains(ftn) || originated_.contains(ftn)) {
+  // originated_ stays on the relay executor. ingress_ is owned by the publisher executor.
+  if (originated_.contains(ftn)) {
     co_return;
   }
   originated_.insert(ftn);
@@ -666,43 +772,68 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTra
   if (!relay || !originated_.contains(ftn)) {
     co_return;
   }
-  ParticipantScope scope(asParticipant());
-  moxygen::PublishRequest pub;
-  pub.requestID = moxygen::RequestID(nextRequest_++);
-  pub.fullTrackName = ftn;
-  pub.trackAlias = moxygen::TrackAlias(pub.requestID.value);
-  pub.forward = true;
-  pub.groupOrder = moxygen::GroupOrder::OldestFirst;
-  auto handle = std::make_shared<PeeringIngressHandle>(weak_from_this(), ftn, pub.requestID);
-  auto published = relay->createSubscriberFilter()->publish(std::move(pub), std::move(handle));
-  if (published.hasError()) {
-    if (published.error().reasonPhrase == kTrackAlreadyServed) {
-      // A local subscribe already pulled this track. Keep that subscription.
-      XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
+  struct Install {
+    bool rejected{false};
+    bool alreadyServed{false};
+    bool forward{false};
+  };
+  auto installed = std::make_shared<Install>();
+  const auto requestID = nextRequest_++;
+  auto install = folly::coro::co_invoke([self = shared_from_this(),
+                                         ftn,
+                                         relay,
+                                         requestID,
+                                         installed]() -> folly::coro::Task<void> {
+    ParticipantScope scope(self->asParticipant());
+    moxygen::PublishRequest pub;
+    pub.requestID = moxygen::RequestID(requestID);
+    pub.fullTrackName = ftn;
+    pub.trackAlias = moxygen::TrackAlias(requestID);
+    pub.forward = true;
+    pub.groupOrder = moxygen::GroupOrder::OldestFirst;
+    auto handle = std::make_shared<PeeringIngressHandle>(self, ftn, pub.requestID);
+    auto published = relay->createSubscriberFilter()->publish(std::move(pub), std::move(handle));
+    if (published.hasError()) {
+      installed->rejected = true;
+      installed->alreadyServed = published.error().reasonPhrase == kTrackAlreadyServed;
+      if (installed->alreadyServed) {
+        // A local subscribe already pulled this track. Keep that subscription.
+        XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
+      } else {
+        XLOG(WARNING) << "moq-fabric track rejected ftn=" << safeName(ftn)
+                      << " reason=" << published.error().reasonPhrase;
+      }
       co_return;
     }
-    XLOG(WARNING) << "moq-fabric track rejected ftn=" << safeName(ftn)
-                  << " reason=" << published.error().reasonPhrase;
+    self->ingress_[ftn] = published->consumer;
+    XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
+    auto reply = co_await std::move(published->reply);
+    if (reply.hasError()) {
+      if (reply.error().reasonPhrase == kTrackAlreadyServed) {
+        self->ingress_.erase(ftn);
+        installed->alreadyServed = true;
+        co_return;
+      }
+      XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
+                    << " reason=" << reply.error().reasonPhrase;
+      co_return;
+    }
+    // Subscribers already attached are reported on PUBLISH_OK, not a later update.
+    installed->forward = reply.value().forward;
+  });
+  if (deliveryExec_) {
+    co_await folly::coro::co_withExecutor(
+        folly::getKeepAliveToken(static_cast<folly::Executor*>(deliveryExec_.get())),
+        std::move(install)
+    );
+  } else {
+    co_await std::move(install);
+  }
+  if (installed->rejected && !installed->alreadyServed) {
     originated_.erase(ftn);
     co_return;
   }
-  if (!originated_.contains(ftn)) {
-    co_return;
-  }
-  ingress_[ftn] = published->consumer;
-  XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
-  auto reply = co_await std::move(published->reply);
-  if (reply.hasError()) {
-    if (reply.error().reasonPhrase == kTrackAlreadyServed) {
-      ingress_.erase(ftn);
-      co_return;
-    }
-    XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
-                  << " reason=" << reply.error().reasonPhrase;
-    co_return;
-  }
-  // Subscribers already attached are reported on PUBLISH_OK, not a later update.
-  if (reply.value().forward) {
+  if (installed->forward) {
     pull(ftn);
   }
 }
@@ -721,6 +852,10 @@ void MoqPeeringParticipant::withdrawPeerNamespace(const moxygen::TrackNamespace&
 }
 
 void MoqPeeringParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
+  if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
+    runOnPublisher([this, ftn] { closePeerIngressStreams(ftn); });
+    return;
+  }
   auto streams = ingressStreams_.begin();
   while (streams != ingressStreams_.end()) {
     if (streams->first.name == ftn) {
@@ -1157,7 +1292,14 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> MoqPeeringParticipant::su
   );
   if (callback) {
     handle->setConsumer(callback);
-    pullConsumers_[sub.fullTrackName].push_back(std::move(callback));
+    auto store = [this, ftn = sub.fullTrackName, callback] {
+      pullConsumers_[ftn].push_back(callback);
+    };
+    if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
+      runOnPublisher(std::move(store));
+    } else {
+      store();
+    }
   }
   co_return handle;
 }
@@ -1273,6 +1415,11 @@ void MoqPeeringParticipant::deliverObject(
     const moxygen::FullTrackName& ftn,
     const PeeringObject& object
 ) {
+  if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
+    auto self = shared_from_this();
+    evb->runInEventBaseThread([self, ftn, object] { self->deliverObject(ftn, object); });
+    return;
+  }
   writeObject(ftn, object);
 }
 
@@ -1323,6 +1470,13 @@ void MoqPeeringParticipant::acceptEvent(
     uint64_t streamId,
     const PeeringStreamReader::Event& event
 ) {
+  if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
+    auto self = shared_from_this();
+    evb->runInEventBaseThread([self, ftn, sessionId, streamId, event] {
+      self->acceptEvent(ftn, sessionId, streamId, event);
+    });
+    return;
+  }
   const IngressStreamKey key{sessionId, ftn, streamId};
   if (event.kind == PeeringStreamReader::Event::Kind::End) {
     finishIngress(ftn, sessionId, streamId, false);
@@ -1434,6 +1588,13 @@ void MoqPeeringParticipant::finishIngress(
     uint64_t streamId,
     bool reset
 ) {
+  if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
+    auto self = shared_from_this();
+    evb->runInEventBaseThread([self, ftn, sessionId, streamId, reset] {
+      self->finishIngress(ftn, sessionId, streamId, reset);
+    });
+    return;
+  }
   auto it = ingressStreams_.find(IngressStreamKey{sessionId, ftn, streamId});
   if (it == ingressStreams_.end()) {
     return;

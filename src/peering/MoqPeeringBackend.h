@@ -91,7 +91,8 @@ public:
   void onPeerDown(uint64_t sessionId) override;
 
 private:
-  void dispatch(std::function<void(MoqPeeringParticipant&)> fn);
+  // delivery posts object writes to the publisher executor. Control stays on relayExec_.
+  void dispatch(std::function<void(MoqPeeringParticipant&)> fn, bool delivery = false);
   // Queues ns announcements on relay ahead of any later live event for participant.
   void replayNamespaces(
       const std::shared_ptr<MoqxRelay>& relay,

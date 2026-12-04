@@ -174,6 +174,8 @@ public:
   ~MoqxRelay() override = default;
 
   folly::Executor* getRelayExec() const { return relayExec_; }
+  // Local-forwarder mode fans object delivery out on the publisher's executor.
+  bool usesLocalForwarders() const { return mode() == Mode::LocalForwarder; }
   const std::string& getRelayID() const { return relayID_; }
 
   // execs must cover every thread the data plane runs on (io threads plus

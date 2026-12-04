@@ -12,12 +12,16 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <tuple>
 #include <vector>
 
+#include <folly/Function.h>
 #include <folly/Try.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
+#include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <moxygen/MoQConsumers.h>
 #include <moxygen/MoQTypes.h>
@@ -25,6 +29,9 @@
 namespace openmoq::moqx {
 
 class MoqxRelay;
+
+// Runs queued local-forwarder ingress tasks. Tests call this from their executor pump.
+void drainFabricDelivery();
 
 // One participant for every peer. moq-fabric collapses peers into one subscribe
 // per track, so the relay sees a single publisher and a single subscriber.
@@ -44,6 +51,7 @@ public:
       std::shared_ptr<PeeringAnnouncer> announcer,
       std::shared_ptr<MoqxRelay> relay
   );
+  ~MoqPeeringParticipant();
 
   // Subscribes to the whole namespace and to every track, with forward=false.
   // A later peer subscribe turns forwarding on for that track only.
@@ -57,6 +65,10 @@ public:
   void onTrack(moxygen::FullTrackName ftn, bool withdrawn);
   void onSubscribe(const moxygen::FullTrackName& ftn);
   void onUnsubscribe(const moxygen::FullTrackName& ftn);
+  // Queues fn on the local-forwarder publisher executor.
+  // Returns false when that executor is not running; the caller keeps fn.
+  bool postPublisher(folly::Function<void()> fn);
+
   void deliverObject(const moxygen::FullTrackName& ftn, const PeeringObject& object);
   // sessionId is the ingress peering session. streamId is unique only on that session.
   void acceptEvent(
@@ -158,8 +170,21 @@ private:
 
   PeeringAnnouncer* announcer() const { return announcer_.get(); }
 
+  void runOnPublisher(folly::Function<void()> fn);
+  void startDeliveryThread();
+  void stopDeliveryThread();
+  folly::EventBase* publisherEvb() const {
+    return deliveryEvb_.load(std::memory_order_acquire);
+  }
+
   std::shared_ptr<PeeringAnnouncer> announcer_;
   std::weak_ptr<MoqxRelay> relay_;
+  // Local-forwarder mode writes ingress here, not on relayExec_.
+  // deliveryMu_ publishes deliveryEvb_ to the peering thread.
+  std::mutex deliveryMu_;
+  std::unique_ptr<folly::ScopedEventBaseThread> deliveryThread_;
+  std::shared_ptr<moxygen::MoQFollyExecutorImpl> deliveryExec_;
+  std::atomic<folly::EventBase*> deliveryEvb_{nullptr};
   std::shared_ptr<const ParticipantInfo> info_;
   folly::Executor* executor_{nullptr};
   std::atomic<bool> ready_{false};

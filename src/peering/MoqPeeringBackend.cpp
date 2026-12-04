@@ -691,9 +691,12 @@ void MoqPeeringCore::onPeerDown(uint64_t sessionId) {
                         : " ingress streams from a closed peer session");
   }
   for (const auto& stream : open) {
-    dispatch([stream](MoqPeeringParticipant& participant) {
-      participant.finishIngress(stream.ftn, stream.sessionId, stream.streamId, true);
-    });
+    dispatch(
+        [stream](MoqPeeringParticipant& participant) {
+          participant.finishIngress(stream.ftn, stream.sessionId, stream.streamId, true);
+        },
+        true
+    );
   }
 }
 
@@ -832,26 +835,35 @@ void MoqPeeringCore::onData(
   }
   if (streamId && (replaced || broken)) {
     const uint64_t id = *streamId;
-    dispatch([ftn, sessionId, id](MoqPeeringParticipant& participant) {
-      participant.finishIngress(ftn, sessionId, id, true);
-    });
+    dispatch(
+        [ftn, sessionId, id](MoqPeeringParticipant& participant) {
+          participant.finishIngress(ftn, sessionId, id, true);
+        },
+        true
+    );
     if (broken) {
       return;
     }
   }
   if (datagram) {
-    dispatch([ftn, object = std::move(*datagram)](MoqPeeringParticipant& participant) {
-      participant.deliverObject(ftn, object);
-    });
+    dispatch(
+        [ftn, object = std::move(*datagram)](MoqPeeringParticipant& participant) {
+          participant.deliverObject(ftn, object);
+        },
+        true
+    );
   }
   if (!streamId) {
     return;
   }
   const uint64_t id = *streamId;
   for (auto& event : events) {
-    dispatch([ftn, sessionId, id, event = std::move(event)](MoqPeeringParticipant& participant) {
-      participant.acceptEvent(ftn, sessionId, id, event);
-    });
+    dispatch(
+        [ftn, sessionId, id, event = std::move(event)](MoqPeeringParticipant& participant) {
+          participant.acceptEvent(ftn, sessionId, id, event);
+        },
+        true
+    );
   }
 }
 
@@ -891,21 +903,33 @@ void MoqPeeringCore::onStreamClosed(
     return;
   }
   if (reset) {
-    dispatch([ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
-      participant.finishIngress(ftn, sessionId, streamId, true);
-    });
+    dispatch(
+        [ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
+          participant.finishIngress(ftn, sessionId, streamId, true);
+        },
+        true
+    );
     return;
   }
   for (auto& event : events) {
-    dispatch([ftn, sessionId, streamId, event = std::move(event)](MoqPeeringParticipant& participant
-             ) { participant.acceptEvent(ftn, sessionId, streamId, event); });
+    dispatch(
+        [ftn, sessionId, streamId, event = std::move(event)](MoqPeeringParticipant& participant) {
+          participant.acceptEvent(ftn, sessionId, streamId, event);
+        },
+        true
+    );
   }
-  dispatch([ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
-    participant.finishIngress(ftn, sessionId, streamId, false);
-  });
+  dispatch(
+      [ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
+        participant.finishIngress(ftn, sessionId, streamId, false);
+      },
+      true
+  );
 }
 
-void MoqPeeringCore::dispatch(std::function<void(MoqPeeringParticipant&)> fn) {
+void MoqPeeringCore::dispatch(std::function<void(MoqPeeringParticipant&)> fn, bool delivery) {
+  // One shared callback so an object payload is not copied once per service.
+  auto shared = std::make_shared<std::function<void(MoqPeeringParticipant&)>>(std::move(fn));
   std::vector<std::shared_ptr<MoqPeeringParticipant>> participants;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -919,7 +943,13 @@ void MoqPeeringCore::dispatch(std::function<void(MoqPeeringParticipant&)> fn) {
     if (!relay) {
       continue;
     }
-    relay->deferOnRelay([participant, fn]() { fn(*participant); });
+    // Local-forwarder ingress is owned by the publisher executor. Control
+    // events stay on relayExec_.
+    if (delivery &&
+        participant->postPublisher([participant, shared] { (*shared)(*participant); })) {
+      continue;
+    }
+    relay->deferOnRelay([participant, shared] { (*shared)(*participant); });
   }
 }
 
