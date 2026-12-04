@@ -54,14 +54,15 @@ A bug fix includes a regression test.
 
 Start from `config.example.yaml`. Every field is described in
 `config.schema.json` and [docs/config.md](docs/config.md). A config is done
-when `validate-config` accepts it:
+only when `validate-config` accepts it. Use the first of these that works:
 
 ```bash
 build/default/moqx validate-config --config moqx.yaml   # after a build
-moqx validate-config --config moqx.yaml                 # moqx on PATH (release tarball or image)
+moqx validate-config --config moqx.yaml                 # moqx on PATH: release tarball or the moqx image
 docker run --rm --entrypoint moqx -v "$PWD:/work" ghcr.io/openmoq/moqx validate-config --config /work/moqx.yaml
 ```
 
+If none of them works, report the config as not validated.
 `moqx dump-config-schema` prints the schema the binary was built with.
 
 ## Code rules
