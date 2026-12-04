@@ -13,9 +13,14 @@
 #include "auth/AuthTokenIssuer.h"
 
 #include <folly/coro/BlockingWait.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
+#include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/test/Mocks.h>
+
+#include <future>
+#include <thread>
 
 using testing::_;
 using testing::NiceMock;
@@ -70,12 +75,15 @@ protected:
     subscriberInner_ = std::make_shared<NiceMock<MockSubscriber>>();
   }
 
-  std::shared_ptr<AuthPublisherFilter> makePublisherFilter(std::vector<Grants> sessionGrants) {
+  std::shared_ptr<AuthPublisherFilter>
+  makePublisherFilter(std::vector<Grants> sessionGrants, uint64_t draftVersion = kVersionDraft18) {
     return std::make_shared<AuthPublisherFilter>(
         publisherInner_,
         verifier_,
         std::make_shared<const std::vector<Grants>>(std::move(sessionGrants)),
-        /*peering=*/nullptr
+        /*peering=*/nullptr,
+        &exec_,
+        draftVersion
     );
   }
 
@@ -83,13 +91,17 @@ protected:
     return std::make_shared<AuthSubscriberFilter>(
         subscriberInner_,
         verifier_,
-        std::make_shared<const std::vector<Grants>>(std::move(sessionGrants))
+        std::make_shared<const std::vector<Grants>>(std::move(sessionGrants)),
+        &exec_
     );
   }
 
   std::shared_ptr<const AuthTokenVerifier> verifier_;
   std::shared_ptr<NiceMock<MockPublisher>> publisherInner_;
   std::shared_ptr<NiceMock<MockSubscriber>> subscriberInner_;
+  // The session's thread: filter calls and revalidation timers run here.
+  folly::ScopedEventBaseThread eventBase_;
+  MoQFollyExecutorImpl exec_{eventBase_.getEventBase()};
 };
 
 } // namespace
@@ -102,7 +114,8 @@ TEST_F(AuthFiltersTest, PeerRelaySkipsGrantChecks) {
       publisherInner_,
       verifier_,
       std::make_shared<const std::vector<Grants>>(),
-      backend.reciprocalMoqtPeerHandler()
+      backend.reciprocalMoqtPeerHandler(),
+      &exec_
   );
   auto unsupported = [](RequestID id) {
     return folly::makeUnexpected(RequestError{id, RequestErrorCode::NOT_SUPPORTED, "inner"});
@@ -133,7 +146,8 @@ TEST_F(AuthFiltersTest, RelayWithoutAnIdChecksGrantsForRelayTokens) {
       publisherInner_,
       verifier_,
       std::make_shared<const std::vector<Grants>>(),
-      backend.reciprocalMoqtPeerHandler()
+      backend.reciprocalMoqtPeerHandler(),
+      &exec_
   );
   EXPECT_CALL(*publisherInner_, subscribeNamespace(_, _)).Times(0);
   EXPECT_CALL(*publisherInner_, subscribeTracks(_, _)).Times(0);
@@ -514,8 +528,16 @@ TEST(
   auto subscriberInner = std::make_shared<NiceMock<MockSubscriber>>();
   auto emptySessionGrants = std::make_shared<const std::vector<Grants>>();
 
-  AuthPublisherFilter pubFilter(publisherInner, verifier, emptySessionGrants, /*peering=*/nullptr);
-  AuthSubscriberFilter subFilter(subscriberInner, verifier, emptySessionGrants);
+  folly::ScopedEventBaseThread eventBase;
+  MoQFollyExecutorImpl exec(eventBase.getEventBase());
+  AuthPublisherFilter pubFilter(
+      publisherInner,
+      verifier,
+      emptySessionGrants,
+      /*peering=*/nullptr,
+      &exec
+  );
+  AuthSubscriberFilter subFilter(subscriberInner, verifier, emptySessionGrants, &exec);
 
   // Subscribe: anonymous claim covers it.
   SubscribeOk subOk;
@@ -579,6 +601,309 @@ TEST(
   pubWithToken.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
   pubWithToken.params = withAuthToken(FrameType::PUBLISH, makeSignedToken({Action::Publish}));
   EXPECT_TRUE(subFilter.publish(std::move(pubWithToken), nullptr).hasValue());
+}
+
+// ---- moqt-reval: an expiring token ends only the action it authorized ----
+
+namespace {
+Grants revalidatedGrants(std::vector<Action> actions) {
+  auto grants = makeGrants(std::move(actions));
+  grants.expiresAt = std::chrono::system_clock::now() + std::chrono::seconds(2);
+  grants.revalidateEvery = std::chrono::seconds(1);
+  return grants;
+}
+
+constexpr auto kRevalWait = std::chrono::seconds(8);
+} // namespace
+
+// A setup can wait for a publisher past the token's deadline. The late success is not passed on.
+TEST_F(AuthFiltersTest, RevalidationRefusesASubscribeThatCompletesAfterTheDeadline) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::co_invoke([inner]() -> folly::coro::Task<Publisher::SubscribeResult> {
+      std::this_thread::sleep_for(std::chrono::seconds(3)); // past the token expiry
+      co_return inner;
+    });
+  });
+  EXPECT_CALL(*inner, unsubscribe(_)).Times(1);
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
+
+  SubscribeRequest sub;
+  sub.requestID = RequestID(1);
+  sub.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto subscribed = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase_.getEventBase(), filter->subscribe(sub, consumer))
+  );
+  ASSERT_TRUE(subscribed.hasError());
+  EXPECT_EQ(subscribed.error().errorCode, RequestErrorCode::EXPIRED_AUTH_TOKEN);
+}
+
+TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredSubscriptionOnly) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        std::shared_ptr<SubscriptionHandle>(inner)
+    );
+  });
+  std::promise<void> unsubscribed;
+  std::promise<void> publishDone;
+  EXPECT_CALL(*inner, unsubscribe(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  EXPECT_CALL(*consumer, publishDone(_)).WillOnce([&](PublishDone done) {
+    EXPECT_EQ(done.statusCode, PublishDoneStatusCode::UNAUTHORIZED);
+    EXPECT_EQ(done.requestID, RequestID(1));
+    publishDone.set_value();
+    return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+  });
+
+  auto& eventBase = eventBase_;
+  SubscribeRequest request;
+  request.requestID = RequestID(1);
+  request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto subscribed = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase.getEventBase(), filter->subscribe(request, consumer))
+  );
+  ASSERT_TRUE(subscribed.hasValue());
+  ASSERT_EQ(publishDone.get_future().wait_for(kRevalWait), std::future_status::ready);
+  ASSERT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
+  // The session's own cleanup afterwards must not tear the subscription down a second time. It
+  // runs on the event base, where the revalidation timer also runs.
+  eventBase.getEventBase()->runInEventBaseThreadAndWait([&] { subscribed.value()->unsubscribe(); });
+}
+
+TEST_F(AuthFiltersTest, RevalidationStopsWhenTheSubscriptionEndsFirst) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        std::shared_ptr<SubscriptionHandle>(inner)
+    );
+  });
+  EXPECT_CALL(*inner, unsubscribe(_)).Times(1);
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
+
+  auto& eventBase = eventBase_;
+  SubscribeRequest request;
+  request.requestID = RequestID(1);
+  request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto subscribed = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase.getEventBase(), filter->subscribe(request, consumer))
+  );
+  ASSERT_TRUE(subscribed.hasValue());
+  // Ends normally, before the token expires, on the event base like the revalidation timer.
+  eventBase.getEventBase()->runInEventBaseThreadAndWait([&] { subscribed.value()->unsubscribe(); });
+  std::this_thread::sleep_for(std::chrono::seconds(4)); // past the token expiry
+}
+
+TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespacePublication) {
+  auto subscriber = makeSubscriberFilter({revalidatedGrants({Action::PublishNamespace})});
+  auto pubHandle = std::make_shared<NiceMock<MockPublishNamespaceHandle>>(PublishNamespaceOk{});
+  auto callback = std::make_shared<NiceMock<MockPublishNamespaceCallback>>();
+  EXPECT_CALL(*subscriberInner_, publishNamespace(_, _)).WillOnce([pubHandle](auto, auto) {
+    return folly::coro::makeTask<Subscriber::PublishNamespaceResult>(
+        std::shared_ptr<Subscriber::PublishNamespaceHandle>(pubHandle)
+    );
+  });
+  std::promise<void> cancelled;
+  std::promise<void> done;
+  // The route is dropped before the publisher is told: cancelling makes the session discard its
+  // handle, after which the relay's route could no longer be removed.
+  testing::InSequence order;
+  EXPECT_CALL(*pubHandle, publishNamespaceDone(_)).Times(1).WillOnce([&] { done.set_value(); });
+  EXPECT_CALL(
+      *callback,
+      publishNamespaceCancel(
+          std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)
+      )
+  )
+      .WillOnce([&] { cancelled.set_value(); });
+
+  auto& eventBase = eventBase_;
+  PublishNamespace publish;
+  publish.requestID = RequestID(5);
+  publish.trackNamespace = TrackNamespace{{"live"}};
+  auto published = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      eventBase.getEventBase(),
+      subscriber->publishNamespace(publish, callback)
+  ));
+  ASSERT_TRUE(published.hasValue());
+  ASSERT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
+  ASSERT_EQ(done.get_future().wait_for(kRevalWait), std::future_status::ready);
+  // Not repeated; run on the event base where the revalidation timer runs.
+  eventBase.getEventBase()->runInEventBaseThreadAndWait([&] {
+    published.value()->publishNamespaceDone();
+  });
+}
+
+TEST_F(AuthFiltersTest, RevalidationRefusesAFetchThatCompletesAfterTheDeadline) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Fetch})});
+  FetchOk ok;
+  ok.requestID = RequestID(2);
+  auto inner = std::make_shared<NiceMock<MockFetchHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  EXPECT_CALL(*publisherInner_, fetch(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::co_invoke([inner]() -> folly::coro::Task<Publisher::FetchResult> {
+      std::this_thread::sleep_for(std::chrono::seconds(3)); // past the token expiry
+      co_return std::shared_ptr<Publisher::FetchHandle>(inner);
+    });
+  });
+  EXPECT_CALL(*inner, fetchCancel(_)).Times(1);
+
+  Fetch fetch;
+  fetch.requestID = RequestID(2);
+  fetch.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto fetched = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase_.getEventBase(), filter->fetch(fetch, consumer))
+  );
+  ASSERT_TRUE(fetched.hasError());
+  EXPECT_EQ(fetched.error().errorCode, FetchErrorCode::EXPIRED_AUTH_TOKEN);
+}
+
+TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredFetch) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Fetch})});
+  FetchOk ok;
+  ok.requestID = RequestID(2);
+  auto inner = std::make_shared<NiceMock<MockFetchHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  EXPECT_CALL(*publisherInner_, fetch(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::FetchResult>(
+        std::shared_ptr<Publisher::FetchHandle>(inner)
+    );
+  });
+  std::promise<void> cancelled;
+  std::promise<void> reset;
+  EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([&] { cancelled.set_value(); });
+  EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)).WillOnce([&](auto) {
+    reset.set_value();
+  });
+
+  auto& eventBase = eventBase_;
+  Fetch fetch;
+  fetch.requestID = RequestID(2);
+  fetch.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto fetched = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase.getEventBase(), filter->fetch(fetch, consumer))
+  );
+  ASSERT_TRUE(fetched.hasValue());
+  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_EQ(reset.get_future().wait_for(kRevalWait), std::future_status::ready);
+}
+
+// Draft 16 has no reset code for an expired token, and would carry it as INTERNAL_ERROR.
+TEST_F(AuthFiltersTest, RevalidationResetsAnExpiredDraft16FetchAsCancelled) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Fetch})}, kVersionDraft16);
+  FetchOk ok;
+  ok.requestID = RequestID(2);
+  auto inner = std::make_shared<NiceMock<MockFetchHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  EXPECT_CALL(*publisherInner_, fetch(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::FetchResult>(
+        std::shared_ptr<Publisher::FetchHandle>(inner)
+    );
+  });
+  std::promise<void> cancelled;
+  std::promise<void> reset;
+  EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([&] { cancelled.set_value(); });
+  EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::CANCELLED)).WillOnce([&](auto) {
+    reset.set_value();
+  });
+
+  auto& eventBase = eventBase_;
+  Fetch fetch;
+  fetch.requestID = RequestID(2);
+  fetch.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto fetched = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase.getEventBase(), filter->fetch(fetch, consumer))
+  );
+  ASSERT_TRUE(fetched.hasValue());
+  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_EQ(reset.get_future().wait_for(kRevalWait), std::future_status::ready);
+}
+
+TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
+  auto subscriber = makeSubscriberFilter({revalidatedGrants({Action::Publish})});
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  SubscribeOk subscribeOk;
+  auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(subscribeOk);
+  std::shared_ptr<SubscriptionHandle> relayHeld; // the relay keeps the handle while it publishes
+  EXPECT_CALL(*subscriberInner_, publish(_, _))
+      .WillOnce([consumer, &relayHeld](PublishRequest pub, auto held) -> Subscriber::PublishResult {
+        relayHeld = std::move(held);
+        PublishOk ok;
+        ok.requestID = pub.requestID;
+        return Subscriber::PublishConsumerAndReplyTask{
+            .consumer = consumer,
+            .reply = folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok)),
+            .consumerReady = true,
+        };
+      });
+  std::promise<void> unsubscribed;
+  EXPECT_CALL(*handle, unsubscribe(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  // unsubscribe() silences the publisher, so the relay has to be told the track ended.
+  std::promise<void> ended;
+  EXPECT_CALL(*consumer, publishDone(_)).WillOnce([&](PublishDone done) {
+    EXPECT_EQ(done.statusCode, PublishDoneStatusCode::INTERNAL_ERROR);
+    ended.set_value();
+    return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+  });
+
+  PublishRequest pub;
+  pub.requestID = RequestID(9);
+  pub.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto result = subscriber->publish(pub, handle);
+  ASSERT_TRUE(result.hasValue());
+  auto& eventBase = eventBase_;
+  // The session awaits the reply on its executor, which starts the revalidation timer.
+  auto reply = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase.getEventBase(), std::move(result.value().reply))
+  );
+  ASSERT_TRUE(reply.hasValue());
+  EXPECT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_EQ(ended.get_future().wait_for(kRevalWait), std::future_status::ready);
+}
+
+TEST_F(AuthFiltersTest, RevalidationIgnoresARefusedPublish) {
+  auto subscriber = makeSubscriberFilter({revalidatedGrants({Action::Publish})});
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  SubscribeOk subscribeOk;
+  auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(subscribeOk);
+  // Kept, so that only the refusal can stop the expiry from reaching the handle.
+  std::shared_ptr<SubscriptionHandle> relayHeld;
+  EXPECT_CALL(*subscriberInner_, publish(_, _))
+      .WillOnce([consumer, &relayHeld](PublishRequest pub, auto held) -> Subscriber::PublishResult {
+        relayHeld = std::move(held);
+        return Subscriber::PublishConsumerAndReplyTask{
+            .consumer = consumer,
+            .reply = folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
+                folly::makeUnexpected(
+                    PublishError{pub.requestID, PublishErrorCode::UNAUTHORIZED, "refused"}
+                )
+            ),
+        };
+      });
+  EXPECT_CALL(*handle, unsubscribe(_)).Times(0);
+
+  PublishRequest pub;
+  pub.requestID = RequestID(9);
+  pub.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto result = subscriber->publish(pub, handle);
+  ASSERT_TRUE(result.hasValue());
+  auto& eventBase = eventBase_;
+  auto reply = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(eventBase.getEventBase(), std::move(result.value().reply))
+  );
+  ASSERT_TRUE(reply.hasError());
+  std::this_thread::sleep_for(std::chrono::seconds(4)); // past the token expiry
 }
 
 // ---- error codes for denied requests ----
@@ -740,4 +1065,252 @@ TEST_F(AuthFiltersTest, ExpiredSessionGrantsAreAPlainUnauthorized) {
       folly::coro::blockingWait(publisher->subscribe(sub, nullptr)).error().errorCode,
       RequestErrorCode::UNAUTHORIZED
   );
+}
+
+namespace {
+class MarkerData : public folly::RequestData {
+public:
+  bool hasCallback() override { return false; }
+};
+constexpr auto kMarker = "moqx-revalidation-test";
+} // namespace
+
+// moxygen finds the session that owns a handle through the request context of the message being
+// handled, so ending an action from a timer has to run inside the context that started it.
+TEST_F(AuthFiltersTest, RevalidationEndsTheActionInsideTheRequestContextThatStartedIt) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        std::shared_ptr<SubscriptionHandle>(inner)
+    );
+  });
+  std::promise<bool> sawMarker;
+  EXPECT_CALL(*inner, unsubscribe(_)).WillOnce([&] {
+    auto* context = folly::RequestContext::try_get();
+    sawMarker.set_value(context != nullptr && context->hasContextData(kMarker));
+  });
+
+  auto& eventBase = eventBase_;
+  SubscribeRequest request;
+  request.requestID = RequestID(1);
+  request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto context = std::make_shared<folly::RequestContext>();
+  context->setContextData(kMarker, std::make_unique<MarkerData>());
+  folly::Try<Publisher::SubscribeResult> subscribed;
+  {
+    folly::RequestContextScopeGuard guard(context);
+    subscribed = folly::coro::blockingWait(folly::coro::co_awaitTry(
+        folly::coro::co_withExecutor(eventBase.getEventBase(), filter->subscribe(request, consumer))
+    ));
+  }
+  ASSERT_TRUE(subscribed.hasValue());
+  auto future = sawMarker.get_future();
+  ASSERT_EQ(future.wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_TRUE(future.get());
+}
+
+// The relay's SUBSCRIBE under a lapsed publish_namespace ends before the namespace is withdrawn.
+TEST_F(AuthFiltersTest, RevalidationEndsTheSubscribesUnderARevokedNamespace) {
+  auto depTracker = std::make_shared<DependentRequestTracker>();
+  auto subscriber = std::make_shared<AuthSubscriberFilter>(
+      subscriberInner_,
+      verifier_,
+      std::make_shared<const std::vector<Grants>>(
+          std::vector<Grants>{revalidatedGrants({Action::PublishNamespace})}
+      ),
+      &exec_,
+      depTracker
+  );
+  auto pubHandle = std::make_shared<NiceMock<MockPublishNamespaceHandle>>(PublishNamespaceOk{});
+  auto callback = std::make_shared<NiceMock<MockPublishNamespaceCallback>>();
+  EXPECT_CALL(*subscriberInner_, publishNamespace(_, _)).WillOnce([pubHandle](auto, auto) {
+    return folly::coro::makeTask<Subscriber::PublishNamespaceResult>(
+        std::shared_ptr<Subscriber::PublishNamespaceHandle>(pubHandle)
+    );
+  });
+  SubscribeOk ok;
+  ok.requestID = RequestID(9);
+  auto childHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto childConsumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  std::promise<void> cancelled;
+  {
+    testing::InSequence order;
+    EXPECT_CALL(*childHandle, unsubscribe(_));
+    EXPECT_CALL(
+        *childConsumer,
+        publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::INTERNAL_ERROR))
+    )
+        .WillOnce(testing::Return(folly::unit));
+    EXPECT_CALL(*pubHandle, publishNamespaceDone(_));
+    EXPECT_CALL(
+        *callback,
+        publishNamespaceCancel(
+            std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)
+        )
+    )
+        .WillOnce([&] { cancelled.set_value(); });
+  }
+
+  auto* evb = eventBase_.getEventBase();
+  PublishNamespace publish;
+  publish.requestID = RequestID(5);
+  publish.trackNamespace = TrackNamespace{{"live"}};
+  auto published = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(evb, subscriber->publishNamespace(publish, callback))
+  );
+  ASSERT_TRUE(published.hasValue());
+  auto child = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      evb,
+      depTracker->sendSubscribe(
+          FullTrackName{TrackNamespace{{"live"}}, "video"},
+          childConsumer,
+          folly::coro::makeTask<Publisher::SubscribeResult>(
+              std::shared_ptr<Publisher::SubscriptionHandle>(childHandle)
+          )
+      )
+  ));
+  ASSERT_TRUE(child.hasValue());
+  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
+}
+
+// ---- moqt-reval: a token in REQUEST_UPDATE replaces the one that authorized the action ----
+
+namespace {
+
+struct TokenSpec {
+  std::vector<Action> actions;
+  std::chrono::seconds lifetime;
+  bool revalidated{true};
+};
+
+constexpr auto kShort = std::chrono::seconds(2);
+constexpr auto kLong = std::chrono::hours(1);
+
+AuthToken signSpec(const TokenSpec& spec) {
+  auto grants = makeGrants(spec.actions);
+  grants.expiresAt = std::chrono::system_clock::now() + spec.lifetime;
+  if (spec.revalidated) {
+    grants.revalidateEvery = std::chrono::seconds(10); // the configured minimum
+  }
+  return AuthToken{
+      .tokenType = 77,
+      .tokenValue = signGrants("k1", "secret", grants),
+      .alias = AuthToken::DontRegister,
+  };
+}
+
+class AuthFiltersUpdateTest : public AuthFiltersTest {
+protected:
+  // Subscribes with `original`, sends a REQUEST_UPDATE carrying `replacement`, and reports whether
+  // the relay ended the subscription within a few seconds of the short lifetime. The session itself
+  // is granted request_update and nothing else.
+  bool endsAfterUpdate(
+      const TokenSpec& original,
+      const std::optional<TokenSpec>& replacement,
+      bool acceptUpdate = true
+  ) {
+    auto filter = makePublisherFilter({makeGrants({Action::RequestUpdate})});
+    SubscribeOk ok;
+    ok.requestID = RequestID(1);
+    auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+    auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+    EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+      return folly::coro::makeTask<Publisher::SubscribeResult>(
+          std::shared_ptr<SubscriptionHandle>(inner)
+      );
+    });
+    EXPECT_CALL(*inner, requestUpdateCalled(_)).Times(1);
+    EXPECT_CALL(*inner, requestUpdateResult())
+        .WillOnce([acceptUpdate]() -> folly::Expected<RequestOk, RequestError> {
+          if (acceptUpdate) {
+            return RequestOk{RequestID(2)};
+          }
+          return folly::makeUnexpected(
+              RequestError{RequestID(2), RequestErrorCode::INTERNAL_ERROR, "refused"}
+          );
+        });
+    auto ended = std::make_shared<std::promise<void>>();
+    ON_CALL(*consumer, publishDone(_)).WillByDefault([ended](PublishDone) {
+      ended->set_value();
+      return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+    });
+
+    SubscribeRequest request;
+    request.requestID = RequestID(1);
+    request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+    request.params = withAuthToken(FrameType::SUBSCRIBE, signSpec(original));
+    auto* evb = eventBase_.getEventBase();
+    auto subscribed = folly::coro::blockingWait(
+        folly::coro::co_withExecutor(evb, filter->subscribe(request, consumer))
+    );
+    EXPECT_TRUE(subscribed.hasValue());
+    if (!subscribed.hasValue()) {
+      return false;
+    }
+
+    RequestUpdate update;
+    update.requestID = RequestID(2);
+    if (replacement) {
+      update.params = withAuthToken(FrameType::REQUEST_UPDATE, signSpec(*replacement));
+    }
+    auto updated = folly::coro::blockingWait(
+        folly::coro::co_withExecutor(evb, subscribed.value()->requestUpdate(update))
+    );
+    EXPECT_EQ(updated.hasValue(), acceptUpdate);
+
+    const bool didEnd =
+        ended->get_future().wait_for(std::chrono::seconds(4)) == std::future_status::ready;
+    evb->runInEventBaseThreadAndWait([&] { subscribed.value()->unsubscribe(); });
+    return didEnd;
+  }
+};
+
+} // namespace
+
+TEST_F(AuthFiltersUpdateTest, RefreshedTokenKeepsTheSubscriptionAlive) {
+  EXPECT_FALSE(endsAfterUpdate({{Action::Subscribe}, kShort}, TokenSpec{{Action::Subscribe}, kLong})
+  );
+}
+
+TEST_F(AuthFiltersUpdateTest, ShorterReplacementEndsTheSubscriptionSooner) {
+  EXPECT_TRUE(endsAfterUpdate({{Action::Subscribe}, kLong}, TokenSpec{{Action::Subscribe}, kShort})
+  );
+}
+
+TEST_F(AuthFiltersUpdateTest, ReplacementWithoutRevalidationStopsTheTimer) {
+  EXPECT_FALSE(endsAfterUpdate(
+      {{Action::Subscribe}, kShort},
+      TokenSpec{{Action::Subscribe}, kLong, /*revalidated=*/false}
+  ));
+}
+
+TEST_F(AuthFiltersUpdateTest, ExpiringReplacementStartsATimer) {
+  EXPECT_TRUE(endsAfterUpdate(
+      {{Action::Subscribe}, kLong, /*revalidated=*/false},
+      TokenSpec{{Action::Subscribe}, kShort}
+  ));
+}
+
+// A token, or a session grant, that only permits the update says nothing about the subscription.
+TEST_F(AuthFiltersUpdateTest, TokenThatDoesNotCoverTheSubscriptionLeavesItsDeadline) {
+  EXPECT_TRUE(endsAfterUpdate(
+      {{Action::Subscribe}, kShort},
+      TokenSpec{{Action::RequestUpdate}, kLong, /*revalidated=*/false}
+  ));
+}
+
+TEST_F(AuthFiltersUpdateTest, UpdateWithoutATokenLeavesTheDeadline) {
+  EXPECT_TRUE(endsAfterUpdate({{Action::Subscribe}, kShort}, std::nullopt));
+}
+
+TEST_F(AuthFiltersUpdateTest, RefusedUpdateLeavesTheDeadline) {
+  EXPECT_TRUE(endsAfterUpdate(
+      {{Action::Subscribe}, kShort},
+      TokenSpec{{Action::Subscribe}, kLong},
+      /*acceptUpdate=*/false
+  ));
 }

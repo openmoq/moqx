@@ -25,6 +25,7 @@ namespace openmoq::moqx::auth {
 constexpr uint64_t kC4mTokenType = 0x01;
 // Unassigned in draft 02; these are the Private Use labels in Appendix A.
 constexpr int64_t kC4mMoqtClaim = -65537;
+constexpr int64_t kC4mRevalidationClaim = -65538;
 
 enum class AuthError {
   Missing,
@@ -59,9 +60,13 @@ struct Grants {
   // CWT iss (1) and aud (3). Only encoded when set; the relay validates them against ClaimPolicy.
   std::optional<std::string> issuer;
   std::vector<std::string> audiences;
+  std::chrono::seconds revalidateEvery{0}; // moqt-reval; 0 = none
 };
 
-// Relay-side validation of standard CWT claims (draft-02 section 8.2.1).
+// Longest moqt-reval interval the relay accepts and moqx-issuer mints.
+constexpr std::chrono::seconds kMaxRevalidationInterval = std::chrono::days(365);
+
+// Relay-side validation of standard CWT claims.
 struct ClaimPolicy {
   // Also reject informational claims that the relay does not validate.
   bool strict{false};
@@ -70,6 +75,9 @@ struct ClaimPolicy {
   std::vector<std::string> audiences;
   // When non-empty, iss is required and must equal one entry.
   std::vector<std::string> issuers;
+  // Smallest moqt-reval interval the relay will honor. Tokens asking for a shorter interval are
+  // rejected, as are all tokens with a nonzero moqt-reval when this is zero.
+  std::chrono::seconds minRevalidation{0};
 };
 
 class C4mError final : public std::runtime_error {

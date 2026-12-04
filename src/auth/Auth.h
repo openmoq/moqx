@@ -125,16 +125,33 @@ const char* toString(AuthError error);
 folly::Expected<std::shared_ptr<const std::vector<Grants>>, AuthError>
 authenticateSetup(const AuthTokenVerifier& verifier, const moxygen::Parameters& setupParams);
 
+// Present only when every source that authorizes an action expires and asks to be revalidated: the
+// action must end at `deadline`, the latest expiry among them. `interval` is the shortest one asked
+// for.
+struct Revalidation {
+  std::chrono::system_clock::time_point deadline;
+  std::chrono::seconds interval;
+};
+
+struct AuthDecision {
+  std::optional<Revalidation> revalidation;
+  // Only with a heldAction: a request token covers that action too, so it replaces what authorized
+  // the action before, and `revalidation` is the action's rather than the message's.
+  bool renewsHeldAction{false};
+};
+
 // Authorizes a request against session grants, or per-request token(s) when
 // allow_request_token_override is set. Permitted if any verified request
 // token, or any session grant, covers the action. Returns Unit when permitted.
-folly::Expected<folly::Unit, AuthError> authorize(
+folly::Expected<AuthDecision, AuthError> authorize(
     const AuthTokenVerifier& verifier,
     Action action,
     const moxygen::Parameters& params,
     const moxygen::TrackNamespace& ns,
     const std::vector<Grants>& sessionGrants,
-    std::optional<std::string_view> trackName = std::nullopt
+    std::optional<std::string_view> trackName = std::nullopt,
+    // The ongoing action that a REQUEST_UPDATE modifies; see AuthDecision.
+    std::optional<Action> heldAction = std::nullopt
 );
 
 } // namespace openmoq::moqx::auth

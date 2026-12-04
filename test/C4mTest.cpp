@@ -396,3 +396,83 @@ TEST(C4mTest, IssuerMustMatchConfiguredIssuer) {
       {.strict = true, .issuers = {"issuer-1"}}
   ));
 }
+
+// ---- moqt-reval (draft-02 section 2.2) ----
+
+TEST(C4mTest, RevalidationIntervalHonoredOnlyWhenAtLeastTheConfiguredMinimum) {
+  // -65538 (moqt-reval): 300 seconds, with exp.
+  const auto token = rawToken("a23a0001000119012c041a7fffffff");
+  ClaimPolicy policy{.minRevalidation = std::chrono::seconds(5)};
+  auto grants = verifyC4mToken(token, kKey, kNow, policy);
+  EXPECT_EQ(grants.revalidateEvery, std::chrono::seconds(300));
+
+  // Shorter than the relay can revalidate, or revalidation disabled: rejected (section 2.2).
+  policy.minRevalidation = std::chrono::seconds(301);
+  EXPECT_THROW(verifyC4mToken(token, kKey, kNow, policy), C4mError);
+  EXPECT_THROW(verifyC4mToken(token, kKey, kNow), C4mError);
+  // Zero means never revalidate and is always accepted.
+  const auto zero = rawToken("a23a0001000100041a7fffffff");
+  EXPECT_EQ(verifyC4mToken(zero, kKey, kNow).revalidateEvery, std::chrono::seconds(0));
+  // A non-integer interval is malformed.
+  EXPECT_THROW(
+      verifyC4mToken(
+          rawToken("a13a000100016161"),
+          kKey,
+          kNow,
+          {.minRevalidation = std::chrono::seconds(5)}
+      ),
+      C4mError
+  );
+}
+
+// The draft types moqt-reval as a number, so an issuer may encode it as a float of any width.
+TEST(C4mTest, RevalidationIntervalMayBeAnyCborNumber) {
+  const auto token = [](const std::string& value) {
+    return rawToken("a23a00010001" + value + "041a7fffffff");
+  };
+  const ClaimPolicy policy{.minRevalidation = std::chrono::seconds(5)};
+  for (const char* value : {"f95cb0", "fa43960000", "fb4072c00000000000", "fb4072c80000000000"}) {
+    SCOPED_TRACE(value); // 300.0 at each width, then 300.5
+    EXPECT_EQ(
+        verifyC4mToken(token(value), kKey, kNow, policy).revalidateEvery,
+        std::chrono::seconds(300)
+    );
+  }
+  EXPECT_EQ(
+      verifyC4mToken(token("f90000"), kKey, kNow, policy).revalidateEvery,
+      std::chrono::seconds(0)
+  );
+  // 4.5 is below the minimum and infinity is above the maximum.
+  for (const char* value : {"f94480", "f97c00"}) {
+    SCOPED_TRACE(value);
+    try {
+      verifyC4mToken(token(value), kKey, kNow, policy);
+      ADD_FAILURE() << "accepted";
+    } catch (const C4mError& error) {
+      EXPECT_EQ(error.code(), AuthError::UnsupportedClaim);
+    }
+  }
+  // Negative, NaN, and a simple value are not intervals.
+  for (const char* value : {"fbbff0000000000000", "f97e00", "20", "f5"}) {
+    SCOPED_TRACE(value);
+    try {
+      verifyC4mToken(token(value), kKey, kNow, policy);
+      ADD_FAILURE() << "accepted";
+    } catch (const C4mError& error) {
+      EXPECT_EQ(error.code(), AuthError::Malformed);
+    }
+  }
+}
+
+TEST(C4mTest, RevalidationIntervalRoundTripsThroughTheSigner) {
+  Grants g;
+  g.expiresAt = kNow + std::chrono::hours(1);
+  g.revalidateEvery = std::chrono::seconds(60);
+  auto decoded = verifyC4mToken(
+      signC4mToken("key", kKey, g),
+      kKey,
+      kNow,
+      ClaimPolicy{.minRevalidation = std::chrono::seconds(1)}
+  );
+  EXPECT_EQ(decoded.revalidateEvery, std::chrono::seconds(60));
+}
