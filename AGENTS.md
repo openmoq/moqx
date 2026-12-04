@@ -6,9 +6,10 @@ this file through `CLAUDE.md` and Gemini through `GEMINI.md`.
 ## What moqx is
 
 moqx is the OpenMOQ relay: a C++20 relay server for IETF MoQT (Media over QUIC
-Transport). It accepts MoQT over raw QUIC and WebTransport, on mvfst (the
-default), picoquic or proxygen qmux, chosen per listener with `quic_stack`. It
-caches objects, chains to upstream relays, clusters, and authorizes clients
+Transport). It accepts MoQT over raw QUIC and WebTransport on mvfst (the
+default) or picoquic, and over QMux on TCP with proxygen qmux. Each listener
+picks one with `quic_stack`: `mvfst`, `picoquic` or `proxygen_qmux`. It caches
+objects, chains to upstream relays, clusters, and authorizes clients
 with CAT tokens. It is built on [moxygen](https://github.com/openmoq/moxygen)
 and folly; `MoqxRelay` is a hard fork of moxygen's `MoQRelay`. License: Apache
 2.0.
@@ -70,15 +71,18 @@ If none of them works, report the config as not validated.
 
 ## Code rules
 
-**Lifetimes.** Nothing referenced across a `co_await` or `co_yield`, or
-captured by a lambda scheduled on a `folly::Executor` or `EventBase`, may
-outlive its owner: `MoQSession`, `MoqxRelay`, `MoQForwarder`, `MoqxCache` or
-`LocalForwarder`, through teardown and cancellation.
+**Lifetimes.** A coroutine or callback must not use its owner (`MoQSession`,
+`MoqxRelay`, `MoQForwarder`, `MoqxCache` or `LocalForwarder`) after the owner
+is destroyed, including on teardown and cancellation. Check every reference,
+raw pointer and `this` held across a `co_await` or `co_yield`, and every
+capture of a lambda scheduled on a `folly::Executor` or `EventBase`.
 
 **Threading.** Read [docs/dev/local-forwarder-flow.md](docs/dev/local-forwarder-flow.md)
 before changing relay threading.
-- Per-subscriber delivery stays off `relayExec_`, which carries only one
-  passive copy of each object (for the cache and ranking) and control events.
+- In `LocalForwarder` mode, per-subscriber delivery stays off `relayExec_`,
+  which carries only one passive copy of each object (for the cache and
+  ranking) and control events. In `RelayExec` mode, delivery runs on
+  `relayExec_`.
 - Access across executors goes through the `CrossExec*` wrappers.
 - No new mutex, atomic, `std::shared_ptr` or `std::weak_ptr` unless the change
   requires it and says why: atomic refcounts contend across cores.
