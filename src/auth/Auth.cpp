@@ -68,6 +68,7 @@ AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config) : config_(std::m
       .strict = config_.strictClaims,
       .audiences = config_.audiences,
       .issuers = config_.issuers,
+      .minRevalidation = std::chrono::seconds(config_.minRevalidationSeconds),
   };
   if (!config_.enabled) {
     return;
@@ -210,16 +211,17 @@ authenticateSetup(const AuthTokenVerifier& verifier, const Parameters& setupPara
   return std::make_shared<const std::vector<Grants>>(std::move(verifiedGrants));
 }
 
-folly::Expected<folly::Unit, AuthError> authorize(
+folly::Expected<AuthDecision, AuthError> authorize(
     const AuthTokenVerifier& verifier,
     Action action,
     const Parameters& params,
     const TrackNamespace& ns,
     const std::vector<Grants>& sessionGrants,
-    std::optional<std::string_view> trackName
+    std::optional<std::string_view> trackName,
+    std::optional<Action> heldAction
 ) {
   if (!verifier.enabled()) {
-    return folly::unit;
+    return AuthDecision{};
   }
 
   auto tokens = findAuthTokens(params, verifier.tokenType());
@@ -260,7 +262,39 @@ folly::Expected<folly::Unit, AuthError> authorize(
     return folly::makeUnexpected(denialError(requestGrants, firstError));
   }
 
-  return folly::unit;
+  // moqt-reval: the action stays authorized only while some permitting source does. Any source
+  // that never expires or never asks for revalidation keeps it authorized indefinitely.
+  const Action governed = heldAction.value_or(action);
+  bool unconditional = trackName ? verifier.allowsAnonymous(governed, ns, trackName)
+                                 : verifier.allowsAnonymous(governed, ns, std::nullopt);
+  std::optional<Revalidation> revalidation;
+  const auto covers = [&](const Grants& grants) {
+    return trackName ? allows(grants, governed, FullTrackName{ns, std::string(*trackName)}, now)
+                     : allows(grants, governed, ns, now);
+  };
+  const auto consider = [&](const std::vector<Grants>& list) {
+    for (const auto& grants : list) {
+      if (!covers(grants)) {
+        continue;
+      }
+      if (grants.revalidateEvery.count() <= 0 ||
+          grants.expiresAt == std::chrono::system_clock::time_point::max()) {
+        unconditional = true;
+      } else if (!revalidation) {
+        revalidation = Revalidation{grants.expiresAt, grants.revalidateEvery};
+      } else {
+        revalidation->deadline = std::max(revalidation->deadline, grants.expiresAt);
+        revalidation->interval = std::min(revalidation->interval, grants.revalidateEvery);
+      }
+    }
+  };
+  consider(requestGrants);
+  consider(sessionGrants);
+  if (unconditional) {
+    revalidation.reset();
+  }
+  const bool renews = heldAction && std::any_of(requestGrants.begin(), requestGrants.end(), covers);
+  return AuthDecision{revalidation, renews};
 }
 
 std::vector<AuthToken> findAuthTokens(const Parameters& params, uint64_t tokenType) {
