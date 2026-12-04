@@ -190,8 +190,8 @@ public:
     allowedNamespacePrefix_ = std::move(allowed);
   }
 
-  // A track matching any rule stays unpaused upstream until its publisher ends it, with or
-  // without subscribers. Set before the relay serves requests; read from any executor.
+  // Tracks kept unpaused upstream until their publisher ends them. Set before the relay
+  // serves requests; read from any executor.
   void setActiveTracks(const std::vector<config::ActiveTrackRule>& rules);
   bool isActiveTrack(const moxygen::FullTrackName& ftn) const;
 

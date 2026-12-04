@@ -78,9 +78,8 @@ services:
       # default_max_cache_duration_s: 0    # Override: opt-in-only for this service
     # access_log:                 # sample overrides service_defaults key by key; sinks replaces its list
     #   sample: { session: 1.0 }
-    # active_tracks:              # Optional: tracks kept unpaused upstream, with or without subscribers
-    #   - namespace_match: {prefix: ["contrib"]}  # Same match forms as auth.anonymous_claim
-    #     track_match: {prefix: "video"}        # Omit a field to match anything
+    # active_tracks:              # Optional: tracks kept unpaused upstream until their publisher ends them
+    #   - namespace_match: {prefix: ["contrib"]}
     # upstream:                   # Optional: enable relay chaining for this service
     #   url: "moqt://origin.example.com:4433/moq-relay"
     #   tls:

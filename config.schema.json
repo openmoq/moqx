@@ -2114,7 +2114,7 @@
                     ]
                 },
                 "active_tracks": {
-                    "description": "Tracks kept unpaused upstream, with or without subscribers, until their publisher ends them (default: none)",
+                    "description": "Tracks kept unpaused upstream until their publisher ends them (default: none)",
                     "anyOf": [
                         {
                             "type": "array",

@@ -53,7 +53,7 @@ services:                  # required; at least one
     cache: { ... }
     upstream: { ... }
     access_log: { ... }
-    active_tracks: [ ... ] # optional; see Active Tracks
+    active_tracks: [ ... ] # optional
 
 admin:                     # optional; omit to disable the admin server
   { ... }
@@ -304,13 +304,9 @@ listener each downstream peer connected on.
 
 ### Active Tracks
 
-By default the relay pauses a track upstream while no downstream subscriber
-forwards it, including a PUBLISH that arrives with no subscriber, and
-unsubscribes from a pulled track when its last subscriber leaves.
-`active_tracks` lists tracks the relay keeps unpaused instead, from the moment
-it has the track until the publisher ends it (PUBLISH_DONE, cancel or session
-close). A standby relay can then serve a subscriber that fails over to it from
-a warm cache.
+`active_tracks` lists tracks the relay keeps unpaused upstream, with or without
+subscribers, until their publisher ends them, so a standby relay's cache stays
+warm. Other tracks are paused upstream while no subscriber forwards them.
 
 ```yaml
 services:
@@ -321,26 +317,16 @@ services:
         track_match: {prefix: "video"}
 ```
 
-Each entry takes the `namespace_match` and `track_match` forms of
-[`anonymous_claim`](#anonymous-claim). An omitted field matches anything, so
-`- {}` covers every track of the service. A track that matches any entry is
-active:
-
-- A PUBLISH is answered unpaused, with or without subscribers.
-- A SUBSCRIBE that pulls the track from a PUBLISH_NAMESPACE publisher
-  subscribes upstream unpaused, even when the SUBSCRIBE itself is paused
-  (FORWARD=0). The track keeps flowing after that subscriber leaves.
-- Each downstream subscriber still receives only what its own Forward State
-  asks for.
-
-An active track is cached like any other track, within the service's
-[cache](#cache) limits. It stays live in the cache, so it is never evicted
-whole and counts against `max_tracks` and `max_cached_mb` while it flows. With
-the cache disabled, objects that reach no subscriber are dropped.
-
-Any authorized subscriber that pulls an active track keeps it flowing until
-the publisher ends it, so list only the namespaces that need a standby.
-`/state` marks each active subscription with `"active": true`.
+- Entries take the `namespace_match` and `track_match` forms of
+  [`anonymous_claim`](#anonymous-claim). An omitted field matches anything.
+- A PUBLISH is answered unpaused; one with FORWARD=0 waits for its first
+  forwarding subscriber. A SUBSCRIBE, even a paused one, pulls the track
+  unpaused. Once flowing, the track keeps flowing after its subscribers pause
+  or leave.
+- [Cache](#cache) limits apply as usual. With the cache disabled, objects no
+  subscriber takes are dropped.
+- Any authorized subscriber can start a pulled active track, so list only the
+  namespaces that need a standby.
 
 ---
 

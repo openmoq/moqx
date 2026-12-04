@@ -645,8 +645,7 @@ std::optional<PublishError> MoqxRelay::validatePublishNamespace(
 
 namespace {
 void logActiveTrack(const FullTrackName& ftn) {
-  XLOG(INFO) << "Active track " << ftn
-             << ": flows until its publisher ends it, with or without subscribers";
+  XLOG(INFO) << "Active track " << ftn << ": once flowing, not paused until its publisher ends it";
 }
 } // namespace
 
@@ -693,7 +692,7 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
   auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
   auto crossExec =
       std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter), fwd);
-  // An active track keeps its upstream subscription, so its forwarder stays for later subscribers.
+  // An active track's forwarder outlives its subscribers.
   bool removeOnEmpty = kind == InstallKind::FromSubscribe && !isActiveTrack(ftn);
   auto callback =
       std::make_shared<LocalForwarderCallback>(&localReg, ftn, std::move(crossExec), removeOnEmpty);
@@ -933,8 +932,9 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   // Forward if a direct subscriber is forwarding, or for any TRACK_FILTER subscriber
   // (PropertyRanking needs objects to evaluate property values for ranking).
   // When subscribers join later via subscribeNamespace, forwardChanged() sends REQUEST_UPDATE.
+  // An active track forwards unless its publisher sent FORWARD=0.
   const bool active = isActiveTrack(pub.fullTrackName);
-  bool shouldForward = (nForwardingSubscribers > 0) || hasTrackFilterSub || active;
+  bool shouldForward = (nForwardingSubscribers > 0) || hasTrackFilterSub || (active && pub.forward);
   if (active) {
     logActiveTrack(pub.fullTrackName);
   }
@@ -3051,8 +3051,7 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source
     return;
   }
 
-  // An active track flows until its publisher ends it. With no subscriber this fires after
-  // every subgroup, so no log.
+  // Fires after every subgroup while an active track has no subscriber, so no log.
   if (isActiveTrack(ftn)) {
     return;
   }
@@ -3095,8 +3094,8 @@ void MoqxRelay::forwardChangedImpl(
     XLOG(DBG4) << "Ignoring forward change for " << ftn << " - publisher terminated";
     return;
   }
-  if (isActiveTrack(ftn)) {
-    // Always forwarding upstream.
+  // An active track is never paused, but a FORWARD=0 publisher is still resumed.
+  if (!forward && isActiveTrack(ftn)) {
     return;
   }
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;

@@ -250,8 +250,7 @@ struct AccessLogServiceConfig {
 
 // Matches a track the way AuthConfig::AnonymousScope does.
 struct ActiveTrackRule {
-  // nullopt matches any namespace.
-  std::optional<std::vector<std::string>> namespaceSegments;
+  std::optional<std::vector<std::string>> namespaceSegments; // nullopt matches any namespace
   auth::MatchRuleType namespaceMatchMode{auth::MatchRuleType::Exact};
   std::optional<std::string> trackName; // nullopt matches any track
   auth::MatchRuleType trackMatchMode{auth::MatchRuleType::Exact};

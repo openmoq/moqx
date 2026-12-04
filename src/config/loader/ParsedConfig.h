@@ -654,8 +654,7 @@ struct ParsedServiceConfig {
       std::optional<ParsedAccessLogServiceConfig>>
       access_log;
   rfl::Description<
-      "Tracks kept unpaused upstream, with or without subscribers, until their publisher ends "
-      "them (default: none)",
+      "Tracks kept unpaused upstream until their publisher ends them (default: none)",
       std::optional<std::vector<ActiveTrack>>>
       active_tracks;
 };

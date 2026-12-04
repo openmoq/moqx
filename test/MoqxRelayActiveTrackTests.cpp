@@ -12,14 +12,19 @@ namespace {
 
 const FullTrackName kSiblingTrackName{kTestNamespace, "track2"};
 
-// Counts the REQUEST_UPDATEs that pause the upstream subscription.
-void countPauses(
+// The REQUEST_UPDATEs that change the upstream Forward State.
+struct ForwardUpdates {
+  std::atomic<int> pauses{0};
+  std::atomic<int> resumes{0};
+};
+
+void countForwardUpdates(
     const std::shared_ptr<NiceMock<MockSubscriptionHandle>>& handle,
-    std::atomic<int>& pauses
+    ForwardUpdates& updates
 ) {
-  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&pauses](const RequestUpdate& update) {
-    if (update.forward.has_value() && !*update.forward) {
-      pauses.fetch_add(1);
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&updates](const RequestUpdate& update) {
+    if (update.forward.has_value()) {
+      (*update.forward ? updates.resumes : updates.pauses).fetch_add(1);
     }
   });
 }
@@ -48,24 +53,27 @@ protected:
     }
   }
 
-  // The Forward State of the PUBLISH_OK the relay answers with.
+  // Publishes with `forward` and returns the Forward State of the PUBLISH_OK.
   bool publishOkForward(
       const std::shared_ptr<MoQSession>& session,
       const FullTrackName& ftn,
-      std::shared_ptr<Publisher::SubscriptionHandle> handle
+      std::shared_ptr<Publisher::SubscriptionHandle> handle,
+      bool forward = true
   ) {
-    bool forward = false;
+    bool okForward = false;
     withSessionContext(session, [&]() {
       PublishRequest pub;
       pub.fullTrackName = ftn;
+      pub.forward = forward;
       auto res = subscriberInterface()->publish(std::move(pub), std::move(handle));
       ASSERT_TRUE(res.hasValue());
       getOrCreateMockState(session)->publishConsumers.push_back(res->consumer);
       auto reply = folly::coro::blockingWait(std::move(res->reply), exec_.get());
       ASSERT_TRUE(reply.hasValue());
-      forward = reply->forward;
+      okForward = reply->forward;
     });
-    return forward;
+    driveIfMultiThread();
+    return okForward;
   }
 
   std::shared_ptr<SubscriptionHandle> subscribe(
@@ -104,15 +112,14 @@ TEST_P(MoQRelayActiveTrackTest, PublishIsNotPausedWhenItsSubscribersPauseOrLeave
   auto publisher = createMockSession();
   auto activeHandle = makePublishHandle();
   auto siblingHandle = makePublishHandle();
-  std::atomic<int> activePauses{0};
-  std::atomic<int> siblingPauses{0};
-  countPauses(activeHandle, activePauses);
-  countPauses(siblingHandle, siblingPauses);
-  ASSERT_NE(doPublishWithHandle(publisher, kTestTrackName, activeHandle), nullptr);
-  ASSERT_NE(doPublishWithHandle(publisher, kSiblingTrackName, siblingHandle), nullptr);
+  ForwardUpdates active;
+  ForwardUpdates sibling;
+  countForwardUpdates(activeHandle, active);
+  countForwardUpdates(siblingHandle, sibling);
+  EXPECT_TRUE(publishOkForward(publisher, kTestTrackName, activeHandle));
+  EXPECT_FALSE(publishOkForward(publisher, kSiblingTrackName, siblingHandle));
 
-  // Each track gets a forwarding and a paused subscriber. The forwarding one leaves first, then
-  // the paused one.
+  // The forwarding subscriber leaves first, then the paused one.
   auto forwarding = createMockSession();
   auto paused = createMockSession();
   uint64_t requestID = 0;
@@ -130,15 +137,47 @@ TEST_P(MoQRelayActiveTrackTest, PublishIsNotPausedWhenItsSubscribersPauseOrLeave
   removeSession(paused);
   drive();
 
-  EXPECT_EQ(activePauses.load(), 0);
-  EXPECT_GT(siblingPauses.load(), 0);
+  EXPECT_EQ(active.pauses.load(), 0);
+  EXPECT_GT(sibling.pauses.load(), 0);
 
   removeSession(publisher);
   driveIfMultiThread();
 }
 
-// A paused standby subscriber starts the flow, and the flow outlives it until the publisher ends
-// the track.
+// A paused subscriber does not start an active track PUBLISHed with FORWARD=0; a forwarding one
+// does, and the track keeps flowing once both leave.
+TEST_P(MoQRelayActiveTrackTest, Forward0PublishWaitsForAForwardingSubscriber) {
+  auto publisher = createMockSession();
+  auto handle = makePublishHandle();
+  ForwardUpdates updates;
+  countForwardUpdates(handle, updates);
+  EXPECT_FALSE(publishOkForward(publisher, kTestTrackName, handle, /*forward=*/false));
+
+  auto paused = createMockSession();
+  ASSERT_NE(subscribe(paused, kTestTrackName, RequestID(0), false, createMockConsumer()), nullptr);
+  drive();
+  EXPECT_EQ(updates.resumes.load(), 0);
+
+  auto forwarding = createMockSession();
+  ASSERT_NE(
+      subscribe(forwarding, kTestTrackName, RequestID(0), true, createMockConsumer()),
+      nullptr
+  );
+  drive();
+  EXPECT_EQ(updates.resumes.load(), 1);
+
+  removeSession(forwarding);
+  drive();
+  removeSession(paused);
+  drive();
+  EXPECT_EQ(updates.pauses.load(), 0);
+  EXPECT_EQ(updates.resumes.load(), 1);
+
+  removeSession(publisher);
+  driveIfMultiThread();
+}
+
+// A paused subscriber starts the flow, which outlives it until the publisher ends the track.
 TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesIt) {
   auto publisher = createMockSession();
   doPublishNamespace(publisher, kTestNamespace);
@@ -149,15 +188,15 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
   ok.expires = std::chrono::milliseconds(0);
   ok.groupOrder = GroupOrder::OldestFirst;
   auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
-  std::atomic<int> pauses{0};
+  ForwardUpdates updates;
   std::atomic<int> unsubscribes{0};
-  countPauses(upstreamHandle, pauses);
+  countForwardUpdates(upstreamHandle, updates);
   ON_CALL(*upstreamHandle, unsubscribe()).WillByDefault([&unsubscribes]() {
     unsubscribes.fetch_add(1);
   });
   std::shared_ptr<TrackConsumer> upstreamConsumer;
   std::atomic<bool> upstreamForward{false};
-  // Once: the later subscriber joins the same upstream subscription.
+  // Once: a later subscriber joins the same upstream subscription.
   EXPECT_CALL(*publisher, subscribe(_, _))
       .WillOnce([&](const SubscribeRequest& req, std::shared_ptr<TrackConsumer> consumer) {
         upstreamForward.store(req.forward);
@@ -175,7 +214,7 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
   removeSession(standby);
   drive();
   EXPECT_EQ(unsubscribes.load(), 0);
-  EXPECT_EQ(pauses.load(), 0);
+  EXPECT_EQ(updates.pauses.load(), 0);
 
   // Objects keep reaching the cache with no subscriber.
   auto group0 = upstreamConsumer->beginSubgroup(0, 0, 0);
@@ -217,12 +256,11 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
   EXPECT_TRUE(group1.value()->endOfSubgroup().hasValue());
   EXPECT_TRUE(driveUntil([&] { return gotGroup1.load(); }));
 
-  // The publisher ends the track.
   upstreamConsumer->publishDone(
       {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}
   );
   drive();
-  EXPECT_EQ(pauses.load(), 0);
+  EXPECT_EQ(updates.pauses.load(), 0);
 
   removeSession(viewer);
   removeSession(fetchSession);
