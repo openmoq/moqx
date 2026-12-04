@@ -114,8 +114,7 @@ TEST(PeeringObjectTest, Draft16FoldedHashFitsTrackAlias) {
       moxygen::kVersionDraft16
   );
   ASSERT_TRUE(encoded.has_value());
-  auto decoded =
-      decodePeeringDatagram(encoded->data(), encoded->size(), moxygen::kVersionDraft16);
+  auto decoded = decodePeeringDatagram(encoded->data(), encoded->size(), moxygen::kVersionDraft16);
   ASSERT_TRUE(decoded.has_value());
   EXPECT_EQ(decoded->objectId, object.objectId);
   EXPECT_EQ(decoded->payload, object.payload);

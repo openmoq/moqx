@@ -820,59 +820,58 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTra
   };
   auto installed = std::make_shared<Install>();
   const auto requestID = nextRequest_++;
-  auto install = folly::coro::co_invoke([self = shared_from_this(),
-                                         ftn,
-                                         relay,
-                                         requestID,
-                                         installed]() -> folly::coro::Task<void> {
-    ParticipantScope scope(self->asParticipant());
-    moxygen::PublishRequest pub;
-    pub.requestID = moxygen::RequestID(requestID);
-    pub.fullTrackName = ftn;
-    pub.trackAlias = moxygen::TrackAlias(requestID);
-    pub.forward = true;
-    pub.groupOrder = moxygen::GroupOrder::OldestFirst;
-    auto handle = std::make_shared<PeeringIngressHandle>(self, ftn, pub.requestID);
-    auto published = relay->createSubscriberFilter()->publish(std::move(pub), std::move(handle));
-    if (published.hasError()) {
-      installed->rejected = true;
-      installed->alreadyServed = published.error().reasonPhrase == kTrackAlreadyServed;
-      if (installed->alreadyServed) {
-        // A local subscribe already pulled this track. Keep that subscription.
+  auto install = folly::coro::co_invoke(
+      [self = shared_from_this(), ftn, relay, requestID, installed]() -> folly::coro::Task<void> {
+        ParticipantScope scope(self->asParticipant());
+        moxygen::PublishRequest pub;
+        pub.requestID = moxygen::RequestID(requestID);
+        pub.fullTrackName = ftn;
+        pub.trackAlias = moxygen::TrackAlias(requestID);
+        pub.forward = true;
+        pub.groupOrder = moxygen::GroupOrder::OldestFirst;
+        auto handle = std::make_shared<PeeringIngressHandle>(self, ftn, pub.requestID);
+        auto published =
+            relay->createSubscriberFilter()->publish(std::move(pub), std::move(handle));
+        if (published.hasError()) {
+          installed->rejected = true;
+          installed->alreadyServed = published.error().reasonPhrase == kTrackAlreadyServed;
+          if (installed->alreadyServed) {
+            // A local subscribe already pulled this track. Keep that subscription.
+            XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
+          } else {
+            XLOG(WARNING) << "moq-fabric track rejected ftn=" << safeName(ftn)
+                          << " reason=" << published.error().reasonPhrase;
+          }
+          co_return;
+        }
+        self->ingress_[ftn] = published->consumer;
         XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
-      } else {
-        XLOG(WARNING) << "moq-fabric track rejected ftn=" << safeName(ftn)
-                      << " reason=" << published.error().reasonPhrase;
+        auto reply = co_await std::move(published->reply);
+        if (reply.hasError()) {
+          if (reply.error().reasonPhrase == kTrackAlreadyServed) {
+            self->ingress_.erase(ftn);
+            installed->alreadyServed = true;
+            co_return;
+          }
+          auto consumer = self->ingress_.find(ftn);
+          if (consumer != self->ingress_.end() && consumer->second) {
+            consumer->second->publishDone(moxygen::PublishDone{
+                moxygen::RequestID(0),
+                moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+                0,
+                "moq-fabric track registration failed"
+            });
+          }
+          self->ingress_.erase(ftn);
+          installed->rejected = true;
+          XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
+                        << " reason=" << reply.error().reasonPhrase;
+          co_return;
+        }
+        // Subscribers already attached are reported on PUBLISH_OK, not a later update.
+        installed->forward = reply.value().forward;
       }
-      co_return;
-    }
-    self->ingress_[ftn] = published->consumer;
-    XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
-    auto reply = co_await std::move(published->reply);
-    if (reply.hasError()) {
-      if (reply.error().reasonPhrase == kTrackAlreadyServed) {
-        self->ingress_.erase(ftn);
-        installed->alreadyServed = true;
-        co_return;
-      }
-      auto consumer = self->ingress_.find(ftn);
-      if (consumer != self->ingress_.end() && consumer->second) {
-        consumer->second->publishDone(moxygen::PublishDone{
-            moxygen::RequestID(0),
-            moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
-            0,
-            "moq-fabric track registration failed"
-        });
-      }
-      self->ingress_.erase(ftn);
-      installed->rejected = true;
-      XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
-                    << " reason=" << reply.error().reasonPhrase;
-      co_return;
-    }
-    // Subscribers already attached are reported on PUBLISH_OK, not a later update.
-    installed->forward = reply.value().forward;
-  });
+  );
   if (deliveryExec_) {
     co_await folly::coro::co_withExecutor(
         folly::getKeepAliveToken(static_cast<folly::Executor*>(deliveryExec_.get())),
@@ -1183,20 +1182,18 @@ void MoqPeeringParticipant::postPulledEnd(
   if (!relay) {
     return;
   }
-  relay->deferOnRelay([self = weak_from_this(),
-                       ftn = std::move(ftn),
-                       generation,
-                       group,
-                       subgroup,
-                       reset]() mutable {
-    auto owner = self.lock();
-    if (!owner || !owner->namespacePullCurrent(ftn, generation)) {
-      return;
-    }
-    if (owner->peerTracks_.contains(ftn)) {
-      owner->endLocalSubgroup(ftn, group, subgroup, reset);
-    }
-  });
+  relay->deferOnRelay(
+      [self = weak_from_this(), ftn = std::move(ftn), generation, group, subgroup, reset](
+      ) mutable {
+        auto owner = self.lock();
+        if (!owner || !owner->namespacePullCurrent(ftn, generation)) {
+          return;
+        }
+        if (owner->peerTracks_.contains(ftn)) {
+          owner->endLocalSubgroup(ftn, group, subgroup, reset);
+        }
+      }
+  );
 }
 
 void MoqPeeringParticipant::postPullFinished(moxygen::FullTrackName ftn, uint64_t generation) {

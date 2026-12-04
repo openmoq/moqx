@@ -143,11 +143,8 @@ private:
       bool reset
   );
   void postPullFinished(moxygen::FullTrackName ftn, uint64_t generation);
-  void deliverPulledObject(
-      const moxygen::FullTrackName& ftn,
-      uint64_t generation,
-      PeeringObject object
-  );
+  void
+  deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, PeeringObject object);
   // generation is the publication that is ending. A newer one keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
   void sendLocalObject(const moxygen::FullTrackName& ftn, PeeringObject object);
@@ -185,9 +182,7 @@ private:
   void runOnPublisher(folly::Function<void()> fn);
   void startDeliveryThread();
   void stopDeliveryThread();
-  folly::EventBase* publisherEvb() const {
-    return deliveryEvb_.load(std::memory_order_acquire);
-  }
+  folly::EventBase* publisherEvb() const { return deliveryEvb_.load(std::memory_order_acquire); }
 
   std::shared_ptr<PeeringAnnouncer> announcer_;
   std::weak_ptr<MoqxRelay> relay_;

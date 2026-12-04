@@ -429,15 +429,15 @@ void announce(
     return;
   }
   // The delegate must not call back into the runtime. It only schedules relay work.
-  state.enqueue([name = std::move(*name), kind, encoding, withdraw](
-                    moq::fabric::PeerManager& manager
-                ) {
-    if (withdraw) {
-      manager.Withdraw(name, kind);
-    } else {
-      manager.Announce(name, kind, encoding);
-    }
-  });
+  state.enqueue(
+      [name = std::move(*name), kind, encoding, withdraw](moq::fabric::PeerManager& manager) {
+        if (withdraw) {
+          manager.Withdraw(name, kind);
+        } else {
+          manager.Announce(name, kind, encoding);
+        }
+      }
+  );
 }
 
 struct MoqPeeringRuntime::Impl {
@@ -637,9 +637,7 @@ void MoqPeeringRuntime::sendData(
   const auto ttl = impl_->state.config.objectTtlMs;
   impl_->state.enqueue([hash, priority, ttl, type, group, subgroup, bytes = std::move(bytes)](
                            moq::fabric::PeerManager& manager
-                       ) {
-    manager.SendData(hash, priority, ttl, type, group, subgroup, bytes);
-  });
+                       ) { manager.SendData(hash, priority, ttl, type, group, subgroup, bytes); });
 }
 
 void MoqPeeringRuntime::endSubgroup(
