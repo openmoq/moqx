@@ -124,19 +124,76 @@ MoqPeeringCore::~MoqPeeringCore() {
   }
 }
 
-void MoqPeeringCore::replayNamespaces(
-    const std::shared_ptr<MoqxRelay>& relay,
-    const std::shared_ptr<MoqPeeringParticipant>& participant,
-    std::vector<moxygen::TrackNamespace> namespaces
-) {
-  if (!relay || namespaces.empty()) {
+uint32_t encodingHolders(const std::map<uint8_t, uint32_t>& counts) {
+  uint32_t total = 0;
+  for (const auto& [encoding, count] : counts) {
+    (void)encoding;
+    total += count;
+  }
+  return total;
+}
+
+void retainEncoding(std::map<uint8_t, uint32_t>& counts, uint8_t encoding) {
+  if (!knownEncoding(encoding)) {
     return;
   }
-  relay->deferOnRelay([participant, namespaces = std::move(namespaces)] {
-    for (const auto& ns : namespaces) {
+  ++counts[encoding];
+}
+
+bool releaseEncoding(std::map<uint8_t, uint32_t>& counts, uint8_t encoding) {
+  auto it = counts.find(encoding);
+  if (it == counts.end()) {
+    return counts.empty();
+  }
+  if (--it->second == 0) {
+    counts.erase(it);
+  }
+  return counts.empty();
+}
+
+void MoqPeeringCore::replayPeerState(
+    const std::shared_ptr<MoqxRelay>& relay,
+    const std::shared_ptr<MoqPeeringParticipant>& participant,
+    PeerReplay replay
+) {
+  if (!relay ||
+      (replay.namespaces.empty() && replay.tracks.empty() && replay.subscriptions.empty())) {
+    return;
+  }
+  relay->deferOnRelay([participant, replay = std::move(replay)] {
+    for (const auto& ns : replay.namespaces) {
       participant->onNamespace(ns, false);
     }
+    for (const auto& ftn : replay.tracks) {
+      participant->onTrack(ftn, false);
+    }
+    for (const auto& ftn : replay.subscriptions) {
+      participant->onSubscribe(ftn);
+    }
   });
+}
+
+MoqPeeringCore::PeerReplay MoqPeeringCore::peerReplay() const {
+  PeerReplay replay;
+  for (const auto& ns : activePeerNamespaces_) {
+    auto held = peerNamespaceEncodings_.find(ns);
+    const uint32_t count =
+        held == peerNamespaceEncodings_.end() ? 0 : encodingHolders(held->second.counts);
+    for (uint32_t i = 0; i < count; ++i) {
+      replay.namespaces.push_back(ns);
+    }
+  }
+  for (const auto& [ftn, hold] : peerTrackEncodings_) {
+    const uint32_t count = encodingHolders(hold.counts);
+    for (uint32_t i = 0; i < count; ++i) {
+      replay.tracks.push_back(ftn);
+    }
+  }
+  for (const auto& [hash, ftn] : peerSubs_) {
+    (void)hash;
+    replay.subscriptions.push_back(ftn);
+  }
+  return replay;
 }
 
 void MoqPeeringCore::addRelay(const std::shared_ptr<MoqxRelay>& relay) {
@@ -160,32 +217,56 @@ void MoqPeeringCore::addRelay(const std::shared_ptr<MoqxRelay>& relay) {
     std::lock_guard<std::mutex> lock(mu_);
     // The replay is on the relay executor before this participant is visible,
     // so a live dispatch cannot queue ahead of it.
-    replayNamespaces(relay, participant, activePeerNamespaces_);
+    replayPeerState(relay, participant, peerReplay());
     participants_.push_back(participant);
     return;
   }
   // No relay executor: delivery runs inline. Stay invisible until every
-  // namespace that is still announced has been published, including one that
-  // arrives while an earlier batch is being applied.
-  std::vector<moxygen::TrackNamespace> applied;
+  // namespace, track, and peer subscribe still in force has been applied,
+  // including one that arrives while an earlier batch is being applied.
+  std::map<moxygen::TrackNamespace, uint32_t> appliedNamespaces;
+  std::map<moxygen::FullTrackName, uint32_t> appliedTracks;
+  std::vector<moxygen::FullTrackName> appliedSubscriptions;
   for (;;) {
-    std::vector<moxygen::TrackNamespace> batch;
+    PeerReplay batch;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      for (const auto& ns : activePeerNamespaces_) {
-        if (std::find(applied.begin(), applied.end(), ns) == applied.end()) {
-          batch.push_back(ns);
+      PeerReplay pending = peerReplay();
+      auto take = [](const auto& names, auto& applied, auto& out) {
+        std::map<std::decay_t<decltype(names[0])>, uint32_t> want;
+        for (const auto& name : names) {
+          ++want[name];
+        }
+        for (const auto& [name, count] : want) {
+          for (uint32_t have = applied[name]; have < count; ++have) {
+            out.push_back(name);
+            ++applied[name];
+          }
+        }
+      };
+      take(pending.namespaces, appliedNamespaces, batch.namespaces);
+      take(pending.tracks, appliedTracks, batch.tracks);
+      for (const auto& ftn : pending.subscriptions) {
+        if (std::find(appliedSubscriptions.begin(), appliedSubscriptions.end(), ftn) ==
+            appliedSubscriptions.end()) {
+          batch.subscriptions.push_back(ftn);
+          appliedSubscriptions.push_back(ftn);
         }
       }
-      if (batch.empty()) {
+      if (batch.namespaces.empty() && batch.tracks.empty() && batch.subscriptions.empty()) {
         participants_.push_back(participant);
         return;
       }
     }
-    for (const auto& ns : batch) {
+    for (const auto& ns : batch.namespaces) {
       participant->onNamespace(ns, false);
     }
-    applied.insert(applied.end(), batch.begin(), batch.end());
+    for (const auto& ftn : batch.tracks) {
+      participant->onTrack(ftn, false);
+    }
+    for (const auto& ftn : batch.subscriptions) {
+      participant->onSubscribe(ftn);
+    }
   }
 }
 
@@ -382,6 +463,28 @@ std::optional<uint8_t> MoqPeeringCore::encodingFor(
   return found;
 }
 
+std::optional<uint8_t> MoqPeeringCore::encodingForPeer(const moxygen::FullTrackName& ftn) const {
+  if (auto it = peerTrackEncodings_.find(ftn); it != peerTrackEncodings_.end()) {
+    if (it->second.counts.size() == 1) {
+      return it->second.counts.begin()->first;
+    }
+    if (!it->second.counts.empty()) {
+      return std::nullopt;
+    }
+  }
+  std::optional<uint8_t> found;
+  size_t best = 0;
+  for (const auto& [ns, hold] : peerNamespaceEncodings_) {
+    if (hold.counts.size() != 1 || !ftn.trackNamespace.startsWith(ns) ||
+        ns.trackNamespace.size() < best) {
+      continue;
+    }
+    best = ns.trackNamespace.size();
+    found = hold.counts.begin()->first;
+  }
+  return found;
+}
+
 void MoqPeeringCore::announceNamespace(const moxygen::TrackNamespace& ns, uint8_t encoding) {
   if (!knownEncoding(encoding)) {
     XLOG(WARNING) << "moq-fabric dropped a namespace announce with an unknown encoding";
@@ -391,21 +494,33 @@ void MoqPeeringCore::announceNamespace(const moxygen::TrackNamespace& ns, uint8_
   if (!runtime) {
     return;
   }
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    localNamespaces_.emplace(ns, encoding);
+  std::lock_guard<std::mutex> lock(mu_);
+  auto& publications = localNamespacePublications_[ns];
+  const bool first = publications == 0;
+  ++publications;
+  if (!first) {
+    return;
   }
+  localNamespaces_.emplace(ns, encoding);
   runtime->announceNamespace(ns.trackNamespace, encoding);
 }
 
 void MoqPeeringCore::withdrawNamespace(const moxygen::TrackNamespace& ns) {
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    localNamespaces_.erase(ns);
+  auto runtime = runtime_.lock();
+  if (!runtime) {
+    return;
   }
-  if (auto runtime = runtime_.lock()) {
-    runtime->withdrawNamespace(ns.trackNamespace);
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = localNamespacePublications_.find(ns);
+  if (it == localNamespacePublications_.end() || it->second == 0) {
+    return;
   }
+  if (--it->second > 0) {
+    return;
+  }
+  localNamespacePublications_.erase(it);
+  localNamespaces_.erase(ns);
+  runtime->withdrawNamespace(ns.trackNamespace);
 }
 
 void MoqPeeringCore::announceTrack(const moxygen::FullTrackName& ftn, uint8_t encoding) {
@@ -417,17 +532,15 @@ void MoqPeeringCore::announceTrack(const moxygen::FullTrackName& ftn, uint8_t en
   if (!runtime) {
     return;
   }
-  bool first = false;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto& publications = localTrackPublications_[ftn];
-    first = publications == 0;
-    ++publications;
-    if (first) {
-      localTracks_.emplace(ftn, encoding);
-    }
+  std::lock_guard<std::mutex> lock(mu_);
+  auto& publications = localTrackPublications_[ftn];
+  const bool first = publications == 0;
+  ++publications;
+  if (first) {
+    localTracks_.emplace(ftn, encoding);
   }
   // A second service publishing the same name keeps the announcement already sent.
+  // The command is queued before the lock is released, so a withdraw cannot pass it.
   if (first) {
     runtime->announceTrack(ftn.trackNamespace.trackNamespace, ftn.trackName, encoding);
   }
@@ -438,42 +551,36 @@ void MoqPeeringCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
   if (!runtime) {
     return;
   }
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = localTrackPublications_.find(ftn);
-    if (it == localTrackPublications_.end()) {
-      return;
-    }
-    if (it->second > 1) {
-      --it->second;
-      // Another publication is still using the announcement and its open streams.
-      return;
-    }
-    localTrackPublications_.erase(it);
-    localTracks_.erase(ftn);
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = localTrackPublications_.find(ftn);
+  if (it == localTrackPublications_.end()) {
+    return;
   }
+  if (it->second > 1) {
+    --it->second;
+    // Another publication is still using the announcement and its open streams.
+    return;
+  }
+  localTrackPublications_.erase(it);
+  localTracks_.erase(ftn);
   // The replacement publish can reuse this group before the old subgroup
   // closes. Drop the writer so the next object is a new stream, then withdraw.
-  std::vector<std::pair<uint64_t, uint64_t>> open;
+  // Both commands are queued before the lock is released.
   if (auto hash = runtime->hashTrack(ftn.trackNamespace.trackNamespace, ftn.trackName)) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto it = writers_.begin(); it != writers_.end();) {
-      if (it->first.hash != *hash) {
-        ++it;
+    for (auto writer = writers_.begin(); writer != writers_.end();) {
+      if (writer->first.hash != *hash) {
+        ++writer;
         continue;
       }
-      open.emplace_back(it->first.group, it->first.subgroup);
-      it = writers_.erase(it);
+      runtime->endSubgroup(
+          ftn.trackNamespace.trackNamespace,
+          ftn.trackName,
+          writer->first.group,
+          writer->first.subgroup,
+          true
+      );
+      writer = writers_.erase(writer);
     }
-  }
-  for (const auto& subgroup : open) {
-    runtime->endSubgroup(
-        ftn.trackNamespace.trackNamespace,
-        ftn.trackName,
-        subgroup.first,
-        subgroup.second,
-        true
-    );
   }
   runtime->withdrawTrack(ftn.trackNamespace.trackNamespace, ftn.trackName);
 }
@@ -626,18 +733,20 @@ void MoqPeeringCore::subscribeTrack(const moxygen::FullTrackName& ftn) {
     const bool first = pull.holders == 0;
     if (first) {
       pull.ftn = ftn;
+      pull.generation = ++nextPullGeneration_;
     }
     ++pull.holders;
     if (!first) {
       return;
     }
+    // Queued before the lock is released, so a later unsubscribe cannot run first.
+    runtime->subscribe(
+        ftn.trackNamespace.trackNamespace,
+        ftn.trackName,
+        moxygen::kDefaultPriority,
+        true
+    );
   }
-  runtime->subscribe(
-      ftn.trackNamespace.trackNamespace,
-      ftn.trackName,
-      moxygen::kDefaultPriority,
-      true
-  );
 }
 
 void MoqPeeringCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
@@ -649,6 +758,12 @@ void MoqPeeringCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
   if (!hash) {
     return;
   }
+  struct ResetStream {
+    uint64_t sessionId{0};
+    uint64_t streamId{0};
+    uint64_t pullGeneration{0};
+  };
+  std::vector<ResetStream> reset;
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = pulls_.find(*hash);
@@ -658,18 +773,38 @@ void MoqPeeringCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
     if (--it->second.holders > 0) {
       return;
     }
-    // The peer may still close the stream. Drop the reader now, and let a late
-    // close erase any reader that appears without delivering it to a new pull.
+    // The peer may still close the stream. Drop the reader now, and reset the
+    // subgroup that header already opened. A later pull uses a new generation.
     for (auto reader = readers_.begin(); reader != readers_.end();) {
-      if (reader->first.hash == *hash) {
-        reader = readers_.erase(reader);
-      } else {
+      if (reader->first.hash != *hash) {
         ++reader;
+        continue;
       }
+      reset.push_back(ResetStream{
+          reader->first.sessionId,
+          reader->first.streamId,
+          reader->second.pullGeneration
+      });
+      reader = readers_.erase(reader);
     }
     pulls_.erase(it);
+    runtime->unsubscribe(ftn.trackNamespace.trackNamespace, ftn.trackName);
   }
-  runtime->unsubscribe(ftn.trackNamespace.trackNamespace, ftn.trackName);
+  for (const auto& stream : reset) {
+    dispatch(
+        [ftn, stream](MoqPeeringParticipant& participant) {
+          participant.finishIngress(
+              ftn,
+              stream.sessionId,
+              stream.streamId,
+              true,
+              stream.pullGeneration,
+              true
+          );
+        },
+        true
+    );
+  }
 }
 
 void MoqPeeringCore::onPeerUp(uint64_t sessionId) {
@@ -685,6 +820,7 @@ void MoqPeeringCore::onPeerDown(uint64_t sessionId) {
     moxygen::FullTrackName ftn;
     uint64_t sessionId{0};
     uint64_t streamId{0};
+    uint64_t pullGeneration{0};
   };
   std::vector<OpenStream> open;
   bool last = false;
@@ -718,7 +854,12 @@ void MoqPeeringCore::onPeerDown(uint64_t sessionId) {
       }
       auto pull = pulls_.find(it->first.hash);
       if (pull != pulls_.end()) {
-        open.push_back(OpenStream{pull->second.ftn, it->first.sessionId, it->first.streamId});
+        open.push_back(OpenStream{
+            pull->second.ftn,
+            it->first.sessionId,
+            it->first.streamId,
+            it->second.pullGeneration
+        });
       }
       it = readers_.erase(it);
     }
@@ -731,7 +872,13 @@ void MoqPeeringCore::onPeerDown(uint64_t sessionId) {
   for (const auto& stream : open) {
     dispatch(
         [stream](MoqPeeringParticipant& participant) {
-          participant.finishIngress(stream.ftn, stream.sessionId, stream.streamId, true);
+          participant.finishIngress(
+              stream.ftn,
+              stream.sessionId,
+              stream.streamId,
+              true,
+              stream.pullGeneration
+          );
         },
         true
     );
@@ -747,12 +894,17 @@ void MoqPeeringCore::onNamespace(
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (withdrawn) {
-      std::erase(activePeerNamespaces_, ns);
-      peerNamespaceEncodings_.erase(ns);
-    } else {
-      if (knownEncoding(encoding)) {
-        peerNamespaceEncodings_.insert_or_assign(ns, encoding);
+      auto held = peerNamespaceEncodings_.find(ns);
+      const bool gone =
+          held == peerNamespaceEncodings_.end() || releaseEncoding(held->second.counts, encoding);
+      if (held != peerNamespaceEncodings_.end() && gone) {
+        peerNamespaceEncodings_.erase(held);
       }
+      if (gone) {
+        std::erase(activePeerNamespaces_, ns);
+      }
+    } else {
+      retainEncoding(peerNamespaceEncodings_[ns].counts, encoding);
       if (std::find(activePeerNamespaces_.begin(), activePeerNamespaces_.end(), ns) ==
           activePeerNamespaces_.end()) {
         activePeerNamespaces_.push_back(ns);
@@ -774,9 +926,12 @@ void MoqPeeringCore::onTrack(
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (withdrawn) {
-      peerTrackEncodings_.erase(ftn);
-    } else if (knownEncoding(encoding)) {
-      peerTrackEncodings_.insert_or_assign(ftn, encoding);
+      auto held = peerTrackEncodings_.find(ftn);
+      if (held != peerTrackEncodings_.end() && releaseEncoding(held->second.counts, encoding)) {
+        peerTrackEncodings_.erase(held);
+      }
+    } else {
+      retainEncoding(peerTrackEncodings_[ftn].counts, encoding);
     }
   }
   dispatch([ftn = std::move(ftn), withdrawn](MoqPeeringParticipant& participant) {
@@ -832,8 +987,10 @@ void MoqPeeringCore::onData(
   moxygen::FullTrackName ftn;
   std::optional<PeeringObject> datagram;
   std::vector<PeeringStreamReader::Event> events;
-  bool replaced = false;
   bool broken = false;
+  uint64_t pullGeneration = 0;
+  std::optional<uint64_t> replacedGeneration;
+  std::optional<uint64_t> brokenGeneration;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (!armed_) {
@@ -844,7 +1001,8 @@ void MoqPeeringCore::onData(
       return;
     }
     ftn = it->second.ftn;
-    const auto encoding = encodingFor(ftn, peerTrackEncodings_, peerNamespaceEncodings_);
+    pullGeneration = it->second.generation;
+    const auto encoding = encodingForPeer(ftn);
     const auto version = encoding ? moqtVersion(*encoding) : std::nullopt;
     if (!version) {
       XLOG(WARNING) << "moq-fabric dropped peer data with no announce encoding";
@@ -859,34 +1017,50 @@ void MoqPeeringCore::onData(
     } else {
       const ReaderKey key{sessionId, trackHash, *streamId};
       if (isNewStream) {
-        replaced = readers_.contains(key);
-        readers_[key] = std::make_unique<PeeringStreamReader>(*version);
+        auto existing = readers_.find(key);
+        if (existing != readers_.end()) {
+          replacedGeneration = existing->second.pullGeneration;
+        }
+        readers_[key] =
+            IngressReader{std::make_unique<PeeringStreamReader>(*version), pullGeneration, ftn};
       }
       auto reader = readers_.find(key);
       if (reader == readers_.end()) {
         XLOG(WARNING) << "moq-fabric dropped stream bytes with no open stream";
         return;
       }
-      if (!reader->second->ingest(bytes.data(), bytes.size(), false)) {
+      if (!reader->second.parser->ingest(bytes.data(), bytes.size(), false)) {
+        brokenGeneration = reader->second.pullGeneration;
         readers_.erase(reader);
         broken = true;
         XLOG(WARNING) << "moq-fabric dropped a stream that could not be decoded";
       } else {
-        events = reader->second->take();
+        events = reader->second.parser->take();
       }
     }
   }
-  if (streamId && (replaced || broken)) {
+  if (streamId && replacedGeneration) {
     const uint64_t id = *streamId;
+    const uint64_t generation = *replacedGeneration;
     dispatch(
-        [ftn, sessionId, id](MoqPeeringParticipant& participant) {
-          participant.finishIngress(ftn, sessionId, id, true);
+        [ftn, sessionId, id, generation](MoqPeeringParticipant& participant) {
+          participant.finishIngress(ftn, sessionId, id, true, generation);
         },
         true
     );
-    if (broken) {
-      return;
-    }
+  }
+  if (streamId && brokenGeneration && brokenGeneration != replacedGeneration) {
+    const uint64_t id = *streamId;
+    const uint64_t generation = *brokenGeneration;
+    dispatch(
+        [ftn, sessionId, id, generation](MoqPeeringParticipant& participant) {
+          participant.finishIngress(ftn, sessionId, id, true, generation);
+        },
+        true
+    );
+  }
+  if (broken) {
+    return;
   }
   if (datagram) {
     dispatch(
@@ -902,9 +1076,9 @@ void MoqPeeringCore::onData(
   const uint64_t id = *streamId;
   for (auto& event : events) {
     dispatch(
-        [ftn, sessionId, id, event = std::move(event)](MoqPeeringParticipant& participant) {
-          participant.acceptEvent(ftn, sessionId, id, event);
-        },
+        [ftn, sessionId, id, pullGeneration, event = std::move(event)](
+            MoqPeeringParticipant& participant
+        ) { participant.acceptEvent(ftn, sessionId, id, event, pullGeneration); },
         true
     );
   }
@@ -918,6 +1092,7 @@ void MoqPeeringCore::onStreamClosed(
 ) {
   moxygen::FullTrackName ftn;
   std::vector<PeeringStreamReader::Event> events;
+  uint64_t pullGeneration = 0;
   bool known = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -928,30 +1103,33 @@ void MoqPeeringCore::onStreamClosed(
     if (reader == readers_.end()) {
       return;
     }
+    pullGeneration = reader->second.pullGeneration;
+    ftn = reader->second.ftn;
     auto it = pulls_.find(trackHash);
     // The last pull already ended. Drop the reader and do not deliver the
-    // tail into a pull that was acquired later.
+    // tail into a pull that was acquired later. Still reset this generation.
     if (it == pulls_.end()) {
       readers_.erase(reader);
-      return;
-    }
-    ftn = it->second.ftn;
-    known = true;
-    const bool parsed = !reset && reader->second->ingest(nullptr, 0, true);
-    if (parsed) {
-      events = reader->second->take();
-    } else if (!reset) {
       reset = true;
+      known = true;
+    } else {
+      known = true;
+      const bool parsed = !reset && reader->second.parser->ingest(nullptr, 0, true);
+      if (parsed) {
+        events = reader->second.parser->take();
+      } else if (!reset) {
+        reset = true;
+      }
+      readers_.erase(reader);
     }
-    readers_.erase(reader);
   }
   if (!known) {
     return;
   }
   if (reset) {
     dispatch(
-        [ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
-          participant.finishIngress(ftn, sessionId, streamId, true);
+        [ftn, sessionId, streamId, pullGeneration](MoqPeeringParticipant& participant) {
+          participant.finishIngress(ftn, sessionId, streamId, true, pullGeneration);
         },
         true
     );
@@ -959,15 +1137,15 @@ void MoqPeeringCore::onStreamClosed(
   }
   for (auto& event : events) {
     dispatch(
-        [ftn, sessionId, streamId, event = std::move(event)](MoqPeeringParticipant& participant) {
-          participant.acceptEvent(ftn, sessionId, streamId, event);
-        },
+        [ftn, sessionId, streamId, pullGeneration, event = std::move(event)](
+            MoqPeeringParticipant& participant
+        ) { participant.acceptEvent(ftn, sessionId, streamId, event, pullGeneration); },
         true
     );
   }
   dispatch(
-      [ftn, sessionId, streamId](MoqPeeringParticipant& participant) {
-        participant.finishIngress(ftn, sessionId, streamId, false);
+      [ftn, sessionId, streamId, pullGeneration](MoqPeeringParticipant& participant) {
+        participant.finishIngress(ftn, sessionId, streamId, false, pullGeneration);
       },
       true
   );

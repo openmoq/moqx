@@ -641,6 +641,7 @@ void MoqPeeringParticipant::detach() {
       self->pullConsumers_.clear();
       self->ingressStreams_.clear();
       self->ingressGeneration_.clear();
+      self->retiredPullGeneration_.clear();
     });
     if (auto relay = self->relay_.lock()) {
       // The ingress forwarder's executor dies with the delivery thread. Drop
@@ -747,7 +748,11 @@ void MoqPeeringParticipant::onTrack(moxygen::FullTrackName ftn, bool withdrawn) 
     }
     trackSources_.erase(it);
     originated_.erase(ftn);
-    unpull(ftn);
+    // A local subscribe that already pulled this name keeps its fabric subscription.
+    // The injected publication did not own that pull.
+    if (!hasLocalSubscription(ftn)) {
+      unpull(ftn);
+    }
     dropPeerTrack(ftn);
     return;
   }
@@ -805,12 +810,26 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTra
   if (!trackSources_.contains(ftn) || originated_.contains(ftn)) {
     co_return;
   }
-  originated_.insert(ftn);
+  const uint64_t attempt = nextOriginated_++;
+  originated_.emplace(ftn, attempt);
+  auto ownsAttempt = [&] {
+    auto it = originated_.find(ftn);
+    return it != originated_.end() && it->second == attempt;
+  };
+  auto releaseAttempt = [&] {
+    auto it = originated_.find(ftn);
+    if (it != originated_.end() && it->second == attempt) {
+      originated_.erase(it);
+    }
+  };
   co_await publishPeerNamespace(ftn.trackNamespace);
   auto relay = relay_.lock();
-  if (!relay || !originated_.contains(ftn) || !trackSources_.contains(ftn)) {
-    originated_.erase(ftn);
-    dropPeerTrack(ftn);
+  if (!relay || !ownsAttempt() || !trackSources_.contains(ftn)) {
+    releaseAttempt();
+    // A newer attempt owns the name. Leave its consumer in place.
+    if (!originated_.contains(ftn)) {
+      dropPeerTrack(ftn);
+    }
     co_return;
   }
   struct Install {
@@ -881,11 +900,13 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTra
     co_await std::move(install);
   }
   if (installed->rejected && !installed->alreadyServed) {
-    originated_.erase(ftn);
+    releaseAttempt();
     co_return;
   }
-  if (!originated_.contains(ftn)) {
-    dropPeerTrack(ftn);
+  if (!ownsAttempt()) {
+    if (!originated_.contains(ftn)) {
+      dropPeerTrack(ftn);
+    }
     co_return;
   }
   if (installed->forward) {
@@ -1222,8 +1243,15 @@ void MoqPeeringParticipant::deliverPulledObject(
   if (!namespacePullCurrent(ftn, generation)) {
     return;
   }
-  writeObject(ftn, object);
-  if (peerTracks_.contains(ftn)) {
+  const bool forwardToPeer = peerTracks_.contains(ftn);
+  // ingress_ is owned by the publisher executor. The pull check above stays here.
+  if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
+    auto self = shared_from_this();
+    evb->runInEventBaseThread([self, ftn, object] { self->writeObject(ftn, object); });
+  } else {
+    writeObject(ftn, object);
+  }
+  if (forwardToPeer) {
     sendLocalObject(ftn, std::move(object));
   }
 }
@@ -1573,18 +1601,22 @@ void MoqPeeringParticipant::acceptEvent(
     const moxygen::FullTrackName& ftn,
     uint64_t sessionId,
     uint64_t streamId,
-    const PeeringStreamReader::Event& event
+    const PeeringStreamReader::Event& event,
+    uint64_t pullGeneration
 ) {
   if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
     auto self = shared_from_this();
-    evb->runInEventBaseThread([self, ftn, sessionId, streamId, event] {
-      self->acceptEvent(ftn, sessionId, streamId, event);
+    evb->runInEventBaseThread([self, ftn, sessionId, streamId, event, pullGeneration] {
+      self->acceptEvent(ftn, sessionId, streamId, event, pullGeneration);
     });
+    return;
+  }
+  if (pullGenerationRetired(ftn, pullGeneration)) {
     return;
   }
   const IngressStreamKey key{sessionId, ftn, streamId};
   if (event.kind == PeeringStreamReader::Event::Kind::End) {
-    finishIngress(ftn, sessionId, streamId, false);
+    finishIngress(ftn, sessionId, streamId, false, pullGeneration);
     return;
   }
   if (event.kind == PeeringStreamReader::Event::Kind::Subgroup) {
@@ -1600,6 +1632,7 @@ void MoqPeeringParticipant::acceptEvent(
     stream.options = options;
     const IngressGenKey genKey{ftn, event.object.group, event.object.subgroup};
     stream.generation = ++ingressGeneration_[genKey];
+    stream.pullGeneration = pullGeneration;
     for (const auto& track : ingressTargets(ftn)) {
       auto subgroup = track->beginSubgroup(
           event.object.group,
@@ -1681,29 +1714,64 @@ void MoqPeeringParticipant::acceptEvent(
   }
   if (delivered && (event.fin || status == moxygen::ObjectStatus::END_OF_GROUP ||
                     status == moxygen::ObjectStatus::END_OF_TRACK)) {
+    const auto group = streams->second.group;
+    const auto subgroup = streams->second.subgroup;
     ingressStreams_.erase(key);
+    retireIngressGeneration(ftn, group, subgroup);
   }
+}
+
+bool MoqPeeringParticipant::pullGenerationRetired(
+    const moxygen::FullTrackName& ftn,
+    uint64_t generation
+) const {
+  auto it = retiredPullGeneration_.find(ftn);
+  return it != retiredPullGeneration_.end() && generation <= it->second;
+}
+
+void MoqPeeringParticipant::retireIngressGeneration(
+    const moxygen::FullTrackName& ftn,
+    uint64_t group,
+    uint64_t subgroup
+) {
+  for (const auto& [key, stream] : ingressStreams_) {
+    if (key.name == ftn && stream.group == group && stream.subgroup == subgroup) {
+      return;
+    }
+  }
+  ingressGeneration_.erase(IngressGenKey{ftn, group, subgroup});
 }
 
 void MoqPeeringParticipant::finishIngress(
     const moxygen::FullTrackName& ftn,
     uint64_t sessionId,
     uint64_t streamId,
-    bool reset
+    bool reset,
+    uint64_t pullGeneration,
+    bool endPull
 ) {
   if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
     auto self = shared_from_this();
-    evb->runInEventBaseThread([self, ftn, sessionId, streamId, reset] {
-      self->finishIngress(ftn, sessionId, streamId, reset);
+    evb->runInEventBaseThread([self, ftn, sessionId, streamId, reset, pullGeneration, endPull] {
+      self->finishIngress(ftn, sessionId, streamId, reset, pullGeneration, endPull);
     });
     return;
   }
+  if (endPull) {
+    auto& retired = retiredPullGeneration_[ftn];
+    if (pullGeneration > retired) {
+      retired = pullGeneration;
+    }
+  }
   auto it = ingressStreams_.find(IngressStreamKey{sessionId, ftn, streamId});
-  if (it == ingressStreams_.end()) {
+  if (it == ingressStreams_.end() || it->second.pullGeneration != pullGeneration) {
     return;
   }
+  const auto group = it->second.group;
+  const auto subgroup = it->second.subgroup;
   auto consumers = std::move(it->second.consumers);
   ingressStreams_.erase(it);
+  retireIngressGeneration(ftn, group, subgroup);
   for (const auto& consumer : consumers) {
     if (!consumer) {
       continue;

@@ -59,8 +59,14 @@ CallingThreadExecutor& callingThreadExecutor() {
 // is still open. With no subgroup, removal fires onEmpty immediately, and
 // that path unsubscribes or sends the forward update itself.
 void dropForward(const std::shared_ptr<moxygen::MoQForwarder::Subscriber>& subscriber) {
-  if (!subscriber || subscriber->passive || !subscriber->shouldForward || !subscriber->forwarder ||
-      subscriber->subgroups.empty()) {
+  if (!subscriber || subscriber->passive || !subscriber->shouldForward || !subscriber->forwarder) {
+    return;
+  }
+  // A subscriber with no subgroup of its own can still be the last reader of a
+  // publisher subgroup that is keeping onEmpty waiting. Pause that publisher.
+  // Someone else still forwarding does not need a pause from this removal.
+  const bool lastForwarding = subscriber->forwarder->numForwardingSubscribers() == 1;
+  if (subscriber->subgroups.empty() && !lastForwarding) {
     return;
   }
   moxygen::RequestUpdate update;
@@ -3266,6 +3272,11 @@ void MoqxRelay::forwardChangedImpl(
   }
   if (!upstreamView->upstreamLive) {
     XLOG(DBG4) << "Ignoring forward change for " << ftn << " - publisher terminated";
+    return;
+  }
+  // The last subscribe reader is about to unsubscribe this upstream from onEmpty.
+  // A forward=false update there is a second request on the same handle.
+  if (!forward && !upstreamView->isPublish && source->subscriberCount() <= 1) {
     return;
   }
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;

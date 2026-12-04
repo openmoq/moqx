@@ -12,7 +12,9 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #include <moq/fabric/peer_manager.h>
@@ -139,6 +141,9 @@ constexpr size_t kMaxNameElements = 64;
 constexpr size_t kMaxNameBytes = 4096;
 // Version-1 object header is 32 bytes. The payload cap is 1MiB.
 constexpr size_t kMaxObjectBytes = (1u << 20) + 4096;
+// Object closures wait here while a sequence-file write runs. Control commands
+// are not counted and are never dropped.
+constexpr size_t kMaxQueuedObjectBytes = 8u << 20;
 
 std::optional<std::vector<std::string>>
 namespaceFromBytes(const std::vector<std::vector<uint8_t>>& raw) {
@@ -230,9 +235,24 @@ struct RuntimeState {
   // Subscribe and unsubscribe write a sequence file. That work stays off the
   // relay executor, and object sends use the same queue so they are not stuck
   // behind the write on the relay thread. One thread keeps each track in order.
+  struct Call {
+    std::function<void(moq::fabric::PeerManager&)> fn;
+    size_t bytes{0};
+  };
+  struct SubgroupKey {
+    uint64_t hash{0};
+    uint64_t group{0};
+    uint64_t subgroup{0};
+    bool operator<(const SubgroupKey& other) const {
+      return std::tie(hash, group, subgroup) < std::tie(other.hash, other.group, other.subgroup);
+    }
+  };
   std::mutex callMu;
   std::condition_variable callCv;
-  std::queue<std::function<void(moq::fabric::PeerManager&)>> callQueue;
+  std::queue<Call> callQueue;
+  size_t queuedBytes{0};
+  // A dropped object leaves the subgroup reset until the next header.
+  std::set<SubgroupKey> resetSubgroups;
   bool callStop{false};
   std::thread calls;
 
@@ -240,13 +260,48 @@ struct RuntimeState {
     calls = std::thread([this] { runCalls(); });
   }
 
-  void enqueue(std::function<void(moq::fabric::PeerManager&)> fn) {
+  void enqueue(std::function<void(moq::fabric::PeerManager&)> fn, size_t bytes = 0) {
     {
       std::lock_guard<std::mutex> lock(callMu);
       if (callStop) {
         return;
       }
-      callQueue.push(std::move(fn));
+      queuedBytes += bytes;
+      callQueue.push(Call{std::move(fn), bytes});
+    }
+    callCv.notify_one();
+  }
+
+  // Caller does not hold callMu. A full queue drops this object. A stream drop
+  // resets that subgroup once; later objects wait for a new header.
+  void enqueueSend(
+      std::function<void(moq::fabric::PeerManager&)> send,
+      std::function<void(moq::fabric::PeerManager&)> reset,
+      size_t bytes,
+      bool header,
+      bool datagram,
+      SubgroupKey key
+  ) {
+    {
+      std::lock_guard<std::mutex> lock(callMu);
+      if (callStop) {
+        return;
+      }
+      if (!datagram && !header && resetSubgroups.contains(key)) {
+        return;
+      }
+      if (!datagram && header) {
+        resetSubgroups.erase(key);
+      }
+      if (queuedBytes + bytes > kMaxQueuedObjectBytes) {
+        if (!datagram && resetSubgroups.insert(key).second) {
+          callQueue.push(Call{std::move(reset), 0});
+          callCv.notify_one();
+        }
+        return;
+      }
+      queuedBytes += bytes;
+      callQueue.push(Call{std::move(send), bytes});
     }
     callCv.notify_one();
   }
@@ -274,8 +329,10 @@ struct RuntimeState {
         if (callQueue.empty()) {
           return;
         }
-        fn = std::move(callQueue.front());
+        auto call = std::move(callQueue.front());
         callQueue.pop();
+        queuedBytes -= call.bytes;
+        fn = std::move(call.fn);
       }
       std::lock_guard<std::mutex> lock(mu);
       if (manager && fn) {
@@ -635,9 +692,21 @@ void MoqPeeringRuntime::sendData(
     type = moq::fabric::DataType::kNewStream;
   }
   const auto ttl = impl_->state.config.objectTtlMs;
-  impl_->state.enqueue([hash, priority, ttl, type, group, subgroup, bytes = std::move(bytes)](
-                           moq::fabric::PeerManager& manager
-                       ) { manager.SendData(hash, priority, ttl, type, group, subgroup, bytes); });
+  const bool datagram = type == moq::fabric::DataType::kDatagram;
+  const bool header = datagram || type == moq::fabric::DataType::kNewStream;
+  const size_t size = bytes->size();
+  impl_->state.enqueueSend(
+      [hash, priority, ttl, type, group, subgroup, bytes = std::move(bytes)](
+          moq::fabric::PeerManager& manager
+      ) { manager.SendData(hash, priority, ttl, type, group, subgroup, bytes); },
+      [hash, group, subgroup](moq::fabric::PeerManager& manager) {
+        manager.EndSubgroup(hash, group, subgroup, true);
+      },
+      size,
+      header,
+      datagram,
+      RuntimeState::SubgroupKey{hash, group, subgroup}
+  );
 }
 
 void MoqPeeringRuntime::endSubgroup(

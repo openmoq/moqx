@@ -93,12 +93,19 @@ public:
 private:
   // delivery posts object writes to the publisher executor. Control stays on relayExec_.
   void dispatch(std::function<void(MoqPeeringParticipant&)> fn, bool delivery = false);
-  // Queues ns announcements on relay ahead of any later live event for participant.
-  void replayNamespaces(
+  struct PeerReplay {
+    std::vector<moxygen::TrackNamespace> namespaces;
+    std::vector<moxygen::FullTrackName> tracks;
+    std::vector<moxygen::FullTrackName> subscriptions;
+  };
+  // Queues the snapshot on relay ahead of any later live event for participant.
+  void replayPeerState(
       const std::shared_ptr<MoqxRelay>& relay,
       const std::shared_ptr<MoqPeeringParticipant>& participant,
-      std::vector<moxygen::TrackNamespace> namespaces
+      PeerReplay replay
   );
+  // Caller holds mu_. One onNamespace/onTrack per source still announced.
+  PeerReplay peerReplay() const;
   // Caller holds mu_. The longest matching namespace is used when the track has none.
   // encoding is the publisher draft: 16, 18, or 22. moqt-23 is not supported yet.
   std::optional<uint8_t> encodingFor(
@@ -106,6 +113,9 @@ private:
       const std::map<moxygen::FullTrackName, uint8_t>& tracks,
       const std::map<moxygen::TrackNamespace, uint8_t>& namespaces
   ) const;
+  // Caller holds mu_. One draft is returned. Several remaining drafts cannot be
+  // chosen: peer data does not carry the source.
+  std::optional<uint8_t> encodingForPeer(const moxygen::FullTrackName& ftn) const;
 
   std::weak_ptr<peering::MoqPeeringRuntime> runtime_;
   moxygen::SessionId sessionId_{makeSessionId()};
@@ -117,18 +127,25 @@ private:
   struct TrackPull {
     moxygen::FullTrackName ftn;
     uint32_t holders{0};
+    // Identifies this acquire. A reset for an older acquire must not close the next one.
+    uint64_t generation{0};
   };
   std::map<uint64_t, TrackPull> pulls_;
+  uint64_t nextPullGeneration_{0};
   // First encoding for a local publish. SendData uses it. A later announce does not replace it.
   std::map<moxygen::FullTrackName, uint8_t> localTracks_;
   // Local publications that have announced this track and not yet withdrawn it.
   // One service ending must not withdraw the track while another still publishes it.
-  std::map<moxygen::FullTrackName, int> localTrackPublications_;
+  std::map<moxygen::FullTrackName, uint32_t> localTrackPublications_;
   std::map<moxygen::TrackNamespace, uint8_t> localNamespaces_;
-  // Draft of the current peer publication. A withdraw drops it so the next
-  // announce of that name can carry a different draft.
-  std::map<moxygen::FullTrackName, uint8_t> peerTrackEncodings_;
-  std::map<moxygen::TrackNamespace, uint8_t> peerNamespaceEncodings_;
+  std::map<moxygen::TrackNamespace, uint32_t> localNamespacePublications_;
+  // Drafts of peer sources that are still announced. A withdraw drops only that
+  // source's draft. The name stays while another source remains.
+  struct EncodingHold {
+    std::map<uint8_t, uint32_t> counts;
+  };
+  std::map<moxygen::FullTrackName, EncodingHold> peerTrackEncodings_;
+  std::map<moxygen::TrackNamespace, EncodingHold> peerNamespaceEncodings_;
   // Namespaces peers have announced and not withdrawn, in announce order.
   std::vector<moxygen::TrackNamespace> activePeerNamespaces_;
   struct StreamKey {
@@ -150,7 +167,12 @@ private:
              std::tie(other.sessionId, other.hash, other.streamId);
     }
   };
-  std::map<ReaderKey, std::unique_ptr<PeeringStreamReader>> readers_;
+  struct IngressReader {
+    std::unique_ptr<PeeringStreamReader> parser;
+    uint64_t pullGeneration{0};
+    moxygen::FullTrackName ftn;
+  };
+  std::map<ReaderKey, IngressReader> readers_;
   bool armed_{false};
   // Session ids that have reached connected. Empty means the next subgroup
   // object has to open a new stream: the previous one died with the session.

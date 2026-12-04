@@ -65,8 +65,8 @@ public:
   void onTrack(moxygen::FullTrackName ftn, bool withdrawn);
   void onSubscribe(const moxygen::FullTrackName& ftn);
   void onUnsubscribe(const moxygen::FullTrackName& ftn);
-  // Queues fn on the local-forwarder publisher executor.
-  // Returns false when that executor is not running; the caller keeps fn.
+  // Queues fn on the local-forwarder publisher executor. fn is taken by value.
+  // False means it was not queued. The caller does not get fn back.
   bool postPublisher(folly::Function<void()> fn);
 
   void deliverObject(const moxygen::FullTrackName& ftn, const PeeringObject& object);
@@ -75,13 +75,16 @@ public:
       const moxygen::FullTrackName& ftn,
       uint64_t sessionId,
       uint64_t streamId,
-      const PeeringStreamReader::Event& event
+      const PeeringStreamReader::Event& event,
+      uint64_t pullGeneration = 0
   );
   void finishIngress(
       const moxygen::FullTrackName& ftn,
       uint64_t sessionId,
       uint64_t streamId,
-      bool reset
+      bool reset,
+      uint64_t pullGeneration = 0,
+      bool endPull = false
   );
 
   using moxygen::Publisher::NamespacePublishHandle::namespaceMsg;
@@ -174,6 +177,10 @@ private:
       uint64_t objectId,
       bool firstObject
   );
+  bool pullGenerationRetired(const moxygen::FullTrackName& ftn, uint64_t generation) const;
+  // Drops the generation once no stream of this subgroup is left.
+  void
+  retireIngressGeneration(const moxygen::FullTrackName& ftn, uint64_t group, uint64_t subgroup);
 
   Participant asParticipant() const;
 
@@ -219,6 +226,8 @@ private:
     bool delivered{false};
     moxygen::BeginSubgroupOptions options{};
     std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> consumers;
+    // Pull acquire that opened this stream. An older reset does not close a later one.
+    uint64_t pullGeneration{0};
   };
   // QUIC stream ids are reused across peering sessions, so the session is part of the key.
   struct IngressStreamKey {
@@ -241,11 +250,15 @@ private:
     }
   };
   std::map<IngressGenKey, uint64_t> ingressGeneration_;
+  // Highest pull generation whose streams were reset, per track.
+  std::map<moxygen::FullTrackName, uint64_t> retiredPullGeneration_;
   // Peer announces still in force. A withdraw removes the inject only at zero,
   // so an announce-before-withdraw replacement stays up.
   std::map<moxygen::TrackNamespace, uint32_t> namespaceSources_;
   std::map<moxygen::FullTrackName, uint32_t> trackSources_;
-  std::set<moxygen::FullTrackName> originated_;
+  // Attempt that currently owns the injected name. A rejected install clears only its own.
+  std::map<moxygen::FullTrackName, uint64_t> originated_;
+  uint64_t nextOriginated_{1};
   std::set<moxygen::FullTrackName> pulled_;
   // Peered subscribes that still want a track. Used to pull a PUBLISH_NAMESPACE client.
   std::set<moxygen::FullTrackName> peerTracks_;
