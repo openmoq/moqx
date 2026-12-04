@@ -16,6 +16,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace openmoq::moqx::test {
 
@@ -178,6 +179,9 @@ TEST_P(MoQRelayTest, PeeringReplaysActiveNamespacesOnRelayAdd) {
   }
   auto added = std::make_shared<MoqxRelay>(config::CacheConfig{}, "added", std::move(relayExec));
   added->setAllowedNamespacePrefix(kAllowedPrefix);
+  if (!relayEvb_) {
+    added->bindSessionExecutor(sessionExec(), nullptr, true);
+  }
   core->addRelay(added);
   core->onNamespace(std::vector<std::string>(addedLater.trackNamespace), 18, false);
 
@@ -1243,6 +1247,28 @@ TEST_P(MoQRelayTest, PeeringOpenSubgroupDisconnectUnpulls) {
   if (exec_) {
     exec_->drive();
   }
+}
+
+// A fabric callback that arrives before the single-thread session executor
+// exists must not touch relay state on the peering thread.
+TEST(MoqxRelayDefer, SingleThreadQueuesUntilSessionExecutor) {
+  auto relay = std::make_shared<MoqxRelay>();
+  auto exec = std::make_shared<TestMoQExecutor>();
+  std::atomic<int> ran{0};
+  std::thread foreign([&] { relay->deferOnRelay([&] { ran.fetch_add(1); }); });
+  foreign.join();
+  EXPECT_EQ(ran.load(), 0);
+
+  relay->bindSessionExecutor(static_cast<folly::DrivableExecutor*>(exec.get()), nullptr, false);
+  EXPECT_EQ(ran.load(), 0);
+  exec->drive();
+  EXPECT_EQ(ran.load(), 1);
+
+  std::thread later([&] { relay->deferOnRelay([&] { ran.fetch_add(1); }); });
+  later.join();
+  EXPECT_EQ(ran.load(), 1);
+  exec->drive();
+  EXPECT_EQ(ran.load(), 2);
 }
 
 } // namespace openmoq::moqx::test

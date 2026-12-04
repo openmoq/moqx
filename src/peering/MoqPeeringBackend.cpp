@@ -156,7 +156,7 @@ void MoqPeeringCore::addRelay(const std::shared_ptr<MoqxRelay>& relay) {
   // before the replay so the participant's executor exists when the namespaces
   // are published.
   participant->attach();
-  if (relay->getRelayExec()) {
+  if (!relay->runsRelayWorkInline()) {
     std::lock_guard<std::mutex> lock(mu_);
     // The replay is on the relay executor before this participant is visible,
     // so a live dispatch cannot queue ahead of it.

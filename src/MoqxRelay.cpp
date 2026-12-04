@@ -712,18 +712,71 @@ void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
   }
 }
 
+void MoqxRelay::bindSessionExecutor(
+    folly::Executor* exec,
+    std::shared_ptr<folly::Executor> keep,
+    bool inlineOnCaller
+) {
+  if (!exec || relayExec_) {
+    return;
+  }
+  std::vector<folly::Function<void()>> pending;
+  {
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    if (sessionExec_) {
+      return;
+    }
+    ownedSessionExec_ = std::move(keep);
+    sessionExec_ = exec;
+    if (inlineOnCaller) {
+      sessionThread_ = std::this_thread::get_id();
+    }
+    pending = std::move(pendingOnRelay_);
+  }
+  for (auto& queued : pending) {
+    if (inlineOnCaller) {
+      queued();
+    } else {
+      exec->add(std::move(queued));
+    }
+  }
+}
+
+bool MoqxRelay::runsRelayWorkInline() const {
+  if (relayExec_) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(sessionExecMu_);
+  if (!sessionExec_) {
+    return true;
+  }
+  return sessionThread_ && *sessionThread_ == std::this_thread::get_id();
+}
+
 void MoqxRelay::deferOnRelay(folly::Function<void()> fn) {
   // Peering callbacks arrive on a peering thread. runInLoop() is only valid on
   // the EventBase thread, so a foreign caller has to use the thread-safe hop.
-  if (auto* exec = relayExec()) {
-    exec->add(std::move(fn));
+  if (relayExec_) {
+    relayExec_->add(std::move(fn));
     return;
   }
-  if (relayEvb_) {
-    relayEvb_->runInEventBaseThread(std::move(fn));
+  folly::Executor* exec = nullptr;
+  bool inlineHere = false;
+  {
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    if (!sessionExec_) {
+      // No session thread yet. Queue instead of touching relay state here.
+      pendingOnRelay_.push_back(std::move(fn));
+      return;
+    }
+    exec = sessionExec_;
+    inlineHere = sessionThread_ && *sessionThread_ == std::this_thread::get_id();
+  }
+  if (inlineHere) {
+    fn();
     return;
   }
-  fn();
+  exec->add(std::move(fn));
 }
 
 // Validates a publish namespace against allowedNamespacePrefix_ (UNINTERESTED)

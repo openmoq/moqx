@@ -43,6 +43,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace openmoq::moqx {
@@ -174,6 +175,18 @@ public:
   ~MoqxRelay() override = default;
 
   folly::Executor* getRelayExec() const { return relayExec_; }
+
+  // Single-thread mode has no relay executor. Peering callbacks queue until this
+  // publishes the session executor. inlineOnCaller drains the queue on this
+  // thread, which must be the session thread. Otherwise the queue is posted to
+  // exec. keep owns exec when the caller does not.
+  void bindSessionExecutor(
+      folly::Executor* exec,
+      std::shared_ptr<folly::Executor> keep = nullptr,
+      bool inlineOnCaller = false
+  );
+  // True when deferOnRelay runs on this thread. False when it posts elsewhere.
+  bool runsRelayWorkInline() const;
   // Local-forwarder mode fans object delivery out on the publisher's executor.
   bool usesLocalForwarders() const { return mode() == Mode::LocalForwarder; }
   const std::string& getRelayID() const { return relayID_; }
@@ -684,17 +697,28 @@ private:
   folly::EventBase* relayEvb_{nullptr}; // relayExec_'s EventBase
   // Key for the relay chain's channel on each publisher forwarder.
   const moxygen::SessionId relayChannelId_{makeSessionId()};
-  // Only set in single-threaded mode (relayExec_ == null); used as the
-  // coroutine start executor for fire-and-forget tasks like doSubscribeUpdate.
+  // Single-thread mode. Published once, under sessionExecMu_, before peering
+  // callbacks can touch relay state. sessionThread_ is set when that publish
+  // happens on the session thread, so later callbacks there can run inline.
+  mutable std::mutex sessionExecMu_;
+  std::shared_ptr<folly::Executor> ownedSessionExec_;
   folly::Executor* sessionExec_{nullptr};
+  std::optional<std::thread::id> sessionThread_;
+  std::vector<folly::Function<void()>> pendingOnRelay_;
 
   void maybeSetSessionExec(const ParticipantInfo& requester) {
-    if (!relayExec_ && !sessionExec_) {
-      sessionExec_ = requester.executor;
+    if (!relayExec_ && requester.executor) {
+      bindSessionExecutor(requester.executor, nullptr, true);
     }
   }
 
-  folly::Executor* relayExec() const { return relayExec_ ? relayExec_ : sessionExec_; }
+  folly::Executor* relayExec() const {
+    if (relayExec_) {
+      return relayExec_;
+    }
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    return sessionExec_;
+  }
 
   // Single-thread mode has no relay loop until a session arrives. Peering still
   // needs an executor so publish handles can be released.
