@@ -198,6 +198,60 @@ TEST_P(MoQRelayTest, PeeringReplaysActiveNamespacesOnRelayAdd) {
   });
 }
 
+// The replacement publish is delivered before the old publishDone. The old done
+// must not withdraw the announcement the replacement is still using.
+TEST_P(MoQRelayTest, PeeringReplacementPublishKeepsTrackAnnouncement) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makePeering(relay_, announcer);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto session = createMockSession();
+  doPublishNamespace(session, kTestNamespace);
+  auto firstConsumer = doPublish(session, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->tracks.size() == 1u;
+  }));
+
+  PublishRequest replacement;
+  replacement.fullTrackName = kTestTrackName;
+  replacement.requestID = RequestID(2);
+  Subscriber::PublishResult secondPublish{folly::makeUnexpected(
+      PublishError{RequestID(2), PublishErrorCode::INTERNAL_ERROR, "not published"}
+  )};
+  verifyOnRelayExec([&] {
+    secondPublish = peering->publish(replacement, createMockSubscriptionHandle());
+  });
+  ASSERT_TRUE(secondPublish.hasValue());
+  int turns = 0;
+  ASSERT_TRUE(driveUntil([&] { return ++turns > (relayEvb_ ? 4 : 0); }));
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_EQ(announcer->tracks.size(), 1u);
+  }
+
+  firstConsumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "replaced"}
+  );
+  turns = 0;
+  ASSERT_TRUE(driveUntil([&] { return ++turns > (relayEvb_ ? 4 : 0); }));
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_TRUE(announcer->withdrawnTracks.empty());
+  }
+
+  PublishDone replacementDone{RequestID(2), PublishDoneStatusCode::TRACK_ENDED, 0, "done"};
+  ASSERT_TRUE(secondPublish->consumer->publishDone(std::move(replacementDone)).hasValue());
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->withdrawnTracks.size() == 1u;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_EQ(announcer->withdrawnTracks[0], kTestTrackName);
+  }
+  removeSession(session);
+}
+
 TEST_P(MoQRelayTest, PeeringInjectsNamespaceAndTrack) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
   auto peering = makePeering(relay_, announcer);

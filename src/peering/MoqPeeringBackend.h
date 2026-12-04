@@ -114,6 +114,9 @@ private:
   std::map<uint64_t, moxygen::FullTrackName> pulls_;
   // First encoding for a local publish. SendData uses it. A later announce does not replace it.
   std::map<moxygen::FullTrackName, uint8_t> localTracks_;
+  // Local publications that have announced this track and not yet withdrawn it.
+  // One service ending must not withdraw the track while another still publishes it.
+  std::map<moxygen::FullTrackName, int> localTrackPublications_;
   std::map<moxygen::TrackNamespace, uint8_t> localNamespaces_;
   // Encoding learned from a peer announce. OnPeerData is parsed with it.
   // Withdrawn namespaces stay here, so this is not the set to replay.

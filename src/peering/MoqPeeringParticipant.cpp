@@ -368,9 +368,10 @@ public:
   PeeringEgressTrack(
       std::weak_ptr<MoqPeeringParticipant> owner,
       moxygen::FullTrackName ftn,
-      bool pulled = false
+      bool pulled = false,
+      uint64_t generation = 0
   )
-      : owner_(std::move(owner)), ftn_(std::move(ftn)), pulled_(pulled) {}
+      : owner_(std::move(owner)), ftn_(std::move(ftn)), pulled_(pulled), generation_(generation) {}
 
   folly::Expected<folly::Unit, moxygen::MoQPublishError> setTrackAlias(moxygen::TrackAlias
   ) override {
@@ -420,7 +421,7 @@ public:
       if (pulled_) {
         owner->postPullFinished(ftn_);
       } else {
-        owner->onLocalTrackDone(ftn_);
+        owner->onLocalTrackDone(ftn_, generation_);
       }
     }
     return folly::unit;
@@ -470,6 +471,7 @@ private:
   std::weak_ptr<MoqPeeringParticipant> owner_;
   moxygen::FullTrackName ftn_;
   bool pulled_{false};
+  uint64_t generation_{0};
 };
 
 template <typename T> void MoqPeeringParticipant::spawn(folly::coro::Task<T> task) {
@@ -1111,7 +1113,17 @@ void MoqPeeringParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trac
   }
 }
 
-void MoqPeeringParticipant::onLocalTrackDone(const moxygen::FullTrackName& ftn) {
+void MoqPeeringParticipant::onLocalTrackDone(
+    const moxygen::FullTrackName& ftn,
+    uint64_t generation
+) {
+  // The replacement publish is delivered before this publishDone. Its insert
+  // does not announce again, so withdrawing here would remove the track it is using.
+  auto current = localPublishGeneration_.find(ftn);
+  if (current == localPublishGeneration_.end() || current->second != generation) {
+    return;
+  }
+  localPublishGeneration_.erase(current);
   egress_.erase(ftn);
   egressForward_.erase(ftn);
   if (!announcedTracks_.erase(ftn)) {
@@ -1169,9 +1181,12 @@ moxygen::Subscriber::PublishResult MoqPeeringParticipant::publish(
       }
     }
   }
+  const uint64_t generation = nextLocalPublish_++;
+  localPublishGeneration_[pub.fullTrackName] = generation;
   if (encoding) {
     // Announce the track first. An empty track name hashes the same as its namespace, and a
     // peer that still keeps only the first announcement must keep the track so objects arrive.
+    // A replacement is the same name, so the insert fails and the first announcement stays.
     if (announcedTracks_.insert(pub.fullTrackName).second) {
       XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(pub.fullTrackName)
                  << " encoding=" << int(*encoding);
@@ -1192,7 +1207,8 @@ moxygen::Subscriber::PublishResult MoqPeeringParticipant::publish(
   auto self = weak_from_this();
   auto ftn = pub.fullTrackName;
   auto requestID = pub.requestID;
-  auto consumer = std::make_shared<PeeringEgressTrack>(weak_from_this(), pub.fullTrackName);
+  auto consumer =
+      std::make_shared<PeeringEgressTrack>(weak_from_this(), pub.fullTrackName, false, generation);
   return moxygen::Subscriber::PublishConsumerAndReplyTask{
       std::move(consumer),
       folly::coro::co_invoke(

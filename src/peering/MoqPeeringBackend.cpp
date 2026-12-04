@@ -415,11 +415,20 @@ void MoqPeeringCore::announceTrack(const moxygen::FullTrackName& ftn, uint8_t en
   if (!runtime) {
     return;
   }
+  bool first = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    localTracks_.emplace(ftn, encoding);
+    auto& publications = localTrackPublications_[ftn];
+    first = publications == 0;
+    ++publications;
+    if (first) {
+      localTracks_.emplace(ftn, encoding);
+    }
   }
-  runtime->announceTrack(ftn.trackNamespace.trackNamespace, ftn.trackName, encoding);
+  // A second service publishing the same name keeps the announcement already sent.
+  if (first) {
+    runtime->announceTrack(ftn.trackNamespace.trackNamespace, ftn.trackName, encoding);
+  }
 }
 
 void MoqPeeringCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
@@ -429,6 +438,16 @@ void MoqPeeringCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
   }
   {
     std::lock_guard<std::mutex> lock(mu_);
+    auto it = localTrackPublications_.find(ftn);
+    if (it == localTrackPublications_.end()) {
+      return;
+    }
+    if (it->second > 1) {
+      --it->second;
+      // Another publication is still using the announcement and its open streams.
+      return;
+    }
+    localTrackPublications_.erase(it);
     localTracks_.erase(ftn);
   }
   // The replacement publish can reuse this group before the old subgroup

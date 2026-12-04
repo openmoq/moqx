@@ -124,7 +124,8 @@ private:
   void postPulledEnd(moxygen::FullTrackName ftn, uint64_t group, uint64_t subgroup, bool reset);
   void postPullFinished(moxygen::FullTrackName ftn);
   void deliverPulledObject(const moxygen::FullTrackName& ftn, PeeringObject object);
-  void onLocalTrackDone(const moxygen::FullTrackName& ftn);
+  // generation is the publication that is ending. A newer one keeps the announcement.
+  void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
   void sendLocalObject(const moxygen::FullTrackName& ftn, PeeringObject object);
   void endLocalSubgroup(
       const moxygen::FullTrackName& ftn,
@@ -217,6 +218,9 @@ private:
   // by a later forward=false ok.
   std::map<moxygen::FullTrackName, bool> egressForward_;
   std::set<moxygen::FullTrackName> announcedTracks_;
+  // Latest local publication of a track. An older publishDone must not withdraw it.
+  std::map<moxygen::FullTrackName, uint64_t> localPublishGeneration_;
+  uint64_t nextLocalPublish_{1};
   struct AnnouncedNamespace {
     bool announced{false};
     bool subscription{false};
