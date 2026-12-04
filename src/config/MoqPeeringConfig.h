@@ -21,12 +21,14 @@ enum class MoqPeeringNodeType { Via, Edge, Stub };
 struct MoqPeeringTlsConfig {
   std::string certFile;
   std::string keyFile;
+  bool operator==(const MoqPeeringTlsConfig&) const = default;
 };
 
 struct MoqPeeringPeer {
   std::string host;
   uint16_t port{0};
   std::optional<uint64_t> metric;
+  bool operator==(const MoqPeeringPeer&) const = default;
 };
 
 struct MoqPeeringConfig {
@@ -40,6 +42,7 @@ struct MoqPeeringConfig {
   uint64_t checkIntervalMs{5000};
   uint32_t initQueueSize{5000};
   bool debug{false};
+  bool operator==(const MoqPeeringConfig&) const = default;
 };
 
 } // namespace openmoq::moqx::config
