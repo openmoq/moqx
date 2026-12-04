@@ -7,6 +7,7 @@
  */
 
 #include "MoqxRelay.h"
+#include "peering/MoqPeeringParticipant.h"
 #include "relay/ChannelSubscriber.h"
 #include "relay/ClusterPath.h"
 #include "relay/CrossExecFilter.h"
@@ -29,6 +30,7 @@
 #include "SafeTrackName.h"
 #include "relay/SessionConfined.h"
 #include <moxygen/MoQVersions.h>
+#include <thread>
 
 namespace {
 constexpr uint8_t kDefaultUpstreamPriority = 128;
@@ -698,8 +700,108 @@ void MoqxRelay::doPublishNamespaceDone(
   }
 }
 
+namespace {
+
+// Run callbacks already queued on evb. A session evb in tests is driven by the
+// caller and is not looping; a background evb is.
+void drainEvb(folly::EventBase* evb) {
+  if (!evb) {
+    return;
+  }
+  if (evb->inRunningEventBaseThread()) {
+    evb->loopOnce();
+    return;
+  }
+  if (evb->isRunning()) {
+    evb->runInEventBaseThreadAndWait([] {});
+    return;
+  }
+  const auto loopThread = evb->getLoopThreadId();
+  if (loopThread == std::this_thread::get_id() || loopThread == std::thread::id{}) {
+    evb->loopOnce();
+    return;
+  }
+  evb->runInEventBaseThreadAndWait([] {});
+}
+
+} // namespace
+
 MoqxRelay::~MoqxRelay() {
   releaseFabricPublications();
+  // The namespace tree, the tracks tree, and the peering fallback keep the
+  // fabric participant alive. Dropping its ingress filters posts deletes and
+  // subscriber resets onto other executors, and those resets hop back here.
+  // Drain them before this executor, and the delivery thread, are destroyed.
+  std::vector<std::shared_ptr<MoqPeeringParticipant>> held;
+  auto collect = [&](const Participant& participant) {
+    auto peering = std::dynamic_pointer_cast<MoqPeeringParticipant>(participant.subscriber);
+    if (!peering) {
+      return;
+    }
+    for (const auto& existing : held) {
+      if (existing == peering) {
+        return;
+      }
+    }
+    held.push_back(std::move(peering));
+  };
+  auto gather = [&] {
+    namespaceTree_.walkTree(
+        [&](std::string_view, const NamespaceNode& node) {
+          node.forEachSubscriber([&](const Participant& participant, const auto&) {
+            collect(participant);
+          });
+          node.forEachPublish([&](const std::string&, const Participant& participant) {
+            collect(participant);
+          });
+        },
+        [] {}
+    );
+    tracksTree_.forEachSubscriber(collect);
+    if (peeringFallback_) {
+      collect(*peeringFallback_);
+    }
+    for (auto& peering : held) {
+      peering->releaseState(/*stopDelivery=*/false);
+    }
+    registry_.removeIf([](const SubscriptionRegistry::EntryView&) { return true; });
+    peeringFallback_.reset();
+    tracksTree_.clear();
+    namespaceTree_.clear();
+    // This thread's local forwarders. Dropping one can queue a reset on the
+    // subscriber's executor; that reset is drained below, while relayExec_ lives.
+    tlForwarders_.reset();
+  };
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(gather));
+  } else {
+    gather();
+  }
+  tlForwarders_.reset();
+  if (relayEvb_) {
+    drainEvb(relayEvb_);
+  }
+  auto stopDelivery = [&] {
+    for (auto& peering : held) {
+      // relay_.lock() fails during ~MoqxRelay, so drop this thread's forwarders
+      // here, while the delivery event base and this executor are both alive.
+      if (auto* evb = peering->publisherEvb()) {
+        evb->runInEventBaseThreadAndWait([this] { clearLocalForwarders(); });
+        evb->runInEventBaseThreadAndWait([] {});
+      }
+      peering->stopDeliveryThread();
+    }
+  };
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(stopDelivery));
+    relayEvb_->runInEventBaseThreadAndWait([] {});
+  } else {
+    stopDelivery();
+  }
+  held.clear();
+  if (relayEvb_) {
+    drainEvb(relayEvb_);
+  }
 }
 
 void MoqxRelay::releaseFabricPublications() {
@@ -1683,13 +1785,15 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
   // Only a PUBLISH or BOTH subscription made a tracks entry to remove.
@@ -1727,13 +1831,15 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeTracks(trackNamespacePrefix_, session_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeTracks(trackNamespacePrefix_, session_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
 };
@@ -3274,9 +3380,13 @@ void MoqxRelay::forwardChangedImpl(
     XLOG(DBG4) << "Ignoring forward change for " << ftn << " - publisher terminated";
     return;
   }
-  // The last subscribe reader is about to unsubscribe this upstream from onEmpty.
-  // A forward=false update there is a second request on the same handle.
-  if (!forward && !upstreamView->isPublish && source->subscriberCount() <= 1) {
+  // A subscribe upstream is removed from onEmpty once nobody is left, so
+  // forward=false would be a second request on the same handle. It also pauses
+  // a publisher that keeps writing into the open subgroup: the next object
+  // cancels that subgroup, and a subscriber that joins afterward is answered
+  // but receives no objects. Publish upstreams still pause below; onEmpty
+  // unsubscribes a subscribe.
+  if (!forward && !upstreamView->isPublish) {
     return;
   }
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;

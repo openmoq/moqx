@@ -242,6 +242,16 @@ public:
   std::shared_ptr<NamespaceNode>
   addPublish(const moxygen::FullTrackName& ftn, Participant publisher);
 
+  // Drops every route, publish, and subscriber. Child parent pointers stay valid.
+  void clear() {
+    root_.subscribers_.clear();
+    root_.publishes_.clear();
+    root_.routes_.clear();
+    root_.advertisements_.clear();
+    root_.children_.clear();
+    root_.activeChildCount_ = 0;
+  }
+
   std::shared_ptr<NamespaceNode> addNamespaceSubscriber(
       const moxygen::TrackNamespace& ns,
       Participant subscriber,

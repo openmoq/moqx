@@ -9,6 +9,9 @@
 namespace openmoq::moqx {
 
 void CrossExecForwarderCallback::onEmpty(moxygen::MoQForwarder* forwarder) {
+  if (!targetExec_) {
+    return;
+  }
   targetExec_->add([ftn = forwarder->fullTrackName(),
                     forwarder,
                     downstream = downstream_,
@@ -16,12 +19,18 @@ void CrossExecForwarderCallback::onEmpty(moxygen::MoQForwarder* forwarder) {
 }
 
 void CrossExecForwarderCallback::onPublishDone(moxygen::MoQForwarder* forwarder) {
+  if (!targetExec_) {
+    return;
+  }
   targetExec_->add([ftn = forwarder->fullTrackName(), downstream = downstream_]() mutable {
     downstream->onPublishDone(ftn);
   });
 }
 
 void CrossExecForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
+  if (!targetExec_) {
+    return;
+  }
   targetExec_->add([ftn = forwarder->fullTrackName(),
                     downstream = downstream_,
                     pin = source_,
@@ -33,6 +42,9 @@ void CrossExecForwarderCallback::newGroupRequested(
     moxygen::MoQForwarder* forwarder,
     uint64_t group
 ) {
+  if (!targetExec_) {
+    return;
+  }
   targetExec_->add([ftn = forwarder->fullTrackName(),
                     downstream = downstream_,
                     pin = source_,

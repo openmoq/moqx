@@ -523,13 +523,59 @@ MoqPeeringParticipant::MoqPeeringParticipant(
     std::shared_ptr<PeeringAnnouncer> announcer,
     std::shared_ptr<MoqxRelay> relay
 )
-    : announcer_(std::move(announcer)), relay_(std::move(relay)) {}
+    : announcer_(std::move(announcer)), relay_(relay) {}
 
 MoqPeeringParticipant::~MoqPeeringParticipant() {
+  releaseState();
+}
+
+void MoqPeeringParticipant::releaseState(bool stopDelivery) {
+  // Ingress consumers post their destruction to the relay executor. Drop them
+  // before that executor, or this participant's delivery thread, stops.
+  runOnPublisher([this] {
+    ingress_.clear();
+    pullConsumers_.clear();
+    ingressStreams_.clear();
+    ingressGeneration_.clear();
+    retiredPullGeneration_.clear();
+  });
   if (auto relay = relay_.lock()) {
     relay->releaseFabricPublications();
   }
-  stopDeliveryThread();
+  if (stopDelivery) {
+    stopDeliveryThread();
+  }
+  if (auto relay = relay_.lock()) {
+    relay->clearPeeringFallback();
+  }
+  if (auto peer = announcer()) {
+    for (const auto& ftn : announcedTracks_) {
+      peer->withdrawTrack(ftn);
+    }
+    for (auto& [ns, state] : announcedNamespaces_) {
+      if (state.announced) {
+        peer->withdrawNamespace(ns);
+      }
+    }
+  }
+  announcedTracks_.clear();
+  announcedNamespaces_.clear();
+  namespaceSub_.reset();
+  tracksSub_.reset();
+  ingress_.clear();
+  pullConsumers_.clear();
+  ingressStreams_.clear();
+  for (auto& [_, pull] : namespacePulls_) {
+    pull.cancel = true;
+    if (pull.handle) {
+      pull.handle->unsubscribe();
+    }
+  }
+  namespacePulls_.clear();
+  peerTracks_.clear();
+  egress_.clear();
+  egressForward_.clear();
+  ready_.store(false, std::memory_order_release);
 }
 
 void MoqPeeringParticipant::startDeliveryThread() {
@@ -563,8 +609,10 @@ void MoqPeeringParticipant::stopDeliveryThread() {
       evb->runInEventBaseThreadAndWait([] {});
     }
   }
-  exec.reset();
+  // Joining the thread runs its local-forwarder destructors. Those hop back
+  // through deliveryExec_, so the executor has to outlive the join.
   thread.reset();
+  exec.reset();
 }
 
 bool MoqPeeringParticipant::postPublisher(folly::Function<void()> fn) {
@@ -590,8 +638,12 @@ void MoqPeeringParticipant::prepare() {
   if (info_) {
     return;
   }
+  auto announcer = this->announcer();
+  if (!announcer) {
+    return;
+  }
   auto info = std::make_shared<ParticipantInfo>();
-  info->sessionId = announcer_->sessionId();
+  info->sessionId = announcer->sessionId();
   info->version = moxygen::kVersionDraft18;
   // The ingress forwarder is owned by this executor. In local-forwarder mode that
   // is not relayExec_, so object fan-out stays off the relay executor.
@@ -635,50 +687,7 @@ void MoqPeeringParticipant::detach() {
   if (!relay) {
     return;
   }
-  relay->deferOnRelay([self = shared_from_this()] {
-    self->runOnPublisher([self] {
-      self->ingress_.clear();
-      self->pullConsumers_.clear();
-      self->ingressStreams_.clear();
-      self->ingressGeneration_.clear();
-      self->retiredPullGeneration_.clear();
-    });
-    if (auto relay = self->relay_.lock()) {
-      // The ingress forwarder's executor dies with the delivery thread. Drop
-      // the registry handles it owns before that thread stops.
-      relay->releaseFabricPublications();
-    }
-    self->stopDeliveryThread();
-    if (auto relay = self->relay_.lock()) {
-      relay->clearPeeringFallback();
-    }
-    for (const auto& ftn : self->announcedTracks_) {
-      self->announcer_->withdrawTrack(ftn);
-    }
-    self->announcedTracks_.clear();
-    for (auto& [ns, state] : self->announcedNamespaces_) {
-      if (state.announced) {
-        self->announcer_->withdrawNamespace(ns);
-      }
-    }
-    self->announcedNamespaces_.clear();
-    self->namespaceSub_.reset();
-    self->tracksSub_.reset();
-    self->ingress_.clear();
-    self->pullConsumers_.clear();
-    self->ingressStreams_.clear();
-    for (auto& [_, pull] : self->namespacePulls_) {
-      pull.cancel = true;
-      if (pull.handle) {
-        pull.handle->unsubscribe();
-      }
-    }
-    self->namespacePulls_.clear();
-    self->peerTracks_.clear();
-    self->egress_.clear();
-    self->egressForward_.clear();
-    self->ready_.store(false, std::memory_order_release);
-  });
+  relay->deferOnRelay([self = shared_from_this()] { self->releaseState(); });
 }
 
 folly::coro::Task<void> MoqPeeringParticipant::attachOnRelay() {
@@ -1000,7 +1009,9 @@ void MoqPeeringParticipant::pull(const moxygen::FullTrackName& ftn) {
     return;
   }
   XLOG(INFO) << "moq-fabric subscribe track ftn=" << safeName(ftn);
-  announcer_->subscribeTrack(ftn);
+  if (auto announcer = this->announcer()) {
+    announcer->subscribeTrack(ftn);
+  }
 }
 
 void MoqPeeringParticipant::unpull(const moxygen::FullTrackName& ftn) {
@@ -1008,7 +1019,9 @@ void MoqPeeringParticipant::unpull(const moxygen::FullTrackName& ftn) {
     return;
   }
   XLOG(INFO) << "moq-fabric unsubscribe track ftn=" << safeName(ftn);
-  announcer_->unsubscribeTrack(ftn);
+  if (auto announcer = this->announcer()) {
+    announcer->unsubscribeTrack(ftn);
+  }
 }
 
 bool MoqPeeringParticipant::hasLocalSubscription(const moxygen::FullTrackName& ftn) const {
@@ -1277,7 +1290,9 @@ void MoqPeeringParticipant::sendLocalObject(
     XLOG(WARNING) << "moq-fabric dropped an object larger than 1MiB";
     return;
   }
-  announcer_->sendObject(ftn, std::move(object));
+  if (auto announcer = this->announcer()) {
+    announcer->sendObject(ftn, std::move(object));
+  }
 }
 
 void MoqPeeringParticipant::endLocalSubgroup(
@@ -1286,7 +1301,9 @@ void MoqPeeringParticipant::endLocalSubgroup(
     uint64_t subgroup,
     bool reset
 ) {
-  announcer_->endSubgroup(ftn, group, subgroup, reset);
+  if (auto announcer = this->announcer()) {
+    announcer->endSubgroup(ftn, group, subgroup, reset);
+  }
 }
 
 std::optional<uint8_t> MoqPeeringParticipant::announcedEncoding(const moxygen::TrackNamespace& ns
@@ -1319,7 +1336,9 @@ void MoqPeeringParticipant::announceNamespaceOnce(
   state.encoding = encoding;
   XLOG(INFO) << "moq-fabric announce namespace ns=" << safeName(ns)
              << " encoding=" << int(encoding);
-  announcer_->announceNamespace(ns, encoding);
+  if (auto announcer = this->announcer()) {
+    announcer->announceNamespace(ns, encoding);
+  }
 }
 
 void MoqPeeringParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns) {
@@ -1330,7 +1349,9 @@ void MoqPeeringParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNames
   it->second.announced = false;
   it->second.subscription = false;
   XLOG(INFO) << "moq-fabric withdraw namespace ns=" << safeName(ns);
-  announcer_->withdrawNamespace(ns);
+  if (auto announcer = this->announcer()) {
+    announcer->withdrawNamespace(ns);
+  }
 }
 
 void MoqPeeringParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) {
@@ -1398,7 +1419,9 @@ void MoqPeeringParticipant::onLocalTrackDone(
     return;
   }
   XLOG(INFO) << "moq-fabric withdraw track ftn=" << safeName(ftn);
-  announcer_->withdrawTrack(ftn);
+  if (auto announcer = this->announcer()) {
+    announcer->withdrawTrack(ftn);
+  }
   for (const auto& announced : announcedTracks_) {
     if (announced.trackNamespace == ftn.trackNamespace) {
       return;
@@ -1465,7 +1488,9 @@ moxygen::Subscriber::PublishResult MoqPeeringParticipant::publish(
     if (announcedTracks_.insert(pub.fullTrackName).second) {
       XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(pub.fullTrackName)
                  << " encoding=" << int(*encoding);
-      announcer_->announceTrack(pub.fullTrackName, *encoding);
+      if (auto announcer = this->announcer()) {
+        announcer->announceTrack(pub.fullTrackName, *encoding);
+      }
     }
     announceNamespaceOnce(pub.fullTrackName.trackNamespace, false, *encoding);
   } else {
@@ -1668,15 +1693,14 @@ void MoqPeeringParticipant::acceptEvent(
     } else if (status == moxygen::ObjectStatus::END_OF_TRACK) {
       result = consumer->endOfTrackAndGroup(event.object.objectId);
     } else {
+      // fin closes the subgroup. A second endOfSubgroup runs after a cross-executor
+      // filter has already dropped itself.
       result = consumer->object(
           event.object.objectId,
           payload ? payload->clone() : nullptr,
           event.object.extensions,
           event.fin
       );
-      if (event.fin && result.hasValue()) {
-        result = consumer->endOfSubgroup();
-      }
     }
     return result.hasValue();
   };

@@ -227,6 +227,9 @@ public:
   // Drops fabric publications while the executor their handles are bound to is
   // still alive. Registry destruction runs after that executor.
   void releaseFabricPublications();
+  // Drops this thread's local forwarders. Their callbacks still need the relay
+  // and delivery executors, so call this before those executors stop.
+  void clearLocalForwarders() { tlForwarders_.reset(); }
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.

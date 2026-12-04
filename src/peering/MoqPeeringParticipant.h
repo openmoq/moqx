@@ -102,12 +102,18 @@ public:
   ) override;
 
 private:
+  friend class MoqxRelay;
+
   struct PeerNamespace {
     bool cancel{false};
     std::shared_ptr<PublishNamespaceHandle> handle;
   };
 
   void prepare();
+  // Drops ingress consumers and subscriptions. The relay executor must still be
+  // alive: those consumers post their destruction there. stopDelivery is false
+  // when the caller still has to drain executors that the drop posts to.
+  void releaseState(bool stopDelivery = true);
   folly::coro::Task<void> attachOnRelay();
   folly::coro::Task<void> publishPeerNamespace(moxygen::TrackNamespace ns);
   folly::coro::Task<void> publishPeerTrack(moxygen::FullTrackName ftn);
@@ -184,14 +190,15 @@ private:
 
   Participant asParticipant() const;
 
-  PeeringAnnouncer* announcer() const { return announcer_.get(); }
+  std::shared_ptr<PeeringAnnouncer> announcer() const { return announcer_.lock(); }
 
   void runOnPublisher(folly::Function<void()> fn);
   void startDeliveryThread();
   void stopDeliveryThread();
   folly::EventBase* publisherEvb() const { return deliveryEvb_.load(std::memory_order_acquire); }
 
-  std::shared_ptr<PeeringAnnouncer> announcer_;
+  // Weak so a core that owns this participant can also be its announcer.
+  std::weak_ptr<PeeringAnnouncer> announcer_;
   std::weak_ptr<MoqxRelay> relay_;
   // Local-forwarder mode writes ingress here, not on relayExec_.
   // deliveryMu_ publishes deliveryEvb_ to the peering thread.
