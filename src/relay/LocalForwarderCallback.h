@@ -37,12 +37,17 @@ public:
       std::shared_ptr<moxygen::MoQForwarder::Callback> downstream,
       bool removeOnEmpty = true
   )
-      : localReg_(localReg), ftn_(std::move(ftn)), downstream_(std::move(downstream)),
-        removeOnEmpty_(removeOnEmpty) {}
+      : localReg_(localReg), registryLifetime_(localReg->lifetime()), ftn_(std::move(ftn)),
+        downstream_(std::move(downstream)), removeOnEmpty_(removeOnEmpty) {}
 
+  // A registry that is gone means its thread, and the relay with it, is
+  // shutting down. The signals below have no one left to reach.
   void onEmpty(moxygen::MoQForwarder* forwarder) override {
     // Released on return: dropping it can destroy the forwarder and this callback.
     auto hold = std::move(drainHold_);
+    if (registryLifetime_.expired()) {
+      return;
+    }
     downstream_->onEmpty(forwarder);
     if (removeOnEmpty_) {
       localReg_->remove(ftn_, forwarder);
@@ -50,6 +55,9 @@ public:
   }
 
   void onPublishDone(moxygen::MoQForwarder* forwarder) override {
+    if (registryLifetime_.expired()) {
+      return;
+    }
     downstream_->onPublishDone(forwarder);
     // Source-driven teardown (publisher/upstream terminated). Identity-checked.
     auto removed = localReg_->remove(ftn_, forwarder);
@@ -60,10 +68,16 @@ public:
   }
 
   void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override {
+    if (registryLifetime_.expired()) {
+      return;
+    }
     downstream_->forwardChanged(forwarder, forward);
   }
 
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override {
+    if (registryLifetime_.expired()) {
+      return;
+    }
     downstream_->newGroupRequested(forwarder, group);
   }
 
@@ -83,6 +97,7 @@ public:
 
 private:
   LocalForwarderRegistry* localReg_;
+  std::weak_ptr<void> registryLifetime_;
   moxygen::FullTrackName ftn_;
   std::shared_ptr<moxygen::MoQForwarder::Callback> downstream_;
   bool removeOnEmpty_;

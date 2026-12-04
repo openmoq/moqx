@@ -8,9 +8,6 @@
 
 #include <folly/futures/Future.h>
 #include <folly/logging/xlog.h>
-#include <moxygen/events/MoQFollyExecutorImpl.h>
-
-#include <thread>
 
 namespace openmoq::moqx {
 
@@ -179,24 +176,12 @@ void CrossExecSubgroupFilter::reset(moxygen::ResetStreamErrorCode error) {
   // storeDeferredError on calling thread; lambda needs no storeDeferredError even if downstream_ is
   // null
   storeDeferredError(moxygen::MoQPublishError::CANCELLED);
-  auto run = [self = shared_from_this(), error]() {
+  targetExec_->add([self = shared_from_this(), error]() {
     if (self->downstream_) {
       self->downstream_->reset(error);
     }
     self->deactivate();
-  };
-  // A forwarder destructor on this thread is what calls reset. Posting it and
-  // running later uses the forwarder after it is gone. Run it now when this
-  // thread already owns the target executor.
-  auto* impl = dynamic_cast<moxygen::MoQFollyExecutorImpl*>(targetExec_);
-  auto* evb = impl ? impl->getBackingEventBase() : nullptr;
-  if (evb && (evb->inRunningEventBaseThread() ||
-              (!evb->isRunning() && (evb->getLoopThreadId() == std::this_thread::get_id() ||
-                                     evb->getLoopThreadId() == std::thread::id{})))) {
-    run();
-    return;
-  }
-  targetExec_->add(std::move(run));
+  });
 }
 
 void CrossExecSubgroupFilter::checkpoint() {

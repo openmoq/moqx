@@ -533,9 +533,19 @@ void MoqPeeringParticipant::releaseState(bool stopDelivery) {
   // Ingress consumers post their destruction to the relay executor. Drop them
   // before that executor, or this participant's delivery thread, stops.
   runOnPublisher([this] {
+    // An open subgroup consumer holds itself until it is closed, and through the
+    // relay's forwarder it holds the relay. Dropping the reference leaks both.
+    auto open = std::move(ingressStreams_);
+    ingressStreams_.clear();
+    for (auto& [_, stream] : open) {
+      for (const auto& consumer : stream.consumers) {
+        if (consumer) {
+          consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+        }
+      }
+    }
     ingress_.clear();
     pullConsumers_.clear();
-    ingressStreams_.clear();
     ingressGeneration_.clear();
     retiredPullGeneration_.clear();
   });
