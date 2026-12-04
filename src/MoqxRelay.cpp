@@ -56,9 +56,11 @@ CallingThreadExecutor& callingThreadExecutor() {
 // The last subscriber leaving while a subgroup is open does not fire
 // forwardChanged: removal waits for onEmpty, and onEmpty waits for the
 // subgroup. Clear forward first so the publisher is paused while the stream
-// is still open.
+// is still open. With no subgroup, removal fires onEmpty immediately, and
+// that path unsubscribes or sends the forward update itself.
 void dropForward(const std::shared_ptr<moxygen::MoQForwarder::Subscriber>& subscriber) {
-  if (!subscriber || subscriber->passive || !subscriber->shouldForward || !subscriber->forwarder) {
+  if (!subscriber || subscriber->passive || !subscriber->shouldForward || !subscriber->forwarder ||
+      subscriber->subgroups.empty()) {
     return;
   }
   moxygen::RequestUpdate update;
