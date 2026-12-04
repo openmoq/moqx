@@ -5,6 +5,7 @@
  */
 
 #include "MoqxRelayTestFixture.h"
+#include "peering/MoqPeeringBackend.h"
 #include "peering/MoqPeeringParticipant.h"
 #include "peering/PeeringAnnouncer.h"
 #include "peering/PeeringObject.h"
@@ -150,6 +151,51 @@ TEST_P(MoQRelayTest, PeeringAnnouncesLocalPublishAndNamespace) {
 
   removeSession(first);
   removeSession(second);
+}
+
+TEST_P(MoQRelayTest, PeeringReplaysActiveNamespacesOnRelayAdd) {
+  auto core = std::make_shared<MoqPeeringCore>(nullptr);
+  core->addRelay(relay_);
+  core->arm();
+
+  const TrackNamespace withdrawn{{"test", "withdrawn"}};
+  const TrackNamespace addedLater{{"test", "later"}};
+  core->onNamespace(std::vector<std::string>(kTestNamespace.trackNamespace), 18, false);
+  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, false);
+  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, true);
+
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] {
+      published = relay_->findNamespacePublisher(kTestNamespace).has_value();
+    });
+    return published;
+  }));
+
+  std::shared_ptr<folly::Executor> relayExec;
+  if (relayEvb_) {
+    relayExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(relayEvb_);
+  }
+  auto added = std::make_shared<MoqxRelay>(config::CacheConfig{}, "added", std::move(relayExec));
+  added->setAllowedNamespacePrefix(kAllowedPrefix);
+  core->addRelay(added);
+  core->onNamespace(std::vector<std::string>(addedLater.trackNamespace), 18, false);
+
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    bool stale = true;
+    bool later = false;
+    verifyOnRelayExec([&] {
+      published = added->findNamespacePublisher(kTestNamespace).has_value();
+      stale = added->findNamespacePublisher(withdrawn).has_value();
+      later = added->findNamespacePublisher(addedLater).has_value();
+    });
+    return published && !stale && later;
+  }));
+  verifyOnRelayExec([&] {
+    EXPECT_TRUE(relay_->findNamespacePublisher(kTestNamespace).has_value());
+    EXPECT_TRUE(relay_->findNamespacePublisher(withdrawn).has_value());
+  });
 }
 
 TEST_P(MoQRelayTest, PeeringInjectsNamespaceAndTrack) {

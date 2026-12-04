@@ -12,6 +12,7 @@
 
 #include <folly/logging/xlog.h>
 
+#include <algorithm>
 #include <charconv>
 #include <utility>
 
@@ -123,21 +124,68 @@ MoqPeeringCore::~MoqPeeringCore() {
   }
 }
 
+void MoqPeeringCore::replayNamespaces(
+    const std::shared_ptr<MoqxRelay>& relay,
+    const std::shared_ptr<MoqPeeringParticipant>& participant,
+    std::vector<moxygen::TrackNamespace> namespaces
+) {
+  if (!relay || namespaces.empty()) {
+    return;
+  }
+  relay->deferOnRelay([participant, namespaces = std::move(namespaces)] {
+    for (const auto& ns : namespaces) {
+      participant->onNamespace(ns, false);
+    }
+  });
+}
+
 void MoqPeeringCore::addRelay(const std::shared_ptr<MoqxRelay>& relay) {
   if (!relay) {
     return;
   }
   auto participant = std::make_shared<MoqPeeringParticipant>(shared_from_this(), relay);
-  bool attachNow = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    participants_.push_back(participant);
-    // arm() attaches the relays it already has and then returns. A service added
-    // later, such as by config reload, has to attach itself.
-    attachNow = armed_;
+    if (!armed_) {
+      participants_.push_back(participant);
+      return;
+    }
   }
-  if (attachNow) {
-    participant->attach();
+  // arm() attaches the relays it already has and then returns. A service added
+  // later, such as by config reload, has to attach itself. attach() is queued
+  // before the replay so the participant's executor exists when the namespaces
+  // are published.
+  participant->attach();
+  if (relay->getRelayExec()) {
+    std::lock_guard<std::mutex> lock(mu_);
+    // The replay is on the relay executor before this participant is visible,
+    // so a live dispatch cannot queue ahead of it.
+    replayNamespaces(relay, participant, activePeerNamespaces_);
+    participants_.push_back(participant);
+    return;
+  }
+  // No relay executor: delivery runs inline. Stay invisible until every
+  // namespace that is still announced has been published, including one that
+  // arrives while an earlier batch is being applied.
+  std::vector<moxygen::TrackNamespace> applied;
+  for (;;) {
+    std::vector<moxygen::TrackNamespace> batch;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      for (const auto& ns : activePeerNamespaces_) {
+        if (std::find(applied.begin(), applied.end(), ns) == applied.end()) {
+          batch.push_back(ns);
+        }
+      }
+      if (batch.empty()) {
+        participants_.push_back(participant);
+        return;
+      }
+    }
+    for (const auto& ns : batch) {
+      participant->onNamespace(ns, false);
+    }
+    applied.insert(applied.end(), batch.begin(), batch.end());
   }
 }
 
@@ -636,9 +684,19 @@ void MoqPeeringCore::onNamespace(
     bool withdrawn
 ) {
   moxygen::TrackNamespace ns{std::move(nameSpace)};
-  if (!withdrawn && knownEncoding(encoding)) {
+  {
     std::lock_guard<std::mutex> lock(mu_);
-    peerNamespaceEncodings_.emplace(ns, encoding);
+    if (withdrawn) {
+      std::erase(activePeerNamespaces_, ns);
+    } else {
+      if (knownEncoding(encoding)) {
+        peerNamespaceEncodings_.emplace(ns, encoding);
+      }
+      if (std::find(activePeerNamespaces_.begin(), activePeerNamespaces_.end(), ns) ==
+          activePeerNamespaces_.end()) {
+        activePeerNamespaces_.push_back(ns);
+      }
+    }
   }
   dispatch([ns = std::move(ns), withdrawn](MoqPeeringParticipant& participant) {
     participant.onNamespace(ns, withdrawn);

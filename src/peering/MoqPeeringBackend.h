@@ -92,6 +92,12 @@ public:
 
 private:
   void dispatch(std::function<void(MoqPeeringParticipant&)> fn);
+  // Queues ns announcements on relay ahead of any later live event for participant.
+  void replayNamespaces(
+      const std::shared_ptr<MoqxRelay>& relay,
+      const std::shared_ptr<MoqPeeringParticipant>& participant,
+      std::vector<moxygen::TrackNamespace> namespaces
+  );
   // Caller holds mu_. The longest matching namespace is used when the track has none.
   // encoding is the publisher draft: 16, 18, or 22. moqt-23 is not supported yet.
   std::optional<uint8_t> encodingFor(
@@ -110,8 +116,11 @@ private:
   std::map<moxygen::FullTrackName, uint8_t> localTracks_;
   std::map<moxygen::TrackNamespace, uint8_t> localNamespaces_;
   // Encoding learned from a peer announce. OnPeerData is parsed with it.
+  // Withdrawn namespaces stay here, so this is not the set to replay.
   std::map<moxygen::FullTrackName, uint8_t> peerTrackEncodings_;
   std::map<moxygen::TrackNamespace, uint8_t> peerNamespaceEncodings_;
+  // Namespaces peers have announced and not withdrawn, in announce order.
+  std::vector<moxygen::TrackNamespace> activePeerNamespaces_;
   struct StreamKey {
     uint64_t hash{0};
     uint64_t group{0};
