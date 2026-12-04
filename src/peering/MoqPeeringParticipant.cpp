@@ -226,10 +226,11 @@ public:
       uint64_t group,
       uint64_t subgroup,
       uint8_t priority,
-      bool pulled
+      bool pulled,
+      uint64_t generation
   )
       : owner_(std::move(owner)), ftn_(std::move(ftn)), group_(group), subgroup_(subgroup),
-        priority_(priority), pulled_(pulled) {}
+        priority_(priority), pulled_(pulled), generation_(generation) {}
 
   folly::Expected<folly::Unit, moxygen::MoQPublishError> object(
       uint64_t objectID,
@@ -348,7 +349,7 @@ private:
     object.extensions = extensions;
     object.payload = std::move(*bytes);
     if (pulled_) {
-      owner->postPulledObject(ftn_, std::move(object));
+      owner->postPulledObject(ftn_, generation_, std::move(object));
     } else {
       owner->sendLocalObject(ftn_, std::move(object));
     }
@@ -373,7 +374,7 @@ private:
     closed_ = true;
     if (auto owner = owner_.lock()) {
       if (pulled_) {
-        owner->postPulledEnd(ftn_, group_, subgroup_, resetStream);
+        owner->postPulledEnd(ftn_, generation_, group_, subgroup_, resetStream);
       } else {
         owner->endLocalSubgroup(ftn_, group_, subgroup_, resetStream);
       }
@@ -394,6 +395,7 @@ private:
   uint64_t subgroup_{0};
   uint8_t priority_{0};
   bool pulled_{false};
+  uint64_t generation_{0};
   bool closed_{false};
   Pending pending_;
 };
@@ -426,7 +428,8 @@ public:
         groupID,
         subgroupID,
         static_cast<uint8_t>(priority),
-        pulled_
+        pulled_,
+        generation_
     );
     return subgroup;
   }
@@ -454,7 +457,7 @@ public:
   ) override {
     if (auto owner = owner_.lock()) {
       if (pulled_) {
-        owner->postPullFinished(ftn_);
+        owner->postPullFinished(ftn_, generation_);
       } else {
         owner->onLocalTrackDone(ftn_, generation_);
       }
@@ -489,13 +492,13 @@ private:
     object.extensions = header.extensions;
     object.payload = std::move(*bytes);
     if (pulled_) {
-      owner->postPulledObject(ftn_, std::move(object));
+      owner->postPulledObject(ftn_, generation_, std::move(object));
     } else {
       owner->sendLocalObject(ftn_, std::move(object));
     }
     if (lastInGroup && !datagramObject) {
       if (pulled_) {
-        owner->postPulledEnd(ftn_, header.group, header.subgroup, false);
+        owner->postPulledEnd(ftn_, generation_, header.group, header.subgroup, false);
       } else {
         owner->endLocalSubgroup(ftn_, header.group, header.subgroup, false);
       }
@@ -711,26 +714,53 @@ folly::coro::Task<void> MoqPeeringParticipant::attachOnRelay() {
 
 void MoqPeeringParticipant::onNamespace(moxygen::TrackNamespace ns, bool withdrawn) {
   if (withdrawn) {
-    // A replacement namespace is announced before this withdraw, and peering
-    // drops that announce while this one is still installed. Leave the
-    // namespace in place so subscribers can still resolve the tracks.
+    auto it = namespaceSources_.find(ns);
+    if (it == namespaceSources_.end() || it->second == 0) {
+      return;
+    }
+    // An announce that arrived first still owns the namespace. Remove it only
+    // when no peer source remains.
+    if (--it->second > 0) {
+      return;
+    }
+    namespaceSources_.erase(it);
+    withdrawPeerNamespace(ns);
     return;
+  }
+  ++namespaceSources_[ns];
+  if (auto pending = peerNamespaces_.find(ns);
+      pending != peerNamespaces_.end() && pending->second.cancel && !pending->second.handle) {
+    // The previous attempt was withdrawn before it published. Start a new one.
+    peerNamespaces_.erase(pending);
   }
   spawn(publishPeerNamespace(std::move(ns)));
 }
 
 void MoqPeeringParticipant::onTrack(moxygen::FullTrackName ftn, bool withdrawn) {
   if (withdrawn) {
-    // Same race as the namespace. Ending the publish here drops the track the
-    // replacement announce already lost, and reconnect has nothing to receive.
-    closePeerIngressStreams(ftn);
+    auto it = trackSources_.find(ftn);
+    if (it == trackSources_.end() || it->second == 0) {
+      return;
+    }
+    if (--it->second > 0) {
+      return;
+    }
+    trackSources_.erase(it);
+    originated_.erase(ftn);
+    unpull(ftn);
+    dropPeerTrack(ftn);
     return;
   }
+  ++trackSources_[ftn];
   spawn(publishPeerTrack(std::move(ftn)));
 }
 
 folly::coro::Task<void> MoqPeeringParticipant::publishPeerNamespace(moxygen::TrackNamespace ns) {
   if (auto existing = peerNamespaces_.find(ns); existing != peerNamespaces_.end()) {
+    if (existing->second.cancel && !existing->second.handle) {
+      peerNamespaces_.erase(existing);
+      co_return;
+    }
     while (existing->second.handle == nullptr && !existing->second.cancel) {
       co_await folly::coro::co_reschedule_on_current_executor;
       existing = peerNamespaces_.find(ns);
@@ -771,13 +801,16 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerNamespace(moxygen::Tra
 
 folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTrackName ftn) {
   // originated_ stays on the relay executor. ingress_ is owned by the publisher executor.
-  if (originated_.contains(ftn)) {
+  // A withdraw queued ahead of this task has already dropped the source.
+  if (!trackSources_.contains(ftn) || originated_.contains(ftn)) {
     co_return;
   }
   originated_.insert(ftn);
   co_await publishPeerNamespace(ftn.trackNamespace);
   auto relay = relay_.lock();
-  if (!relay || !originated_.contains(ftn)) {
+  if (!relay || !originated_.contains(ftn) || !trackSources_.contains(ftn)) {
+    originated_.erase(ftn);
+    dropPeerTrack(ftn);
     co_return;
   }
   struct Install {
@@ -822,6 +855,17 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTra
         installed->alreadyServed = true;
         co_return;
       }
+      auto consumer = self->ingress_.find(ftn);
+      if (consumer != self->ingress_.end() && consumer->second) {
+        consumer->second->publishDone(moxygen::PublishDone{
+            moxygen::RequestID(0),
+            moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+            0,
+            "moq-fabric track registration failed"
+        });
+      }
+      self->ingress_.erase(ftn);
+      installed->rejected = true;
       XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
                     << " reason=" << reply.error().reasonPhrase;
       co_return;
@@ -841,14 +885,43 @@ folly::coro::Task<void> MoqPeeringParticipant::publishPeerTrack(moxygen::FullTra
     originated_.erase(ftn);
     co_return;
   }
+  if (!originated_.contains(ftn)) {
+    dropPeerTrack(ftn);
+    co_return;
+  }
   if (installed->forward) {
     pull(ftn);
   }
 }
 
+void MoqPeeringParticipant::dropPeerTrack(const moxygen::FullTrackName& ftn) {
+  auto drop = [this, ftn] {
+    closePeerIngressStreams(ftn);
+    auto it = ingress_.find(ftn);
+    if (it != ingress_.end() && it->second) {
+      it->second->publishDone(moxygen::PublishDone{
+          moxygen::RequestID(0),
+          moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+          0,
+          "moq-fabric track withdrawn"
+      });
+    }
+    ingress_.erase(ftn);
+  };
+  if (auto* evb = publisherEvb(); evb && !evb->isInEventBaseThread()) {
+    auto self = shared_from_this();
+    evb->runInEventBaseThread([self, ftn] { self->dropPeerTrack(ftn); });
+    return;
+  }
+  drop();
+}
+
 void MoqPeeringParticipant::withdrawPeerNamespace(const moxygen::TrackNamespace& ns) {
   auto it = peerNamespaces_.find(ns);
   if (it == peerNamespaces_.end()) {
+    // publishPeerNamespace has not inserted the entry yet. Leave a cancel so
+    // that attempt does not publish after the source is gone.
+    peerNamespaces_[ns].cancel = true;
     return;
   }
   if (!it->second.handle) {
@@ -877,7 +950,13 @@ void MoqPeeringParticipant::closePeerIngressStreams(const moxygen::FullTrackName
       ++streams;
     }
   }
-  ingressGeneration_.erase(ftn);
+  for (auto gen = ingressGeneration_.begin(); gen != ingressGeneration_.end();) {
+    if (gen->first.ftn == ftn) {
+      gen = ingressGeneration_.erase(gen);
+    } else {
+      ++gen;
+    }
+  }
 }
 
 void MoqPeeringParticipant::onSubscribe(const moxygen::FullTrackName& ftn) {
@@ -1014,7 +1093,7 @@ folly::coro::Task<void> MoqPeeringParticipant::subscribeNamespacePublisher(
   req.forward = true;
   req.priority = moxygen::kDefaultPriority;
   req.filter = moxygen::LocationFilter::nextObject();
-  auto consumer = std::make_shared<PeeringEgressTrack>(weak_from_this(), ftn, true);
+  auto consumer = std::make_shared<PeeringEgressTrack>(weak_from_this(), ftn, true, generation);
   auto tried =
       co_await folly::coro::co_awaitTry(publisher->subscribe(std::move(req), std::move(consumer)));
   if (auto relay = relay_.lock()) {
@@ -1066,21 +1145,36 @@ void MoqPeeringParticipant::finishNamespacePull(
   it->second.handle = std::move(handle);
 }
 
-void MoqPeeringParticipant::postPulledObject(moxygen::FullTrackName ftn, PeeringObject object) {
+bool MoqPeeringParticipant::namespacePullCurrent(
+    const moxygen::FullTrackName& ftn,
+    uint64_t generation
+) const {
+  auto it = namespacePulls_.find(ftn);
+  return it != namespacePulls_.end() && !it->second.cancel && it->second.generation == generation;
+}
+
+void MoqPeeringParticipant::postPulledObject(
+    moxygen::FullTrackName ftn,
+    uint64_t generation,
+    PeeringObject object
+) {
   auto relay = relay_.lock();
   if (!relay) {
     return;
   }
-  relay->deferOnRelay([self = weak_from_this(), ftn = std::move(ftn), object = std::move(object)](
-                      ) mutable {
+  relay->deferOnRelay([self = weak_from_this(),
+                       ftn = std::move(ftn),
+                       generation,
+                       object = std::move(object)]() mutable {
     if (auto owner = self.lock()) {
-      owner->deliverPulledObject(ftn, std::move(object));
+      owner->deliverPulledObject(ftn, generation, std::move(object));
     }
   });
 }
 
 void MoqPeeringParticipant::postPulledEnd(
     moxygen::FullTrackName ftn,
+    uint64_t generation,
     uint64_t group,
     uint64_t subgroup,
     bool reset
@@ -1089,14 +1183,14 @@ void MoqPeeringParticipant::postPulledEnd(
   if (!relay) {
     return;
   }
-  relay->deferOnRelay([self = weak_from_this(), ftn = std::move(ftn), group, subgroup, reset](
-                      ) mutable {
+  relay->deferOnRelay([self = weak_from_this(),
+                       ftn = std::move(ftn),
+                       generation,
+                       group,
+                       subgroup,
+                       reset]() mutable {
     auto owner = self.lock();
-    if (!owner) {
-      return;
-    }
-    auto it = owner->namespacePulls_.find(ftn);
-    if (it == owner->namespacePulls_.end() || it->second.cancel) {
+    if (!owner || !owner->namespacePullCurrent(ftn, generation)) {
       return;
     }
     if (owner->peerTracks_.contains(ftn)) {
@@ -1105,24 +1199,30 @@ void MoqPeeringParticipant::postPulledEnd(
   });
 }
 
-void MoqPeeringParticipant::postPullFinished(moxygen::FullTrackName ftn) {
+void MoqPeeringParticipant::postPullFinished(moxygen::FullTrackName ftn, uint64_t generation) {
   auto relay = relay_.lock();
   if (!relay) {
     return;
   }
-  relay->deferOnRelay([self = weak_from_this(), ftn = std::move(ftn)]() mutable {
-    if (auto owner = self.lock()) {
-      owner->namespacePulls_.erase(ftn);
+  relay->deferOnRelay([self = weak_from_this(), ftn = std::move(ftn), generation]() mutable {
+    auto owner = self.lock();
+    if (!owner) {
+      return;
     }
+    auto it = owner->namespacePulls_.find(ftn);
+    if (it == owner->namespacePulls_.end() || it->second.generation != generation) {
+      return;
+    }
+    owner->namespacePulls_.erase(it);
   });
 }
 
 void MoqPeeringParticipant::deliverPulledObject(
     const moxygen::FullTrackName& ftn,
+    uint64_t generation,
     PeeringObject object
 ) {
-  auto it = namespacePulls_.find(ftn);
-  if (it == namespacePulls_.end() || it->second.cancel) {
+  if (!namespacePullCurrent(ftn, generation)) {
     return;
   }
   writeObject(ftn, object);
@@ -1447,8 +1547,8 @@ bool MoqPeeringParticipant::openIngressSubgroup(
   const auto subgroup = it->second.subgroup;
   const auto priority = it->second.priority;
   auto options = it->second.options;
-  // A continuation must not claim it starts at the first object. The first
-  // object of a stream that has not delivered anything yet keeps the header.
+  // A continuation must not claim it starts at the first object. Only the
+  // first object read from the stream keeps the header.
   if (!firstObject) {
     options.beginsWithFirstObject = false;
     if (options.subgroupIDFormat == moxygen::SubgroupIDFormat::FirstObject &&
@@ -1501,7 +1601,8 @@ void MoqPeeringParticipant::acceptEvent(
     stream.subgroup = event.object.subgroup;
     stream.priority = event.object.priority;
     stream.options = options;
-    stream.generation = ++ingressGeneration_[ftn];
+    const IngressGenKey genKey{ftn, event.object.group, event.object.subgroup};
+    stream.generation = ++ingressGeneration_[genKey];
     for (const auto& track : ingressTargets(ftn)) {
       auto subgroup = track->beginSubgroup(
           event.object.group,
@@ -1549,25 +1650,22 @@ void MoqPeeringParticipant::acceptEvent(
     }
     return result.hasValue();
   };
+  const bool firstInput = !streams->second.sawObject;
+  streams->second.sawObject = true;
   bool delivered = false;
   for (const auto& consumer : streams->second.consumers) {
     delivered = deliver(consumer) || delivered;
   }
   // Forwarding stopped while this subgroup was open, and the relay reset it.
   // The peer is still writing the same stream. Open it again for whoever is
-  // listening now. A newer subgroup header means the publisher moved on, and
-  // reopening this stream would reset that subscriber.
-  const auto generation = ingressGeneration_.find(ftn);
+  // listening now. A newer stream of this same subgroup means the publisher
+  // moved on, and reopening this stream would reset that subscriber.
+  const IngressGenKey genKey{ftn, streams->second.group, streams->second.subgroup};
+  const auto generation = ingressGeneration_.find(genKey);
   const bool current =
       generation != ingressGeneration_.end() && streams->second.generation == generation->second;
   if (!delivered && current &&
-      openIngressSubgroup(
-          ftn,
-          sessionId,
-          streamId,
-          event.object.objectId,
-          !streams->second.delivered
-      )) {
+      openIngressSubgroup(ftn, sessionId, streamId, event.object.objectId, firstInput)) {
     streams = ingressStreams_.find(key);
     if (streams != ingressStreams_.end()) {
       for (const auto& consumer : streams->second.consumers) {

@@ -109,8 +109,9 @@ private:
   folly::coro::Task<void> publishPeerNamespace(moxygen::TrackNamespace ns);
   folly::coro::Task<void> publishPeerTrack(moxygen::FullTrackName ftn);
   void withdrawPeerNamespace(const moxygen::TrackNamespace& ns);
-  // Closes subgroups for a withdrawn track without removing the publish. The
-  // replacement announce can be dropped while the old one is still installed.
+  // Ends the injected track after the last peer source withdraws it.
+  void dropPeerTrack(const moxygen::FullTrackName& ftn);
+  // Closes subgroups for a track. The publish itself stays until dropPeerTrack.
   void closePeerIngressStreams(const moxygen::FullTrackName& ftn);
 
   void pull(const moxygen::FullTrackName& ftn);
@@ -132,10 +133,21 @@ private:
       uint64_t generation,
       folly::Try<moxygen::Publisher::SubscribeResult> result
   );
-  void postPulledObject(moxygen::FullTrackName ftn, PeeringObject object);
-  void postPulledEnd(moxygen::FullTrackName ftn, uint64_t group, uint64_t subgroup, bool reset);
-  void postPullFinished(moxygen::FullTrackName ftn);
-  void deliverPulledObject(const moxygen::FullTrackName& ftn, PeeringObject object);
+  bool namespacePullCurrent(const moxygen::FullTrackName& ftn, uint64_t generation) const;
+  void postPulledObject(moxygen::FullTrackName ftn, uint64_t generation, PeeringObject object);
+  void postPulledEnd(
+      moxygen::FullTrackName ftn,
+      uint64_t generation,
+      uint64_t group,
+      uint64_t subgroup,
+      bool reset
+  );
+  void postPullFinished(moxygen::FullTrackName ftn, uint64_t generation);
+  void deliverPulledObject(
+      const moxygen::FullTrackName& ftn,
+      uint64_t generation,
+      PeeringObject object
+  );
   // generation is the publication that is ending. A newer one keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
   void sendLocalObject(const moxygen::FullTrackName& ftn, PeeringObject object);
@@ -204,9 +216,11 @@ private:
     uint64_t group{0};
     uint64_t subgroup{0};
     uint8_t priority{0};
-    // Header order for this track. An older stream must not open the subgroup
-    // again after a newer one has started, or it resets the subscriber.
+    // Header order for this group and subgroup. A newer stream of a different
+    // subgroup does not retire this one.
     uint64_t generation{0};
+    // An object arrived on this stream, whether or not a consumer accepted it.
+    bool sawObject{false};
     bool delivered{false};
     moxygen::BeginSubgroupOptions options{};
     std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> consumers;
@@ -222,7 +236,20 @@ private:
     }
   };
   std::map<IngressStreamKey, IngressSubgroup> ingressStreams_;
-  std::map<moxygen::FullTrackName, uint64_t> ingressGeneration_;
+  // A new stream for one subgroup must not retire a different subgroup.
+  struct IngressGenKey {
+    moxygen::FullTrackName ftn;
+    uint64_t group{0};
+    uint64_t subgroup{0};
+    bool operator<(const IngressGenKey& other) const {
+      return std::tie(ftn, group, subgroup) < std::tie(other.ftn, other.group, other.subgroup);
+    }
+  };
+  std::map<IngressGenKey, uint64_t> ingressGeneration_;
+  // Peer announces still in force. A withdraw removes the inject only at zero,
+  // so an announce-before-withdraw replacement stays up.
+  std::map<moxygen::TrackNamespace, uint32_t> namespaceSources_;
+  std::map<moxygen::FullTrackName, uint32_t> trackSources_;
   std::set<moxygen::FullTrackName> originated_;
   std::set<moxygen::FullTrackName> pulled_;
   // Peered subscribes that still want a track. Used to pull a PUBLISH_NAMESPACE client.

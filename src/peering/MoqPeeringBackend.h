@@ -112,15 +112,21 @@ private:
   std::mutex mu_;
   std::vector<std::shared_ptr<MoqPeeringParticipant>> participants_;
   std::map<uint64_t, moxygen::FullTrackName> peerSubs_;
-  std::map<uint64_t, moxygen::FullTrackName> pulls_;
+  // One fabric subscribe for a track, shared by every service that pulls it.
+  // holders is the number of services that still want objects.
+  struct TrackPull {
+    moxygen::FullTrackName ftn;
+    uint32_t holders{0};
+  };
+  std::map<uint64_t, TrackPull> pulls_;
   // First encoding for a local publish. SendData uses it. A later announce does not replace it.
   std::map<moxygen::FullTrackName, uint8_t> localTracks_;
   // Local publications that have announced this track and not yet withdrawn it.
   // One service ending must not withdraw the track while another still publishes it.
   std::map<moxygen::FullTrackName, int> localTrackPublications_;
   std::map<moxygen::TrackNamespace, uint8_t> localNamespaces_;
-  // Encoding learned from a peer announce. OnPeerData is parsed with it.
-  // Withdrawn namespaces stay here, so this is not the set to replay.
+  // Draft of the current peer publication. A withdraw drops it so the next
+  // announce of that name can carry a different draft.
   std::map<moxygen::FullTrackName, uint8_t> peerTrackEncodings_;
   std::map<moxygen::TrackNamespace, uint8_t> peerNamespaceEncodings_;
   // Namespaces peers have announced and not withdrawn, in announce order.

@@ -198,7 +198,7 @@ TEST_P(MoQRelayTest, PeeringReplaysActiveNamespacesOnRelayAdd) {
   }));
   verifyOnRelayExec([&] {
     EXPECT_TRUE(relay_->findNamespacePublisher(kTestNamespace).has_value());
-    EXPECT_TRUE(relay_->findNamespacePublisher(withdrawn).has_value());
+    EXPECT_FALSE(relay_->findNamespacePublisher(withdrawn).has_value());
   });
 }
 
@@ -291,12 +291,15 @@ TEST_P(MoQRelayTest, PeeringInjectsNamespaceAndTrack) {
     peering->onNamespace(kTestNamespace, true);
     peering->onTrack(kTestTrackName, true);
   });
-  exec_->drive();
-  verifyOnRelayExec([&] {
-    EXPECT_TRUE(relay_->findNamespacePublisher(kTestNamespace).has_value());
-    auto track = relay_->findPublishState(kTestTrackName);
-    EXPECT_TRUE(track.publisher && *track.publisher == announcer->sessionId());
-  });
+  ASSERT_TRUE(driveUntil([&] {
+    bool gone = false;
+    verifyOnRelayExec([&] {
+      auto track = relay_->findPublishState(kTestTrackName);
+      gone = !relay_->findNamespacePublisher(kTestNamespace).has_value() &&
+             !(track.publisher && *track.publisher == announcer->sessionId());
+    });
+    return gone;
+  }));
 }
 
 // The new publish is announced before the old one is withdrawn. The withdraw

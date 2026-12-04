@@ -622,7 +622,15 @@ void MoqPeeringCore::subscribeTrack(const moxygen::FullTrackName& ftn) {
     if (!armed_) {
       return;
     }
-    pulls_[*hash] = ftn;
+    auto& pull = pulls_[*hash];
+    const bool first = pull.holders == 0;
+    if (first) {
+      pull.ftn = ftn;
+    }
+    ++pull.holders;
+    if (!first) {
+      return;
+    }
   }
   runtime->subscribe(
       ftn.trackNamespace.trackNamespace,
@@ -637,9 +645,29 @@ void MoqPeeringCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
   if (!runtime) {
     return;
   }
-  if (auto hash = runtime->hashTrack(ftn.trackNamespace.trackNamespace, ftn.trackName)) {
+  auto hash = runtime->hashTrack(ftn.trackNamespace.trackNamespace, ftn.trackName);
+  if (!hash) {
+    return;
+  }
+  {
     std::lock_guard<std::mutex> lock(mu_);
-    pulls_.erase(*hash);
+    auto it = pulls_.find(*hash);
+    if (it == pulls_.end() || it->second.holders == 0) {
+      return;
+    }
+    if (--it->second.holders > 0) {
+      return;
+    }
+    // The peer may still close the stream. Drop the reader now, and let a late
+    // close erase any reader that appears without delivering it to a new pull.
+    for (auto reader = readers_.begin(); reader != readers_.end();) {
+      if (reader->first.hash == *hash) {
+        reader = readers_.erase(reader);
+      } else {
+        ++reader;
+      }
+    }
+    pulls_.erase(it);
   }
   runtime->unsubscribe(ftn.trackNamespace.trackNamespace, ftn.trackName);
 }
@@ -690,7 +718,7 @@ void MoqPeeringCore::onPeerDown(uint64_t sessionId) {
       }
       auto pull = pulls_.find(it->first.hash);
       if (pull != pulls_.end()) {
-        open.push_back(OpenStream{pull->second, it->first.sessionId, it->first.streamId});
+        open.push_back(OpenStream{pull->second.ftn, it->first.sessionId, it->first.streamId});
       }
       it = readers_.erase(it);
     }
@@ -720,9 +748,10 @@ void MoqPeeringCore::onNamespace(
     std::lock_guard<std::mutex> lock(mu_);
     if (withdrawn) {
       std::erase(activePeerNamespaces_, ns);
+      peerNamespaceEncodings_.erase(ns);
     } else {
       if (knownEncoding(encoding)) {
-        peerNamespaceEncodings_.emplace(ns, encoding);
+        peerNamespaceEncodings_.insert_or_assign(ns, encoding);
       }
       if (std::find(activePeerNamespaces_.begin(), activePeerNamespaces_.end(), ns) ==
           activePeerNamespaces_.end()) {
@@ -742,9 +771,13 @@ void MoqPeeringCore::onTrack(
     bool withdrawn
 ) {
   moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
-  if (!withdrawn && knownEncoding(encoding)) {
+  {
     std::lock_guard<std::mutex> lock(mu_);
-    peerTrackEncodings_.emplace(ftn, encoding);
+    if (withdrawn) {
+      peerTrackEncodings_.erase(ftn);
+    } else if (knownEncoding(encoding)) {
+      peerTrackEncodings_.insert_or_assign(ftn, encoding);
+    }
   }
   dispatch([ftn = std::move(ftn), withdrawn](MoqPeeringParticipant& participant) {
     participant.onTrack(ftn, withdrawn);
@@ -810,7 +843,7 @@ void MoqPeeringCore::onData(
     if (it == pulls_.end()) {
       return;
     }
-    ftn = it->second;
+    ftn = it->second.ftn;
     const auto encoding = encodingFor(ftn, peerTrackEncodings_, peerNamespaceEncodings_);
     const auto version = encoding ? moqtVersion(*encoding) : std::nullopt;
     if (!version) {
@@ -891,15 +924,18 @@ void MoqPeeringCore::onStreamClosed(
     if (!armed_) {
       return;
     }
-    auto it = pulls_.find(trackHash);
-    if (it == pulls_.end()) {
-      return;
-    }
-    ftn = it->second;
     auto reader = readers_.find(ReaderKey{sessionId, trackHash, streamId});
     if (reader == readers_.end()) {
       return;
     }
+    auto it = pulls_.find(trackHash);
+    // The last pull already ended. Drop the reader and do not deliver the
+    // tail into a pull that was acquired later.
+    if (it == pulls_.end()) {
+      readers_.erase(reader);
+      return;
+    }
+    ftn = it->second.ftn;
     known = true;
     const bool parsed = !reset && reader->second->ingest(nullptr, 0, true);
     if (parsed) {

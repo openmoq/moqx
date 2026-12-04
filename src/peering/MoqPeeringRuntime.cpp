@@ -7,11 +7,19 @@
 #include "peering/MoqPeeringRuntime.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <optional>
+#include <queue>
+#include <thread>
 #include <utility>
 
 #include <moq/fabric/peer_manager.h>
+
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 namespace openmoq::moqx::peering {
 namespace {
@@ -219,8 +227,62 @@ struct RuntimeState {
   RelayDelegate delegate;
   std::unique_ptr<moq::fabric::PeerManager> manager;
   mutable std::mutex mu;
+  // Subscribe and unsubscribe write a sequence file. That work stays off the
+  // relay executor, and object sends use the same queue so they are not stuck
+  // behind the write on the relay thread. One thread keeps each track in order.
+  std::mutex callMu;
+  std::condition_variable callCv;
+  std::queue<std::function<void(moq::fabric::PeerManager&)>> callQueue;
+  bool callStop{false};
+  std::thread calls;
 
-  explicit RuntimeState(config::MoqPeeringConfig cfg) : config(std::move(cfg)), delegate(this) {}
+  explicit RuntimeState(config::MoqPeeringConfig cfg) : config(std::move(cfg)), delegate(this) {
+    calls = std::thread([this] { runCalls(); });
+  }
+
+  void enqueue(std::function<void(moq::fabric::PeerManager&)> fn) {
+    {
+      std::lock_guard<std::mutex> lock(callMu);
+      if (callStop) {
+        return;
+      }
+      callQueue.push(std::move(fn));
+    }
+    callCv.notify_one();
+  }
+
+  void drainCalls() {
+    {
+      std::lock_guard<std::mutex> lock(callMu);
+      callStop = true;
+    }
+    callCv.notify_one();
+    if (calls.joinable()) {
+      calls.join();
+    }
+  }
+
+  void runCalls() {
+#if defined(__APPLE__)
+    pthread_setname_np("moqx-fabric-api");
+#endif
+    for (;;) {
+      std::function<void(moq::fabric::PeerManager&)> fn;
+      {
+        std::unique_lock<std::mutex> lock(callMu);
+        callCv.wait(lock, [&] { return callStop || !callQueue.empty(); });
+        if (callQueue.empty()) {
+          return;
+        }
+        fn = std::move(callQueue.front());
+        callQueue.pop();
+      }
+      std::lock_guard<std::mutex> lock(mu);
+      if (manager && fn) {
+        fn(*manager);
+      }
+    }
+  }
 };
 
 void RelayDelegate::OnPeerUp(std::uint64_t sessionId) {
@@ -366,16 +428,16 @@ void announce(
     emitLog(PeeringLogLevel::Warning, "moq-fabric dropped an announce with an unsupported draft");
     return;
   }
-  std::lock_guard<std::mutex> lock(state.mu);
-  if (!state.manager) {
-    return;
-  }
   // The delegate must not call back into the runtime. It only schedules relay work.
-  if (withdraw) {
-    state.manager->Withdraw(*name, kind);
-  } else {
-    state.manager->Announce(*name, kind, encoding);
-  }
+  state.enqueue([name = std::move(*name), kind, encoding, withdraw](
+                    moq::fabric::PeerManager& manager
+                ) {
+    if (withdraw) {
+      manager.Withdraw(name, kind);
+    } else {
+      manager.Announce(name, kind, encoding);
+    }
+  });
 }
 
 struct MoqPeeringRuntime::Impl {
@@ -385,6 +447,8 @@ struct MoqPeeringRuntime::Impl {
 
   ~Impl() {
     state.events.store(nullptr, std::memory_order_release);
+    // Finish subscribe and object calls before the manager is destroyed.
+    state.drainCalls();
     std::lock_guard<std::mutex> lock(state.mu);
     if (state.manager) {
       // In-flight callbacks may still finish. The manager joins its threads
@@ -519,11 +583,9 @@ void MoqPeeringRuntime::subscribe(
   params.forward = forward ? 1 : 0;
   params.delivery_timeout_ms = impl_->state.config.objectTtlMs;
   params.expires_ms = impl_->state.config.objectTtlMs;
-  std::lock_guard<std::mutex> lock(impl_->state.mu);
-  if (!impl_->state.manager) {
-    return;
-  }
-  impl_->state.manager->Subscribe(*name, params);
+  impl_->state.enqueue([name = std::move(*name), params](moq::fabric::PeerManager& manager) {
+    manager.Subscribe(name, params);
+  });
 }
 
 void MoqPeeringRuntime::unsubscribe(
@@ -535,11 +597,7 @@ void MoqPeeringRuntime::unsubscribe(
     return;
   }
   auto hash = moq::fabric::PeerManager::HashTrack(*name);
-  std::lock_guard<std::mutex> lock(impl_->state.mu);
-  if (!impl_->state.manager) {
-    return;
-  }
-  impl_->state.manager->Unsubscribe(hash);
+  impl_->state.enqueue([hash](moq::fabric::PeerManager& manager) { manager.Unsubscribe(hash); });
 }
 
 void MoqPeeringRuntime::sendData(
@@ -576,19 +634,12 @@ void MoqPeeringRuntime::sendData(
   } else if (kind == WireKind::NewStream) {
     type = moq::fabric::DataType::kNewStream;
   }
-  std::lock_guard<std::mutex> lock(impl_->state.mu);
-  if (!impl_->state.manager) {
-    return;
-  }
-  impl_->state.manager->SendData(
-      hash,
-      priority,
-      impl_->state.config.objectTtlMs,
-      type,
-      group,
-      subgroup,
-      std::move(bytes)
-  );
+  const auto ttl = impl_->state.config.objectTtlMs;
+  impl_->state.enqueue([hash, priority, ttl, type, group, subgroup, bytes = std::move(bytes)](
+                           moq::fabric::PeerManager& manager
+                       ) {
+    manager.SendData(hash, priority, ttl, type, group, subgroup, bytes);
+  });
 }
 
 void MoqPeeringRuntime::endSubgroup(
@@ -603,11 +654,9 @@ void MoqPeeringRuntime::endSubgroup(
     return;
   }
   auto hash = moq::fabric::PeerManager::HashTrack(*name);
-  std::lock_guard<std::mutex> lock(impl_->state.mu);
-  if (!impl_->state.manager) {
-    return;
-  }
-  impl_->state.manager->EndSubgroup(hash, group, subgroup, reset);
+  impl_->state.enqueue([hash, group, subgroup, reset](moq::fabric::PeerManager& manager) {
+    manager.EndSubgroup(hash, group, subgroup, reset);
+  });
 }
 
 std::optional<uint64_t> MoqPeeringRuntime::hashTrack(
