@@ -257,6 +257,7 @@ struct AuthConfig {
   std::vector<std::string> issuers;    // CWT iss values accepted; empty = iss not checked
   std::vector<AnonymousScope> anonymousClaim; // empty = no anonymous access (default)
   uint32_t maxTokensPerMessage{0};
+  uint32_t replayCacheSize{1u << 17}; // catreplay 1 tokens remembered; >= 1
   bool operator==(const AuthConfig&) const = default;
 };
 

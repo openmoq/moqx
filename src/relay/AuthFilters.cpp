@@ -48,6 +48,7 @@ struct UpdateAuthorization {
   std::shared_ptr<const std::vector<auth::Grants>> grants;
   TrackNamespace trackNamespace;
   std::optional<std::string> trackName;
+  uint64_t connectionId{0};
   // The ongoing action the handle stands for.
   auth::Action action{auth::Action::Subscribe};
 
@@ -59,6 +60,7 @@ struct UpdateAuthorization {
         trackNamespace,
         *grants,
         trackName ? std::optional<std::string_view>(*trackName) : std::nullopt,
+        connectionId,
         action
     );
   }
@@ -348,7 +350,8 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
       sub.params,
       sub.fullTrackName.trackNamespace,
       *grants_,
-      sub.fullTrackName.trackName
+      sub.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(SubscribeError{
@@ -362,6 +365,7 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
       grants_,
       sub.fullTrackName.trackNamespace,
       sub.fullTrackName.trackName,
+      connectionId_,
       auth::Action::Subscribe
   };
   const auto requestID = sub.requestID;
@@ -412,7 +416,8 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
       fetch.params,
       fetch.fullTrackName.trackNamespace,
       *grants_,
-      fetch.fullTrackName.trackName
+      fetch.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(FetchError{
@@ -426,6 +431,7 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
       grants_,
       fetch.fullTrackName.trackNamespace,
       fetch.fullTrackName.trackName,
+      connectionId_,
       auth::Action::Fetch
   };
   const auto requestID = fetch.requestID;
@@ -482,7 +488,9 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
         auth::Action::SubscribeNamespace,
         subNs.params,
         subNs.trackNamespacePrefix,
-        *grants_
+        *grants_,
+        std::nullopt,
+        connectionId_
     );
     if (authResult.hasError()) {
       co_return folly::makeUnexpected(SubscribeNamespaceError{
@@ -498,6 +506,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
       grants_,
       subNs.trackNamespacePrefix,
       std::nullopt,
+      connectionId_,
       auth::Action::SubscribeNamespace
   };
   std::unique_ptr<DependentRequestTracker::ParentRequest> parent;
@@ -549,7 +558,9 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
       auth::Action::SubscribeTracks,
       subTracks.params,
       subTracks.trackNamespacePrefix,
-      *grants_
+      *grants_,
+      std::nullopt,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(SubscribeTracksError{
@@ -563,6 +574,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
       grants_,
       subTracks.trackNamespacePrefix,
       std::nullopt,
+      connectionId_,
       auth::Action::SubscribeTracks
   };
   // Added before the call, since the relay can send PUBLISHes under it before replying.
@@ -600,7 +612,8 @@ AuthPublisherFilter::trackStatus(const TrackStatus req) {
       req.params,
       req.fullTrackName.trackNamespace,
       *grants_,
-      req.fullTrackName.trackName
+      req.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     return folly::coro::makeTask<Publisher::TrackStatusResult>(
@@ -626,7 +639,8 @@ AuthSubscriberFilter::publish(PublishRequest pub, std::shared_ptr<SubscriptionHa
       pub.params,
       pub.fullTrackName.trackNamespace,
       *grants_,
-      pub.fullTrackName.trackName
+      pub.fullTrackName.trackName,
+      connectionId_
   );
   if (authResult.hasError()) {
     return folly::makeUnexpected(PublishError{
@@ -662,7 +676,9 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
       auth::Action::PublishNamespace,
       pubNs.params,
       pubNs.trackNamespace,
-      *grants_
+      *grants_,
+      std::nullopt,
+      connectionId_
   );
   if (authResult.hasError()) {
     co_return folly::makeUnexpected(PublishNamespaceError{
@@ -676,6 +692,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
       grants_,
       pubNs.trackNamespace,
       std::nullopt,
+      connectionId_,
       auth::Action::PublishNamespace
   };
   std::weak_ptr<PublishNamespaceCallback> weakCallback = callback;

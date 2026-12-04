@@ -10,7 +10,10 @@
 #include "auth/Es256Key.h"
 #include "auth/HmacKey.h"
 
+#include <folly/Random.h>
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <stdexcept>
@@ -131,6 +134,12 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
   grants.issuer = options.issuer;
   grants.audiences = options.audiences;
   grants.revalidateEvery = options.revalidateEvery;
+  if (options.replayProtected) {
+    std::array<unsigned char, 16> id{};
+    folly::Random::secureRandom(id.data(), id.size());
+    grants.cti = std::string(reinterpret_cast<const char*>(id.data()), id.size());
+    grants.replayProtected = true;
+  }
 
   if (containsAction(options.actions, Action::ClientSetup)) {
     grants.scopes.push_back(Scope{

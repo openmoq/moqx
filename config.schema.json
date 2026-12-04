@@ -708,6 +708,17 @@
                             "type": "null"
                         }
                     ]
+                },
+                "replay_cache_size": {
+                    "description": "How many catreplay 1 tokens the relay remembers. When full of unexpired ones, new ones are refused (default: 131072)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [

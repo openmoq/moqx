@@ -48,6 +48,7 @@ DEFINE_string(auth_namespace, "", "Slash-separated track namespace");
 DEFINE_string(auth_track, "", "Optional track name");
 DEFINE_string(auth_issuer, "", "Optional CWT iss claim");
 DEFINE_string(auth_audience, "", "Optional CWT aud claim; comma-separated for several audiences");
+DEFINE_bool(auth_replay_protect, false, "Add catreplay=1 with a random cti (single connection)");
 DEFINE_int32(
     auth_revalidate_seconds,
     0,
@@ -125,6 +126,7 @@ auth::IssueTokenOptions makeIssueTokenOptions(const cfg::ResolvedConfig* resolve
   if (!FLAGS_auth_namespace.empty()) {
     options.trackNamespace = auth::parseTrackNamespace(FLAGS_auth_namespace);
   }
+  options.replayProtected = FLAGS_auth_replay_protect;
   options.revalidateEvery = std::chrono::seconds(FLAGS_auth_revalidate_seconds);
   if (!FLAGS_auth_issuer.empty()) {
     options.issuer = FLAGS_auth_issuer;

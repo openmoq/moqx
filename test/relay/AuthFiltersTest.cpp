@@ -84,6 +84,7 @@ protected:
         std::make_shared<const std::vector<Grants>>(std::move(sessionGrants)),
         /*peering=*/nullptr,
         &exec_,
+        /*connectionId=*/0,
         draftVersion
     );
   }
@@ -1222,6 +1223,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheSubscribesUnderARevokedNamespace) {
           std::vector<Grants>{revalidatedGrants({Action::PublishNamespace})}
       ),
       &exec_,
+      0,
       depTracker
   );
   auto pubHandle = std::make_shared<NiceMock<MockPublishNamespaceHandle>>(PublishNamespaceOk{});

@@ -31,12 +31,14 @@ public:
       std::shared_ptr<const std::vector<auth::Grants>> grants,
       const ReciprocalMoqtPeerHandler* reciprocal,
       moxygen::MoQExecutor* exec,
+      uint64_t connectionId = 0,
       uint64_t draftVersion = moxygen::kVersionDraft18,
       std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   )
       : downstream_(std::move(downstream)), verifier_(std::move(verifier)),
         grants_(std::move(grants)), reciprocal_(reciprocal), exec_(exec),
-        draftVersion_(draftVersion), depTracker_(std::move(depTracker)) {}
+        connectionId_(connectionId), draftVersion_(draftVersion),
+        depTracker_(std::move(depTracker)) {}
 
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,
@@ -68,6 +70,7 @@ private:
   const ReciprocalMoqtPeerHandler* reciprocal_;
   // The session's executor, which runs revalidation timers.
   moxygen::MoQExecutor* exec_;
+  uint64_t connectionId_;
   // The session's negotiated version, which decides the reset codes it can carry.
   uint64_t draftVersion_;
   std::shared_ptr<DependentRequestTracker> depTracker_;
@@ -82,10 +85,12 @@ public:
       std::shared_ptr<const auth::AuthTokenVerifier> verifier,
       std::shared_ptr<const std::vector<auth::Grants>> grants,
       moxygen::MoQExecutor* exec,
+      uint64_t connectionId = 0,
       std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   )
       : downstream_(std::move(downstream)), verifier_(std::move(verifier)),
-        grants_(std::move(grants)), exec_(exec), depTracker_(std::move(depTracker)) {}
+        grants_(std::move(grants)), exec_(exec), connectionId_(connectionId),
+        depTracker_(std::move(depTracker)) {}
 
   PublishResult publish(
       moxygen::PublishRequest pub,
@@ -105,6 +110,7 @@ private:
   std::shared_ptr<const std::vector<auth::Grants>> grants_;
   // The session's executor, which runs revalidation timers.
   moxygen::MoQExecutor* exec_;
+  uint64_t connectionId_;
   std::shared_ptr<DependentRequestTracker> depTracker_;
 };
 

@@ -345,7 +345,8 @@ services:
 | `audiences` | none | CWT `aud` values this relay accepts. When set, a token must carry `aud` (a string or array of strings) and at least one value must equal an entry, otherwise it is rejected. When omitted, any token carrying `aud` is rejected. Entries must be non-empty. |
 | `issuers` | none | CWT `iss` values this relay accepts. When set, a token must carry a matching `iss`. When omitted, `iss` is informational. Entries must be non-empty. |
 | `min_revalidation_interval_seconds` | `10` | Smallest `moqt-reval` interval, in seconds, that tokens may request. A token with a shorter interval is rejected, and `0` rejects every token carrying a nonzero `moqt-reval` (the draft's "unable to revalidate" case). See [Revalidation](#revalidation-moqt-reval). |
-| `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims. Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
+| `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims (a `cti` required by `catreplay` 1 is not informational and is accepted). Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
+| `replay_cache_size` | `131072` | How many `catreplay` 1 tokens this service remembers. Must be at least 1. See the note on replay state below the table. |
 | `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
 | `anonymous_claim` | empty | Statically-granted scopes applied to every request on this service, regardless of what token (if any) authenticated it. See [Anonymous Claim](#anonymous-claim) below. |
 
@@ -374,8 +375,15 @@ A track-restricted scope cannot authorize a namespace-only request.
 This is a bearer-token subset, not full draft-02 conformance. `exp` and `nbf`
 are enforced, including duplicate-key and timestamp-range checks. Integer
 NumericDates are supported; floating-point time values are rejected. Optional
-`catv` must be `1`. `catreplay` is not supported: a token carrying a nonzero value is
-rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
+`catv` must be `1`. `catreplay` 1 (single connection) is enforced: the token must carry `cti` and
+`exp`, and is bound to the connection that first presents a validly signed copy;
+any other connection is refused until the token expires. State is held in
+memory per service, is lost on restart, and is not shared between relays, so
+behind a load balancer a token is only refused by the relay process that first
+saw it. The relay remembers `replay_cache_size` tokens. When all of them are still
+unexpired, a new `catreplay` 1 token is refused until space frees up, so size the
+cache for the number of such tokens that can be live at once.
+`catreplay` 2 is rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
 
 ### Revalidation (`moqt-reval`)
 
@@ -502,8 +510,9 @@ moqx-issuer \
 value below its
 [`min_revalidation_interval_seconds`](#authentication-and-authorization), and
 rejects every nonzero value when that setting is 0.
-`--auth_issuer` adds an `iss` claim and `--auth_audience` (comma-separated for several
-audiences) adds an `aud` claim, for relays that configure `issuers`/`audiences`.
+`--auth_replay_protect` adds `catreplay` 1 with a random `cti`. `--auth_issuer` adds an `iss`
+claim and `--auth_audience` (comma-separated for several audiences) adds an `aud` claim, for
+relays that configure `issuers`/`audiences`.
 
 The default output is `base64:<token>`, which is suitable for tools that accept
 a base64-prefixed CAT token string. Use `--auth-output base64`, `hex`, or `raw`
