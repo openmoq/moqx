@@ -2756,7 +2756,8 @@ struct TempPeeringCert {
   std::string cert;
   std::string key;
 
-  explicit TempPeeringCert(bool expired = false, Sign sign = Sign::Sha256) : sign_(sign) {
+  explicit TempPeeringCert(bool expired = false, Sign sign = Sign::Sha256, bool encrypted = false)
+      : sign_(sign), encrypted_(encrypted) {
     dir = std::filesystem::temp_directory_path() /
           ("moqx-peering-" + std::to_string(static_cast<long>(::getpid())) + "-" +
            std::to_string(++seq_));
@@ -2833,9 +2834,21 @@ private:
 
     FILE* certFile = fopen(cert.c_str(), "w");
     FILE* keyFile = fopen(key.c_str(), "w");
-    const bool wrote =
-        certFile && keyFile && PEM_write_X509(certFile, x509) == 1 &&
-        PEM_write_PrivateKey(keyFile, pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1;
+    unsigned char password[] = "moqx-test";
+    const bool wroteKey =
+        keyFile &&
+        (encrypted_ ? PEM_write_PrivateKey(
+                          keyFile,
+                          pkey,
+                          EVP_aes_256_cbc(),
+                          password,
+                          sizeof(password) - 1,
+                          nullptr,
+                          nullptr
+                      ) == 1
+                    : PEM_write_PrivateKey(keyFile, pkey, nullptr, nullptr, 0, nullptr, nullptr) ==
+                          1);
+    const bool wrote = certFile && wroteKey && PEM_write_X509(certFile, x509) == 1;
     if (certFile) {
       fclose(certFile);
     }
@@ -2848,6 +2861,7 @@ private:
   }
 
   Sign sign_;
+  bool encrypted_;
   static int seq_;
 };
 
@@ -2950,6 +2964,13 @@ TEST(ResolveConfig, MoqPeeringRequiresItsBlock) {
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("fabric is required"));
+}
+
+TEST(ResolveConfig, MoqPeeringRejectsEncryptedKey) {
+  TempPeeringCert files(/*expired=*/false, TempPeeringCert::Sign::Sha256, /*encrypted=*/true);
+  auto result = resolveConfig(makeMoqPeeringConfig(files));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("encrypted"));
 }
 
 TEST(ResolveConfig, MoqPeeringRejectsSha1Certificate) {

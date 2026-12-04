@@ -1641,6 +1641,12 @@ std::string opensslError() {
   return buf;
 }
 
+// A null PEM password callback prompts on the terminal. Returning -1 rejects an
+// encrypted key without asking for a password. An unencrypted key never calls it.
+int rejectEncryptedPemKey(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {
+  return -1;
+}
+
 // Reads the certificate and key only to check them, then frees both. The key
 // bytes are not copied into a std::string and are not logged.
 void validatePeeringMaterial(
@@ -1737,9 +1743,9 @@ void validatePeeringMaterial(
   }
 
   std::unique_ptr<BIO, BioDelete> keyBio(BIO_new_file(keyPath.c_str(), "r"));
-  // No password callback: an encrypted key is rejected instead of prompting.
   std::unique_ptr<EVP_PKEY, PKeyDelete> privateKey(
-      keyBio ? PEM_read_bio_PrivateKey(keyBio.get(), nullptr, nullptr, nullptr) : nullptr
+      keyBio ? PEM_read_bio_PrivateKey(keyBio.get(), nullptr, rejectEncryptedPemKey, nullptr)
+             : nullptr
   );
   if (!privateKey) {
     errors.push_back(
