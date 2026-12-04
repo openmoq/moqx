@@ -429,7 +429,7 @@ TEST_F(UpstreamProviderTest, SubscribeTracksForwardsToUpstream) {
   EXPECT_CALL(*serverPublisher_, subscribeNamespace(_, _)).Times(0);
   EXPECT_CALL(*serverPublisher_, subscribeTracks(_, _))
       .WillOnce(
-          [](SubscribeTracks subTracks, std::shared_ptr<Publisher::PublishBlockedHandle>)
+          [](SubscribeTracks subTracks, std::shared_ptr<Publisher::TracksPublishHandle>)
               -> folly::coro::Task<Publisher::SubscribeTracksResult> {
             EXPECT_EQ(subTracks.trackNamespacePrefix, kTestNamespace);
             co_return std::make_shared<NiceMock<MockSubscribeTracksHandle>>(
@@ -1057,7 +1057,7 @@ protected:
     // The peering handshake waits for this reply.
     ON_CALL(*serverPublisher_, subscribeTracks(_, _))
         .WillByDefault(
-            [](SubscribeTracks subTracks, std::shared_ptr<Publisher::PublishBlockedHandle>)
+            [](SubscribeTracks subTracks, std::shared_ptr<Publisher::TracksPublishHandle>)
                 -> folly::coro::Task<Publisher::SubscribeTracksResult> {
               SubscribeTracksOk ok;
               ok.requestID = subTracks.requestID;
@@ -1437,6 +1437,39 @@ TEST_F(UpstreamCACertSignedServerTest, ConnectsWhenTheConfiguredCASignedTheServe
 
 TEST_F(UpstreamCACertTest, RejectsAServerCertOutsideTheConfiguredCA) {
   EXPECT_FALSE(connectTrustingTestCA());
+}
+
+config::UpstreamConfig makeUpstream(std::string url, config::UpstreamTlsConfig tls = {}) {
+  return config::UpstreamConfig{.url = std::move(url), .tls = std::move(tls)};
+}
+
+TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstream) {
+  config::ServiceConfig service;
+  service.upstreams = {
+      makeUpstream("moqt://one.example.com:4433/", {.insecure = true}),
+      makeUpstream(
+          "moqt://user:secret-pass@two.example.com:4433/relay?token=secret-value",
+          {.caCertFile = "/nonexistent/ca.pem"}
+      ),
+  };
+  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  try {
+    MoqtRelayBackend backend(relay, service, /*hopID=*/std::nullopt);
+    FAIL() << "expected the constructor to throw";
+  } catch (const std::runtime_error& e) {
+    EXPECT_THAT(e.what(), testing::HasSubstr("upstreams[1] (moqt://two.example.com:4433/relay):"));
+    EXPECT_THAT(e.what(), testing::Not(testing::HasSubstr("secret")));
+    EXPECT_THAT(e.what(), testing::HasSubstr("cannot load /nonexistent/ca.pem"));
+  }
+}
+
+TEST(MoqtRelayBackendTest, ConstructorAcceptsTheLegacySingleUpstreamAndNone) {
+  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  config::ServiceConfig service;
+  EXPECT_NO_THROW(MoqtRelayBackend(relay, service, /*hopID=*/std::nullopt));
+
+  service.upstream = makeUpstream("moqt://origin.example.com:4433/", {.insecure = true});
+  EXPECT_NO_THROW(MoqtRelayBackend(relay, service, /*hopID=*/std::nullopt));
 }
 
 } // namespace openmoq::moqx::test

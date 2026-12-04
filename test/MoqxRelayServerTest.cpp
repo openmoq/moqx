@@ -29,17 +29,14 @@ protected:
   void SetUp() override { startServer(); }
 
   void startServer(uint64_t h3TxnTimeoutMs = 0) {
-    if (server_) {
-      server_->stop();
-    }
+    stopServer();
     config::ListenerConfig listener;
     listener.name = "main";
     listener.address = folly::SocketAddress("::1", 0);
     listener.tlsMode = config::Insecure{};
-    listener.endpoint = "/moq";
     listener.moqtVersions = "18";
     listener.mvfst.h3TxnTimeoutMs = h3TxnTimeoutMs;
-    auto context = std::make_shared<MoqxRelayContext>(
+    context_ = std::make_shared<MoqxRelayContext>(
         folly::F14FastMap<std::string, config::ServiceConfig>{
             {"default",
              config::ServiceConfig{
@@ -52,8 +49,20 @@ protected:
         },
         "test-relay"
     );
-    server_ = std::make_unique<MoqxRelayServer>(listener, std::move(context), &ioExecutor_);
+    context_->installServiceViews(ioExecutor_.getAllEventBases());
+    server_ = std::make_unique<MoqxRelayServer>(listener, context_, &ioExecutor_);
     server_->start();
+  }
+
+  // Drain the relay work that stop() queues before destroying the context, as main() does.
+  void stopServer() {
+    if (!server_) {
+      return;
+    }
+    server_->stop();
+    context_->drainExecs(ioExecutor_.getAllEventBases());
+    server_.reset();
+    context_.reset();
   }
 
   void TearDown() override {
@@ -62,10 +71,7 @@ protected:
       client_->closeNow({});
       client_.reset();
     }
-    if (server_) {
-      server_->stop();
-      server_.reset();
-    }
+    stopServer();
     clientEvb_.loop();
   }
 
@@ -85,11 +91,11 @@ protected:
     );
   }
 
-  void connectWebTransport() {
+  void connectWebTransport(const std::string& path = "/moq") {
     wtClient_ = std::make_unique<moxygen::MoQWebTransportClient>(
         std::make_shared<moxygen::MoQFollyExecutorImpl>(&clientEvb_),
         proxygen::URL(
-            folly::to<std::string>("https://localhost:", server_->getAddress().getPort(), "/moq")
+            folly::to<std::string>("https://localhost:", server_->getAddress().getPort(), path)
         ),
         std::make_shared<moxygen::test::InsecureVerifierDangerousDoNotUseInProduction>()
     );
@@ -108,6 +114,7 @@ protected:
 
   folly::EventBase clientEvb_;
   folly::IOThreadPoolExecutor ioExecutor_{1};
+  std::shared_ptr<MoqxRelayContext> context_;
   std::unique_ptr<MoqxRelayServer> server_;
   std::shared_ptr<quic::QuicClientTransport> client_;
   std::unique_ptr<moxygen::MoQWebTransportClient> wtClient_;
@@ -146,6 +153,13 @@ TEST_F(MoqxRelayServerTest, ReliableResetKeepsConnectionOpen) {
   EXPECT_TRUE(client_->good());
   EXPECT_FALSE(client_->getState()->localConnectionError.has_value());
   EXPECT_FALSE(client_->getState()->peerConnectionError.has_value());
+}
+
+TEST_F(MoqxRelayServerTest, WebTransportReachesServiceOnAnyPath) {
+  connectWebTransport("/live/feed");
+  auto session = wtClient_->moqSession_;
+  ASSERT_NE(session, nullptr);
+  EXPECT_FALSE(session->isClosed());
 }
 
 TEST_F(MoqxRelayServerTest, H3TxnTimeoutEndsIdleWebTransportSession) {

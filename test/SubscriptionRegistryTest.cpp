@@ -187,7 +187,7 @@ TEST(SubscriptionRegistryTest, CreateFromPublishEvictsSubscribeEntry) {
 
 TEST(SubscriptionRegistryTest, EvictedHandleReleasesOnItsExecutor) {
   struct Handle : Publisher::SubscriptionHandle {
-    void unsubscribe() override {}
+    void unsubscribe(moxygen::ResetStreamErrorCode) override {}
     folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate) override {
       co_return RequestOk{};
     }

@@ -33,8 +33,8 @@ public:
     inner_ = {std::move(inner), exec};
   }
 
-  void unsubscribe() override {
-    inner_.add([](const auto& inner) { inner->unsubscribe(); });
+  void unsubscribe(moxygen::ResetStreamErrorCode code) override {
+    inner_.add([code](const auto& inner) { inner->unsubscribe(code); });
   }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {

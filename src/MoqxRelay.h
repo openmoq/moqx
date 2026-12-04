@@ -235,7 +235,7 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle = nullptr
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle = nullptr
   ) override;
 
   folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult>
@@ -332,6 +332,9 @@ private:
   TracksTree tracksTree_;
 
   void onEmpty(moxygen::MoQForwarder* forwarder) override;
+  // RelayIngestFilter calls onPublishDone(ftn). This callback stays empty so a
+  // publish is not torn down twice.
+  void onPublishDone(moxygen::MoQForwarder* /*forwarder*/) override {}
   void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override;
   void fillRequested(

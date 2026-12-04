@@ -12,15 +12,19 @@
 #include <utility>
 
 #include <folly/SocketAddress.h>
+#include <folly/logging/xlog.h>
 #include <moxygen/MoQRelaySession.h>
 
 namespace openmoq::moqx {
+
+class MoqxRelay;
 
 namespace logging {
 class AccessLogSessionContext;
 }
 
-// A session accepted on one of the relay's listeners. It carries moqx's own per-session state.
+// A session accepted on one of the relay's listeners. Carries the listener's name and, once SETUP
+// succeeds, the relay of the service it was bound to.
 class MoqxRelaySession : public moxygen::MoQRelaySession {
 public:
   template <typename... Args>
@@ -61,10 +65,31 @@ public:
     accessLogContext_ = std::move(context);
   }
 
+  // Records the service's relay chosen at SETUP, which happens once per session. Call on the
+  // session's executor.
+  void bindRelay(std::shared_ptr<MoqxRelay> relay) {
+    XDCHECK(!relay_) << "SETUP bound this session twice";
+    relay_ = std::move(relay);
+  }
+
+  // The relay recorded at SETUP; null for failed SETUP, outbound sessions, and sessions that
+  // are not MoqxRelaySession. Call on the session's executor.
+  static MoqxRelay* relayOf(const moxygen::MoQSession& session) {
+    const auto* accepted = dynamic_cast<const MoqxRelaySession*>(&session);
+    return accepted ? accepted->relay_.get() : nullptr;
+  }
+
+  // As relayOf, but hands the relay over so the session stops keeping it alive.
+  static std::shared_ptr<MoqxRelay> takeRelay(moxygen::MoQSession& session) {
+    auto* accepted = dynamic_cast<MoqxRelaySession*>(&session);
+    return accepted ? std::move(accepted->relay_) : nullptr;
+  }
+
 private:
   std::string listener_;
   std::shared_ptr<logging::AccessLogSessionContext> accessLogContext_;
   folly::SocketAddress localAddress_;
+  std::shared_ptr<MoqxRelay> relay_;
 };
 
 } // namespace openmoq::moqx

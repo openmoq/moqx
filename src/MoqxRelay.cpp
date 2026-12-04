@@ -277,7 +277,7 @@ public:
     setPublishNamespaceOk({.requestID = requestID, .requestSpecificParams = {}});
   }
 
-  void publishNamespaceDone() override {
+  void publishNamespaceDone(moxygen::ResetStreamErrorCode /*code*/) override {
     if (auto relay = relay_.lock()) {
       relay->doPublishNamespaceDone(ns_, sessionId_, requestID_);
     }
@@ -875,6 +875,12 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
         f.publishDone(std::move(done));
       });
     }
+  }
+
+  // The replacement is a new track to the rankings. Retiring the old filter first lets it
+  // register afresh, and keeps the old publisher's late publishDone from taking it out.
+  if (publishEntry.evicted && publishEntry.evicted->topNFilter) {
+    publishEntry.evicted->topNFilter->retire();
   }
 
   auto topNFilter = registry_.getTopNView(pub.fullTrackName)->topNFilter;
@@ -1487,7 +1493,7 @@ public:
   // A caller cancelled after registration drops the handle without unsubscribing.
   ~NamespaceSubscription() override { release(); }
 
-  void unsubscribeNamespace() override { release(); }
+  void unsubscribeNamespace(moxygen::ResetStreamErrorCode /*code*/) override { release(); }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate reqUpdate) override {
     co_return folly::makeUnexpected(RequestError{
@@ -1527,14 +1533,13 @@ public:
 
   ~TracksSubscription() override { release(); }
 
-  void unsubscribeTracks() override { release(); }
+  void unsubscribeTracks(moxygen::ResetStreamErrorCode /*code*/) override { release(); }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate reqUpdate) override {
-    // Draft-18 Section 10.9.2 allows REQUEST_UPDATE for SUBSCRIBE_TRACKS to update
-    // the TRACK_NAMESPACE_PREFIX parameter. However, moxygen's MoQSession::onRequestUpdate()
-    // only routes REQUEST_UPDATE to SUBSCRIBE and FETCH handles, not SUBSCRIBE_TRACKS.
-    // This is a moxygen limitation; when fixed upstream, we can implement prefix updates here
-    // by removing and re-adding the subscription with the new prefix, checking for overlaps.
+    // MOQT lets REQUEST_UPDATE change a SUBSCRIBE_TRACKS' TRACK_NAMESPACE_PREFIX, but
+    // MoQSession::onRequestUpdate() routes REQUEST_UPDATE only to SUBSCRIBE and FETCH.
+    // Once moxygen fixes that, remove and re-add the subscription with the new prefix,
+    // checking for overlaps.
     co_return folly::makeUnexpected(RequestError{
         reqUpdate.requestID,
         RequestErrorCode::NOT_SUPPORTED,
@@ -1669,7 +1674,7 @@ public:
     // Notify relay that publisher is done - this will:
     // 1. Remove from nodePtr->publishes
     // 2. Clear subscription.handle
-    if (auto relay = relay_.lock()) {
+    if (auto relay = relay_.lock(); relay && relay->registry_.isCurrentChain(ftn_, ingest_.get())) {
       relay->onPublishDone(ftn_);
     }
     // Change the downstream code to something like "upstream ended"?
@@ -1959,7 +1964,7 @@ void MoqxRelay::unsubscribeNamespace(
 // Draft 18+
 folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
     SubscribeTracks subTracks,
-    std::shared_ptr<PublishBlockedHandle> /*publishBlockedHandle*/
+    std::shared_ptr<TracksPublishHandle> /*tracksPublishHandle*/
 ) {
   XDCHECK(onRelayExec());
   XLOG(DBG1) << __func__ << " nsp=" << subTracks.trackNamespacePrefix;

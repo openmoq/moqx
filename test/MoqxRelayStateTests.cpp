@@ -184,7 +184,7 @@ TEST_P(MoQRelayStateTest, CancelledPeerRequestReleasesItsReciprocal) {
       );
     }
     folly::coro::Task<Publisher::SubscribeTracksResult>
-    subscribeTracks(SubscribeTracks subTracks, std::shared_ptr<Publisher::PublishBlockedHandle>)
+    subscribeTracks(SubscribeTracks subTracks, std::shared_ptr<Publisher::TracksPublishHandle>)
         override {
       tracksRequested = true;
       co_await gate;

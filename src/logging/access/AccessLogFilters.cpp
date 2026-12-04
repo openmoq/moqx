@@ -11,6 +11,7 @@
 #include <folly/coro/Task.h>
 #include <folly/io/async/Request.h>
 #include <folly/logging/xlog.h>
+#include <moxygen/MoQFilters.h>
 #include <moxygen/MoQSession.h>
 
 #include "logging/access/AccessLogHandles.h"
@@ -185,20 +186,20 @@ folly::coro::Task<folly::Expected<T, E>> maybeLogReply(
 template <AccessLogDir kDir> constexpr bool kSessionHoldsArgument = kDir == AccessLogDir::Tx;
 template <AccessLogDir kDir> constexpr bool kSessionHoldsReply = kDir == AccessLogDir::Rx;
 
-template <AccessLogDir kDir> class LoggedPublisher : public moxygen::Publisher {
+template <AccessLogDir kDir> class LoggedPublisher : public moxygen::PublisherFilter {
 public:
   LoggedPublisher(
       std::shared_ptr<moxygen::Publisher> inner,
       std::shared_ptr<AccessLogSessionContext> context
   )
-      : inner_(std::move(inner)), context_(std::move(context)) {}
+      : PublisherFilter(std::move(inner)), context_(std::move(context)) {}
 
   folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus req) override {
     auto logRequest = startRequest(context_, AccessLogEvent::TRACK_STATUS, kDir, [&] {
       return requestLogRecord(req.fullTrackName, req.requestID, kDir);
     });
     return maybeLogReply<kDir>(
-        inner_->trackStatus(std::move(req)),
+        downstream_->trackStatus(std::move(req)),
         std::move(logRequest),
         [](const moxygen::TrackStatusOk& ok) { return txRequestID(ok.requestID); },
         kUnwrapped
@@ -216,7 +217,7 @@ public:
       consumer = logged(std::move(consumer), logRequest, kSessionHoldsArgument<kDir>);
     }
     return maybeLogReply<kDir>(
-        inner_->subscribe(std::move(sub), std::move(consumer)),
+        downstream_->subscribe(std::move(sub), std::move(consumer)),
         logRequest,
         [](const std::shared_ptr<moxygen::SubscriptionHandle>& handle) {
           return handle->hasSubscribeOk() ? txRequestID(handle->subscribeOk().requestID)
@@ -237,7 +238,7 @@ public:
       consumer = logged(std::move(consumer), logRequest, kSessionHoldsArgument<kDir>);
     }
     return maybeLogReply<kDir>(
-        inner_->fetch(std::move(fetch), std::move(consumer)),
+        downstream_->fetch(std::move(fetch), std::move(consumer)),
         logRequest,
         [](const std::shared_ptr<FetchHandle>& handle) {
           return txRequestID(handle->fetchOk().requestID);
@@ -259,7 +260,7 @@ public:
       handle = logged(std::move(handle), logRequest, kSessionHoldsArgument<kDir>);
     }
     return maybeLogReply<kDir>(
-        inner_->subscribeNamespace(std::move(subNs), std::move(handle)),
+        downstream_->subscribeNamespace(std::move(subNs), std::move(handle)),
         logRequest,
         [](const std::shared_ptr<SubscribeNamespaceHandle>& handle) {
           return txRequestID(handle->subscribeNamespaceOk().requestID);
@@ -272,17 +273,17 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle
   ) override {
     auto logRequest = startRequest(context_, AccessLogEvent::SUBSCRIBE_TRACKS, kDir, [&] {
       return namespaceLogRecord(subTracks.trackNamespacePrefix, subTracks.requestID, kDir);
     });
     if (logRequest) {
-      publishBlockedHandle =
-          logged(std::move(publishBlockedHandle), logRequest, kSessionHoldsArgument<kDir>);
+      tracksPublishHandle =
+          logged(std::move(tracksPublishHandle), logRequest, kSessionHoldsArgument<kDir>);
     }
     return maybeLogReply<kDir>(
-        inner_->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle)),
+        downstream_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle)),
         logRequest,
         [](const std::shared_ptr<SubscribeTracksHandle>& handle) {
           return txRequestID(handle->subscribeTracksOk().requestID);
@@ -298,21 +299,20 @@ public:
       record.dir = kDir;
       record.goawayUri = goaway.newSessionUri;
     });
-    inner_->goaway(std::move(goaway));
+    downstream_->goaway(std::move(goaway));
   }
 
 private:
-  std::shared_ptr<moxygen::Publisher> inner_;
   std::shared_ptr<AccessLogSessionContext> context_;
 };
 
-template <AccessLogDir kDir> class LoggedSubscriber : public moxygen::Subscriber {
+template <AccessLogDir kDir> class LoggedSubscriber : public moxygen::SubscriberFilter {
 public:
   LoggedSubscriber(
       std::shared_ptr<moxygen::Subscriber> inner,
       std::shared_ptr<AccessLogSessionContext> context
   )
-      : inner_(std::move(inner)), context_(std::move(context)) {}
+      : SubscriberFilter(std::move(inner)), context_(std::move(context)) {}
 
   folly::coro::Task<PublishNamespaceResult> publishNamespace(
       moxygen::PublishNamespace pubNs,
@@ -325,7 +325,7 @@ public:
       callback = logged(std::move(callback), logRequest, kSessionHoldsArgument<kDir>);
     }
     return maybeLogReply<kDir>(
-        inner_->publishNamespace(std::move(pubNs), std::move(callback)),
+        downstream_->publishNamespace(std::move(pubNs), std::move(callback)),
         logRequest,
         [](const std::shared_ptr<PublishNamespaceHandle>& handle) {
           return txRequestID(handle->publishNamespaceOk().requestID);
@@ -345,10 +345,10 @@ public:
       return publishLogRecord(pub, kDir);
     });
     if (!logRequest) {
-      return inner_->publish(std::move(pub), std::move(handle));
+      return downstream_->publish(std::move(pub), std::move(handle));
     }
     handle = logged(std::move(handle), logRequest, kSessionHoldsArgument<kDir>);
-    auto result = inner_->publish(std::move(pub), std::move(handle));
+    auto result = downstream_->publish(std::move(pub), std::move(handle));
     if (result.hasError()) {
       auto requestID =
           kDir == AccessLogDir::Tx ? txRequestID(result.error().requestID) : std::nullopt;
@@ -360,10 +360,7 @@ public:
     return result;
   }
 
-  void goaway(moxygen::Goaway goaway) override { inner_->goaway(std::move(goaway)); }
-
 private:
-  std::shared_ptr<moxygen::Subscriber> inner_;
   std::shared_ptr<AccessLogSessionContext> context_;
 };
 

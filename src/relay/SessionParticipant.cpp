@@ -122,7 +122,7 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle
   ) override {
     moxygen::SubscribeTracksError closed{
         moxygen::MoQSession::failedLocalRequestID(),
@@ -133,9 +133,9 @@ public:
         session_,
         std::move(closed),
         [subTracks = std::move(subTracks),
-         publishBlockedHandle =
-             std::move(publishBlockedHandle)](moxygen::MoQSession& session) mutable {
-          return session.subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
+         tracksPublishHandle =
+             std::move(tracksPublishHandle)](moxygen::MoQSession& session) mutable {
+          return session.subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
         }
     );
   }
@@ -301,10 +301,10 @@ SessionParticipant::subscribeNamespace(
 
 folly::coro::Task<moxygen::Publisher::SubscribeTracksResult> SessionParticipant::subscribeTracks(
     moxygen::SubscribeTracks subTracks,
-    std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+    std::shared_ptr<TracksPublishHandle> tracksPublishHandle
 ) {
   attachToRequest();
-  return publisher_->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
+  return publisher_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
 }
 
 folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult> SessionParticipant::publishNamespace(

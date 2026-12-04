@@ -1176,7 +1176,7 @@ CO_TEST_F(MoqxCacheTest, TestFetchCancel) {
       .via(exec)
       .thenTry([this, exec](const auto&) {
         // Simulate a delay before serving the range
-        EXPECT_CALL(*upstreamFetchHandle_, fetchCancel()).WillOnce([this] {
+        EXPECT_CALL(*upstreamFetchHandle_, fetchCancel(_)).WillOnce([this] {
           upstreamFetchConsumer_->reset(ResetStreamErrorCode::CANCELLED);
           upstreamFetchConsumer_.reset();
         });

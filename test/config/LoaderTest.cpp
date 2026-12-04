@@ -394,8 +394,8 @@ TEST(ConfigSchema, RequiredListsNonOptionalFieldsOnly) {
 
   const std::vector<std::pair<std::string, std::vector<std::string>>> cases = {
       {"ParsedConfig", {"listeners", "services"}},
-      {"ParsedListenerEntry", {"udp", "tls", "endpoint"}},
-      {"ParsedDeprecatedListenerListEntry", {"name", "udp", "tls", "endpoint"}},
+      {"ParsedListenerEntry", {"udp", "tls"}},
+      {"ParsedDeprecatedListenerListEntry", {"name", "udp", "tls"}},
       {"ParsedListenerTlsConfig", {"insecure"}},
       {"ParsedServiceConfig", {"match"}},
       {"ParsedAuthConfig", {"enabled"}},

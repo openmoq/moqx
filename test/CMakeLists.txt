@@ -92,7 +92,8 @@ moqx_add_gtest(moqx_relay_test
     MoqxTrackFilterTest.cpp
     MoqxNamespaceTooLargeTest.cpp
     MoqxRelayContextTest.cpp
-  LIBS moqx_test_fixture moqx_test_main
+    ConfigReloaderTest.cpp
+  LIBS moqx_test_fixture moqx_config_loader moqx_test_main
 )
 
 # Relays and clients over real sockets.
@@ -173,16 +174,18 @@ moqx_add_gtest(moqx_admin_stats_test
     stats/PicoQuicStatsCollectorTest.cpp
     stats/TrackStatsRegistryTest.cpp
     stats/TrackStatsTest.cpp
+    util/ForEachExecTest.cpp
   LIBS
     moqx_core
     moqx_test_main
     GTest::gmock
     Folly::folly_executors_manual_executor
 )
-target_include_directories(moqx_admin_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(moqx_admin_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 
 moqx_add_gtest(moqx_config_test
   SRCS
+    config/ConfigDiffTest.cpp
     config/ConfigResolverTest.cpp
     config/ConfigSerializerTest.cpp
     config/LoaderTest.cpp
@@ -282,10 +285,22 @@ moqx_add_dual_stack_test(relay_sighup
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+moqx_add_dual_stack_test(relay_reopen_logs
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_reopen_logs.py $<TARGET_FILE:moqx>
+  TIMEOUT 60
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 moqx_add_dual_stack_test(listener_services
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_listener_services.py $<TARGET_FILE:moqx>
   TIMEOUT 90
   MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(service_routing
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_service_routing.py $<TARGET_FILE:moqx>
+  TIMEOUT 90
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -332,6 +347,9 @@ moqx_add_dual_stack_test(admin_cache_purge_endpoint
 )
 moqx_add_dual_stack_test(admin_config_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_config.sh $<TARGET_FILE:moqx>
+)
+moqx_add_dual_stack_test(admin_config_reload_endpoint
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_config_reload.sh $<TARGET_FILE:moqx>
 )
 moqx_add_dual_stack_test(admin_state_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_state.sh $<TARGET_FILE:moqx>

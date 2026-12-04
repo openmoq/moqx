@@ -21,7 +21,6 @@ listeners:                    # Map keyed by listener name
       # pkcs12_password_env: MOQX_PKCS12_PASSWORD    # Cloud-vault friendly: read the password from this env var
       # pkcs12_password: "inline-secret"             # Discouraged: persists in the config at rest
       insecure: true          # Skip TLS for local development
-    endpoint: "/moq-relay"    # WebTransport endpoint path
     # moqt_versions: [16, 18, 22] # MOQT draft versions, server preference order (empty = default [16])
     quic:                     # Per-listener QUIC overrides (optional; inherits listener_defaults.quic)
       cc_algo: bbr2           # Congestion control (default: bbr); names differ per stack, see docs/config.md

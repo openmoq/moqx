@@ -160,7 +160,7 @@ struct TrackFilterMetrics {
 // Lightweight subscription handle
 class LoadTestSubscriptionHandle : public SubscriptionHandle {
 public:
-  void unsubscribe() override {}
+  void unsubscribe(moxygen::ResetStreamErrorCode) override {}
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate) override {
     co_return folly::makeUnexpected(
         RequestError{RequestID(0), RequestErrorCode::INTERNAL_ERROR, "N/A"}
@@ -172,7 +172,7 @@ public:
 class LoadTestPublishNamespaceHandle : public Subscriber::PublishNamespaceHandle {
 public:
   using Subscriber::PublishNamespaceHandle::setPublishNamespaceOk;
-  void publishNamespaceDone() override {}
+  void publishNamespaceDone(moxygen::ResetStreamErrorCode) override {}
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate req) override {
     co_return folly::makeUnexpected(
         RequestError{req.requestID, RequestErrorCode::NOT_SUPPORTED, "Not supported"}

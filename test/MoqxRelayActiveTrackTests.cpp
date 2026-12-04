@@ -191,7 +191,7 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
   ForwardUpdates updates;
   std::atomic<int> unsubscribes{0};
   countForwardUpdates(upstreamHandle, updates);
-  ON_CALL(*upstreamHandle, unsubscribe()).WillByDefault([&unsubscribes]() {
+  ON_CALL(*upstreamHandle, unsubscribe(_)).WillByDefault([&unsubscribes]() {
     unsubscribes.fetch_add(1);
   });
   std::shared_ptr<TrackConsumer> upstreamConsumer;

@@ -41,7 +41,11 @@ TEST_ADMIN_CONFIG_ADMIN=9669
 TEST_ADMIN_CONNECTION_LOGS_LISTEN=9670
 TEST_ADMIN_CONNECTION_LOGS_ADMIN=9671
 
-# The ten ports between the block above and the one below are free: they held
+# test_admin_config_reload.sh
+TEST_CONFIG_RELOAD_LISTEN=9672
+TEST_CONFIG_RELOAD_ADMIN=9673
+
+# The remaining eight ports between the block above and the one below are free: they held
 # test_relay_chain.sh and test_relay_hops_cycle.sh, which now allocate from the
 # harness bases at the end of this file. Claim them before extending the range.
 
@@ -92,4 +96,6 @@ TEST_HARNESS_UPSTREAMS_BASE=19830
 TEST_HARNESS_SIGHUP_BASE=19840
 TEST_HARNESS_CLUSTER_BASE=19850
 TEST_HARNESS_LISTENER_SERVICES_BASE=19860
-# Reserved for future harness tests through: 19879
+TEST_HARNESS_SERVICE_ROUTING_BASE=19870
+TEST_HARNESS_REOPEN_LOGS_BASE=19880
+# Reserved for future harness tests through: 19889

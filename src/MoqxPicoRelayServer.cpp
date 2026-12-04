@@ -84,13 +84,13 @@ MoqxPicoRelayServer::MoqxPicoRelayServer(
     : MoQPicoQuicShardedServer(
           resolveCert(listenerCfg),
           resolveKey(listenerCfg),
-          listenerCfg.endpoint,
+          std::string(kAnyEndpoint),
           listenerCfg.moqtVersions,
           picoTransportConfigFromQuicConfig(listenerCfg.quic),
           moxygen::PicoWebTransportConfig{
               .enableWebTransport = true,
               .enableQuicTransport = true,
-              .wtEndpoints = context->listenerMatcher(listenerCfg.name).exactPaths(),
+              .wtEndpoints = {std::string(kAnyEndpoint)},
               // pico doesn't support session flow control, so limit to one per connection
               .wtMaxSessions = 1,
           }
@@ -149,7 +149,7 @@ void MoqxPicoRelayServer::onNewSession(std::shared_ptr<MoQSession> clientSession
 }
 
 void MoqxPicoRelayServer::terminateClientSession(std::shared_ptr<MoQSession> session) {
-  context_->onSessionEnd(listenerMatcher_, session);
+  context_->onSessionEnd(session);
   MoQPicoQuicShardedServer::terminateClientSession(std::move(session));
 }
 

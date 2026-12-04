@@ -144,7 +144,6 @@ ParsedConfig makeMinimalInsecureConfig(std::string name = "test") {
   ParsedListenerTlsConfig tls;
   tls.insecure = true;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc));
   cfg.services.value().emplace("default", makeDefaultService());
   cfg.service_defaults = std::optional<ParsedServiceDefaultsConfig>{makeServiceDefaults()};
@@ -1087,7 +1086,6 @@ TEST(ResolveConfig, MinimalInsecure) {
   EXPECT_EQ(resolved.listeners[0].name, "main");
   EXPECT_EQ(resolved.listeners[0].address.getPort(), 9668);
   EXPECT_TRUE(std::holds_alternative<Insecure>(resolved.listeners[0].tlsMode));
-  EXPECT_EQ(resolved.listeners[0].endpoint, "/moq-relay");
   EXPECT_EQ(resolved.listeners[0].moqtVersions, "16");
   EXPECT_THAT(result.value().warnings, IsEmpty());
 
@@ -1111,7 +1109,6 @@ TEST(ResolveConfig, FullTls) {
   tls.key_file = std::string("/etc/ssl/key.pem");
   tls.insecure = false;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/relay");
   lc.moqt_versions = std::vector<uint32_t>{16, 18, 22};
   cfg.listeners.value().push_back(std::move(lc));
   cfg.services.value().emplace("default", makeDefaultService());
@@ -1124,7 +1121,6 @@ TEST(ResolveConfig, FullTls) {
 
   EXPECT_EQ(resolved.listeners[0].name, "production");
   EXPECT_EQ(resolved.listeners[0].address.getPort(), 4443);
-  EXPECT_EQ(resolved.listeners[0].endpoint, "/relay");
   EXPECT_EQ(resolved.listeners[0].moqtVersions, "16,18,22");
 
   ASSERT_TRUE(std::holds_alternative<TlsConfig>(resolved.listeners[0].tlsMode));
@@ -1751,7 +1747,6 @@ TEST(ResolveConfig, MultipleListeners) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -1772,7 +1767,6 @@ TEST(ResolveConfig, MultipleListenersDuplicateAddress) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -1794,7 +1788,6 @@ TEST(ResolveConfig, MultipleListenersInvalidPort) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -2053,7 +2046,7 @@ TEST(ResolveConfig, MvfstPacingDisabledRejectsBbr3) {
   EXPECT_THAT(result.error(), HasSubstr("bbr3"));
 }
 
-// --- Pico WebTransport path validation tests ---
+// --- WebTransport paths ---
 
 // Helper: make a minimal pico listener config (TLS required for picoquic).
 ParsedConfig makeMinimalPicoConfig() {
@@ -2067,64 +2060,22 @@ ParsedConfig makeMinimalPicoConfig() {
   return cfg;
 }
 
-TEST(ResolveConfig, PicoPrefixPathServiceWarning) {
-  // The default service uses only a prefix path — pico warns about the prefix
-  // rule AND about having no exact-path endpoints registered.
+TEST(ResolveConfig, PicoPrefixPathServiceResolvesWithoutWarnings) {
   auto cfg = makeMinimalPicoConfig();
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  const auto& warnings = result.value().warnings;
-  EXPECT_THAT(warnings, ::testing::Contains(HasSubstr("prefix path")));
-  EXPECT_THAT(warnings, ::testing::Contains(HasSubstr("no WebTransport endpoints")));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, IsEmpty());
 }
 
-TEST(ResolveConfig, PicoNoExactPathsWarning) {
-  // A pico listener with no services at all that have exact paths should warn
-  // that no WT endpoints will be registered.
-  auto cfg = makeMinimalPicoConfig();
-  // Replace default service with one that has only a prefix path.
-  cfg.services.value().clear();
-  ParsedServiceConfig svc;
-  ParsedServiceConfig::MatchRule entry;
-  entry.authority = AuthMatch{ParsedServiceConfig::MatchRule::AnyAuthority{true}};
-  entry.path = PMatch{ParsedServiceConfig::MatchRule::PrefixPath{"/"}};
-  svc.match.value().push_back(std::move(entry));
-  svc.cache = makeDefaultCache();
-  cfg.services.value().emplace("prefix-only-svc", std::move(svc));
-
+TEST(ResolveConfig, ListenerEndpointIsDeprecated) {
+  auto cfg = makeMinimalInsecureConfig("main");
+  cfg.listeners.value()[0].endpoint = std::string("/moq-relay");
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  EXPECT_THAT(result.value().warnings, ::testing::Contains(HasSubstr("no WebTransport endpoints")));
-}
-
-TEST(ResolveConfig, PicoExactPathServiceNoWarning) {
-  auto cfg = makeMinimalPicoConfig();
-  // Replace the default prefix-path service with an exact-path one.
-  cfg.services.value().clear();
-  ParsedServiceConfig svc;
-  ParsedServiceConfig::MatchRule entry;
-  entry.authority = AuthMatch{ParsedServiceConfig::MatchRule::AnyAuthority{true}};
-  entry.path = PMatch{ParsedServiceConfig::MatchRule::ExactPath{"/moq-relay"}};
-  svc.match.value().push_back(std::move(entry));
-  svc.cache = makeDefaultCache();
-  cfg.services.value().emplace("exact-svc", std::move(svc));
-
-  auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  // No pico path warnings
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, ::testing::Not(HasSubstr("Picoquic listener")));
-  }
-}
-
-TEST(ResolveConfig, MvfstPrefixPathServiceNoWarning) {
-  // Prefix paths on mvfst listeners are fine — no pico warning.
-  auto cfg = makeMinimalInsecureConfig(); // default stack = mvfst
-  auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, ::testing::Not(HasSubstr("Picoquic listener")));
-  }
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(
+      result.value().warnings,
+      ElementsAre(HasSubstr("Listener 'main': endpoint is deprecated and ignored"))
+  );
 }
 
 // --- Stateless reset secret tests ---
@@ -2711,7 +2662,6 @@ void addInsecureListener(ParsedConfig& cfg, std::string name, uint16_t port) {
   ParsedListenerTlsConfig tls;
   tls.insecure = true;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc));
 }
 
@@ -2904,25 +2854,6 @@ TEST(ResolveConfig, DuplicateRuleWithinUnboundServiceRejected) {
       result.error(),
       HasSubstr("Duplicate (authority, path) combination in service 'unbound'")
   );
-}
-
-TEST(ResolveConfig, PicoPathWarningsScopedToBoundServices) {
-  // The pico listener only serves the exact-path service, so the prefix-path
-  // service bound elsewhere must not trigger a pico warning.
-  auto cfg = makeMinimalPicoConfig();
-  addInsecureListener(cfg, "mvfst", 9670);
-  const auto picoName = cfg.listeners.value()[0].name.value();
-  cfg.services.value().at("default") = makeServiceOn({"mvfst"});
-
-  auto exact = makeServiceOn({picoName});
-  exact.match.value()[0].path = PMatch{ParsedServiceConfig::MatchRule::ExactPath{"/moq-relay"}};
-  cfg.services.value().emplace("exact-svc", std::move(exact));
-
-  auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue()) << result.error();
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, Not(HasSubstr("Picoquic listener")));
-  }
 }
 
 ParsedAccessLogSinkConfig makeAccessSink(std::string name = "main") {

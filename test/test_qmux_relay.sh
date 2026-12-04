@@ -160,7 +160,6 @@ listeners:
         port: $RELAY_PORT
     tls:
       insecure: true
-    endpoint: "/moq-relay"
     moqt_versions: ${MOQT_TEST_VERSIONS}
   isolated:
     quic_stack: proxygen_qmux
@@ -170,7 +169,6 @@ listeners:
         port: $ISOLATED_PORT
     tls:
       insecure: true
-    endpoint: "/moq-relay"
     moqt_versions: ${MOQT_TEST_VERSIONS}
 services:
   default:

@@ -121,7 +121,7 @@ public:
 
 class FakeSubscriptionHandle : public moxygen::SubscriptionHandle {
 public:
-  void unsubscribe() override { ++unsubscribes; }
+  void unsubscribe(moxygen::ResetStreamErrorCode) override { ++unsubscribes; }
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
     co_return moxygen::RequestOk{update.requestID};
   }
@@ -461,12 +461,12 @@ TEST_F(AccessLogRequestTest, PublishUpdateFlowsFromTheSubscriber) {
   EXPECT_EQ(line(1).dir, AccessLogDir::Tx);
 }
 
-// A relay's SUBSCRIBE_TRACKS without a PublishBlockedHandle still ends when the session
+// A relay's SUBSCRIBE_TRACKS without a TracksPublishHandle still ends when the session
 // releases the wrapper that it gets in its place.
 TEST_F(AccessLogRequestTest, NullBlockedHandleStillEndsTheRequest) {
   auto pending = request(Event::SUBSCRIBE_TRACKS, AccessLogDir::Tx, std::nullopt);
   auto handle = logged(
-      std::shared_ptr<moxygen::Publisher::PublishBlockedHandle>(),
+      std::shared_ptr<moxygen::Publisher::TracksPublishHandle>(),
       pending,
       /*sessionHeld=*/true
   );
@@ -539,7 +539,7 @@ TEST_F(AccessLogRequestTest, PublishBlockedKeepsAnEmptyTrackName) {
   auto pending = request(Event::SUBSCRIBE_TRACKS, AccessLogDir::Tx, std::nullopt);
   pending->ok(3);
   auto handle = logged(
-      std::shared_ptr<moxygen::Publisher::PublishBlockedHandle>(),
+      std::shared_ptr<moxygen::Publisher::TracksPublishHandle>(),
       pending,
       /*sessionHeld=*/false
   );
@@ -552,7 +552,7 @@ TEST_F(AccessLogRequestTest, PublishBlockedKeepsAnEmptyTrackName) {
 TEST_F(AccessLogRequestTest, ADroppedNamespaceHandleUnsubscribes) {
   class Inner : public moxygen::Publisher::SubscribeNamespaceHandle {
   public:
-    void unsubscribeNamespace() override { ++unsubscribes; }
+    void unsubscribeNamespace(moxygen::ResetStreamErrorCode) override { ++unsubscribes; }
     folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
       co_return moxygen::RequestOk{update.requestID};
     }
@@ -569,21 +569,40 @@ TEST_F(AccessLogRequestTest, ADroppedNamespaceHandleUnsubscribes) {
 }
 
 TEST_F(AccessLogRequestTest, ANamespaceCancelWithAnErrorCodeIsAnError) {
-  using Code = moxygen::RequestErrorCode;
-  log_->errorsOnly = true;
-  for (auto [code, isError] :
-       {std::pair{Code::CANCELLED, false}, std::pair{Code::UNAUTHORIZED, true}}) {
-    log_->records.clear();
-    auto pending = request(Event::PUBLISH_NAMESPACE, AccessLogDir::Tx, std::nullopt);
-    pending->ok(3);
-    auto callback = logged(
-        std::shared_ptr<moxygen::Subscriber::PublishNamespaceCallback>(),
-        pending,
-        /*sessionHeld=*/true
-    );
-    ASSERT_NE(callback, nullptr);
-    callback->publishNamespaceCancel(code, "");
-    EXPECT_EQ(events().size(), isError ? 1u : 0u);
+  using Code = moxygen::ResetStreamErrorCode;
+  struct Case {
+    std::optional<Code> code;
+    bool isError;
+    std::optional<uint64_t> loggedCode;
+  };
+  for (auto [code, isError, loggedCode] :
+       {Case{std::nullopt, false, std::nullopt},
+        Case{Code::CANCELLED, false, std::nullopt},
+        Case{Code::GOING_AWAY, false, 0x4},
+        Case{Code::EXCESSIVE_LOAD, true, 0x9}}) {
+    // The errors-only log keeps the cancel line only for an error.
+    for (bool errorsOnly : {true, false}) {
+      log_->errorsOnly = errorsOnly;
+      log_->records.clear();
+      auto pending = request(Event::PUBLISH_NAMESPACE, AccessLogDir::Tx, std::nullopt);
+      pending->ok(3);
+      auto callback = logged(
+          std::shared_ptr<moxygen::Subscriber::PublishNamespaceCallback>(),
+          pending,
+          /*sessionHeld=*/true
+      );
+      ASSERT_NE(callback, nullptr);
+      callback->publishNamespaceCancel(code);
+      if (errorsOnly) {
+        EXPECT_EQ(events().size(), isError ? 1u : 0u);
+      } else {
+        ASSERT_EQ(
+            events(),
+            (std::vector{Event::PUBLISH_NAMESPACE, Event::PUBLISH_NAMESPACE_CANCEL})
+        );
+        EXPECT_EQ(line(1).errorCode, loggedCode);
+      }
+    }
   }
 }
 

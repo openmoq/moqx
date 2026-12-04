@@ -13,6 +13,8 @@
 #include "admin/ConnectionLogsHandler.h"
 #include "admin/MetricsHandler.h"
 #include "admin/QLogCaptureHandler.h"
+#include "admin/ReloadHandler.h"
+#include "admin/ReopenLogsHandler.h"
 #include "admin/StateHandler.h"
 #include "admin/TrackMetricsHandler.h"
 #include "bpf/QuicReuseportSteering.h"
@@ -20,6 +22,7 @@
 #include "logging/LogSetup.h"
 #include "logging/access/AccessLogSetup.h"
 #include "moqx/Version.h"
+#include "reload/ConfigReloader.h"
 #include "stats/StatsRegistry.h"
 
 #include <csignal>
@@ -64,28 +67,52 @@ constexpr std::string_view kServeCommand = "serve";
 
 class SignalHandler : public folly::AsyncSignalHandler {
 public:
-  static void ignoreHangup() { std::signal(SIGHUP, SIG_IGN); }
+  // A SIGUSR1 that arrives before the handler is registered would terminate the process.
+  static void ignoreUntilHandled() {
+    std::signal(SIGHUP, SIG_IGN);
+    std::signal(SIGUSR1, SIG_IGN);
+  }
 
-  explicit SignalHandler(folly::EventBase* evb) : AsyncSignalHandler(evb) {
+  SignalHandler(folly::EventBase* evb, std::shared_ptr<logging::MoqxAccessLog> accessLog)
+      : AsyncSignalHandler(evb), accessLog_(std::move(accessLog)) {
     registerSignalHandler(SIGTERM);
     registerSignalHandler(SIGINT);
     registerSignalHandler(SIGHUP);
+    registerSignalHandler(SIGUSR1);
   }
 
   void signalReceived(int signum) noexcept override {
     if (signum == SIGHUP) {
-      XLOG(WARNING) << "Ignoring SIGHUP: config reload is not supported, restart to apply changes";
+      if (!reloader_) {
+        XLOG(WARNING) << "Ignoring SIGHUP: relay is not ready to reload";
+      } else if (!reloader_->submit()) { // an accepted run logs its own result
+        XLOG(INFO) << "Config reload refused: shutting down";
+      }
+      return;
+    }
+    if (signum == SIGUSR1) {
+      accessLog_->reopen();
+      XLOG(INFO) << "Received SIGUSR1, reopening the access log";
       return;
     }
     XLOG(INFO) << "Received signal " << signum << ", shutting down";
+    if (reloader_) {
+      reloader_->beginShutdown();
+    }
     getEventBase()->terminateLoopSoon();
   }
+
+  void setReloader(reload::ConfigReloader* r) { reloader_ = r; }
+
+private:
+  std::shared_ptr<logging::MoqxAccessLog> accessLog_;
+  reload::ConfigReloader* reloader_{nullptr};
 };
 
 } // namespace
 
 int main(int argc, char* argv[]) {
-  SignalHandler::ignoreHangup();
+  SignalHandler::ignoreUntilHandled();
   // A write to a pipe or socket whose reader closed, such as stdout or stderr, fails with EPIPE.
   std::signal(SIGPIPE, SIG_IGN);
 
@@ -120,15 +147,16 @@ int main(int argc, char* argv[]) {
     subcommand = argv[1];
   }
 
-  auto result = cfg::handleConfigSubcommand(subcommand, FLAGS_config, FLAGS_strict_config, argv[0]);
-  if (result.hasError()) {
-    return result.error();
+  auto resolvedConfig =
+      cfg::handleConfigSubcommand(subcommand, FLAGS_config, FLAGS_strict_config, argv[0]);
+  if (resolvedConfig.hasError()) {
+    return resolvedConfig.error();
   }
 
-  for (const auto& w : result.value().warnings) {
+  for (const auto& w : resolvedConfig.value().warnings) {
     XLOG(WARNING) << w;
   }
-  const auto& config = result.value().config;
+  const auto& config = resolvedConfig.value().config;
 
   if (subcommand != kServeCommand) {
     std::cerr << "Unknown subcommand: " << subcommand << "\n";
@@ -163,7 +191,7 @@ int main(int argc, char* argv[]) {
 
   // === 3. Set up signal handling ===
   folly::EventBase evb;
-  SignalHandler signalHandler(&evb);
+  SignalHandler signalHandler(&evb, accessLog);
 
   // === 4. Initialize resources ===
   quicReuseportSetEnabled(config.mvfstBpfSteering);
@@ -183,13 +211,20 @@ int main(int argc, char* argv[]) {
   // === 6. Initialize services ===
   // Construct and configure the application's own services
   // (MoqxRelayContext, MoqxRelayServer, etc.)
-  auto context = std::make_shared<MoqxRelayContext>(
-      config.services,
-      config.relayID,
-      config.useRelayThread,
-      config.useLocalForwarders,
-      config.cluster
-  );
+  std::shared_ptr<MoqxRelayContext> context;
+  try {
+    context = std::make_shared<MoqxRelayContext>(
+        config.services,
+        config.relayID,
+        config.useRelayThread,
+        config.useLocalForwarders,
+        config.cluster
+    );
+  } catch (const std::exception& e) {
+    // An unreadable upstream CA throws here, before any thread starts.
+    std::cerr << "Error: failed to initialize services: " << e.what() << "\n";
+    return 1;
+  }
   context->setAccessLog(accessLog);
 
   // === 6a. Stats registry ===
@@ -223,6 +258,14 @@ int main(int argc, char* argv[]) {
   }
 
   // === 7. Start health checks / admin endpoints ===
+  // Declared before the admin server, whose /config handlers hold a reference to it.
+  auto reloader = std::make_unique<reload::ConfigReloader>(
+      reload::ConfigReloader::Deps{&evb, context.get()},
+      resolvedConfig.value(),
+      [path = FLAGS_config, strict = FLAGS_strict_config] {
+        return cfg::loadAndResolveConfig(path, strict);
+      }
+  );
   admin::AdminServer adminServer(admin::makeAdminRequestLog(accessLog));
   admin::registerBuiltinRoutes(adminServer);
   admin::registerMetricsRoute(adminServer, statsRegistry);
@@ -237,9 +280,11 @@ int main(int argc, char* argv[]) {
     };
   }
   admin::registerTrackMetricsRoute(adminServer, context, trackLimits);
-  admin::registerConfigRoute(adminServer, std::make_shared<const cfg::Config>(config));
+  admin::registerConfigRoute(adminServer, *reloader);
   admin::registerConnectionLogsRoutes(adminServer, config.logging);
   admin::registerQLogCaptureRoutes(adminServer, qlogCapture, qlogConfig ? qlogConfig->dir : "");
+  admin::registerReopenLogsRoute(adminServer, accessLog);
+  admin::registerConfigReloadRoute(adminServer, *reloader);
 
   // === 8. Start serving ===
   // The peering backends start before the servers accept, so a request does not see a backend
@@ -248,6 +293,7 @@ int main(int argc, char* argv[]) {
   int exitCode = 0;
   if (!servers.empty()) {
     try {
+      context->installServiceViews(ioExecutor->getAllEventBases());
       context->initUpstreams(ioExecutor->getAllEventBases()[0].get());
     } catch (const std::exception& e) {
       std::cerr << "Error: failed to initialize upstreams: " << e.what() << "\n";
@@ -259,6 +305,13 @@ int main(int argc, char* argv[]) {
       // addr ignored — each server binds its own listenerCfg address
       server->start(folly::SocketAddress{});
     }
+  }
+
+  // A reload needs the I/O views and upstreams set up above. Without them, refuse every request.
+  if (exitCode == 0 && !servers.empty()) {
+    signalHandler.setReloader(reloader.get());
+  } else {
+    reloader->beginShutdown();
   }
 
   // Start admin after servers so every stats collector is registered before /metrics can read them.
@@ -290,6 +343,9 @@ int main(int argc, char* argv[]) {
   // ============================================
   // Teardown (reverse order, on signal/shutdown)
   // ============================================
+  // Before the context stops: a run in flight uses it.
+  reloader->drain();
+  signalHandler.setReloader(nullptr);
 
   // === 9. Stop accepting new connections ===
   accessLog->beginShutdown();
@@ -311,6 +367,7 @@ int main(int argc, char* argv[]) {
   // === 13. Clean up resources ===
   // Stop admin last — allows a final metrics scrape during drain.
   adminServer.stop();
+  reloader.reset();
 
   // Stop servers before joining the IO pool — stop() needs worker EVBs alive,
   // and lingering shared_ptr refs could delay ~MoqxRelayServer past that point.

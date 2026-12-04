@@ -97,7 +97,6 @@ listeners:
     tls:
       cert_file: /etc/moqx/cert.pem
       key_file:  /etc/moqx/key.pem
-    endpoint: /moq-relay
     quic_stack: mvfst         # optional; mvfst (default), picoquic or proxygen_qmux
     moqt_versions: []         # optional; empty = default [16]
     quic: { ... }             # optional; overrides listener_defaults.quic
@@ -112,6 +111,10 @@ Draft 22 support is partial: moxygen implements only part of the draft,
 including the Location Filter and fill fetch.
 
 **Duplicate listeners** (same address+port combination) are rejected.
+
+**WebTransport paths:** a listener accepts a WebTransport session on any path,
+on every QUIC stack. The services' [match rules](#matching-rules) route it.
+The `endpoint` field is deprecated and ignored. Setting it is a warning.
 
 **WebTransport idle timeout (mvfst):** `mvfst.h3_txn_timeout_ms` (per listener
 or in `listener_defaults`) closes a WebTransport session after that many ms
@@ -260,9 +263,10 @@ any path
 Duplicate (authority, path) combinations within a service are rejected.
 Across services, they are rejected when the services share a listener.
 
-**picoquic limitation:** Only exact path matches work reliably with
-picoquic. Prefix path rules on a service bound to a picoquic listener generate
-a warning, and connections may fail to route correctly.
+Authority rules compare the authority as the client sent it: the `:authority`
+of a WebTransport CONNECT, or the AUTHORITY setup parameter of a raw QUIC
+session. Clients include a port other than the default, so an exact rule for
+clients of `https://live.example.com:4433/` is `{exact: "live.example.com:4433"}`.
 
 ### Listener Binding
 
@@ -278,6 +282,8 @@ service available on every listener.
 - `listeners: []` is a warning: no incoming session can select the service.
   Its upstreams still connect.
 - A listener that no service is bound to is a warning: it rejects every session.
+- On [reload](#reloading), a new service binds only to listeners that are
+  running. Other bindings are dropped; the service is ignored if none remain.
 
 ```yaml
 listeners:
@@ -295,9 +301,6 @@ services:
       - authority: {any: true}
         path: {exact: "/ops"}
 ```
-
-An mvfst listener accepts WebTransport sessions only on its `endpoint` path, so
-its WebTransport clients reach only the services that match that path.
 
 `/config` reports each service's resolved `listeners`. `/state` reports the
 listener each downstream peer connected on.
@@ -787,6 +790,28 @@ In a rendered line, `-` means the field does not apply to the record or is not k
 `0` is a real zero. Names use the `safeName()` form (`ns1-ns2--track`), and free text
 escapes space, `"`, `\` and non-printable bytes as `\xHH`.
 
+#### Rotation
+
+The relay does not rotate the access log. Every `file` sink reopens its path when the relay
+receives `SIGUSR1` or a `POST /reopen_logs` on the [admin server](#admin-server). The
+reopen creates a new file when logrotate has moved the old one away. Stdout and OTLP sinks
+do not change. A logrotate config:
+
+```
+/var/log/moqx/*.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    postrotate
+        kill -USR1 $(pidof moqx)
+    endscript
+}
+```
+
+`delaycompress` keeps the newest rotated file uncompressed. The relay can write one more
+batch to that file before the reopen.
+
 #### OTLP sinks
 
 An `otlp` sink sends each record as an OpenTelemetry log record. A sink with `otlp` does
@@ -957,13 +982,52 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/info` | Returns `{"service":"moqx","version":"...","start_time":<epoch seconds>,"uptime_seconds":<n>}`. |
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
+| `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
 | `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
+| `POST` | `/config/reload` | Re-reads the `--config` file and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored or a new service failed to start (check `errors` and `ignored`). `400` with the same body when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
+
+The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever
+file is at the configured path, so bind the admin listener to loopback or a management network
+only.
 
 ---
 
 ## Reloading
 
-Config is read once at startup; every change requires a restart. Reload is
-planned ([#786](https://github.com/openmoq/moqx/issues/786),
-[design/hot-reloading.md](/design/hot-reloading.md)).
-On `SIGHUP` the relay logs a warning and keeps running.
+Send `SIGHUP` to re-read the file given by `--config`. The relay adds every service the file
+contains that is not already running, and new sessions can use it at once. Existing sessions,
+listeners and services are not touched, and the process keeps its PID.
+
+Everything else a reload finds is reported and ignored, never applied: a changed or removed
+service, a changed or added listener, and every global setting. A new service is ignored too if its
+route rules collide with a running service on a shared listener, as a renamed service's do, or if
+it names an access log sink that is not running, or if its access log settings differ from the
+running `service_defaults`. Each ignored change is logged
+as a warning naming its path and the reason. The running value, for example `threads`, stays in
+effect until the relay restarts. The file is compared with what is *running*, not with the
+previous file, so an ignored change is reported again on every reload until a restart. A new
+service that fails to start, for example
+because its upstream CA file cannot be read, is skipped and logged as an error; the other new
+services still apply, and the skipped one is tried again on the next reload. A `SIGHUP` that
+arrives during a reload is dropped and logged as an error, not queued; send it again once the
+reload has finished.
+
+A file that does not load (a syntax or validation error, or a warning under `--strict_config`)
+changes nothing, and the error is logged. `GET /config` shows the running config, which differs
+from the file whenever something was ignored.
+
+To change a running relay, write the complete new file beside the active one, check it with
+`moqx validate-config --config <replacement-file>`, rename it over the configured path, and send
+the signal. Do not edit the active file in place. Removing a service, or any other change in the
+list above, needs a restart.
+
+`--config` must stay on a local filesystem. The relay reads and resolves the file on its main
+event loop, so a slow read or resolution blocks signal handling, including shutdown signals.
+`moqx validate-config` does not avoid this cost, because the relay reads the file again when it
+handles the signal.
+
+`POST /config/reload` on the admin server does the same and returns the result as JSON; see
+[Endpoints](#endpoints). It answers `409` while a reload is already running instead of queueing
+another.
+
+`SIGUSR1` reopens the access log files, as [Rotation](#rotation) describes.
