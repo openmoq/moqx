@@ -376,8 +376,7 @@ bool matches(const MatchRule& rule, std::string_view actual) {
   case MatchRule::Type::Prefix:
     return actual.starts_with(expected);
   case MatchRule::Type::Suffix:
-    return actual.size() >= expected.size() &&
-           actual.substr(actual.size() - expected.size()) == expected;
+    return actual.ends_with(expected);
   case MatchRule::Type::Contains:
     return actual.find(expected) != std::string_view::npos;
   }
