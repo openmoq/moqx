@@ -201,9 +201,8 @@ void MoqPeeringCore::arm() {
   if (!first) {
     return;
   }
-  if (auto runtime = runtime_.lock()) {
-    runtime->setEvents(this);
-  }
+  // Queue attach before callbacks can run. onTrack spawns publishPeerTrack, and
+  // spawn drops the task while executor_ is still null. There is no replay.
   std::vector<std::shared_ptr<MoqPeeringParticipant>> participants;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -211,6 +210,9 @@ void MoqPeeringCore::arm() {
   }
   for (const auto& participant : participants) {
     participant->attach();
+  }
+  if (auto runtime = runtime_.lock()) {
+    runtime->setEvents(this);
   }
 }
 
