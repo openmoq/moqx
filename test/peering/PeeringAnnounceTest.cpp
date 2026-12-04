@@ -682,12 +682,15 @@ TEST_P(MoQRelayTest, PeeringUnsubscribePausesPublisher) {
   ASSERT_TRUE(driveUntil([&] { return forwarding; }));
   ASSERT_TRUE(Mock::VerifyAndClearExpectations(handle.get()));
 
+  std::shared_ptr<SubgroupConsumer> subgroup;
   withSessionContext(session, [&] {
     auto opened = consumer->beginSubgroup(1, 0, 0);
     ASSERT_TRUE(opened.hasValue());
-    auto wrote = opened.value()->object(0, folly::IOBuf::copyBuffer("x"));
+    subgroup = opened.value();
+    auto wrote = subgroup->object(0, folly::IOBuf::copyBuffer("x"));
     ASSERT_TRUE(wrote.hasValue());
   });
+  ASSERT_NE(subgroup, nullptr);
 
   bool paused = false;
   EXPECT_CALL(*handle, requestUpdateCalled(_)).WillOnce([&](const RequestUpdate& update) {
@@ -695,6 +698,9 @@ TEST_P(MoQRelayTest, PeeringUnsubscribePausesPublisher) {
   });
   verifyOnRelayExec([&] { peering->onUnsubscribe(kTestTrackName); });
   ASSERT_TRUE(driveUntil([&] { return paused; }));
+  // A mock session does not reset its open streams when it closes.
+  withSessionContext(session, [&] { subgroup->reset(ResetStreamErrorCode::CANCELLED); });
+  subgroup.reset();
   removeSession(session);
 }
 

@@ -41,11 +41,16 @@ public:
         downstream_(std::move(downstream)), removeOnEmpty_(removeOnEmpty) {}
 
   // A registry that is gone means its thread, and the relay with it, is
-  // shutting down. The signals below have no one left to reach.
+  // shutting down: the executors downstream_ posts to may be freed already, so
+  // nothing is signalled past that point.
   void onEmpty(moxygen::MoQForwarder* forwarder) override {
     // Released on return: dropping it can destroy the forwarder and this callback.
     auto hold = std::move(drainHold_);
     if (registryLifetime_.expired()) {
+      // downstream_ leads back to this forwarder through the publisher forwarder's
+      // channel sub, and the onEmpty it would have carried is what cuts that cycle.
+      auto release = std::move(downstream_);
+      auto releaseFill = std::move(fillHandler_);
       return;
     }
     downstream_->onEmpty(forwarder);
