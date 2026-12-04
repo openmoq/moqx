@@ -2697,6 +2697,18 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::cacheObjectAndUpdateByt
   return res;
 }
 
+size_t MoqxCache::cachedBytes(const moxygen::FullTrackName& ftn) const {
+  auto it = cache_.find(ftn);
+  if (it == cache_.end()) {
+    return 0;
+  }
+  size_t bytes = 0;
+  for (const auto& [groupId, group] : it->second->groups) {
+    bytes += group->totalBytes;
+  }
+  return bytes;
+}
+
 void MoqxCache::forEachTrackStats(folly::FunctionRef<bool(const TrackStatsView&)> fn) const {
   std::vector<GroupStats> groups; // reused across tracks; reserve only grows
   for (const auto& [ftn, track] : cache_) {

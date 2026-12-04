@@ -222,6 +222,10 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
   EXPECT_TRUE(group0.value()->object(0, folly::IOBuf::copyBuffer("abc")).hasValue());
   EXPECT_TRUE(group0.value()->endOfSubgroup().hasValue());
   drive();
+  verifyOnRelayExec([&] {
+    auto match = relay_->matchTracks(kTestNamespace, &kTestTrackName.trackName, 1);
+    EXPECT_EQ(match.cachedBytes[kTestTrackName], 3);
+  });
 
   EXPECT_CALL(*publisher, fetch(_, _)).Times(0);
   auto fetchSession = createMockSession();

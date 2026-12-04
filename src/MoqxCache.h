@@ -156,6 +156,9 @@ public:
   // Returns total payload bytes currently held in the cache.
   size_t totalCachedBytes() const { return totalCachedBytes_; }
 
+  // Payload bytes held for `ftn`; 0 when it is not cached.
+  size_t cachedBytes(const moxygen::FullTrackName& ftn) const;
+
   // Per-group stats for getTrackStats().
   struct GroupStats {
     uint64_t groupId;

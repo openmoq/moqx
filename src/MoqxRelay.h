@@ -177,6 +177,8 @@ public:
 
   struct TrackMatch {
     std::vector<moxygen::FullTrackName> keys;
+    // Cached payload bytes of each key.
+    folly::F14FastMap<moxygen::FullTrackName, size_t, moxygen::FullTrackName::hash> cachedBytes;
     // Total matches before the limit was applied.
     size_t matched{0};
   };
