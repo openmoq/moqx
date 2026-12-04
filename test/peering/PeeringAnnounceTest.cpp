@@ -1041,6 +1041,9 @@ TEST_P(MoQRelayTest, PeeringOldStreamDoesNotResetNewSubgroup) {
 // The same QUIC stream id on two peering sessions is two subgroups. An object
 // still arriving on the first session must not write into the second, and
 // closing the first must not reset the second.
+// Stream ids are per fabric session. Both sessions use stream 11. Their
+// subgroups differ: the forwarder keeps one live copy of a group and subgroup,
+// and a second copy resets the first consumer.
 TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
   auto peering = makePeering(relay_, announcer);
@@ -1072,7 +1075,8 @@ TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
           testing::Return(folly::makeExpected<MoQPublishError>(
               std::static_pointer_cast<SubgroupConsumer>(firstSg)
           ))
-      ))
+      ));
+  EXPECT_CALL(*mock, beginSubgroup(3, 2, 4, testing::_))
       .WillOnce(testing::DoAll(
           testing::InvokeWithoutArgs([&] { opened.fetch_add(1); }),
           testing::Return(folly::makeExpected<MoQPublishError>(
@@ -1125,10 +1129,11 @@ TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
                      PeeringStreamReader& reader,
                      uint64_t objectId,
                      std::string bytes,
-                     bool start) {
+                     bool start,
+                     uint64_t subgroup) {
     PeeringObject object;
     object.group = 3;
-    object.subgroup = 1;
+    object.subgroup = subgroup;
     object.objectId = objectId;
     object.priority = 4;
     object.payload.assign(bytes.begin(), bytes.end());
@@ -1148,11 +1153,11 @@ TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
   PeeringStreamReader firstReader(moxygen::kVersionDraft18);
   PeeringSubgroupWriter secondWriter(1, moxygen::kVersionDraft18);
   PeeringStreamReader secondReader(moxygen::kVersionDraft18);
-  deliver(7, firstWriter, firstReader, 1, "old1", true);
+  deliver(7, firstWriter, firstReader, 1, "old1", true, 1);
   exec_->drive();
-  deliver(8, secondWriter, secondReader, 1, "new1", true);
+  deliver(8, secondWriter, secondReader, 1, "new1", true, 2);
   ASSERT_TRUE(driveUntil([&] { return opened.load() == 2; }));
-  deliver(7, firstWriter, firstReader, 2, "late", false);
+  deliver(7, firstWriter, firstReader, 2, "late", false, 1);
   exec_->drive();
   EXPECT_EQ(opened.load(), 2);
   {
@@ -1164,7 +1169,7 @@ TEST_P(MoQRelayTest, PeeringStreamIdIsScopedToSession) {
   exec_->drive();
   EXPECT_EQ(firstResets.load(), 1);
   EXPECT_EQ(secondResets.load(), 0);
-  deliver(8, secondWriter, secondReader, 2, "live", false);
+  deliver(8, secondWriter, secondReader, 2, "live", false, 2);
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(gotMu);
     return secondGot == "live";
