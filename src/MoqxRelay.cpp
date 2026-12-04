@@ -690,6 +690,31 @@ void MoqxRelay::doPublishNamespaceDone(
   }
 }
 
+MoqxRelay::~MoqxRelay() {
+  releaseFabricPublications();
+}
+
+void MoqxRelay::releaseFabricPublications() {
+  auto drop = [this] {
+    registry_.removeIf([](const SubscriptionRegistry::EntryView& entry) {
+      if (!entry.upstream) {
+        return false;
+      }
+      // Cluster peers also set fromPeering, and they carry relay hops. Fabric
+      // publications are the ones whose handle is bound to this relay.
+      const auto& routing = entry.upstream->routing;
+      return routing.fromPeering && !routing.relayHops;
+    });
+  };
+  // Run the drop on the relay executor when there is one, so an ExecBound
+  // release posts while that executor can still drain it.
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(drop));
+    return;
+  }
+  drop();
+}
+
 void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
   XDCHECK(onRelayExec());
   XLOG(DBG1) << __func__ << " ftn=" << ftn;

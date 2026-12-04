@@ -523,6 +523,9 @@ MoqPeeringParticipant::MoqPeeringParticipant(
     : announcer_(std::move(announcer)), relay_(std::move(relay)) {}
 
 MoqPeeringParticipant::~MoqPeeringParticipant() {
+  if (auto relay = relay_.lock()) {
+    relay->releaseFabricPublications();
+  }
   stopDeliveryThread();
 }
 
@@ -636,6 +639,11 @@ void MoqPeeringParticipant::detach() {
       self->ingressStreams_.clear();
       self->ingressGeneration_.clear();
     });
+    if (auto relay = self->relay_.lock()) {
+      // The ingress forwarder's executor dies with the delivery thread. Drop
+      // the registry handles it owns before that thread stops.
+      relay->releaseFabricPublications();
+    }
     self->stopDeliveryThread();
     if (auto relay = self->relay_.lock()) {
       relay->clearPeeringFallback();

@@ -172,7 +172,7 @@ public:
 
   // Peering publishes bind their handle to this relay's executor. That executor
   // is destroyed before the subscription registry, so drop those handles first.
-  ~MoqxRelay() override = default;
+  ~MoqxRelay() override;
 
   folly::Executor* getRelayExec() const { return relayExec_; }
 
@@ -224,6 +224,9 @@ public:
   // already being asked to forward. Relay executor only.
   void setPeeringFallback(Participant participant) { peeringFallback_ = std::move(participant); }
   void clearPeeringFallback() { peeringFallback_.reset(); }
+  // Drops fabric publications while the executor their handles are bound to is
+  // still alive. Registry destruction runs after that executor.
+  void releaseFabricPublications();
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.
