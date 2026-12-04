@@ -1707,9 +1707,17 @@ void validatePeeringMaterial(
     errors.push_back("fabric.tls.cert_file: certificate is expired");
   }
 
+  // The signature NID does not name the digest for every algorithm. ECDSA with SHA-1 is
+  // NID_ecdsa_with_SHA1, which is neither NID_sha1 nor NID_sha1WithRSAEncryption.
+  int digest = NID_undef;
+  const bool haveDigest =
+      X509_get_signature_info(cert.get(), &digest, nullptr, nullptr, nullptr) == 1;
   const int signature = X509_get_signature_nid(cert.get());
-  if (signature == NID_md5WithRSAEncryption || signature == NID_sha1WithRSAEncryption ||
-      signature == NID_md5 || signature == NID_sha1) {
+  const bool weakDigest = haveDigest && (digest == NID_sha1 || digest == NID_md5);
+  const bool weakAlgorithm = signature == NID_md5WithRSAEncryption ||
+                             signature == NID_sha1WithRSAEncryption || signature == NID_md5 ||
+                             signature == NID_sha1 || signature == NID_ecdsa_with_SHA1;
+  if (weakDigest || weakAlgorithm) {
     errors.push_back("fabric.tls.cert_file: certificate signature uses MD5 or SHA-1");
   }
 

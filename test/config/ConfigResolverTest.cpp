@@ -2750,11 +2750,13 @@ TEST(ResolveConfig, ListFormListenersWarnDeprecated) {
 // Ephemeral P-256 certificate for peering config tests. The key is written
 // with mode 0600 and deleted with the fixture. It is not a credential checked in.
 struct TempPeeringCert {
+  enum class Sign { Sha256, Sha1 };
+
   std::filesystem::path dir;
   std::string cert;
   std::string key;
 
-  explicit TempPeeringCert(bool expired = false) {
+  explicit TempPeeringCert(bool expired = false, Sign sign = Sign::Sha256) : sign_(sign) {
     dir = std::filesystem::temp_directory_path() /
           ("moqx-peering-" + std::to_string(static_cast<long>(::getpid())) + "-" +
            std::to_string(++seq_));
@@ -2822,7 +2824,8 @@ private:
     X509_set_subject_name(x509, name);
     X509_set_issuer_name(x509, name);
     X509_NAME_free(name);
-    if (X509_sign(x509, pkey, EVP_sha256()) == 0) {
+    const EVP_MD* digest = sign_ == Sign::Sha1 ? EVP_sha1() : EVP_sha256();
+    if (X509_sign(x509, pkey, digest) == 0) {
       X509_free(x509);
       EVP_PKEY_free(pkey);
       return false;
@@ -2844,6 +2847,7 @@ private:
     return wrote;
   }
 
+  Sign sign_;
   static int seq_;
 };
 
@@ -2946,6 +2950,13 @@ TEST(ResolveConfig, MoqPeeringRequiresItsBlock) {
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("fabric is required"));
+}
+
+TEST(ResolveConfig, MoqPeeringRejectsSha1Certificate) {
+  TempPeeringCert files(/*expired=*/false, TempPeeringCert::Sign::Sha1);
+  auto result = resolveConfig(makeMoqPeeringConfig(files));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("SHA-1"));
 }
 
 TEST(ResolveConfig, MoqPeeringRejectsExpiredCertificate) {
