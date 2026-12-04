@@ -15,7 +15,8 @@ and folly; `MoqxRelay` is a hard fork of moxygen's `MoQRelay`. License: Apache
 
 The supported MoQT drafts and the default are stated in one place, the
 `moqt_versions` entry under [Listeners in docs/config.md](docs/config.md#listeners).
-Link there instead of restating them.
+Read it there when a question involves drafts. When editing docs, link to it
+instead of restating the list.
 
 ## Layout
 
