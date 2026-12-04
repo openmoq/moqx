@@ -544,6 +544,17 @@ message(STATUS "moq-fabric: linking ${_moqx_peering_link}")
 
 if(NOT APPLE)
   find_program(MOQX_OBJCOPY NAMES objcopy llvm-objcopy REQUIRED)
+  get_filename_component(_moqx_objcopy_dir "${MOQX_OBJCOPY}" DIRECTORY)
+  # Match the readelf to the objcopy (llvm-readelf beside llvm-objcopy).
+  if(MOQX_OBJCOPY MATCHES "llvm-objcopy$")
+    find_program(MOQX_READELF NAMES llvm-readelf readelf
+      HINTS "${_moqx_objcopy_dir}"
+      REQUIRED)
+  else()
+    find_program(MOQX_READELF NAMES readelf llvm-readelf
+      HINTS "${_moqx_objcopy_dir}"
+      REQUIRED)
+  endif()
 endif()
 
 add_library(moqx_peering_obj OBJECT
@@ -580,11 +591,13 @@ add_custom_command(
     -DMOQX_OUTPUT=${_moqx_peering_bundle}
     -DMOQX_APPLE=${APPLE}
     -DMOQX_OBJCOPY=${MOQX_OBJCOPY}
+    -DMOQX_READELF=${MOQX_READELF}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle-peering.cmake
     --
     $<TARGET_OBJECTS:moqx_peering_obj>
     ${_moqx_peering_archives}
   DEPENDS moqx_peering_obj ${_moqx_peering_static}
+    "$<TARGET_OBJECTS:moqx_peering_obj>"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle-peering.cmake"
   COMMENT "Bundling moq-fabric into a static object"
   VERBATIM
