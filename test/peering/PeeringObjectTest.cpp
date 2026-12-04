@@ -99,6 +99,46 @@ TEST(PeeringObjectTest, DatagramRoundTrip) {
   EXPECT_EQ(decoded->payload, object.payload);
 }
 
+TEST(PeeringObjectTest, Draft16FoldedHashFitsTrackAlias) {
+  constexpr uint64_t kHash = (uint64_t{1} << 63) | 0x11;
+  EXPECT_GT(kHash, moxygen::kEightByteLimit);
+  EXPECT_EQ(moqtTrackAlias(kHash, moxygen::kVersionDraft18), kHash);
+  EXPECT_EQ(moqtTrackAlias(kHash, moxygen::kVersionDraft16), uint64_t{0x11});
+
+  PeeringObject object = sampleObject();
+  object.datagram = true;
+  EXPECT_FALSE(encodePeeringDatagram(kHash, object, moxygen::kVersionDraft16).has_value());
+  auto encoded = encodePeeringDatagram(
+      moqtTrackAlias(kHash, moxygen::kVersionDraft16),
+      object,
+      moxygen::kVersionDraft16
+  );
+  ASSERT_TRUE(encoded.has_value());
+  auto decoded =
+      decodePeeringDatagram(encoded->data(), encoded->size(), moxygen::kVersionDraft16);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->objectId, object.objectId);
+  EXPECT_EQ(decoded->payload, object.payload);
+
+  PeeringSubgroupWriter raw(kHash, moxygen::kVersionDraft16);
+  EXPECT_FALSE(raw.write(object, true).has_value());
+  PeeringSubgroupWriter folded(
+      moqtTrackAlias(kHash, moxygen::kVersionDraft16),
+      moxygen::kVersionDraft16
+  );
+  auto bytes = folded.write(object, true);
+  ASSERT_TRUE(bytes.has_value());
+  PeeringStreamReader reader(moxygen::kVersionDraft16);
+  ASSERT_TRUE(reader.ingest(bytes->data(), bytes->size(), false));
+  auto events = reader.take();
+  ASSERT_GE(events.size(), 2u);
+  EXPECT_EQ(events[1].object.objectId, object.objectId);
+  EXPECT_EQ(events[1].object.payload, object.payload);
+
+  auto draft18 = encodePeeringDatagram(kHash, object, moxygen::kVersionDraft18);
+  ASSERT_TRUE(draft18.has_value());
+}
+
 TEST(PeeringObjectTest, RejectsMalformed) {
   PeeringObject object = sampleObject();
   object.status = 1;

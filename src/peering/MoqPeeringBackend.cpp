@@ -503,7 +503,7 @@ void MoqPeeringCore::sendObject(const moxygen::FullTrackName& ftn, PeeringObject
       return;
     }
     if (object.datagram) {
-      encoded = encodePeeringDatagram(*hash, object, *version);
+      encoded = encodePeeringDatagram(moqtTrackAlias(*hash, *version), object, *version);
     } else {
       StreamKey key{*hash, object.group, object.subgroup};
       // No live session owns the previous stream. Keep encoding this subgroup
@@ -514,7 +514,15 @@ void MoqPeeringCore::sendObject(const moxygen::FullTrackName& ftn, PeeringObject
       auto it = writers_.find(key);
       const bool start = it == writers_.end();
       if (start) {
-        it = writers_.emplace(key, std::make_unique<PeeringSubgroupWriter>(*hash, *version)).first;
+        it = writers_
+                 .emplace(
+                     key,
+                     std::make_unique<PeeringSubgroupWriter>(
+                         moqtTrackAlias(*hash, *version),
+                         *version
+                     )
+                 )
+                 .first;
       }
       encoded = it->second->write(object, start);
       if (!encoded) {

@@ -23,6 +23,17 @@ namespace openmoq::moqx {
 
 inline constexpr size_t kMaxPeeringPayload = 1u << 20;
 
+// Fabric's track hash is 64 bits. Draft-16 writes a Track Alias as a QUIC
+// varint, and a value at or above 2^62 cannot be encoded. Draft-18 and later
+// use a MoQ varint that holds the full hash. The alias does not select the
+// track: fabric routes on the full hash, and the reader ignores this field.
+inline uint64_t moqtTrackAlias(uint64_t fabricHash, uint64_t version) {
+  if (moxygen::getDraftMajorVersion(version) >= 17) {
+    return fabricHash;
+  }
+  return fabricHash & moxygen::kEightByteLimit;
+}
+
 struct PeeringObject {
   bool datagram{false};
   bool lastInGroup{false};
