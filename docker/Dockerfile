@@ -105,7 +105,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ARGs do not cross stages, so it is redeclared here.
 ARG MOQX_VERSION_STRING=""
 LABEL org.opencontainers.image.title="moqx" \
-      org.opencontainers.image.description="C++ relay server for IETF MoQT (Media over QUIC Transport), over QUIC and WebTransport" \
+      org.opencontainers.image.description="C++ relay server for Media over QUIC Transport (MoQT), over QUIC and WebTransport" \
       org.opencontainers.image.version="${MOQX_VERSION_STRING}" \
       org.opencontainers.image.url="https://github.com/openmoq/moqx" \
       org.opencontainers.image.documentation="https://github.com/openmoq/moqx/blob/main/RUNNING.md#docker" \
