@@ -77,6 +77,27 @@ protected:
     return okForward;
   }
 
+  // SUBSCRIBE_NAMESPACE with a TRACK_FILTER for the top track under kTestNamespace.
+  std::shared_ptr<Publisher::SubscribeNamespaceHandle>
+  subscribeTopTrack(const std::shared_ptr<MoQSession>& session, bool forward) {
+    SubscribeNamespace subNs;
+    subNs.trackNamespacePrefix = kTestNamespace;
+    subNs.options = SubscribeNamespaceOptions::PUBLISH;
+    subNs.forward = forward;
+    subNs.params.insertParam(TopTracksExtension::encode(
+        TrackFilter{/*propertyType=*/0x100, /*maxSelected=*/1},
+        kVersionDraft16
+    ));
+    auto res = withSessionContext(session, [&]() {
+      return folly::coro::blockingWait(
+          publisherInterface()->subscribeNamespace(std::move(subNs), nullptr),
+          exec_.get()
+      );
+    });
+    EXPECT_TRUE(res.hasValue());
+    return res.hasValue() ? *res : nullptr;
+  }
+
   std::shared_ptr<SubscriptionHandle> subscribe(
       const std::shared_ptr<MoQSession>& session,
       const FullTrackName& ftn,
@@ -183,21 +204,8 @@ TEST_P(MoQRelayActiveTrackTest, Forward0PublishWaitsForAForwardingSubscriber) {
 TEST_P(MoQRelayActiveTrackTest, PausedTrackFilterDoesNotStartAForward0Publish) {
   auto viewer = createMockSession();
   setupPublishSucceeds(viewer);
-  SubscribeNamespace subNs;
-  subNs.trackNamespacePrefix = kTestNamespace;
-  subNs.options = SubscribeNamespaceOptions::PUBLISH;
-  subNs.forward = false;
-  subNs.params.insertParam(TopTracksExtension::encode(
-      TrackFilter{/*propertyType=*/0x100, /*maxSelected=*/1},
-      kVersionDraft16
-  ));
-  auto viewerHandle = withSessionContext(viewer, [&]() {
-    return folly::coro::blockingWait(
-        publisherInterface()->subscribeNamespace(std::move(subNs), nullptr),
-        exec_.get()
-    );
-  });
-  ASSERT_TRUE(viewerHandle.hasValue());
+  auto viewerHandle = subscribeTopTrack(viewer, /*forward=*/false);
+  ASSERT_NE(viewerHandle, nullptr);
 
   auto publisher = createMockSession();
   auto handle = makePublishHandle();
@@ -208,9 +216,28 @@ TEST_P(MoQRelayActiveTrackTest, PausedTrackFilterDoesNotStartAForward0Publish) {
   drive();
   EXPECT_EQ(updates.resumes.load(), 0);
 
-  (*viewerHandle)->unsubscribeNamespace();
+  viewerHandle->unsubscribeNamespace();
   removeSession(publisher);
   removeSession(viewer);
+  driveIfMultiThread();
+}
+
+// A session's own forwarding TRACK_FILTER does not start its active track PUBLISHed with FORWARD=0.
+TEST_P(MoQRelayActiveTrackTest, OwnTrackFilterDoesNotStartAForward0Publish) {
+  auto session = createMockSession();
+  setupPublishSucceeds(session);
+  auto filter = subscribeTopTrack(session, /*forward=*/true);
+  ASSERT_NE(filter, nullptr);
+
+  auto handle = makePublishHandle();
+  ForwardUpdates updates;
+  countForwardUpdates(handle, updates);
+  EXPECT_FALSE(publishOkForward(session, kTestTrackName, handle, /*forward=*/false));
+  drive();
+  EXPECT_EQ(updates.resumes.load(), 0);
+
+  filter->unsubscribeNamespace();
+  removeSession(session);
   driveIfMultiThread();
 }
 

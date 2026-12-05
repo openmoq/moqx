@@ -922,13 +922,15 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   bool hasForwardingTrackFilterSub = false;
   for (auto& [subscriber, info] :
        tracksTree_.subscribersCovering(pub.fullTrackName.trackNamespace)) {
+    const bool ownTrack =
+        subscriber.info->sessionId == publisherId || publishedByPeer(publisherId, info.peerID);
     if (info.trackFilter) {
       // PropertyRanking selects these through onTrackSelected.
       hasTrackFilterSub = true;
-      hasForwardingTrackFilterSub = hasForwardingTrackFilterSub || info.forward;
+      hasForwardingTrackFilterSub = hasForwardingTrackFilterSub || (info.forward && !ownTrack);
       continue;
     }
-    if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID)) {
+    if (!ownTrack) {
       nForwardingSubscribers += info.forward ? 1 : 0;
       if (!addSubscriberAndPublish(subscriber, publisherRef, info.forward, /*pinned=*/true)) {
         XLOG(ERR) << "addSubscriberAndPublish failed for " << pub.fullTrackName;
