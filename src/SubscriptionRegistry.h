@@ -144,6 +144,8 @@ public:
     ForwarderRef forwarder;
     // May be null. Bound to the old publisher's session exec.
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
+    // The old chain's filter, which still feeds the rankings until retired.
+    std::shared_ptr<TopNFilter> topNFilter;
   };
 
   struct PublishEntry {
@@ -228,6 +230,10 @@ public:
   // Called from onEmpty after handle->unsubscribe() (subscribe-mode), or after
   // a publisher-terminated entry's forwarder goes empty.
   void remove(const moxygen::FullTrackName& ftn);
+
+  // True while ftn's entry is the one whose filter chain counts into ingest. A replaced
+  // publisher's chain outlives its entry and must not end the one that took its place.
+  bool isCurrentChain(const moxygen::FullTrackName& ftn, const IngestCounters* ingest) const;
 
   // === Iteration ===
 

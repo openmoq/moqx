@@ -142,7 +142,11 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   // publishDone → onEmpty may fire during the erase.
   auto it = subscriptions_.find(ftn);
   if (it != subscriptions_.end()) {
-    evicted = Evicted{std::move(it->second.forwarder), std::move(it->second.handle)};
+    evicted = Evicted{
+        std::move(it->second.forwarder),
+        std::move(it->second.handle),
+        it->second.topNFilter
+    };
     subscriptions_.erase(it);
   }
 
@@ -264,6 +268,14 @@ ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrac
 
 void SubscriptionRegistry::remove(const moxygen::FullTrackName& ftn) {
   subscriptions_.erase(ftn);
+}
+
+bool SubscriptionRegistry::isCurrentChain(
+    const moxygen::FullTrackName& ftn,
+    const IngestCounters* ingest
+) const {
+  auto it = subscriptions_.find(ftn);
+  return it != subscriptions_.end() && it->second.ingest.get() == ingest;
 }
 
 namespace {

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "relay/DependentRequestTracker.h"
 #include "relay/Participant.h"
 
 #include <moxygen/MoQSession.h>
@@ -35,7 +36,8 @@ public:
       std::shared_ptr<moxygen::Subscriber> subscriber,
       folly::Executor* relayExec,
       const PeeringBackend* peering = nullptr,
-      std::shared_ptr<logging::AccessLogSessionContext> accessLogContext = nullptr
+      std::shared_ptr<logging::AccessLogSessionContext> accessLogContext = nullptr,
+      std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   );
 
   // Must run on the session's executor, after SETUP. peering chooses the session's routing;
@@ -43,12 +45,15 @@ public:
   static ParticipantInfo
   snapshot(const moxygen::MoQSession& session, const PeeringBackend* peering = nullptr);
   // With a relayExec, calls from the relay hop to the session's executor. With an
-  // accessLogContext, the relay's requests to the session are logged as tx.
+  // accessLogContext, the relay's requests to the session are logged as tx. With depTracker,
+  // the relay's SUBSCRIBEs and PUBLISHes go out only under an authorized parent request, unless
+  // the session is an exempt relay peer.
   static Participant makeParticipant(
       const std::shared_ptr<moxygen::MoQSession>& session,
       folly::Executor* relayExec,
       const PeeringBackend* peering = nullptr,
-      std::shared_ptr<logging::AccessLogSessionContext> accessLogContext = nullptr
+      std::shared_ptr<logging::AccessLogSessionContext> accessLogContext = nullptr,
+      std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   );
 
   folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus req) override;
@@ -91,6 +96,7 @@ private:
   folly::Executor* relayExec_;
   const PeeringBackend* peering_;
   std::shared_ptr<logging::AccessLogSessionContext> accessLogContext_;
+  std::shared_ptr<DependentRequestTracker> depTracker_;
   // Built on the first request, after SETUP.
   std::optional<Participant> participant_;
   bool goawayForwarded_{false};
