@@ -505,7 +505,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
                   subNs.options == SubscribeNamespaceOptions::BOTH)) {
     parent = addParentRequest(depTracker_, ChildRequest::Type::Publish, subNs.trackNamespacePrefix);
   }
-  std::weak_ptr<NamespacePublishHandle> weakSubscriber = handle;
+  auto subscriber = handle;
   auto result = co_await downstream_->subscribeNamespace(std::move(subNs), std::move(handle));
   if (result.hasValue() && !isPeer) {
     auto wrapped = std::make_shared<AuthSubscribeNamespaceHandle>(
@@ -517,9 +517,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
         exec_,
         "subscribe_namespace",
         revalidation,
-        [weakSubscriber](Publisher::SubscribeNamespaceHandle& inner) {
-          // Locked first: the relay drops its reference in unsubscribeNamespace.
-          auto subscriber = weakSubscriber.lock();
+        [subscriber = std::move(subscriber)](Publisher::SubscribeNamespaceHandle& inner) {
           inner.unsubscribeNamespace();
           if (subscriber) {
             subscriber->subscribeNamespaceDone(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN);
@@ -570,7 +568,8 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
   // Added before the call, since the relay can send PUBLISHes under it before replying.
   auto parent =
       addParentRequest(depTracker_, ChildRequest::Type::Publish, subTracks.trackNamespacePrefix);
-  std::weak_ptr<TracksPublishHandle> weakSubscriber = tracksPublishHandle;
+  // Held here: neither the relay nor the session keeps it after SUBSCRIBE_TRACKS_OK.
+  auto subscriber = tracksPublishHandle;
   auto result =
       co_await downstream_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
   if (result.hasValue()) {
@@ -581,8 +580,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
         exec_,
         "subscribe_tracks",
         authResult.value().revalidation,
-        [weakSubscriber](Publisher::SubscribeTracksHandle& inner) {
-          auto subscriber = weakSubscriber.lock();
+        [subscriber = std::move(subscriber)](Publisher::SubscribeTracksHandle& inner) {
           inner.unsubscribeTracks();
           if (subscriber) {
             subscriber->subscribeTracksDone(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN);

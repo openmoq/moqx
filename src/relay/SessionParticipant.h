@@ -46,7 +46,8 @@ public:
   snapshot(const moxygen::MoQSession& session, const PeeringBackend* peering = nullptr);
   // With a relayExec, calls from the relay hop to the session's executor. With an
   // accessLogContext, the relay's requests to the session are logged as tx. With depTracker,
-  // the relay's SUBSCRIBEs and PUBLISHes go out only under an authorized parent request.
+  // the relay's SUBSCRIBEs and PUBLISHes go out only under an authorized parent request, unless
+  // the session is an exempt relay peer.
   static Participant makeParticipant(
       const std::shared_ptr<moxygen::MoQSession>& session,
       folly::Executor* relayExec,
