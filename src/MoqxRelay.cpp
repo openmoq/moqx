@@ -2295,7 +2295,12 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       );
       if (upstreamResult->hasValue()) {
         const auto& ok = upstreamResult->value();
-        publisherClaim.markReady(InitialTrackState{ok.largest, ok.extensions});
+        InitialTrackState initial{ok.largest, ok.extensions};
+        if (attach.directPublisherSub) {
+          // markReady() wakes a pipelined joining FETCH, which resolves against this subscriber.
+          initial.applyTo(*attach.directPublisherSub);
+        }
+        publisherClaim.markReady(initial);
       }
     }
     // Capture largest/extensions on publisherExec to set the initial state for the
