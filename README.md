@@ -65,8 +65,8 @@ state: [/docs/dev/local-forwarder-flow.md](/docs/dev/local-forwarder-flow.md).
 
 ### Run the container
 
-Start the published image with TLS off, for local testing, and connect a test
-client to it:
+Start the published image with its built-in development certificate, for local
+testing, and connect a test client that skips certificate checks:
 
 ```bash
 docker network create moq
