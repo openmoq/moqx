@@ -40,8 +40,7 @@ struct ReloadResult {
   std::optional<CertificateReloadResult> certificates;
 };
 
-// One consistent snapshot for GET /config/reload. A refused request does not
-// replace lastResult; it describes the most recent attempt that actually ran.
+// GET /config/reload. lastResult is the last run; a refused request does not replace it.
 struct ReloadStatus {
   bool inProgress{false};
   bool shuttingDown{false};

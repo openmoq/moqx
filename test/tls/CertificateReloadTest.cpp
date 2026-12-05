@@ -13,6 +13,8 @@
 #include <fizz/server/TicketCipher.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Sleep.h>
+#include <folly/futures/Future.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GTest.h>
 #include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
 #include <moxygen/util/QuicConnector.h>
@@ -69,6 +71,25 @@ std::string leafDer(const config::TlsMaterial& material) {
   return der;
 }
 
+CertificateInstallResult
+install(ReloadableCertManager& manager, PreparedCertificateUpdate prepared) {
+  return folly::coro::blockingWait(manager.install(std::move(prepared)));
+}
+
+CertificateInstallResult install(ReloadableCertManager& manager, const config::TlsMode& tlsMode) {
+  return install(manager, manager.prepare(tlsMode));
+}
+
+std::optional<std::string> derOn(folly::EventBase* evb, const ReloadableCertManager& manager) {
+  return folly::via(
+             evb,
+             [&]() -> std::optional<std::string> {
+               auto cert = manager.getCert(kIdentity);
+               return cert ? cert->getDER() : std::nullopt;
+             }
+  ).get();
+}
+
 std::string fingerprint(const std::string& der) {
   unsigned char digest[EVP_MAX_MD_SIZE];
   unsigned int size = 0;
@@ -99,7 +120,7 @@ TEST(CertificateReload, PreparationDoesNotPublishAndOldCertificateRemainsUsable)
   EXPECT_EQ(manager.metadata(), original);
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(a));
   EXPECT_EQ(prepared.metadata().generation, 2);
-  EXPECT_EQ(manager.install(prepared), CertificateInstallResult::Applied);
+  EXPECT_EQ(install(manager, prepared), CertificateInstallResult::Applied);
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(b));
   EXPECT_EQ(manager.metadata().fingerprintSha256, fingerprint(leafDer(b)));
   EXPECT_EQ(held->getDER(), leafDer(a));
@@ -130,15 +151,15 @@ TEST(CertificateReload, PemFilesAreRereadAndEquivalentPkcs12MaterialIsUnchanged)
   config::test::TempFile key(a.keyPem, ".key");
   config::TlsMode files = config::TlsConfig{.certFile = cert.path(), .keyFile = key.path()};
   ReloadableCertManager manager(files);
-  EXPECT_EQ(manager.install(manager.prepare(mode(a))), CertificateInstallResult::Unchanged);
+  EXPECT_EQ(install(manager, mode(a)), CertificateInstallResult::Unchanged);
   EXPECT_EQ(manager.metadata().generation, 1);
 
   std::ofstream(cert.path()) << b.certChainPem;
   std::ofstream(key.path()) << b.keyPem;
-  EXPECT_EQ(manager.install(manager.prepare(files)), CertificateInstallResult::Applied);
+  EXPECT_EQ(install(manager, files), CertificateInstallResult::Applied);
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(b));
   EXPECT_EQ(manager.metadata().generation, 2);
-  EXPECT_EQ(manager.install(manager.prepare(mode(b))), CertificateInstallResult::Unchanged);
+  EXPECT_EQ(install(manager, mode(b)), CertificateInstallResult::Unchanged);
   EXPECT_EQ(manager.metadata().generation, 2);
 }
 
@@ -179,7 +200,7 @@ TEST(CertificateReload, InvalidOrMismatchedMaterialRetainsLastGoodState) {
   const auto a = makeMaterial();
   const auto b = makeMaterial();
   ReloadableCertManager manager(mode(a));
-  ASSERT_EQ(manager.install(manager.prepare(mode(b))), CertificateInstallResult::Applied);
+  ASSERT_EQ(install(manager, mode(b)), CertificateInstallResult::Applied);
   const auto lastGood = manager.metadata();
   auto mismatch = b;
   mismatch.keyPem = a.keyPem;
@@ -204,27 +225,35 @@ TEST(CertificateReload, StalePreparationCannotRollbackANewerCertificate) {
   ReloadableCertManager manager(mode(a));
   auto stale = manager.prepare(mode(b));
   auto latest = manager.prepare(mode(c));
-  EXPECT_EQ(manager.install(latest), CertificateInstallResult::Applied);
-  EXPECT_EQ(manager.install(stale), CertificateInstallResult::Stale);
+  EXPECT_EQ(install(manager, latest), CertificateInstallResult::Applied);
+  EXPECT_EQ(install(manager, stale), CertificateInstallResult::Stale);
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(c));
   EXPECT_EQ(manager.metadata().generation, 2);
 }
 
-TEST(CertificateReload, ConcurrentReadersSeeCompleteCertificates) {
+TEST(CertificateReload, ServingThreadsReadCompleteCertificatesDuringInstalls) {
   const auto a = makeMaterial();
   const auto b = makeMaterial();
   const auto derA = leafDer(a);
   const auto derB = leafDer(b);
   ReloadableCertManager manager(mode(a));
+  std::vector<std::unique_ptr<folly::ScopedEventBaseThread>> serving;
+  std::vector<folly::EventBase*> evbs;
+  for (int i = 0; i < 4; ++i) {
+    serving.push_back(std::make_unique<folly::ScopedEventBaseThread>());
+    evbs.push_back(serving.back()->getEventBase());
+  }
+  manager.serveOn(evbs);
+
+  // Reads queue on the serving threads between the installs' swaps.
   std::atomic<bool> stop{false};
   std::atomic<size_t> reads{0};
   std::atomic<size_t> badReads{0};
   std::vector<std::thread> readers;
-  for (int i = 0; i < 4; ++i) {
-    readers.emplace_back([&] {
+  for (auto* evb : evbs) {
+    readers.emplace_back([&, evb] {
       while (!stop.load()) {
-        auto cert = manager.getCert(kIdentity);
-        auto der = cert ? cert->getDER() : std::nullopt;
+        auto der = derOn(evb, manager);
         if (!der || (*der != derA && *der != derB)) {
           ++badReads;
         }
@@ -233,10 +262,7 @@ TEST(CertificateReload, ConcurrentReadersSeeCompleteCertificates) {
     });
   }
   for (int i = 0; i < 40; ++i) {
-    EXPECT_EQ(
-        manager.install(manager.prepare(mode(i % 2 == 0 ? b : a))),
-        CertificateInstallResult::Applied
-    );
+    EXPECT_EQ(install(manager, mode(i % 2 == 0 ? b : a)), CertificateInstallResult::Applied);
   }
   stop.store(true);
   for (auto& reader : readers) {
@@ -245,6 +271,28 @@ TEST(CertificateReload, ConcurrentReadersSeeCompleteCertificates) {
   EXPECT_GT(reads.load(), 0);
   EXPECT_EQ(badReads.load(), 0);
   EXPECT_EQ(manager.metadata().generation, 41);
+  for (auto* evb : evbs) {
+    EXPECT_EQ(derOn(evb, manager), derA);
+  }
+}
+
+TEST(CertificateReload, InstallCompletesOnceEveryServingThreadHasTheReplacement) {
+  const auto a = makeMaterial();
+  const auto b = makeMaterial();
+  folly::ScopedEventBaseThread first;
+  folly::ScopedEventBaseThread second;
+  folly::ScopedEventBaseThread other;
+  ReloadableCertManager manager(mode(a));
+  manager.serveOn({first.getEventBase(), second.getEventBase()});
+  EXPECT_EQ(derOn(first.getEventBase(), manager), leafDer(a));
+  EXPECT_EQ(derOn(second.getEventBase(), manager), leafDer(a));
+
+  ASSERT_EQ(install(manager, mode(b)), CertificateInstallResult::Applied);
+
+  EXPECT_EQ(derOn(first.getEventBase(), manager), leafDer(b));
+  EXPECT_EQ(derOn(second.getEventBase(), manager), leafDer(b));
+  // A thread outside the listener finds no certificate.
+  EXPECT_FALSE(derOn(other.getEventBase(), manager).has_value());
 }
 
 TEST(CertificateReload, ExistingTicketCipherResolvesSameIdentityAfterRotation) {
@@ -265,10 +313,7 @@ TEST(CertificateReload, ExistingTicketCipherResolvesSameIdentityAfterRotation) {
   auto encrypted = cipher->encrypt(std::move(state)).get();
   ASSERT_TRUE(encrypted.has_value());
 
-  ASSERT_EQ(
-      bundle.certificateManager->install(bundle.certificateManager->prepare(mode(b))),
-      CertificateInstallResult::Applied
-  );
+  ASSERT_EQ(install(*bundle.certificateManager, mode(b)), CertificateInstallResult::Applied);
   EXPECT_EQ(bundle.context->getTicketCipher(), cipher);
   auto decrypted = cipher->decrypt(std::move(encrypted->first)).get();
   EXPECT_EQ(decrypted.first, fizz::PskType::Resumption);
@@ -357,7 +402,7 @@ TEST_F(CertificateReloadHandshake, NewConnectionsUseReplacementAndInvalidUpdateR
   EXPECT_EQ(first->getPeerCertificate()->getDER(), leafDer(a));
   auto manager = server_->getCertificateManager();
   ASSERT_NE(manager, nullptr);
-  ASSERT_EQ(manager->install(manager->prepare(mode(b))), CertificateInstallResult::Applied);
+  ASSERT_EQ(install(*manager, mode(b)), CertificateInstallResult::Applied);
   auto second = connect();
   ASSERT_NE(second->getPeerCertificate(), nullptr);
   EXPECT_EQ(second->getPeerCertificate()->getDER(), leafDer(b));
@@ -395,7 +440,7 @@ TEST_F(CertificateReloadHandshake, SameIdentityRotationPreservesRealClientResump
   }
   ASSERT_TRUE(cache->getPsk(kIdentity).has_value()) << "server did not issue a resumption ticket";
   auto manager = server_->getCertificateManager();
-  ASSERT_EQ(manager->install(manager->prepare(mode(b))), CertificateInstallResult::Applied);
+  ASSERT_EQ(install(*manager, mode(b)), CertificateInstallResult::Applied);
   auto resumed = connect(cache);
   EXPECT_TRUE(resumed->isTLSResumed());
   EXPECT_TRUE(resumed->good());

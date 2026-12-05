@@ -9,11 +9,14 @@
 #include "config/Config.h"
 
 #include <fizz/server/CertManager.h>
+#include <folly/ThreadLocal.h>
+#include <folly/coro/Task.h>
+#include <folly/io/async/EventBase.h>
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace openmoq::moqx::tls {
 
@@ -46,24 +49,29 @@ private:
 
 enum class CertificateInstallResult { Applied, Unchanged, Stale };
 
-// Both the Fizz context and its ticket cipher retain this stable object. Each
-// lookup uses one immutable snapshot; already-returned certificates remain valid
-// across a reload. No Fizz context or ticket encryption key is replaced.
+// Shared by the Fizz context and its ticket cipher, so a reload keeps both and the ticket keys.
+// Each serving thread reads its own copy of the current certificate, swapped on its EventBase, so a
+// handshake takes no lock. The constructing and installing thread also holds a copy.
+// All but getCert() run on one thread at a time: main in the relay.
 class ReloadableCertManager final : public fizz::server::CertManager {
 public:
   explicit ReloadableCertManager(const config::TlsMode& tlsMode);
 
   CertificateMetadata metadata() const;
 
-  // Reads and validates a candidate without changing serving state. Throws a
-  // sanitized error for invalid material. Call for every selected listener
-  // before installing any update. Insecure mode is unsupported.
+  // Reads and validates a candidate without changing what is served. Throws an error that names
+  // no path or material. Insecure mode is unsupported.
   PreparedCertificateUpdate prepare(const config::TlsMode& tlsMode) const;
 
-  // Performs no parsing or allocation. Rejects preparations made against a
-  // superseded snapshot. Atomicity is per manager, not across listeners.
-  CertificateInstallResult install(const PreparedCertificateUpdate& prepared) noexcept;
+  // The listener's I/O threads. Gives each the current certificate and blocks until all have it.
+  // Call once, before the listener accepts, and never from one of `evbs`.
+  void serveOn(std::vector<folly::EventBase*> evbs);
 
+  // Makes `prepared` current and completes once every serving thread has it. Refuses a preparation
+  // made before another install. Never await it from a serving thread.
+  folly::coro::Task<CertificateInstallResult> install(PreparedCertificateUpdate prepared);
+
+  // A thread that holds no copy finds no certificate.
   fizz::Status getCert(
       fizz::CertMatch& ret,
       fizz::Error& err,
@@ -76,7 +84,12 @@ public:
   std::shared_ptr<fizz::SelfCert> getCert(const std::string& identity) const override;
 
 private:
-  std::atomic<std::shared_ptr<const CertificateSnapshot>> snapshot_;
+  folly::coro::Task<void> publish(std::shared_ptr<const CertificateSnapshot> snapshot);
+  folly::coro::Task<folly::Unit> swap(std::shared_ptr<const CertificateSnapshot> snapshot);
+
+  std::shared_ptr<const CertificateSnapshot> current_;
+  std::vector<folly::EventBase*> evbs_;
+  folly::ThreadLocal<std::shared_ptr<const CertificateSnapshot>> served_;
 };
 
 } // namespace openmoq::moqx::tls

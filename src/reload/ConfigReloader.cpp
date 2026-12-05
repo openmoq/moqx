@@ -81,9 +81,8 @@ folly::coro::Task<ReloadResult> ConfigReloader::reload() {
   XDCHECK(deps_.mainEvb->isInEventBaseThread());
   ReloadResult result;
   result.generation = generation_;
-  auto [shuttingDown, inFlight] = state_.withRLock([](const State& s) {
-    return std::pair{s.shuttingDown, s.inFlight};
-  });
+  auto [shuttingDown, inFlight] =
+      state_.withRLock([](const State& s) { return std::pair{s.shuttingDown, s.inFlight}; });
   if (shuttingDown) {
     result.outcome = Outcome::ShuttingDown;
   } else if (inFlight) {
@@ -128,7 +127,7 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
     out.warnings = std::move(candidate.warnings);
 
     if (deps_.certificates) {
-      out.certificates = deps_.certificates->reload(candidate.config);
+      out.certificates = co_await deps_.certificates->reload(candidate.config);
       // Before planning, so an applied certificate source is not reported as ignored.
       auto locked = state_.wlock();
       deps_.certificates->applyConfig(locked->running.config, candidate.config, *out.certificates);

@@ -23,15 +23,11 @@ struct FizzContextBundle {
   std::shared_ptr<ReloadableCertManager> certificateManager;
 };
 
-// Secure contexts and ticket ciphers share the returned stable manager. PEM
-// files and resolved, in-memory PKCS#12 material use the same loading path.
+// The context and its ticket cipher share the returned manager, which serves only on the calling
+// thread until ReloadableCertManager::serveOn(). PEM files and PKCS#12 material load the same way.
 FizzContextBundle buildReloadableFizzServerContext(
     const config::TlsMode& tlsMode,
     const std::vector<std::string>& alpns
 );
-
-// Convenience API for callers that do not need the reload handle.
-std::shared_ptr<const fizz::server::FizzServerContext>
-buildFizzServerContext(const config::TlsMode& tlsMode, const std::vector<std::string>& alpns);
 
 } // namespace openmoq::moqx::tls

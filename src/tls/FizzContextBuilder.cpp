@@ -21,8 +21,7 @@ namespace openmoq::moqx::tls {
 
 namespace {
 
-// Both the handshake path and ticket decoding use this stable manager. Replacing
-// only its snapshot leaves the context, ticket cipher and ticket keys intact.
+// The context and its ticket cipher share one manager, so a reload swaps only the certificate.
 std::shared_ptr<const fizz::server::FizzServerContext> buildFizzContextWithManager(
     const std::vector<std::string>& alpns,
     fizz::server::ClientAuthMode clientAuth,
@@ -78,8 +77,7 @@ FizzContextBundle buildReloadableFizzServerContext(
   } catch (const std::exception& error) {
     const auto& tlsConfig = std::get<config::TlsConfig>(tlsMode);
     if (!tlsConfig.material) {
-      // Keep startup diagnostics actionable. Runtime prepare() returns only a
-      // sanitized reason and does not expose configured paths to status APIs.
+      // Startup errors name the files; prepare() errors do not, as they reach the reload result.
       throw std::runtime_error(
           "failed to load TLS certificate/key (cert='" + tlsConfig.certFile + "', key='" +
           tlsConfig.keyFile + "'): " + error.what() +
@@ -91,11 +89,6 @@ FizzContextBundle buildReloadableFizzServerContext(
   auto context =
       buildFizzContextWithManager(alpns, fizz::server::ClientAuthMode::Optional, manager);
   return {std::move(context), std::move(manager)};
-}
-
-std::shared_ptr<const fizz::server::FizzServerContext>
-buildFizzServerContext(const config::TlsMode& tlsMode, const std::vector<std::string>& alpns) {
-  return buildReloadableFizzServerContext(tlsMode, alpns).context;
 }
 
 } // namespace openmoq::moqx::tls

@@ -190,6 +190,9 @@ void MoqxRelayServer::start() {
     evbs.push_back(ka.get());
   }
   ioExecutor_ = nullptr;
+  if (certificateManager_) {
+    certificateManager_->serveOn(evbs); // before the first handshake
+  }
   MoQServer::start(listenerCfg_.address, std::move(evbs));
 }
 

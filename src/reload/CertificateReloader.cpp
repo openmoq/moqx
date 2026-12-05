@@ -85,7 +85,8 @@ CertificateReloadResult CertificateReloader::loadFailed() {
   return out;
 }
 
-CertificateReloadResult CertificateReloader::reload(const config::Config& candidate) {
+folly::coro::Task<CertificateReloadResult>
+CertificateReloader::reload(const config::Config& candidate) {
   auto out = snapshot();
   // A certificate update cannot create a new listener, change its backend, or
   // switch between built-in insecure and configured credentials.
@@ -105,7 +106,7 @@ CertificateReloadResult CertificateReloader::reload(const config::Config& candid
         r.error = "listener_change_requires_restart";
       }
     }
-    return out;
+    co_return out;
   }
 
   std::vector<std::optional<tls::PreparedCertificateUpdate>> prepared(listeners_.size());
@@ -137,7 +138,7 @@ CertificateReloadResult CertificateReloader::reload(const config::Config& candid
         r.error = "batch_installation_stopped";
         continue;
       }
-      switch (listeners_[i].manager->install(*prepared[i])) {
+      switch (co_await listeners_[i].manager->install(std::move(*prepared[i]))) {
       case tls::CertificateInstallResult::Applied:
         r.status = "applied";
         break;
@@ -152,14 +153,13 @@ CertificateReloadResult CertificateReloader::reload(const config::Config& candid
       }
     }
   }
-  // Observe serving managers, including a superseding update, rather than
-  // reporting the intended candidate as installed after failure.
+  // Report what each manager now serves, not what was requested.
   for (size_t i = 0; i < listeners_.size(); ++i) {
     if (listeners_[i].secure && listeners_[i].manager)
       out.listeners[i].applied = listeners_[i].manager->metadata();
   }
   out.status = aggregate(out.listeners);
-  return out;
+  co_return out;
 }
 
 void CertificateReloader::applyConfig(

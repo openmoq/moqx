@@ -6,9 +6,13 @@
 
 #include "tls/ReloadableCertManager.h"
 
+#include "util/ForEachExec.h"
+
 #include <fizz/backend/openssl/certificate/CertUtils.h>
 #include <fizz/server/DefaultCertManager.h>
 #include <folly/FileUtil.h>
+#include <folly/coro/BlockingWait.h>
+#include <folly/logging/xlog.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 
@@ -25,8 +29,7 @@ namespace openmoq::moqx::tls {
 struct CertificateSnapshot {
   std::shared_ptr<const fizz::server::CertManager> manager;
   CertificateMetadata metadata;
-  // Equality includes intermediate certificates and ordering, without deriving
-  // status from private key bytes or their encoding.
+  // Compared to detect an unchanged chain: intermediates and order count, the key does not.
   std::vector<std::string> derChain;
 };
 
@@ -85,8 +88,7 @@ std::shared_ptr<CertificateSnapshot> loadCertificate(const config::TlsMode& tlsM
 
   std::unique_ptr<fizz::SelfCert> cert;
   fizz::Error err;
-  // Fizz validates the leaf/key match. Never expose parser errors, paths or
-  // candidate material through the operational result.
+  // Fizz checks that the key matches the leaf. The error names no path and no parser detail.
   if (fizz::openssl::CertUtils::makeSelfCert(cert, err, material.certChainPem, material.keyPem) ==
       fizz::Status::Fail) {
     throw std::runtime_error("invalid TLS certificate or private key");
@@ -127,15 +129,16 @@ CertificateMetadata PreparedCertificateUpdate::metadata() const {
 ReloadableCertManager::ReloadableCertManager(const config::TlsMode& tlsMode) {
   auto initial = loadCertificate(tlsMode);
   initial->metadata.generation = 1;
-  snapshot_.store(std::move(initial));
+  current_ = std::move(initial);
+  *served_ = current_;
 }
 
 CertificateMetadata ReloadableCertManager::metadata() const {
-  return snapshot_.load()->metadata;
+  return current_->metadata;
 }
 
 PreparedCertificateUpdate ReloadableCertManager::prepare(const config::TlsMode& tlsMode) const {
-  auto expected = snapshot_.load();
+  auto expected = current_;
   auto replacement = loadCertificate(tlsMode);
   if (replacement->derChain == expected->derChain) {
     return PreparedCertificateUpdate(expected, expected);
@@ -147,15 +150,49 @@ PreparedCertificateUpdate ReloadableCertManager::prepare(const config::TlsMode& 
   return PreparedCertificateUpdate(std::move(expected), std::move(replacement));
 }
 
-CertificateInstallResult ReloadableCertManager::install(const PreparedCertificateUpdate& prepared
-) noexcept {
-  auto expected = prepared.expected_;
-  if (!expected || !prepared.replacement_ ||
-      !snapshot_.compare_exchange_strong(expected, prepared.replacement_)) {
-    return CertificateInstallResult::Stale;
+void ReloadableCertManager::serveOn(std::vector<folly::EventBase*> evbs) {
+  XCHECK(evbs_.empty()) << "serveOn must run only once";
+  for (auto* evb : evbs) {
+    // Waiting on a loop we are running on would deadlock.
+    XCHECK(!evb->inRunningEventBaseThread()) << "serveOn: called from a serving thread";
   }
-  return prepared.expected_ == prepared.replacement_ ? CertificateInstallResult::Unchanged
-                                                     : CertificateInstallResult::Applied;
+  evbs_ = std::move(evbs);
+  folly::coro::blockingWait(publish(current_));
+}
+
+folly::coro::Task<CertificateInstallResult>
+ReloadableCertManager::install(PreparedCertificateUpdate prepared) {
+  if (!prepared.replacement_ || prepared.expected_ != current_) {
+    co_return CertificateInstallResult::Stale;
+  }
+  if (prepared.replacement_ == current_) {
+    co_return CertificateInstallResult::Unchanged;
+  }
+  current_ = std::move(prepared.replacement_);
+  *served_ = current_;
+  co_await publish(current_);
+  co_return CertificateInstallResult::Applied;
+}
+
+folly::coro::Task<void>
+ReloadableCertManager::publish(std::shared_ptr<const CertificateSnapshot> snapshot) {
+  std::vector<folly::Executor::KeepAlive<>> execs;
+  execs.reserve(evbs_.size());
+  for (auto* evb : evbs_) {
+    execs.push_back(folly::getKeepAliveToken(evb));
+  }
+  std::vector<std::shared_ptr<const CertificateSnapshot>> snapshots(execs.size(), snapshot);
+  co_await forEachExec<folly::Unit>(
+      std::move(execs),
+      std::move(snapshots),
+      [this](std::shared_ptr<const CertificateSnapshot> s) { return swap(std::move(s)); }
+  );
+}
+
+folly::coro::Task<folly::Unit>
+ReloadableCertManager::swap(std::shared_ptr<const CertificateSnapshot> snapshot) {
+  *served_ = std::move(snapshot);
+  co_return folly::unit;
 }
 
 fizz::Status ReloadableCertManager::getCert(
@@ -166,12 +203,18 @@ fizz::Status ReloadableCertManager::getCert(
     const std::vector<fizz::SignatureScheme>& peerSigSchemes,
     const fizz::ClientHello& chlo
 ) const {
-  return snapshot_.load()
-      ->manager->getCert(ret, err, sni, supportedSigSchemes, peerSigSchemes, chlo);
+  const auto& snapshot = *served_;
+  if (!snapshot) {
+    XLOG_EVERY_MS(ERR, 1000) << "TLS certificate requested on a thread that does not serve it";
+    ret = folly::none;
+    return fizz::Status::Success;
+  }
+  return snapshot->manager->getCert(ret, err, sni, supportedSigSchemes, peerSigSchemes, chlo);
 }
 
 std::shared_ptr<fizz::SelfCert> ReloadableCertManager::getCert(const std::string& identity) const {
-  return snapshot_.load()->manager->getCert(identity);
+  const auto& snapshot = *served_;
+  return snapshot ? snapshot->manager->getCert(identity) : nullptr;
 }
 
 } // namespace openmoq::moqx::tls

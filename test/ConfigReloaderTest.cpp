@@ -914,26 +914,21 @@ TEST(ConfigReloadRequest, TheBodyReportsEachListenersCertificate) {
   ASSERT_TRUE(h.finish(*req));
   EXPECT_EQ(req->fake.status, 200);
   const auto metadata = manager->metadata();
-  const folly::dynamic applied = folly::dynamic::object("generation", 1)(
-      "fingerprint_sha256",
-      metadata.fingerprintSha256
-  )("expires_at", metadata.expiresAt);
-  const folly::dynamic listener = folly::dynamic::object("listener", kListener)("backend", "mvfst")(
-      "status",
-      "unchanged"
-  )("error", nullptr)("applied", applied);
-  EXPECT_EQ(
-      bodyJson(req->fake)["certificates"],
-      folly::dynamic::object("attempt", 1)("status", "unchanged")(
-          "listeners",
-          folly::dynamic::array(listener)
-      )
-  );
+  auto expected = folly::parseJson(R"({
+    "attempt": 1,
+    "status": "unchanged",
+    "listeners": [{
+      "listener": "main", "backend": "mvfst", "status": "unchanged", "error": null,
+      "applied": {"generation": 1}
+    }]
+  })");
+  expected["listeners"][0]["applied"]["fingerprint_sha256"] = metadata.fingerprintSha256;
+  expected["listeners"][0]["applied"]["expires_at"] = metadata.expiresAt;
+  EXPECT_EQ(bodyJson(req->fake)["certificates"], expected);
 }
 
 TEST(ConfigReloadRequest, AnInsecureListenerReportsNoCertificate) {
-  reload::CertificateReloader certificates({{kListener, config::QuicStack::Mvfst, false, nullptr}}
-  );
+  reload::CertificateReloader certificates({{kListener, config::QuicStack::Mvfst, false, nullptr}});
   ReloaderHarness h(baseYaml(), false, &certificates);
 
   auto req = h.startRequest();

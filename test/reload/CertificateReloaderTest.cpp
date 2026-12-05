@@ -8,6 +8,7 @@
 
 #include "config/Pkcs12.h"
 #include "config/Pkcs12TestUtils.h"
+#include <folly/coro/BlockingWait.h>
 #include <folly/portability/GTest.h>
 
 namespace openmoq::moqx::reload::test {
@@ -63,7 +64,7 @@ TEST_F(CertificateReloaderTest, FailedPreparationRetainsBothServingCertificates)
   std::get<config::TlsConfig>(candidate.listeners[1].tlsMode).material->keyPem =
       std::get<config::TlsConfig>(a_).material->keyPem;
   const auto original = first_->metadata();
-  const auto result = controller.reload(candidate);
+  const auto result = folly::coro::blockingWait(controller.reload(candidate));
   EXPECT_EQ(result.status, "rejected");
   ASSERT_EQ(result.listeners.size(), 2);
   EXPECT_EQ(result.listeners[0].status, "not_applied");
@@ -77,7 +78,7 @@ TEST_F(CertificateReloaderTest, FailedPreparationRetainsBothServingCertificates)
 
   // Restoring the file/material is enough to retry; a failed preparation does
   // not consume a generation or poison a listener's next installation.
-  const auto retry = controller.reload(config(b_));
+  const auto retry = folly::coro::blockingWait(controller.reload(config(b_)));
   EXPECT_EQ(retry.status, "applied");
   EXPECT_EQ(retry.attempt, result.attempt + 1);
   EXPECT_EQ(first_->metadata().generation, 2);
@@ -91,7 +92,7 @@ TEST_F(CertificateReloaderTest, UnsupportedBackendIsExplicitWhileSupportedListen
   });
   auto candidate = config(b_);
   candidate.listeners[1].quicStack = config::QuicStack::Picoquic;
-  const auto result = controller.reload(candidate);
+  const auto result = folly::coro::blockingWait(controller.reload(candidate));
   EXPECT_EQ(result.status, "partial");
   ASSERT_EQ(result.listeners.size(), 2);
   EXPECT_EQ(result.listeners[0].status, "applied");
@@ -112,7 +113,7 @@ TEST_F(CertificateReloaderTest, UnsupportedBackendIsExplicitWhileSupportedListen
 TEST_F(CertificateReloaderTest, UnchangedAttemptPreservesGenerationAndReportsBothBackends) {
   auto controller = reloader();
   const auto original = first_->metadata();
-  auto result = controller.reload(config(a_));
+  auto result = folly::coro::blockingWait(controller.reload(config(a_)));
   EXPECT_EQ(result.status, "unchanged");
   EXPECT_EQ(result.attempt, 1);
   ASSERT_EQ(result.listeners.size(), 2);
@@ -123,7 +124,7 @@ TEST_F(CertificateReloaderTest, UnchangedAttemptPreservesGenerationAndReportsBot
     EXPECT_TRUE(row.error.empty());
     EXPECT_EQ(row.applied, original);
   }
-  result = controller.reload(config(a_));
+  result = folly::coro::blockingWait(controller.reload(config(a_)));
   EXPECT_EQ(result.attempt, 2);
   EXPECT_EQ(first_->metadata().generation, 1);
 }
@@ -133,7 +134,7 @@ TEST_F(CertificateReloaderTest, ListenerTopologyChangesDoNotInstallCertificates)
   const auto original = first_->metadata();
   auto candidate = config(b_);
   candidate.listeners.pop_back();
-  const auto removed = controller.reload(candidate);
+  const auto removed = folly::coro::blockingWait(controller.reload(candidate));
   EXPECT_EQ(removed.status, "rejected");
   EXPECT_EQ(removed.listeners[0].error, "listener_change_requires_restart");
   EXPECT_EQ(first_->metadata(), original);
@@ -141,12 +142,12 @@ TEST_F(CertificateReloaderTest, ListenerTopologyChangesDoNotInstallCertificates)
 
   candidate = config(b_);
   candidate.listeners[0].quicStack = config::QuicStack::Picoquic;
-  EXPECT_EQ(controller.reload(candidate).status, "rejected");
+  EXPECT_EQ(folly::coro::blockingWait(controller.reload(candidate)).status, "rejected");
   EXPECT_EQ(first_->metadata(), original);
 
   candidate = config(b_);
   candidate.listeners[1].tlsMode = config::Insecure{};
-  EXPECT_EQ(controller.reload(candidate).status, "rejected");
+  EXPECT_EQ(folly::coro::blockingWait(controller.reload(candidate)).status, "rejected");
   EXPECT_EQ(first_->metadata(), original);
   EXPECT_EQ(second_->metadata(), original);
 }
@@ -156,7 +157,7 @@ TEST_F(CertificateReloaderTest, LoadFailureReportsAppliedIdentityAndRetainsRunni
   auto running = config(a_);
   auto candidate = config(b_);
   candidate.listeners[0].address = folly::SocketAddress("127.0.0.1", 7443);
-  const auto applied = controller.reload(candidate);
+  const auto applied = folly::coro::blockingWait(controller.reload(candidate));
   controller.applyConfig(running, candidate, applied);
   EXPECT_EQ(running.listeners[0].tlsMode, b_);
   EXPECT_EQ(running.listeners[1].tlsMode, b_);
@@ -181,7 +182,7 @@ TEST(CertificateReloader, InsecureListenerDoesNotClaimInstalledCertificateMetada
   CertificateReloader controller({{"test", config::QuicStack::Mvfst, false, nullptr}});
   config::Config candidate;
   candidate.listeners.push_back(listener("test", config::QuicStack::Mvfst, config::Insecure{}));
-  const auto result = controller.reload(candidate);
+  const auto result = folly::coro::blockingWait(controller.reload(candidate));
   EXPECT_EQ(result.status, "not_applicable");
   ASSERT_EQ(result.listeners.size(), 1);
   EXPECT_EQ(result.listeners[0].status, "not_applicable");

@@ -1152,14 +1152,16 @@ Certificate expiry is reported, but reload adds no expiry, trust or hostname pol
 beyond the existing server-certificate loader.
 
 Supported listeners use a stable certificate manager shared with the TLS context and ticket
-cipher. Installation replaces its certificate snapshot without replacing the listener, its
-context or ticket keys. Already established sessions continue. Tickets issued before rotation
+cipher. Installation hands each of the listener's I/O threads the new certificate without
+replacing the listener, its context or ticket keys. Already established sessions continue. Tickets issued before rotation
 can still resume for the same certificate identity; changing that identity may require a full
 handshake. An in-progress handshake that already selected a certificate can finish with it.
 
 Every supported listener is prepared before any installation. An invalid candidate retains
-all supported listeners' previous certificates. Commit is atomic per listener, with listeners
-installed sequentially; there is no simultaneous cross-listener switch. If a preparation is
+all supported listeners' previous certificates. Listeners are installed one after another.
+Each I/O thread switches between events, so a handshake uses one complete certificate, and
+a listener's installation completes once all its threads have switched. There is no
+simultaneous switch across threads or listeners. If a preparation is
 superseded before its commit, later commits stop and any earlier installations remain reported.
 Changing the listener set, backend, or secure/insecure mode rejects the certificate batch and
 requires a restart. Other listener changes remain subject to the usual reload rules.

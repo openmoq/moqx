@@ -9,6 +9,8 @@
 #include "config/Config.h"
 #include "tls/ReloadableCertManager.h"
 
+#include <folly/coro/Task.h>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -31,8 +33,7 @@ struct CertificateReloadResult {
   std::vector<ListenerCertificateResult> listeners;
 };
 
-// A handle to the manager actually used by a serving listener. No handle means
-// the backend cannot report or replace its certificate through this interface.
+// The manager a listener serves from; null when its backend cannot reload certificates.
 struct CertificateListener {
   std::string name;
   config::QuicStack backend;
@@ -40,19 +41,20 @@ struct CertificateListener {
   std::shared_ptr<tls::ReloadableCertManager> manager;
 };
 
-// Driven exclusively by ConfigReloader on the main EventBase. Preparation of
-// every supported listener completes before installation starts. Installation
-// is atomic per manager; it is not a cross-listener transaction. Unsupported
-// backends remain unchanged and are reported even if supported listeners apply.
+// Driven by ConfigReloader on the main EventBase. Every supported listener is prepared before any
+// is installed; listeners are then installed one after another, with no cross-listener
+// transaction. Unsupported backends stay unchanged and are reported even if others apply.
 class CertificateReloader {
 public:
   explicit CertificateReloader(std::vector<CertificateListener> listeners);
 
-  CertificateReloadResult reload(const config::Config& candidate);
+  // Completes once every serving thread of every applied listener has the new certificate.
+  // `candidate` must outlive the task.
+  folly::coro::Task<CertificateReloadResult> reload(const config::Config& candidate);
   CertificateReloadResult loadFailed();
 
-  // Preserve running TLS source configuration only for confirmed installations.
-  // Other listener fields retain the normal restart-required behavior.
+  // Copies the TLS source of each applied or unchanged listener into `running`; other listener
+  // fields stay as they are.
   void applyConfig(
       config::Config& running,
       const config::Config& candidate,
