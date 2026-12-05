@@ -90,7 +90,7 @@ class HarnessError(Exception):
     """A setup or usage error. Aborts the run; assertions do not."""
 
 
-_ACTOR_ERROR = re.compile(r"SubscribeError|Fetch.*failed")
+_ACTOR_ERROR = re.compile(r"SubscribeError|Fetch.*failed", re.IGNORECASE)
 # moqtextclient logs this once it has started, before it connects.
 _SUBSCRIBER_RUNNING = re.compile(r"MoQTextClient\.cpp:\d+\] run$")
 
