@@ -1541,14 +1541,12 @@ moxygen::Subscriber::PublishResult MoqPeeringParticipant::publish(
     });
   }
   auto rejected = std::make_shared<bool>(false);
-  relay->deferOnRelay([self = weak_from_this(),
-                       ftn,
-                       handle = std::move(handle),
-                       generation,
-                       rejected]() mutable {
-    auto owner = self.lock();
-    *rejected = !owner || !owner->startEgress(ftn, std::move(handle), generation);
-  });
+  relay->deferOnRelay(
+      [self = weak_from_this(), ftn, handle = std::move(handle), generation, rejected]() mutable {
+        auto owner = self.lock();
+        *rejected = !owner || !owner->startEgress(ftn, std::move(handle), generation);
+      }
+  );
   // The read is queued on relayExec_ after the setup above.
   auto read = folly::coro::co_withExecutor(
       folly::getKeepAliveToken(executor_),
