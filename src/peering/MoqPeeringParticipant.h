@@ -115,6 +115,20 @@ private:
   // when the caller still has to drain executors that the drop posts to.
   void releaseState(bool stopDelivery = true);
   folly::coro::Task<void> attachOnRelay();
+  // Egress setup for a local publish. Runs on relayExec_. False rejects the publish.
+  bool startEgress(
+      const moxygen::FullTrackName& ftn,
+      std::shared_ptr<moxygen::SubscriptionHandle> handle,
+      uint64_t generation
+  );
+  // PUBLISH_OK for a local publish. Read on relayExec_. rejected is set by the
+  // startEgress() call queued ahead of this read, or is null when there is none.
+  static folly::coro::Task<folly::Expected<moxygen::PublishOk, moxygen::PublishError>> egressReply(
+      std::weak_ptr<MoqPeeringParticipant> self,
+      moxygen::FullTrackName ftn,
+      moxygen::RequestID requestID,
+      std::shared_ptr<const bool> rejected
+  );
   folly::coro::Task<void> publishPeerNamespace(moxygen::TrackNamespace ns);
   folly::coro::Task<void> publishPeerTrack(moxygen::FullTrackName ftn);
   void withdrawPeerNamespace(const moxygen::TrackNamespace& ns);
@@ -156,6 +170,8 @@ private:
   deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, PeeringObject object);
   // generation is the publication that is ending. A newer one keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
+  // Runs onLocalTrackDone on relayExec_.
+  void postLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
   void sendLocalObject(const moxygen::FullTrackName& ftn, PeeringObject object);
   void endLocalSubgroup(
       const moxygen::FullTrackName& ftn,
@@ -196,20 +212,27 @@ private:
   void startDeliveryThread();
   void stopDeliveryThread();
   folly::EventBase* publisherEvb() const { return deliveryEvb_.load(std::memory_order_acquire); }
+  bool onDeliveryThread() const {
+    auto* evb = publisherEvb();
+    return evb && evb->isInEventBaseThread();
+  }
 
   // Weak so a core that owns this participant can also be its announcer.
   std::weak_ptr<PeeringAnnouncer> announcer_;
   std::weak_ptr<MoqxRelay> relay_;
   // Local-forwarder mode writes ingress here, not on relayExec_.
-  // deliveryMu_ publishes deliveryEvb_ to the peering thread.
+  // deliveryMu_ serializes starting and stopping the thread. postPublisher()
+  // reads deliveryEvb_ in an RCU read section and takes no lock.
   std::mutex deliveryMu_;
   std::unique_ptr<folly::ScopedEventBaseThread> deliveryThread_;
-  std::shared_ptr<moxygen::MoQFollyExecutorImpl> deliveryExec_;
+  std::unique_ptr<moxygen::MoQFollyExecutorImpl> deliveryExec_;
   std::atomic<folly::EventBase*> deliveryEvb_{nullptr};
   std::shared_ptr<const ParticipantInfo> info_;
   folly::Executor* executor_{nullptr};
   std::atomic<bool> ready_{false};
   bool attached_{false};
+  // Set by releaseState(). Egress setup queued after that is rejected.
+  bool released_{false};
   uint64_t nextRequest_{1};
 
   std::shared_ptr<SubscribeNamespaceHandle> namespaceSub_;
@@ -287,6 +310,7 @@ private:
   std::set<moxygen::FullTrackName> announcedTracks_;
   // Latest local publication of a track. An older publishDone must not withdraw it.
   std::map<moxygen::FullTrackName, uint64_t> localPublishGeneration_;
+  // Used only by publish(), on info_->executor.
   uint64_t nextLocalPublish_{1};
   struct AnnouncedNamespace {
     bool announced{false};

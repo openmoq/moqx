@@ -15,6 +15,7 @@
 #include <folly/Executor.h>
 #include <folly/io/IOBuf.h>
 #include <folly/logging/xlog.h>
+#include <folly/synchronization/Rcu.h>
 #include <mutex>
 
 #include <moxygen/MoQConsumers.h>
@@ -23,6 +24,8 @@
 namespace openmoq::moqx {
 namespace {
 
+// Lets drainFabricDelivery() reach every delivery event base. Taken only when
+// a delivery thread starts or stops, and by the test drain.
 std::mutex deliveryMu;
 std::vector<folly::EventBase*> deliveryEvbs;
 
@@ -459,7 +462,7 @@ public:
       if (pulled_) {
         owner->postPullFinished(ftn_, generation_);
       } else {
-        owner->onLocalTrackDone(ftn_, generation_);
+        owner->postLocalTrackDone(ftn_, generation_);
       }
     }
     return folly::unit;
@@ -530,6 +533,7 @@ MoqPeeringParticipant::~MoqPeeringParticipant() {
 }
 
 void MoqPeeringParticipant::releaseState(bool stopDelivery) {
+  released_ = true;
   // Ingress consumers post their destruction to the relay executor. Drop them
   // before that executor, or this participant's delivery thread, stops.
   runOnPublisher([this] {
@@ -595,7 +599,7 @@ void MoqPeeringParticipant::startDeliveryThread() {
   }
   deliveryThread_ = std::make_unique<folly::ScopedEventBaseThread>("moqx-fabric");
   auto* evb = deliveryThread_->getEventBase();
-  deliveryExec_ = std::make_shared<moxygen::MoQFollyExecutorImpl>(evb);
+  deliveryExec_ = std::make_unique<moxygen::MoQFollyExecutorImpl>(evb);
   registerDelivery(evb);
   deliveryEvb_.store(evb, std::memory_order_release);
 }
@@ -603,7 +607,7 @@ void MoqPeeringParticipant::startDeliveryThread() {
 void MoqPeeringParticipant::stopDeliveryThread() {
   folly::EventBase* evb = nullptr;
   std::unique_ptr<folly::ScopedEventBaseThread> thread;
-  std::shared_ptr<moxygen::MoQFollyExecutorImpl> exec;
+  std::unique_ptr<moxygen::MoQFollyExecutorImpl> exec;
   {
     std::lock_guard<std::mutex> lock(deliveryMu_);
     evb = deliveryEvb_.exchange(nullptr, std::memory_order_acq_rel);
@@ -613,6 +617,8 @@ void MoqPeeringParticipant::stopDeliveryThread() {
   if (!thread) {
     return;
   }
+  // A postPublisher() that loaded evb before the exchange has finished its post.
+  folly::rcu_synchronize();
   if (evb) {
     unregisterDelivery(evb);
     if (!evb->isInEventBaseThread()) {
@@ -626,8 +632,9 @@ void MoqPeeringParticipant::stopDeliveryThread() {
 }
 
 bool MoqPeeringParticipant::postPublisher(folly::Function<void()> fn) {
-  std::lock_guard<std::mutex> lock(deliveryMu_);
-  auto* evb = deliveryEvb_.load(std::memory_order_relaxed);
+  // stopDeliveryThread() waits for this read section before the event base goes away.
+  std::scoped_lock<folly::rcu_domain> reader(folly::rcu_default_domain());
+  auto* evb = deliveryEvb_.load(std::memory_order_acquire);
   if (!evb) {
     return false;
   }
@@ -1280,6 +1287,9 @@ void MoqPeeringParticipant::deliverPulledObject(
 }
 
 void MoqPeeringParticipant::setEgressForward(const moxygen::FullTrackName& ftn, bool forward) {
+  if (released_) {
+    return;
+  }
   egressForward_[ftn] = forward;
   auto it = egress_.find(ftn);
   if (it == egress_.end() || !it->second) {
@@ -1289,7 +1299,17 @@ void MoqPeeringParticipant::setEgressForward(const moxygen::FullTrackName& ftn, 
   update.forward = forward;
   auto handle = it->second;
   // The task owns the handle. publishDone can drop egress_ before it runs.
-  spawn(updateEgress(std::move(handle), std::move(update)));
+  auto task = updateEgress(std::move(handle), std::move(update));
+  if (deliveryExec_) {
+    // In local-forwarder mode the handle is a subscriber of a forwarder on the delivery thread.
+    folly::coro::co_withExecutor(
+        folly::getKeepAliveToken(static_cast<folly::Executor*>(deliveryExec_.get())),
+        std::move(task)
+    )
+        .start();
+    return;
+  }
+  spawn(std::move(task));
 }
 
 void MoqPeeringParticipant::sendLocalObject(
@@ -1412,6 +1432,24 @@ void MoqPeeringParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trac
   }
 }
 
+void MoqPeeringParticipant::postLocalTrackDone(
+    const moxygen::FullTrackName& ftn,
+    uint64_t generation
+) {
+  if (!onDeliveryThread()) {
+    onLocalTrackDone(ftn, generation);
+    return;
+  }
+  // Queued behind the startEgress() that publish() posted for this generation.
+  if (auto relay = relay_.lock()) {
+    relay->deferOnRelay([self = weak_from_this(), ftn, generation] {
+      if (auto owner = self.lock()) {
+        owner->onLocalTrackDone(ftn, generation);
+      }
+    });
+  }
+}
+
 void MoqPeeringParticipant::onLocalTrackDone(
     const moxygen::FullTrackName& ftn,
     uint64_t generation
@@ -1474,69 +1512,126 @@ moxygen::Subscriber::PublishResult MoqPeeringParticipant::publish(
     moxygen::PublishRequest pub,
     std::shared_ptr<moxygen::SubscriptionHandle> handle
 ) {
-  if (originated_.contains(pub.fullTrackName)) {
-    return folly::makeUnexpected(moxygen::PublishError{
-        pub.requestID,
-        moxygen::PublishErrorCode::INTERNAL_ERROR,
-        "moq-fabric does not subscribe to its own publish"
-    });
-  }
-  auto encoding = announcedEncoding(pub.fullTrackName.trackNamespace);
-  if (!encoding) {
-    if (auto relay = relay_.lock()) {
-      if (auto version = relay->publisherVersion(pub.fullTrackName)) {
-        encoding = encodingOf(*version);
-      }
-    }
-  }
   const uint64_t generation = nextLocalPublish_++;
-  localPublishGeneration_[pub.fullTrackName] = generation;
-  if (encoding) {
-    // Announce the track first. An empty track name hashes the same as its namespace, and a
-    // peer that still keeps only the first announcement must keep the track so objects arrive.
-    // A replacement is the same name, so the insert fails and the first announcement stays.
-    if (announcedTracks_.insert(pub.fullTrackName).second) {
-      XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(pub.fullTrackName)
-                 << " encoding=" << int(*encoding);
-      if (auto announcer = this->announcer()) {
-        announcer->announceTrack(pub.fullTrackName, *encoding);
-      }
-    }
-    announceNamespaceOnce(pub.fullTrackName.trackNamespace, false, *encoding);
-  } else {
-    XLOG(WARNING) << "moq-fabric did not announce track ftn=" << safeName(pub.fullTrackName)
-                  << "; publisher draft is not 16, 18, or 22";
-  }
-  if (!egressForward_.contains(pub.fullTrackName)) {
-    egressForward_[pub.fullTrackName] = false;
-  }
-  egress_[pub.fullTrackName] = handle;
-  // The track handler now exists on the client, so a matching subscribe can be
-  // accepted. An earlier subscribe that missed the track is retried from here.
-  pullTrack(pub.fullTrackName);
-  auto self = weak_from_this();
   auto ftn = pub.fullTrackName;
   auto requestID = pub.requestID;
-  auto consumer =
-      std::make_shared<PeeringEgressTrack>(weak_from_this(), pub.fullTrackName, false, generation);
+  auto consumer = std::make_shared<PeeringEgressTrack>(weak_from_this(), ftn, false, generation);
+  if (!onDeliveryThread()) {
+    if (!startEgress(ftn, std::move(handle), generation)) {
+      return folly::makeUnexpected(moxygen::PublishError{
+          requestID,
+          moxygen::PublishErrorCode::INTERNAL_ERROR,
+          "moq-fabric does not subscribe to its own publish"
+      });
+    }
+    return moxygen::Subscriber::PublishConsumerAndReplyTask{
+        std::move(consumer),
+        egressReply(weak_from_this(), std::move(ftn), requestID, nullptr),
+        true
+    };
+  }
+  // Local-forwarder mode: this is the delivery thread, which owns the forwarder
+  // behind handle. Egress state and the relay registry stay on relayExec_.
+  auto relay = relay_.lock();
+  if (!relay || !executor_) {
+    return folly::makeUnexpected(moxygen::PublishError{
+        requestID,
+        moxygen::PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric relay is gone"
+    });
+  }
+  auto rejected = std::make_shared<bool>(false);
+  relay->deferOnRelay([self = weak_from_this(),
+                       ftn,
+                       handle = std::move(handle),
+                       generation,
+                       rejected]() mutable {
+    auto owner = self.lock();
+    *rejected = !owner || !owner->startEgress(ftn, std::move(handle), generation);
+  });
+  // The read is queued on relayExec_ after the setup above.
+  auto read = folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(executor_),
+      egressReply(weak_from_this(), std::move(ftn), requestID, std::move(rejected))
+  );
   return moxygen::Subscriber::PublishConsumerAndReplyTask{
       std::move(consumer),
       folly::coro::co_invoke(
-          [self = std::move(self), ftn = std::move(ftn), requestID]() mutable
+          [read = std::move(read)]() mutable
               -> folly::coro::Task<folly::Expected<moxygen::PublishOk, moxygen::PublishError>> {
-            moxygen::PublishOk ok;
-            ok.requestID = requestID;
-            ok.forward = false;
-            if (auto owner = self.lock()) {
-              if (auto it = owner->egressForward_.find(ftn); it != owner->egressForward_.end()) {
-                ok.forward = it->second;
-              }
-            }
-            co_return folly::Expected<moxygen::PublishOk, moxygen::PublishError>(std::move(ok));
+            co_return co_await std::move(read);
           }
       ),
       true
   };
+}
+
+bool MoqPeeringParticipant::startEgress(
+    const moxygen::FullTrackName& ftn,
+    std::shared_ptr<moxygen::SubscriptionHandle> handle,
+    uint64_t generation
+) {
+  if (released_ || originated_.contains(ftn)) {
+    return false;
+  }
+  auto encoding = announcedEncoding(ftn.trackNamespace);
+  if (!encoding) {
+    if (auto relay = relay_.lock()) {
+      if (auto version = relay->publisherVersion(ftn)) {
+        encoding = encodingOf(*version);
+      }
+    }
+  }
+  localPublishGeneration_[ftn] = generation;
+  if (encoding) {
+    // Announce the track first. An empty track name hashes the same as its namespace, and a
+    // peer that still keeps only the first announcement must keep the track so objects arrive.
+    // A replacement is the same name, so the insert fails and the first announcement stays.
+    if (announcedTracks_.insert(ftn).second) {
+      XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(ftn)
+                 << " encoding=" << int(*encoding);
+      if (auto announcer = this->announcer()) {
+        announcer->announceTrack(ftn, *encoding);
+      }
+    }
+    announceNamespaceOnce(ftn.trackNamespace, false, *encoding);
+  } else {
+    XLOG(WARNING) << "moq-fabric did not announce track ftn=" << safeName(ftn)
+                  << "; publisher draft is not 16, 18, or 22";
+  }
+  if (!egressForward_.contains(ftn)) {
+    egressForward_[ftn] = false;
+  }
+  egress_[ftn] = std::move(handle);
+  // The track handler now exists on the client, so a matching subscribe can be
+  // accepted. An earlier subscribe that missed the track is retried from here.
+  pullTrack(ftn);
+  return true;
+}
+
+folly::coro::Task<folly::Expected<moxygen::PublishOk, moxygen::PublishError>>
+MoqPeeringParticipant::egressReply(
+    std::weak_ptr<MoqPeeringParticipant> self,
+    moxygen::FullTrackName ftn,
+    moxygen::RequestID requestID,
+    std::shared_ptr<const bool> rejected
+) {
+  if (rejected && *rejected) {
+    co_return folly::makeUnexpected(moxygen::PublishError{
+        requestID,
+        moxygen::PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric does not subscribe to its own publish"
+    });
+  }
+  moxygen::PublishOk ok;
+  ok.requestID = requestID;
+  ok.forward = false;
+  if (auto owner = self.lock()) {
+    if (auto it = owner->egressForward_.find(ftn); it != owner->egressForward_.end()) {
+      ok.forward = it->second;
+    }
+  }
+  co_return folly::Expected<moxygen::PublishOk, moxygen::PublishError>(std::move(ok));
 }
 
 std::vector<std::shared_ptr<moxygen::TrackConsumer>>
