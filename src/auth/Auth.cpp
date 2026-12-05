@@ -45,11 +45,14 @@ denialError(const std::vector<Grants>& verifiedGrants, std::optional<AuthError> 
 // Verifies every token, pooling grants from the ones that succeed. A token
 // that fails to verify is dropped as a non-viable candidate; `firstError`
 // keeps the earliest failure for a caller with nothing else to report.
-VerifiedTokens
-verifyTokens(const AuthTokenVerifier& verifier, const std::vector<AuthToken>& tokens) {
+VerifiedTokens verifyTokens(
+    const AuthTokenVerifier& verifier,
+    const std::vector<AuthToken>& tokens,
+    uint64_t connectionId
+) {
   VerifiedTokens result;
   for (const auto& token : tokens) {
-    auto verified = verifier.verify(token);
+    auto verified = verifier.verify(token, connectionId);
     if (verified.hasError()) {
       if (!result.firstError) {
         result.firstError = verified.error();
@@ -63,7 +66,8 @@ verifyTokens(const AuthTokenVerifier& verifier, const std::vector<AuthToken>& to
 
 } // namespace
 
-AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config) : config_(std::move(config)) {
+AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config)
+    : config_(std::move(config)), replay_(std::in_place, config_.replayCacheSize) {
   claimPolicy_ = ClaimPolicy{
       .strict = config_.strictClaims,
       .audiences = config_.audiences,
@@ -89,7 +93,60 @@ AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config) : config_(std::m
   }
 }
 
-folly::Expected<Grants, AuthError> AuthTokenVerifier::verify(const AuthToken& token) const {
+folly::Expected<Grants, AuthError>
+AuthTokenVerifier::verify(const AuthToken& token, uint64_t connectionId) const {
+  auto result = verifySignature(token);
+  if (result.hasValue() && result.value().replayProtected &&
+      !bindReplay(result.value(), connectionId)) {
+    return folly::makeUnexpected(AuthError::Replayed);
+  }
+  return result;
+}
+
+// Frees one expired entry of a full cache, looking from the least recently used end. Unexpired
+// entries met on the way move to the other end, so later calls reach the entries behind them. The
+// number looked at is bounded to keep the cost under the lock constant.
+bool AuthTokenVerifier::reclaimReplayEntry(
+    ReplayCache& replay,
+    std::chrono::system_clock::time_point now
+) {
+  constexpr int kMaxProbes = 16;
+  for (int probe = 0; probe < kMaxProbes && !replay.empty(); ++probe) {
+    const ReplayKey oldest = replay.rbegin()->first;
+    if (replay.rbegin()->second.expiresAt <= now) {
+      replay.erase(oldest);
+      return true;
+    }
+    replay.find(oldest); // promotes
+  }
+  return false;
+}
+
+// Binds a signature-verified, replay-protected token to its first connection. Binding happens
+// only after the signature verifies so an unauthenticated peer cannot reserve arbitrary cti values.
+bool AuthTokenVerifier::bindReplay(const Grants& grants, uint64_t connectionId) const {
+  if (connectionId == 0 || !grants.cti) {
+    return false;
+  }
+  const ReplayKey key{grants.issuer.value_or(std::string()), *grants.cti};
+  const auto now = std::chrono::system_clock::now();
+  auto replay = replay_.wlock();
+  if (auto it = replay->find(key); it != replay->end()) {
+    if (it->second.expiresAt > now) {
+      return it->second.connectionId == connectionId;
+    }
+  } else if (replay->size() >= config_.replayCacheSize && !reclaimReplayEntry(*replay, now)) {
+    XLOG_EVERY_MS(WARN, 10000)
+        << "replay cache full and no expired entry found; refusing a new token."
+        << " Consider raising auth.replay_cache_size";
+    return false;
+  }
+  replay->set(key, ReplayEntry{connectionId, grants.expiresAt});
+  return true;
+}
+
+folly::Expected<Grants, AuthError> AuthTokenVerifier::verifySignature(const AuthToken& token
+) const {
   if (!config_.enabled) {
     return Grants{};
   }
@@ -183,8 +240,11 @@ bool AuthTokenVerifier::allowsAnonymous(
   return false;
 }
 
-folly::Expected<std::shared_ptr<const std::vector<Grants>>, AuthError>
-authenticateSetup(const AuthTokenVerifier& verifier, const Parameters& setupParams) {
+folly::Expected<std::shared_ptr<const std::vector<Grants>>, AuthError> authenticateSetup(
+    const AuthTokenVerifier& verifier,
+    const Parameters& setupParams,
+    uint64_t connectionId
+) {
   if (!verifier.enabled()) {
     return std::shared_ptr<const std::vector<Grants>>{};
   }
@@ -195,7 +255,7 @@ authenticateSetup(const AuthTokenVerifier& verifier, const Parameters& setupPara
                << "max_tokens_per_message=" << verifier.maxTokensPerMessage() << "; rejecting";
     return folly::makeUnexpected(AuthError::TooManyTokens);
   }
-  auto [verifiedGrants, firstError] = verifyTokens(verifier, tokens);
+  auto [verifiedGrants, firstError] = verifyTokens(verifier, tokens, connectionId);
 
   if (verifier.requireSetupToken()) {
     if (tokens.empty()) {
@@ -218,6 +278,7 @@ folly::Expected<AuthDecision, AuthError> authorize(
     const TrackNamespace& ns,
     const std::vector<Grants>& sessionGrants,
     std::optional<std::string_view> trackName,
+    uint64_t connectionId,
     std::optional<Action> heldAction
 ) {
   if (!verifier.enabled()) {
@@ -235,7 +296,7 @@ folly::Expected<AuthDecision, AuthError> authorize(
   std::vector<Grants> requestGrants;
   std::optional<AuthError> firstError;
   if (verifier.allowRequestTokenOverride()) {
-    auto verified = verifyTokens(verifier, tokens);
+    auto verified = verifyTokens(verifier, tokens, connectionId);
     requestGrants = std::move(verified.grants);
     firstError = verified.firstError;
   } else if (!tokens.empty()) {
@@ -389,6 +450,8 @@ const char* toString(AuthError error) {
     return "authorization token does not permit action";
   case AuthError::TooManyTokens:
     return "too many authorization tokens in message";
+  case AuthError::Replayed:
+    return "authorization token already bound to another connection";
   }
   return "authorization failed";
 }

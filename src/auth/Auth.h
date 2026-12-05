@@ -12,7 +12,10 @@
 #include <catapult/crypto.hpp>
 
 #include <folly/Expected.h>
+#include <folly/Synchronized.h>
 #include <folly/Unit.h>
+#include <folly/container/EvictingCacheMap.h>
+#include <folly/hash/Hash.h>
 #include <folly/lang/Bits.h>
 #include <moxygen/MoQTypes.h>
 
@@ -23,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace openmoq::moqx::auth {
@@ -61,11 +65,16 @@ public:
       std::optional<std::string_view> trackName
   ) const;
 
-  folly::Expected<Grants, AuthError> verify(const moxygen::AuthToken& token) const;
+  // connectionId identifies the accepting connection, uniquely within this process. It binds tokens
+  // carrying catreplay 1 to that connection; 0 means unknown, which such tokens cannot use.
+  folly::Expected<Grants, AuthError>
+  verify(const moxygen::AuthToken& token, uint64_t connectionId = 0) const;
 
 private:
   // Key material is loaded once. ES256 entries contain only a public key;
   // kid routing never changes the key's configured algorithm.
+  folly::Expected<Grants, AuthError> verifySignature(const moxygen::AuthToken& token) const;
+
   struct VerificationKey {
     std::string id;
     std::unique_ptr<const catapult::CryptographicAlgorithm> algorithm;
@@ -75,6 +84,20 @@ private:
   ClaimPolicy claimPolicy_;
   std::vector<VerificationKey> keys_;
   std::unordered_map<std::string, std::size_t> keyIdIndex_;
+
+  // Replay state for catreplay 1: {iss, cti} -> the first connection and the token's expiry. It
+  // outlives the connection, so reuse stays blocked until the token expires. A cache holding
+  // replay_cache_size unexpired tokens refuses new ones. Local to this process.
+  struct ReplayEntry {
+    uint64_t connectionId;
+    std::chrono::system_clock::time_point expiresAt;
+  };
+  using ReplayKey = std::pair<std::string, std::string>;
+  using ReplayCache = folly::EvictingCacheMap<ReplayKey, ReplayEntry, folly::Hash>;
+  static bool reclaimReplayEntry(ReplayCache& replay, std::chrono::system_clock::time_point now);
+  bool bindReplay(const Grants& grants, uint64_t connectionId) const;
+
+  mutable folly::Synchronized<ReplayCache> replay_;
 };
 
 // Returns every AUTHORIZATION_TOKEN parameter matching tokenType, not just the
@@ -122,8 +145,11 @@ const char* toString(AuthError error);
 // is set, connecting is additionally gated on whether any one of them
 // permits Action::ClientSetup; without it, verified grants pool into the
 // session with no ClientSetup check.
-folly::Expected<std::shared_ptr<const std::vector<Grants>>, AuthError>
-authenticateSetup(const AuthTokenVerifier& verifier, const moxygen::Parameters& setupParams);
+folly::Expected<std::shared_ptr<const std::vector<Grants>>, AuthError> authenticateSetup(
+    const AuthTokenVerifier& verifier,
+    const moxygen::Parameters& setupParams,
+    uint64_t connectionId = 0
+);
 
 // Present only when every source that authorizes an action expires and asks to be revalidated: the
 // action must end at `deadline`, the latest expiry among them. `interval` is the shortest one asked
@@ -150,6 +176,7 @@ folly::Expected<AuthDecision, AuthError> authorize(
     const moxygen::TrackNamespace& ns,
     const std::vector<Grants>& sessionGrants,
     std::optional<std::string_view> trackName = std::nullopt,
+    uint64_t connectionId = 0,
     // The ongoing action that a REQUEST_UPDATE modifies; see AuthDecision.
     std::optional<Action> heldAction = std::nullopt
 );

@@ -486,7 +486,8 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   // Route: verify the setup token, then install the session's filter handlers.
   // createPublisher/SubscriberFilter wraps the relay in cross-exec filters when
   // the service runs on a dedicated relay thread.
-  auto grants = auth::authenticateSetup(*entry.verifier, clientSetup.params);
+  const uint64_t connectionId = makeSessionId().value;
+  auto grants = auth::authenticateSetup(*entry.verifier, clientSetup.params, connectionId);
   if (grants.hasError()) {
     XLOG(ERR) << "Authorization failed on listener '" << listener.name()
               << "' authority=" << authority << " path=" << path
@@ -503,6 +504,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     case auth::AuthError::TooManyTokens:
     case auth::AuthError::NotYetValid:
     case auth::AuthError::UnsupportedClaim:
+    case auth::AuthError::Replayed:
       return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
     }
     return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
@@ -520,6 +522,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
         grants.value(),
         entry.peering->reciprocalMoqtPeerHandler(),
         session->getExecutor(),
+        connectionId,
         session->getNegotiatedVersion(),
         depTracker
     );
@@ -528,6 +531,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
         entry.verifier,
         grants.value(),
         session->getExecutor(),
+        connectionId,
         depTracker
     );
   }
