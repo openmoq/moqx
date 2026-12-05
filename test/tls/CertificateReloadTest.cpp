@@ -71,6 +71,34 @@ std::string leafDer(const config::TlsMaterial& material) {
   return der;
 }
 
+// Encrypts the PEM key with a password, as `openssl pkey -aes256` would.
+std::string encryptedKeyPem(const std::string& keyPem) {
+  std::unique_ptr<BIO, decltype(&BIO_free)> in(
+      BIO_new_mem_buf(keyPem.data(), static_cast<int>(keyPem.size())),
+      &BIO_free
+  );
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+      PEM_read_bio_PrivateKey(in.get(), nullptr, nullptr, nullptr),
+      &EVP_PKEY_free
+  );
+  std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new(BIO_s_mem()), &BIO_free);
+  char password[] = "secret";
+  if (!key || PEM_write_bio_PrivateKey(
+                  out.get(),
+                  key.get(),
+                  EVP_aes_256_cbc(),
+                  nullptr,
+                  0,
+                  nullptr,
+                  password
+              ) != 1) {
+    throw std::runtime_error("cannot encrypt test key");
+  }
+  char* data = nullptr;
+  const auto size = BIO_get_mem_data(out.get(), &data);
+  return std::string(data, static_cast<size_t>(size));
+}
+
 CertificateInstallResult
 install(ReloadableCertManager& manager, PreparedCertificateUpdate prepared) {
   return folly::coro::blockingWait(manager.install(std::move(prepared)));
@@ -293,6 +321,17 @@ TEST(CertificateReload, InstallCompletesOnceEveryServingThreadHasTheReplacement)
   EXPECT_EQ(derOn(second.getEventBase(), manager), leafDer(b));
   // A thread outside the listener finds no certificate.
   EXPECT_FALSE(derOn(other.getEventBase(), manager).has_value());
+}
+
+TEST(CertificateReload, AnEncryptedKeyIsRejected) {
+  const auto a = makeMaterial();
+  auto encrypted = a;
+  encrypted.keyPem = encryptedKeyPem(a.keyPem);
+  // Loaded with an empty password, so OpenSSL fails instead of prompting on a terminal.
+  EXPECT_THROW(ReloadableCertManager{mode(encrypted)}, std::runtime_error);
+  ReloadableCertManager manager(mode(a));
+  EXPECT_THROW(manager.prepare(mode(encrypted)), std::runtime_error);
+  EXPECT_EQ(manager.metadata().generation, 1);
 }
 
 TEST(CertificateReload, ExistingTicketCipherResolvesSameIdentityAfterRotation) {

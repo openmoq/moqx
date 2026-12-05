@@ -88,9 +88,15 @@ std::shared_ptr<CertificateSnapshot> loadCertificate(const config::TlsMode& tlsM
 
   std::unique_ptr<fizz::SelfCert> cert;
   fizz::Error err;
+  // An explicit empty password: with none, OpenSSL prompts on a terminal for an encrypted key.
   // Fizz checks that the key matches the leaf. The error names no path and no parser detail.
-  if (fizz::openssl::CertUtils::makeSelfCert(cert, err, material.certChainPem, material.keyPem) ==
-      fizz::Status::Fail) {
+  if (fizz::openssl::CertUtils::makeSelfCert(
+          cert,
+          err,
+          material.certChainPem,
+          material.keyPem,
+          std::string()
+      ) == fizz::Status::Fail) {
     throw std::runtime_error("invalid TLS certificate or private key");
   }
   fizz::CertificateMsg message;
