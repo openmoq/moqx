@@ -117,10 +117,21 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
   if (options.ttl <= std::chrono::seconds::zero()) {
     throw std::invalid_argument("C4M ttl must be greater than zero");
   }
+  // The relay rejects tokens outside these ranges, so refuse to mint them.
+  if (options.revalidateEvery < std::chrono::seconds::zero() ||
+      options.revalidateEvery > kMaxRevalidationInterval) {
+    throw std::invalid_argument(
+        "revalidation interval must be 0 to " + std::to_string(kMaxRevalidationInterval.count()) +
+        " seconds"
+    );
+  }
+
   Grants grants;
   grants.expiresAt = options.now + options.ttl;
   grants.issuer = options.issuer;
   grants.audiences = options.audiences;
+  grants.revalidateEvery = options.revalidateEvery;
+
   if (containsAction(options.actions, Action::ClientSetup)) {
     grants.scopes.push_back(Scope{
         .actions = {Action::ClientSetup},

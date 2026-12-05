@@ -64,7 +64,7 @@ static_assert(
     "MatchEntry changed — update serializeMatch()"
 );
 static_assert(rfl::num_fields<CacheConfig> == 6, "CacheConfig changed — update serializeCache()");
-static_assert(rfl::num_fields<AuthConfig> == 11, "AuthConfig changed — update serializeAuth()");
+static_assert(rfl::num_fields<AuthConfig> == 12, "AuthConfig changed — update serializeAuth()");
 static_assert(
     rfl::num_fields<AuthConfig::HmacKey> == 2,
     "HmacKey changed — update serializeAuth()"

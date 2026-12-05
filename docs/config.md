@@ -344,6 +344,7 @@ services:
 | `allow_request_token_override` | `true` | Lets a token on a request count as one more candidate grant for that request, alongside the session's setup-token grants and `anonymous_claim`. If `false`, request tokens are ignored and authorization uses only the setup token grants and `anonymous_claim`. |
 | `audiences` | none | CWT `aud` values this relay accepts. When set, a token must carry `aud` (a string or array of strings) and at least one value must equal an entry, otherwise it is rejected. When omitted, any token carrying `aud` is rejected. Entries must be non-empty. |
 | `issuers` | none | CWT `iss` values this relay accepts. When set, a token must carry a matching `iss`. When omitted, `iss` is informational. Entries must be non-empty. |
+| `min_revalidation_interval_seconds` | `10` | Smallest `moqt-reval` interval, in seconds, that tokens may request. A token with a shorter interval is rejected, and `0` rejects every token carrying a nonzero `moqt-reval` (the draft's "unable to revalidate" case). See [Revalidation](#revalidation-moqt-reval). |
 | `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims. Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
 | `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
 | `anonymous_claim` | empty | Statically-granted scopes applied to every request on this service, regardless of what token (if any) authenticated it. See [Anonymous Claim](#anonymous-claim) below. |
@@ -359,9 +360,9 @@ The legacy CAT4MOQ token format is rejected; existing clients
 must obtain new tokens and send them with the configured `token_type` (default
 `1`).
 
-The `moqt` claim label is still unassigned. moqx uses the appendix's Private Use
-placeholder `-65537`; this is a provisional interoperability value, not an IANA
-assignment. `moqt-reval` is not supported: a token carrying it is rejected.
+The `moqt` and `moqt-reval` claim labels are still unassigned. moqx uses the
+appendix's Private Use placeholders `-65537` and `-65538`, respectively; these
+are provisional interoperability values, not IANA assignments.
 
 C4M namespace matches apply separately to each namespace field. Exact matches
 are byte strings, prefix/suffix matches are `[1, bytes]` / `[2, bytes]`, and a
@@ -376,9 +377,54 @@ NumericDates are supported; floating-point time values are rejected. Optional
 `catv` must be `1`. `catreplay` is not supported: a token carrying a nonzero value is
 rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
 
+### Revalidation (`moqt-reval`)
+
+A token with `moqt-reval` N (seconds, at least
+`min_revalidation_interval_seconds` and at most 365 days) and an `exp` stays good
+for an ongoing action only until it expires. Nothing else the relay validates can
+change while a token is live, so it does not poll: it arms one timer for the
+expiry and then ends only that action. When the protocol has a way to tell the
+peer whose token expired, the relay sends PUBLISH_DONE `EXPIRED` or resets the
+stream with `EXPIRED_AUTH_TOKEN`, depending on the action. The table lists the
+exceptions: the signals that drafts before 18 use instead, and the cases where
+the peer does not get an end message. Subscribers of an ended publication are
+still authorized, so they get `INTERNAL_ERROR`.
+
+| Action | What happens |
+|---|---|
+| `subscribe` | The relay unsubscribes and sends PUBLISH_DONE `EXPIRED` for that subscription. |
+| `fetch` | The fetch is cancelled and its stream is reset with `EXPIRED_AUTH_TOKEN`. Before draft 18 the reset uses `CANCELLED`, because those drafts do not have a code for an expired token. |
+| `subscribe_namespace` | The relay stops sending NAMESPACE updates for that subscription. On draft 18 and later it resets the request stream with `EXPIRED_AUTH_TOKEN`. Before draft 18 the request shares the control stream, and the subscriber does not get an end message. Before draft 18, the PUBLISHes the subscription asked for also end with PUBLISH_DONE `EXPIRED`. |
+| `subscribe_tracks` | The relay ends that SUBSCRIBE_TRACKS, resetting its request stream with `EXPIRED_AUTH_TOKEN`, and the PUBLISHes it sent the subscriber under it: each is unsubscribed and the subscriber gets PUBLISH_DONE `EXPIRED`. |
+| `publish_namespace` | The namespace is withdrawn from the relay, then the publisher is told: on draft 18 and later by resetting the request stream with `EXPIRED_AUTH_TOKEN`, before that by PUBLISH_NAMESPACE_CANCEL with `EXPIRED_AUTH_TOKEN`. The relay's SUBSCRIBEs to that publisher under the namespace are ended too: it unsubscribes and sends the tracks' subscribers PUBLISH_DONE `INTERNAL_ERROR`, since they are still authorized, so a publisher that ignores the cancel cannot keep feeding open subscriptions. A SUBSCRIBE that another live PUBLISH_NAMESPACE from the same session covers, such as one that re-announced the namespace, carries on. Tracks the publisher sent with PUBLISH end with their own `publish` authorization. |
+| `publish` | The relay unsubscribes from the publisher's track and sends the track's subscribers PUBLISH_DONE `INTERNAL_ERROR`, since they are still authorized. The publisher is not sent a separate error. |
+
+The session and every other action on it are left alone. An action is ended only
+when everything that authorizes it has expired: if it is also covered by a token
+without `moqt-reval`, a token that never expires, or an `anonymous_claim`, it
+continues. When several revalidated tokens cover it, it ends after the latest
+expiry. New requests after expiry are refused by the normal expiry check. A
+SUBSCRIBE or FETCH still being set up at expiry is refused with
+`EXPIRED_AUTH_TOKEN` once the setup succeeds.
+
+A token sent in `REQUEST_UPDATE` replaces the earlier one when it covers the
+action itself (`subscribe` for a subscription, and so on), not only the update.
+Once the update succeeds, the deadline is recalculated from that token and the
+session's grants, so it can move later or earlier, or go away if the new token
+does not ask for revalidation. A refused update, an update without a token, or a
+token that does not cover the action leaves the deadline as it was.
+
+The relay logs each ending at INFO (`revalidation: the token authorizing a ... is no
+longer acceptable; ending it`).
+
+Limits: `setup` is not revalidated. A `setup` token that expires does not close
+the session, but the grants it supplied stop authorizing new requests. The timer
+for a `publish` starts when PUBLISH_OK arrives, so a refused PUBLISH never gets
+one. A token that carries `moqt-reval` without `exp` never changes, so there is
+nothing to end. N may be an integer or a float; a fraction is dropped.
+
 DPoP (draft section 4) is not supported: tokens carrying `cnf` or `catdpop` are
 rejected.
-
 `iss`/`sub`/`iat`/`cti` are informational and do not authenticate identities.
 The decoder accepts definite-length CBOR, at most 64 KiB per token, 1024 scopes,
 and 32 namespace fields per scope. Unsupported encodings are rejected.
@@ -452,6 +498,10 @@ moqx-issuer \
   --auth-ttl-seconds 3600
 ```
 
+`--auth_revalidate_seconds` must be 0 to 31536000. A relay also rejects a nonzero
+value below its
+[`min_revalidation_interval_seconds`](#authentication-and-authorization), and
+rejects every nonzero value when that setting is 0.
 `--auth_issuer` adds an `iss` claim and `--auth_audience` (comma-separated for several
 audiences) adds an `aud` claim, for relays that configure `issuers`/`audiences`.
 
@@ -540,10 +590,7 @@ REQUEST_UPDATE that carries `TRACK_NAMESPACE_PREFIX`, even one repeating the
 current prefix, is refused with `NOT_SUPPORTED` by this initial core.
 
 A REQUEST_UPDATE that carries a fill (`FILL_PARAMETERS`) is authorized like any
-other. When moxygen coalesces queued updates, a fill split off from the batch
-carries no token, so it is checked against the session's grants only. A client
-that relies on a request token for `request_update` can then have that fill
-stream reset.
+other.
 
 ### Client Integration
 

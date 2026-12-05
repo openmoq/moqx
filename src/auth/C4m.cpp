@@ -346,6 +346,18 @@ Grants readClaims(
       notBefore = readTime(reader);
     } else if (key == kC4mMoqtClaim) {
       grants.scopes = readMoqt(reader);
+    } else if (key == kC4mRevalidationClaim) {
+      double value = 0;
+      require(reader.readNumber(value) && value >= 0); // also refuses NaN
+      if (value != 0) {
+        // Shorter than the relay can honor, or revalidation disabled.
+        if (policy.minRevalidation.count() <= 0 ||
+            value < static_cast<double>(policy.minRevalidation.count()) ||
+            value > static_cast<double>(kMaxRevalidationInterval.count())) {
+          unsupported();
+        }
+        grants.revalidateEvery = std::chrono::seconds(static_cast<int64_t>(value));
+      }
     } else if (key == kClaimCatVersion) {
       uint64_t version = 0;
       require(reader.readUInt(version));
@@ -446,8 +458,13 @@ std::string encodeClaims(const Grants& grants) {
       cbor::kMajorMap,
       static_cast<unsigned>(expires) + static_cast<unsigned>(!grants.scopes.empty()) +
           static_cast<unsigned>(grants.issuer.has_value()) +
-          static_cast<unsigned>(!grants.audiences.empty())
+          static_cast<unsigned>(!grants.audiences.empty()) +
+          static_cast<unsigned>(grants.revalidateEvery.count() > 0)
   );
+  if (grants.revalidateEvery.count() > 0) {
+    appendInt(out, kC4mRevalidationClaim);
+    appendInt(out, grants.revalidateEvery.count());
+  }
   if (grants.issuer) {
     appendInt(out, kClaimIss);
     appendHead(out, cbor::kMajorTextString, grants.issuer->size());
