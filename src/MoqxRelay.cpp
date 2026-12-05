@@ -2246,7 +2246,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
           std::move(installPublisherForwarder(ftn, publisherFwd, InstallKind::FromSubscribe).claim);
     }
 
-    if (publisherExec == subscriberExec) {
+    if (&localRegistry() == subscriberReg) {
       // This thread's entry holds publisherFwd, and joining FETCHes resolve against it.
       attach.directPublisherSub = publisherFwd->addSubscriber(subscriberId, subReq, consumer);
       if (!attach.directPublisherSub) {
