@@ -32,6 +32,13 @@ void logCertificates(const CertificateReloadResult& c) {
   }
 }
 
+// A listener installed a new certificate or rejected one. Unsupported backends report every run.
+bool certificatesChanged(const ReloadResult& r) {
+  return r.certificates && std::ranges::any_of(r.certificates->listeners, [](const auto& l) {
+           return l.status == "applied" || l.status == "rejected";
+         });
+}
+
 void logResult(const ReloadResult& r) {
   if (r.certificates) {
     logCertificates(*r.certificates);
@@ -52,8 +59,7 @@ void logResult(const ReloadResult& r) {
     if (!r.applied.empty()) {
       XLOG(INFO) << "Config reload applied: generation " << r.generation << ", added "
                  << folly::join(", ", r.applied);
-    } else if (r.certificates && r.certificates->status != "unchanged" &&
-               r.certificates->status != "not_applicable") {
+    } else if (certificatesChanged(r)) {
       XLOG(INFO) << "Config reload: certificates " << r.certificates->status
                  << ", no services added (generation " << r.generation << ")";
     } else if (r.ignored.empty() && r.errors.empty()) {
