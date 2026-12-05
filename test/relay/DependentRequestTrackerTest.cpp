@@ -103,7 +103,7 @@ TEST_F(DependentRequestTrackerTest, RevokingAParentEndsThePublishUnderIt) {
   auto parent = depTracker_->addParent(ChildRequest::Type::Publish, kLive);
   Sent child{makeHandle(), std::make_shared<NiceMock<MockTrackConsumer>>(), {}};
   ASSERT_TRUE(publish(kVideo, child.handle, child.consumer).hasValue());
-  expectEnded(child, PublishDoneStatusCode::UNAUTHORIZED);
+  expectEnded(child, PublishDoneStatusCode::EXPIRED);
   parent->revoke();
 }
 

@@ -294,7 +294,7 @@ void acceptPublishesWith(
 } // namespace
 
 // With auth on, the relay's PUBLISHes under a SUBSCRIBE_TRACKS end when its authorization is
-// revoked: the subscriber gets PUBLISH_DONE UNAUTHORIZED.
+// revoked: the subscriber gets PUBLISH_DONE EXPIRED.
 TEST_P(MoqxRelayTracksTest, RevokingASubscribeTracksParentEndsItsPublishes) {
   auto subscriber = createV18Session();
   auto publisher = createMockSession();
@@ -305,7 +305,7 @@ TEST_P(MoqxRelayTracksTest, RevokingASubscribeTracksParentEndsItsPublishes) {
   std::atomic<bool> ended{false};
   EXPECT_CALL(
       *consumer,
-      publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::UNAUTHORIZED))
+      publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::EXPIRED))
   )
       .WillOnce([&](auto) {
         ended = true;
