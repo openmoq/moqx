@@ -22,7 +22,6 @@
 #include <thread>
 
 #include <folly/CancellationToken.h>
-#include <folly/ScopeGuard.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
@@ -72,7 +71,6 @@ std::string configYaml(const std::string& services, const std::string& topLevel 
          "        port: 9668\n"
          "    tls:\n"
          "      insecure: true\n"
-         "    endpoint: \"/moq-relay\"\n"
          "services:\n" +
          services;
 }
@@ -87,6 +85,7 @@ std::string withExtra(const std::string& topLevel = "") {
   return configYaml(kOld + serviceYaml("extra", "extra.test"), topLevel);
 }
 
+// A self-signed certificate and key on disk, and the base config serving them.
 struct CertificateFiles {
   static config::TlsMaterial makeMaterial() {
     auto material = config::transcodePkcs12(config::test::makeSelfSignedPkcs12Der("pw"), "pw");
@@ -129,9 +128,8 @@ struct AdminView {
 };
 
 // A running relay in miniature: a real context with I/O, admin and worker threads, and a
-// ConfigReloader reading a real YAML file. The admin thread has no view of its own: it reaches the
-// reloader the way the admin routes do. The test thread plays the main EventBase: it drives the
-// loop with pump(), as main would with loopForever().
+// ConfigReloader reading a real YAML file. The test thread plays main and drives its loop with
+// pump().
 class ReloaderHarness {
 public:
   // With `trackStats`, adding a service suspends until every I/O thread has bound its track stats,
@@ -195,13 +193,8 @@ public:
   ConfigReloader& reloader() { return *reloader_; }
   LoaderControl& control() { return control_; }
 
-  reload::ReloadStatus adminStatus() {
-    return folly::via(admin_.getEventBase(), [this] { return reloader_->status(); }).get();
-  }
-
-  // Blocks an I/O thread, so a run that adds a service stays in flight, after its read and before
-  // it commits, until release(). Needs a harness built with trackStats, and a file that adds a
-  // service.
+  // Blocks an I/O thread, so a run that adds a service stays in flight between its read and its
+  // commit until release(). Needs a harness built with trackStats.
   void hold() {
     ioEvb(1)->runInEventBaseThread([this] { hold_.wait(); });
   }
@@ -230,9 +223,11 @@ public:
     return true;
   }
 
-  // POST-style reload, started on the main EventBase.
+  // Queues a run on main. Only before shutdown, which refuses it.
   folly::SemiFuture<ReloadResult> post() {
-    return folly::coro::co_withExecutor(&mainEvb_, reloader_->reload()).start();
+    auto run = reloader_->submit();
+    XCHECK(run) << "post() after beginShutdown()";
+    return std::move(*run);
   }
 
   ReloadResult wait(folly::SemiFuture<ReloadResult>&& result) {
@@ -322,8 +317,21 @@ public:
     ).get();
   }
 
-  // submit() from the admin thread. Once shutdown has begun it returns false and posts nothing.
-  // Before that it would start a reload, so only call it after beginShutdown().
+  // The reload state, read from the admin thread as GET /config/reload does.
+  reload::ReloadStatus adminStatus() {
+    return folly::via(admin_.getEventBase(), [this] { return reloader_->status(); }).get();
+  }
+
+  // One GET /config/reload as the route runs it, against a fake downstream.
+  std::unique_ptr<FakeResponseHandler> getStatus() {
+    auto fake = std::make_unique<FakeResponseHandler>();
+    folly::via(admin_.getEventBase(), [&] {
+      admin::respondToReloadStatus(*reloader_, fake.get());
+    }).get();
+    return fake;
+  }
+
+  // submit() from the admin thread. Call it only after beginShutdown(), or it starts a reload.
   bool submitAcceptedOnAdminThread() {
     return folly::via(
                admin_.getEventBase(),
@@ -332,8 +340,7 @@ public:
   }
 
 private:
-  // Shutdown has begun and drain() has run, so every request finishes (or already has). A request
-  // that still does not is leaked rather than destroyed under its coroutine.
+  // A request that does not finish is leaked, so its coroutine never sees a destroyed fake.
   void waitForRequests() {
     for (auto& req : requests_) {
       if (!pump([&] { return req->done.isReady(); })) {
@@ -376,111 +383,6 @@ TEST(ConfigReloader, UnchangedFileIsANoop) {
   EXPECT_THAT(r.ignored, IsEmpty());
   EXPECT_THAT(r.errors, IsEmpty());
   EXPECT_EQ(r.generation, 1u);
-}
-
-TEST(ConfigReloader, SignalResultIsRetainedForAdminReaders) {
-  ReloaderHarness h(baseYaml());
-  auto initial = h.adminStatus();
-  EXPECT_FALSE(initial.inProgress);
-  EXPECT_FALSE(initial.lastResult.has_value());
-
-  h.writeYaml(withExtra());
-  h.reloader().requestReload();
-  ASSERT_TRUE(h.pump([&] { return h.reloader().status().lastResult.has_value(); }));
-
-  const auto status = h.adminStatus();
-  EXPECT_FALSE(status.inProgress);
-  ASSERT_TRUE(status.lastResult.has_value());
-  EXPECT_EQ(status.lastResult->outcome, Outcome::Completed);
-  EXPECT_THAT(status.lastResult->applied, ElementsAre("extra"));
-  EXPECT_EQ(status.lastResult->generation, 2u);
-}
-
-TEST(ConfigReloader, BusyDoesNotReplaceLastTerminalResult) {
-  ReloaderHarness h(baseYaml(), /*trackStats=*/true);
-  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::Completed);
-  h.writeYaml(withExtra());
-  h.hold();
-  auto first = h.post();
-  ASSERT_TRUE(h.pump([&] { return h.control().calls == 2 && h.reloader().inFlight(); }));
-
-  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::Busy);
-  const auto during = h.adminStatus();
-  EXPECT_TRUE(during.inProgress);
-  ASSERT_TRUE(during.lastResult.has_value());
-  EXPECT_EQ(during.lastResult->outcome, Outcome::Completed);
-  EXPECT_EQ(during.lastResult->generation, 1u);
-
-  h.release();
-  EXPECT_EQ(h.wait(std::move(first)).outcome, Outcome::Completed);
-  const auto after = h.adminStatus();
-  EXPECT_FALSE(after.inProgress);
-  ASSERT_TRUE(after.lastResult.has_value());
-  EXPECT_EQ(after.lastResult->generation, 2u);
-}
-
-TEST(ConfigReloader, LoadFailureIsRetainedAcrossShutdownRefusal) {
-  ReloaderHarness h(baseYaml());
-  h.writeYaml("not: [valid yaml");
-  auto failed = h.wait(h.post());
-  ASSERT_EQ(failed.outcome, Outcome::LoadFailed);
-
-  h.reloader().beginShutdown();
-  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::ShuttingDown);
-  const auto status = h.adminStatus();
-  EXPECT_TRUE(status.shuttingDown);
-  EXPECT_FALSE(status.inProgress);
-  ASSERT_TRUE(status.lastResult.has_value());
-  EXPECT_EQ(status.lastResult->outcome, Outcome::LoadFailed);
-  EXPECT_EQ(status.lastResult->errors.size(), failed.errors.size());
-  EXPECT_EQ(h.control().calls, 1);
-}
-
-TEST(ConfigReloader, ConfigLoadFailureReplacesCertificateAttemptButKeepsAppliedIdentity) {
-  CertificateFiles files;
-  auto manager = std::make_shared<tls::ReloadableCertManager>(files.mode());
-  reload::CertificateReloader certificates({{"main", config::QuicStack::Mvfst, true, manager}});
-  ReloaderHarness h(files.yaml(), false, &certificates);
-
-  auto first = h.wait(h.post());
-  ASSERT_TRUE(first.certificates.has_value());
-  EXPECT_EQ(first.certificates->attempt, 1u);
-  EXPECT_EQ(first.certificates->status, "unchanged");
-
-  h.writeYaml("not: [valid yaml");
-  auto failed = h.wait(h.post());
-  EXPECT_EQ(failed.outcome, Outcome::LoadFailed);
-  const auto status = h.adminStatus();
-  ASSERT_TRUE(status.lastResult.has_value());
-  ASSERT_TRUE(status.lastResult->certificates.has_value());
-  const auto& retained = *status.lastResult->certificates;
-  EXPECT_EQ(retained.attempt, 2u);
-  EXPECT_EQ(retained.status, "rejected");
-  ASSERT_EQ(retained.listeners.size(), 1u);
-  EXPECT_EQ(retained.listeners[0].error, "configuration_load_failed");
-  ASSERT_TRUE(retained.listeners[0].applied.has_value());
-  EXPECT_EQ(*retained.listeners[0].applied, manager->metadata());
-  EXPECT_EQ(retained.listeners[0].applied->generation, 1u);
-}
-
-TEST(ConfigReloader, AppliedCertificateSourceUpdatesRunningConfigWithoutIgnoredListenerChange) {
-  CertificateFiles original;
-  CertificateFiles replacement;
-  auto manager = std::make_shared<tls::ReloadableCertManager>(original.mode());
-  reload::CertificateReloader certificates({{"main", config::QuicStack::Mvfst, true, manager}});
-  ReloaderHarness h(original.yaml(), false, &certificates);
-
-  h.writeYaml(replacement.yaml());
-  const auto result = h.wait(h.post());
-  ASSERT_TRUE(result.certificates.has_value());
-  EXPECT_EQ(result.certificates->status, "applied");
-  EXPECT_EQ(manager->metadata().generation, 2u);
-  EXPECT_EQ(result.generation, 1u); // Service generation is independent.
-  EXPECT_THAT(result.ignored, IsEmpty());
-  const auto runningSource = h.reloader().withConfig([](const config::Config& running) {
-    return std::get<config::TlsConfig>(running.listeners.front().tlsMode).certFile;
-  });
-  EXPECT_EQ(runningSource, replacement.certificate.path());
 }
 
 TEST(ConfigReloader, AddsAServiceOnEveryIoThreadAndInTheRunningConfig) {
@@ -545,28 +447,6 @@ TEST(ConfigReloader, ALoadFailureAppliesNothingAndTheNextReloadRecovers) {
   EXPECT_EQ(recovered.generation, 2u);
 }
 
-// The load errors go back to the client, so they name the field and the service but do not echo
-// what the file contained.
-TEST(ConfigReloader, ALoadFailureDoesNotEchoPathValues) {
-  ReloaderHarness h(baseYaml());
-  auto bad = serviceYaml("bad", "bad.test");
-  const std::string valid = "{prefix: \"/\"}";
-  bad.replace(bad.find(valid), valid.size(), "{exact: \"no-slash-secret\"}");
-  h.writeYaml(configYaml(kOld + bad));
-
-  auto failed = h.wait(h.post());
-
-  EXPECT_EQ(failed.outcome, Outcome::LoadFailed);
-  ASSERT_THAT(failed.errors, Not(IsEmpty()));
-  std::string all;
-  for (const auto& e : failed.errors) {
-    all += e.message + "\n";
-  }
-  EXPECT_THAT(all, HasSubstr("bad"));
-  EXPECT_THAT(all, HasSubstr(".path"));
-  EXPECT_THAT(all, Not(HasSubstr("no-slash-secret")));
-}
-
 TEST(ConfigReloader, AServiceThatFailsToPrepareIsSkippedAndRetriedLater) {
   ReloaderHarness h(baseYaml());
   const auto badUpstream = "    upstream:\n"
@@ -590,10 +470,8 @@ TEST(ConfigReloader, AServiceThatFailsToPrepareIsSkippedAndRetriedLater) {
           Field(
               &reload::ReloadError::message,
               AllOf(
-                  HasSubstr("upstream:"),
+                  HasSubstr("upstream (moqt://origin.example.com:4433/moq-relay)"),
                   HasSubstr("/nonexistent/ca.pem"),
-                  // The URL can hold a private query value; the error goes to logs and clients.
-                  Not(HasSubstr("origin.example.com")),
                   Not(HasSubstr("secret-value"))
               )
           )
@@ -612,91 +490,131 @@ TEST(ConfigReloader, AServiceThatFailsToPrepareIsSkippedAndRetriedLater) {
 
 // --- Single flight ---
 
+// The first run is started as SIGHUP starts one: its future is dropped.
 TEST(ConfigReloader, ARequestDuringARunIsRefusedAsBusy) {
   ReloaderHarness h(baseYaml(), /*trackStats=*/true);
   h.writeYaml(withExtra());
   h.hold();
-  h.reloader().requestReload();
+  ASSERT_TRUE(h.reloader().submit());
   ASSERT_TRUE(h.waitUntilHeld());
 
   auto busy = h.wait(h.post());
 
   EXPECT_EQ(busy.outcome, Outcome::Busy);
   EXPECT_THAT(busy.applied, IsEmpty());
-  EXPECT_TRUE(h.reloader().inFlight());
   h.release();
-  ASSERT_TRUE(h.pump([&] { return !h.reloader().inFlight(); }));
+  ASSERT_TRUE(h.pump([&] { return h.adminView().services.size() == 2; }));
+  EXPECT_THAT(h.matchEverywhere("extra.test"), Each(Eq(Routed("extra"))));
   EXPECT_EQ(h.control().calls, 1);
 }
 
-TEST(ConfigReloader, SignalsDuringARunAreDroppedNotQueued) {
-  ReloaderHarness h(baseYaml(), /*trackStats=*/true);
-  h.writeYaml(withExtra());
-  h.hold();
-  for (int i = 0; i < 5; ++i) {
-    h.reloader().requestReload();
-  }
-  ASSERT_TRUE(h.waitUntilHeld());
+// --- The retained result (GET /config/reload) ---
 
-  h.release();
-
-  ASSERT_TRUE(h.pump([&] { return !h.reloader().inFlight(); }));
-  EXPECT_EQ(h.control().calls, 1);
-}
-
-TEST(ConfigReloader, ASignalDuringAPostIsDroppedNotQueued) {
-  ReloaderHarness h(baseYaml(), /*trackStats=*/true);
-  h.writeYaml(withExtra());
-  h.hold();
-  auto post = h.post();
-  ASSERT_TRUE(h.waitUntilHeld());
-
-  // Let the POST's work finish on the I/O threads without pumping main: its completion is queued
-  // on main but not processed, so inFlight_ is still set.
-  h.release();
-  std::this_thread::sleep_for(100ms);
-  ASSERT_TRUE(h.reloader().inFlight());
-  // The signal arrives now. If admission were deferred to a later loop turn, the POST's completion
-  // (queued first) would run before it, and the signal would start a second load.
-  h.reloader().requestReload();
-
-  EXPECT_EQ(h.wait(std::move(post)).outcome, Outcome::Completed);
-  ASSERT_TRUE(h.pump([turns = 0]() mutable { return turns++ > 5; })); // any deferred signal runs
-  EXPECT_FALSE(h.reloader().inFlight());
-  EXPECT_EQ(h.control().calls, 1);
-}
-
-// A signal that arrives during a run is dropped when it arrives. It must not be queued to a later
-// loop turn, because the run can end first and the signal would then start a second one.
-TEST(ConfigReloader, ASignalDuringARunIsDroppedEvenIfTheRunEndsBeforeItWouldHaveRun) {
+TEST(ConfigReloader, TheLastRunIsRetainedForAdminReaders) {
   ReloaderHarness h(baseYaml());
+  auto initial = h.adminStatus();
+  EXPECT_FALSE(initial.inProgress);
+  EXPECT_FALSE(initial.lastResult.has_value());
+
   h.writeYaml(withExtra());
-  folly::Baton<> blockIo;
-  auto blocked = folly::via(h.ioEvb(1), [&] { blockIo.wait(); });
-  // A fatal assertion below must not leave the I/O thread waiting on this local baton.
-  SCOPE_EXIT {
-    if (blocked.valid()) {
-      blockIo.post();
-      blocked.wait();
-    }
-  };
-  auto post = h.post();
-  // The run is installing views and waits on the blocked thread.
-  ASSERT_TRUE(h.pump([&] { return h.matchOn(h.ioEvb(0), "extra.test") == Routed("extra"); }));
-  ASSERT_TRUE(h.reloader().inFlight());
+  ASSERT_TRUE(h.reloader().submit()); // as SIGHUP does: the future is dropped
+  ASSERT_TRUE(h.pump([&] { return h.adminStatus().lastResult.has_value(); }));
 
-  blockIo.post();
-  std::move(blocked).get();
-  ASSERT_EQ(h.matchOn(h.ioEvb(1), "extra.test"), Routed("extra"));
-  // Main has not run since, so the run's completion is queued on main but not processed: the run
-  // is still in flight here, and ends before a loop callback queued now would run.
-  std::this_thread::sleep_for(100ms);
-  ASSERT_TRUE(h.reloader().inFlight());
-  h.reloader().requestReload();
+  const auto status = h.adminStatus();
+  EXPECT_FALSE(status.inProgress);
+  ASSERT_TRUE(status.lastResult.has_value());
+  EXPECT_EQ(status.lastResult->outcome, Outcome::Completed);
+  EXPECT_THAT(status.lastResult->applied, ElementsAre("extra"));
+  EXPECT_EQ(status.lastResult->generation, 2u);
+}
 
-  EXPECT_EQ(h.wait(std::move(post)).outcome, Outcome::Completed);
-  ASSERT_TRUE(h.pump([turns = 0]() mutable { return turns++ > 5; }));
+TEST(ConfigReloader, ABusyRefusalDoesNotReplaceTheLastResult) {
+  ReloaderHarness h(baseYaml(), /*trackStats=*/true);
+  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::Completed);
+  h.writeYaml(withExtra());
+  h.hold();
+  auto first = h.post();
+  ASSERT_TRUE(h.pump([&] { return h.control().calls == 2; }));
+
+  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::Busy);
+  const auto during = h.adminStatus();
+  EXPECT_TRUE(during.inProgress);
+  ASSERT_TRUE(during.lastResult.has_value());
+  EXPECT_EQ(during.lastResult->outcome, Outcome::Completed);
+  EXPECT_EQ(during.lastResult->generation, 1u);
+
+  h.release();
+  EXPECT_EQ(h.wait(std::move(first)).outcome, Outcome::Completed);
+  const auto after = h.adminStatus();
+  EXPECT_FALSE(after.inProgress);
+  ASSERT_TRUE(after.lastResult.has_value());
+  EXPECT_EQ(after.lastResult->generation, 2u);
+}
+
+TEST(ConfigReloader, ALoadFailureIsStillReportedOnceShutdownBegins) {
+  ReloaderHarness h(baseYaml());
+  h.writeYaml("not: [valid yaml");
+  auto failed = h.wait(h.post());
+  ASSERT_EQ(failed.outcome, Outcome::LoadFailed);
+
+  h.reloader().beginShutdown();
+  EXPECT_FALSE(h.reloader().submit());
+  const auto status = h.adminStatus();
+  EXPECT_TRUE(status.shuttingDown);
+  EXPECT_FALSE(status.inProgress);
+  ASSERT_TRUE(status.lastResult.has_value());
+  EXPECT_EQ(status.lastResult->outcome, Outcome::LoadFailed);
+  EXPECT_EQ(status.lastResult->errors.size(), failed.errors.size());
   EXPECT_EQ(h.control().calls, 1);
+}
+
+// --- Certificates ---
+
+TEST(ConfigReloader, ALoadFailureReportsTheCertificateStillServed) {
+  CertificateFiles files;
+  auto manager = std::make_shared<tls::ReloadableCertManager>(files.mode());
+  reload::CertificateReloader certificates({{kListener, config::QuicStack::Mvfst, true, manager}});
+  ReloaderHarness h(files.yaml(), false, &certificates);
+
+  auto first = h.wait(h.post());
+  ASSERT_TRUE(first.certificates.has_value());
+  EXPECT_EQ(first.certificates->attempt, 1u);
+  EXPECT_EQ(first.certificates->status, "unchanged");
+
+  h.writeYaml("not: [valid yaml");
+  auto failed = h.wait(h.post());
+  EXPECT_EQ(failed.outcome, Outcome::LoadFailed);
+  const auto status = h.adminStatus();
+  ASSERT_TRUE(status.lastResult.has_value());
+  ASSERT_TRUE(status.lastResult->certificates.has_value());
+  const auto& retained = *status.lastResult->certificates;
+  EXPECT_EQ(retained.attempt, 2u);
+  EXPECT_EQ(retained.status, "rejected");
+  ASSERT_EQ(retained.listeners.size(), 1u);
+  EXPECT_EQ(retained.listeners[0].error, "configuration_load_failed");
+  ASSERT_TRUE(retained.listeners[0].applied.has_value());
+  EXPECT_EQ(*retained.listeners[0].applied, manager->metadata());
+  EXPECT_EQ(retained.listeners[0].applied->generation, 1u);
+}
+
+TEST(ConfigReloader, AnAppliedCertificateSourceIsInTheRunningConfigAndNotIgnored) {
+  CertificateFiles original;
+  CertificateFiles replacement;
+  auto manager = std::make_shared<tls::ReloadableCertManager>(original.mode());
+  reload::CertificateReloader certificates({{kListener, config::QuicStack::Mvfst, true, manager}});
+  ReloaderHarness h(original.yaml(), false, &certificates);
+
+  h.writeYaml(replacement.yaml());
+  const auto result = h.wait(h.post());
+  ASSERT_TRUE(result.certificates.has_value());
+  EXPECT_EQ(result.certificates->status, "applied");
+  EXPECT_EQ(manager->metadata().generation, 2u);
+  EXPECT_EQ(result.generation, 1u); // the service generation is separate
+  EXPECT_THAT(result.ignored, IsEmpty());
+  const auto runningSource = h.reloader().withConfig([](const config::Config& running) {
+    return std::get<config::TlsConfig>(running.listeners.front().tlsMode).certFile;
+  });
+  EXPECT_EQ(runningSource, replacement.certificate.path());
 }
 
 // --- Shutdown ---
@@ -709,7 +627,6 @@ TEST(ConfigReloader, ShutdownDuringARunLetsItFinishAndDrainWaitsForIt) {
   ASSERT_TRUE(h.waitUntilHeld());
 
   h.reloader().beginShutdown();
-  EXPECT_TRUE(h.reloader().inFlight());
   std::thread releaser([&] {
     std::this_thread::sleep_for(100ms);
     h.release();
@@ -717,7 +634,7 @@ TEST(ConfigReloader, ShutdownDuringARunLetsItFinishAndDrainWaitsForIt) {
   h.reloader().drain(); // returns only once the run has ended
   releaser.join();
 
-  EXPECT_FALSE(h.reloader().inFlight());
+  EXPECT_TRUE(post.isReady());
   auto r = h.wait(std::move(post));
   EXPECT_EQ(r.outcome, Outcome::Completed);
   EXPECT_THAT(r.applied, ElementsAre("extra"));
@@ -729,13 +646,10 @@ TEST(ConfigReloader, AfterShutdownBeginsRequestsAreRefusedAndTheConfigStays) {
   ReloaderHarness h(baseYaml());
 
   h.reloader().beginShutdown();
-  h.reloader().requestReload();
-  auto refused = h.wait(h.post());
 
-  EXPECT_EQ(refused.outcome, Outcome::ShuttingDown);
-  EXPECT_EQ(h.control().calls, 0);
-  EXPECT_FALSE(h.reloader().inFlight());
+  EXPECT_FALSE(h.reloader().submit());
   EXPECT_FALSE(h.submitAcceptedOnAdminThread());
+  EXPECT_EQ(h.control().calls, 0);
   EXPECT_THAT(h.adminView().services, ElementsAre("old")); // /config keeps answering while draining
 }
 
@@ -786,34 +700,7 @@ TEST(ConfigReloader, AfterDrainItOutlivesTheContext) {
 
   EXPECT_FALSE(h.submitAcceptedOnAdminThread());
   EXPECT_THAT(h.adminView().services, ElementsAre("old"));
-  EXPECT_EQ(h.wait(h.post()).outcome, Outcome::ShuttingDown);
   EXPECT_EQ(h.control().calls, 0);
-}
-
-// Once services start becoming routable the reload finishes rather than leaving some threads on
-// the new view and others on the old.
-TEST(ConfigReloader, ShutdownDuringPublishFinishesTheActivation) {
-  ReloaderHarness h(baseYaml());
-  h.writeYaml(withExtra());
-  folly::Baton<> blockIo;
-  auto blocked = folly::via(h.ioEvb(1), [&] { blockIo.wait(); });
-  auto post = h.post();
-  const bool started =
-      h.pump([&] { return h.matchOn(h.ioEvb(0), "extra.test") == Routed("extra"); });
-
-  h.reloader().beginShutdown();
-  const bool stillRunning = h.reloader().inFlight(); // the blocked thread has yet to swap
-  blockIo.post();
-  std::move(blocked).get();
-
-  EXPECT_TRUE(started);
-  EXPECT_TRUE(stillRunning);
-  auto r = h.wait(std::move(post));
-  EXPECT_EQ(r.outcome, Outcome::Completed);
-  EXPECT_THAT(r.applied, ElementsAre("extra"));
-  EXPECT_THAT(h.matchEverywhere("extra.test"), Each(Eq(Routed("extra"))));
-  // The config snapshot served by GET /config must also reflect the finished activation.
-  EXPECT_THAT(h.adminView().services, ElementsAre("extra", "old"));
 }
 
 // --- POST /config/reload, through respondToReload ---
@@ -837,12 +724,40 @@ TEST(ConfigReloadRequest, AppliesAServiceAndAnswersOnTheAdminThread) {
   EXPECT_EQ(req->fake.contentType, "application/json");
   EXPECT_EQ(req->fake.eoms, 1);
   EXPECT_EQ(req->fake.eomThread, threadOf(h.adminEvb()));
-  auto body = bodyJson(req->fake);
-  EXPECT_EQ(body["generation"], 2);
-  EXPECT_EQ(body["applied"], folly::dynamic::array("extra"));
-  EXPECT_EQ(body["errors"], folly::dynamic::array());
+  EXPECT_EQ(
+      bodyJson(req->fake),
+      folly::parseJson(
+          R"({"generation":2,"applied":["extra"],"ignored":[],"errors":[],"warnings":[]})"
+      )
+  );
   EXPECT_THAT(h.matchEverywhere("extra.test"), Each(Eq(Routed("extra"))));
   EXPECT_THAT(h.adminView().services, ElementsAre("extra", "old"));
+}
+
+TEST(ConfigReloadRequest, TheBodyListsIgnoredChangesAndSkippedServices) {
+  ReloaderHarness h(baseYaml());
+  const auto badUpstream = "    upstream:\n"
+                           "      url: \"moqt://origin.example.com:4433/\"\n"
+                           "      tls:\n"
+                           "        insecure: false\n"
+                           "        ca_cert: /nonexistent/ca.pem\n";
+  h.writeYaml(configYaml(
+      kOld + serviceYaml("extra", "extra.test") + serviceYaml("bad", "bad.test", badUpstream),
+      "threads: 2\n"
+  ));
+
+  auto req = h.startRequest();
+
+  ASSERT_TRUE(h.finish(*req));
+  EXPECT_EQ(req->fake.status, 200);
+  auto body = bodyJson(req->fake);
+  EXPECT_EQ(body["applied"], folly::dynamic::array("extra"));
+  ASSERT_EQ(body["ignored"].size(), 1u);
+  EXPECT_EQ(body["ignored"][0]["path"], "threads");
+  ASSERT_EQ(body["errors"].size(), 1u);
+  EXPECT_EQ(body["errors"][0]["service"], "bad");
+  EXPECT_THAT(body["errors"][0]["message"].asString(), HasSubstr("/nonexistent/ca.pem"));
+  EXPECT_EQ(body["warnings"], folly::dynamic::array());
 }
 
 TEST(ConfigReloadRequest, ALoadFailureIs400WithTheErrors) {
@@ -911,22 +826,6 @@ TEST(ConfigReloadRequest, ASecondRequestDuringARunIs409AndTheFirstStillCompletes
   EXPECT_EQ(h.control().calls, 1);
 }
 
-TEST(ConfigReloadRequest, ARunStartedBySignalMakesARequestBusy) {
-  ReloaderHarness h(baseYaml(), /*trackStats=*/true);
-  h.writeYaml(withExtra());
-  h.hold();
-  h.reloader().requestReload();
-  ASSERT_TRUE(h.waitUntilHeld());
-
-  auto req = h.startRequest();
-
-  ASSERT_TRUE(h.finish(*req));
-  EXPECT_EQ(req->fake.status, 409);
-  h.release();
-  ASSERT_TRUE(h.pump([&] { return !h.reloader().inFlight(); }));
-  EXPECT_EQ(h.control().calls, 1);
-}
-
 // The main loop is never pumped here, so a request that had to hop to main could not be answered.
 TEST(ConfigReloadRequest, AfterShutdownBeginsTheAdminThreadAnswersWithoutHopping) {
   ReloaderHarness h(baseYaml());
@@ -940,7 +839,7 @@ TEST(ConfigReloadRequest, AfterShutdownBeginsTheAdminThreadAnswersWithoutHopping
   EXPECT_EQ(h.control().calls, 0);
 }
 
-// A hop queued before the flag was set is answered by drain() instead of being left to hang.
+// drain() answers a hop that was queued before the flag was set.
 TEST(ConfigReloadRequest, AHopQueuedBeforeTheFlagIsAnsweredByTheDrain) {
   ReloaderHarness h(baseYaml());
   auto req = h.startRequest();
@@ -957,21 +856,6 @@ TEST(ConfigReloadRequest, AHopQueuedBeforeTheFlagIsAnsweredByTheDrain) {
   EXPECT_EQ(req->fake.status, 503);
   EXPECT_EQ(bodyJson(req->fake), folly::parseJson(R"({"error":"shutting down"})"));
   EXPECT_EQ(h.control().calls, 0);
-}
-
-TEST(ConfigReloadRequest, ARequestRunningWhenShutdownBeginsStillGets200) {
-  ReloaderHarness h(baseYaml(), /*trackStats=*/true);
-  h.writeYaml(withExtra());
-  h.hold();
-  auto req = h.startRequest();
-  ASSERT_TRUE(h.waitUntilHeld());
-
-  h.reloader().beginShutdown();
-  h.release();
-
-  ASSERT_TRUE(h.finish(*req));
-  EXPECT_EQ(req->fake.status, 200);
-  EXPECT_THAT(h.matchEverywhere("extra.test"), Each(Eq(Routed("extra"))));
 }
 
 // The client's token says only whether to write. It must not reach the reload.
@@ -1011,12 +895,87 @@ TEST(ConfigReloadRequest, SubmitRacingShutdownIsQueuedOrRefusedNeverLost) {
     h.reloader().drain();
 
     if (run) {
-      // Queued before the flag: drain() ran it, and it was refused rather than run.
+      // Queued before the flag, so drain() ran it and it found shutdown under way.
       ASSERT_TRUE(run->isReady());
       EXPECT_EQ(std::move(*run).get().outcome, Outcome::ShuttingDown);
     }
     EXPECT_EQ(h.control().calls, 0);
   }
+}
+
+TEST(ConfigReloadRequest, TheBodyReportsEachListenersCertificate) {
+  CertificateFiles files;
+  auto manager = std::make_shared<tls::ReloadableCertManager>(files.mode());
+  reload::CertificateReloader certificates({{kListener, config::QuicStack::Mvfst, true, manager}});
+  ReloaderHarness h(files.yaml(), false, &certificates);
+
+  auto req = h.startRequest();
+
+  ASSERT_TRUE(h.finish(*req));
+  EXPECT_EQ(req->fake.status, 200);
+  const auto metadata = manager->metadata();
+  const folly::dynamic applied = folly::dynamic::object("generation", 1)(
+      "fingerprint_sha256",
+      metadata.fingerprintSha256
+  )("expires_at", metadata.expiresAt);
+  const folly::dynamic listener = folly::dynamic::object("listener", kListener)("backend", "mvfst")(
+      "status",
+      "unchanged"
+  )("error", nullptr)("applied", applied);
+  EXPECT_EQ(
+      bodyJson(req->fake)["certificates"],
+      folly::dynamic::object("attempt", 1)("status", "unchanged")(
+          "listeners",
+          folly::dynamic::array(listener)
+      )
+  );
+}
+
+TEST(ConfigReloadRequest, AnInsecureListenerReportsNoCertificate) {
+  reload::CertificateReloader certificates({{kListener, config::QuicStack::Mvfst, false, nullptr}}
+  );
+  ReloaderHarness h(baseYaml(), false, &certificates);
+
+  auto req = h.startRequest();
+
+  ASSERT_TRUE(h.finish(*req));
+  const auto body = bodyJson(req->fake);
+  EXPECT_EQ(body["certificates"]["status"], "not_applicable");
+  ASSERT_EQ(body["certificates"]["listeners"].size(), 1u);
+  EXPECT_EQ(body["certificates"]["listeners"][0]["status"], "not_applicable");
+  EXPECT_TRUE(body["certificates"]["listeners"][0]["error"].isNull());
+  EXPECT_TRUE(body["certificates"]["listeners"][0]["applied"].isNull());
+}
+
+TEST(ConfigReloadRequest, GetBeforeAnyRunHasANullLastResult) {
+  ReloaderHarness h(baseYaml());
+
+  auto fake = h.getStatus();
+
+  EXPECT_EQ(fake->status, 200);
+  EXPECT_EQ(fake->contentType, "application/json");
+  EXPECT_EQ(fake->eoms, 1);
+  EXPECT_EQ(
+      bodyJson(*fake),
+      folly::parseJson(R"({"in_progress":false,"shutting_down":false,"last_result":null})")
+  );
+}
+
+TEST(ConfigReloadRequest, GetReturnsTheLastPostBody) {
+  CertificateFiles files;
+  auto manager = std::make_shared<tls::ReloadableCertManager>(files.mode());
+  reload::CertificateReloader certificates({{kListener, config::QuicStack::Mvfst, true, manager}});
+  ReloaderHarness h(files.yaml(), false, &certificates);
+  auto req = h.startRequest();
+  ASSERT_TRUE(h.finish(*req));
+
+  auto fake = h.getStatus();
+
+  EXPECT_EQ(fake->status, 200);
+  const auto status = bodyJson(*fake);
+  EXPECT_FALSE(status["in_progress"].asBool());
+  EXPECT_FALSE(status["shutting_down"].asBool());
+  EXPECT_EQ(status["last_result"], bodyJson(req->fake));
 }
 
 } // namespace

@@ -1,0 +1,1 @@
+- When a track was published again while an earlier publication of it was still live, top-N subscribers missed the new publication, and the earlier publisher's later PUBLISH_DONE removed it from the relay and from the rankings.

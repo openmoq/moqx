@@ -43,6 +43,18 @@ std::vector<config::UpstreamConfig> upstreamConfigs(const config::ServiceConfig&
   return svc.upstreams;
 }
 
+// The URL without userinfo, query or fragment, any of which can carry a secret.
+std::string urlForErrors(const std::string& url) {
+  auto out = url.substr(0, url.find_first_of("?#"));
+  auto hostStart = out.find("://");
+  hostStart = hostStart == std::string::npos ? 0 : hostStart + 3;
+  auto at = out.find('@', hostStart);
+  if (at != std::string::npos && at < out.find('/', hostStart)) {
+    out.erase(hostStart, at + 1 - hostStart);
+  }
+  return out;
+}
+
 } // namespace
 
 // Relay chaining requires draft 16+ for wildcard subscribeNamespace and
@@ -89,13 +101,8 @@ MoqtRelayBackend::MoqtRelayBackend(
     try {
       verifiers_.push_back(makeUpstreamVerifier(configs_[i].tls));
     } catch (const std::exception& e) {
-      // The index and reason only: the URL can carry a private query value, and this message
-      // reaches reload logs and HTTP responses.
-      std::string field = "upstream";
-      if (!service.upstream) {
-        field = "upstreams[" + std::to_string(i) + "]";
-      }
-      throw std::runtime_error(field + ": " + e.what());
+      std::string field = service.upstream ? "upstream" : "upstreams[" + std::to_string(i) + "]";
+      throw std::runtime_error(field + " (" + urlForErrors(configs_[i].url) + "): " + e.what());
     }
   }
 }

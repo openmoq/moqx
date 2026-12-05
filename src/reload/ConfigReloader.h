@@ -24,11 +24,9 @@
 
 namespace openmoq::moqx::reload {
 
-// Re-reads the config file, reloads supported certificates and adds new services.
-// Owned by main and driven from the main EventBase; config and reload status
-// are read by admin threads behind one lock that only main writes.
-// Admin holds a reference for as long as it serves, so destroy it after the admin server stops
-// (and after drain()).
+// Re-reads the config file, reloads supported listener certificates and adds the services it
+// contains that are not running yet. Runs on the main EventBase. Admin holds a reference, so
+// destroy it only after the admin server stops.
 class ConfigReloader {
 public:
   using LoaderFn =
@@ -41,65 +39,49 @@ public:
     CertificateReloader* certificates{nullptr};
   };
 
-  // `current` is the startup ResolvedConfig. Keep its relayIdGenerated/hopIdGenerated flags, which
-  // stop a generated identity from being reported as a changed setting on every reload.
-  ConfigReloader(Deps deps, config::ResolvedConfig current, LoaderFn loader)
-      : deps_(std::move(deps)), shared_{Shared{std::move(current), false}},
+  // Keep the startup config's relayIdGenerated/hopIdGenerated flags, so a generated identity is
+  // not reported as a change on every reload.
+  ConfigReloader(Deps deps, config::ResolvedConfig running, LoaderFn loader)
+      : deps_(std::move(deps)), state_{State{std::move(running), false}},
         loader_(std::move(loader)) {}
 
-  // SIGHUP. Returns at once; the result is logged and retained. Same rule as reload(): a request
-  // that arrives while a run is in flight is dropped and logged, never queued.
-  void requestReload();
-
-  // POST /config/reload. Does not queue: if a run is in flight the outcome is Busy, and once
-  // shutdown has begun it is ShuttingDown. Run it on mainEvb.
-  folly::coro::Task<ReloadResult> reload();
-
-  // reload() for any other thread (admin). Returns nullopt once beginShutdown() has run.
-  // Otherwise the run is already posted to mainEvb when this returns. The check and the post
-  // happen under the read lock, so a run is either refused here or queued before drain()'s
-  // sentinel, which waits for it: nothing reaches main after drain(). Await the future after
-  // this returns, never inside the lock.
+  // Any thread. Queues one run on mainEvb, or returns nullopt once shutdown has begun. A run that
+  // finds another in flight ends as Busy without reading the file. The check and the post happen
+  // under the read lock, so every accepted run is queued before drain() starts.
   std::optional<folly::SemiFuture<ReloadResult>> submit();
 
-  // Any thread. Calls f with the running config under the read lock and returns its result.
-  // f must not block or suspend. Main updates the config when a reload applies certificates or
-  // services, under the write lock, before that reload's result is reported.
+  // Any thread. Calls f with the running config under the read lock. f must not block.
+  // Includes certificate sources a reload applied.
   template <typename F> auto withConfig(F&& f) const {
-    auto locked = shared_.rlock();
-    return std::forward<F>(f)(locked->current.config);
+    auto locked = state_.rlock();
+    return std::forward<F>(f)(locked->running.config);
   }
 
-  // Shutdown, in this order: beginShutdown(), loop exit, drain(), (admin stops), destroy.
-  // beginShutdown() refuses new requests; a run already in flight finishes, and drain() waits
-  // for it.
+  // Shutdown, in this order: beginShutdown(), loop exit, drain(), admin stops, destroy.
+  // beginShutdown() refuses new runs, and drain() waits for a run already in flight.
   void beginShutdown();
   void drain();
-  // Both methods are safe from admin threads.
-  bool inFlight() const { return shared_.rlock()->inFlight; }
+
+  // Any thread.
   ReloadStatus status() const {
-    auto locked = shared_.rlock();
+    auto locked = state_.rlock();
     return {locked->inFlight, locked->shuttingDown, locked->lastResult};
   }
 
-  folly::EventBase* mainEvb() const { return deps_.mainEvb; }
-
 private:
-  // The transaction. Turns every expected failure into a ReloadResult;
+  folly::coro::Task<ReloadResult> reload();
   folly::coro::Task<ReloadResult> runOnce();
 
-  struct Shared {
-    config::ResolvedConfig current; // the currently running config
-    bool shuttingDown;              // set by beginShutdown(); read by submit()
+  struct State {
+    config::ResolvedConfig running;
+    bool shuttingDown;
     bool inFlight{false};
-    std::optional<ReloadResult> lastResult;
+    std::optional<ReloadResult> lastResult; // the last run; refusals do not replace it
   };
 
   Deps deps_;
-  // Only main writes it. Main reads `current` unlocked (it is the only writer); admin reads it
-  // under the read lock and never holds the lock across a suspension.
-  folly::Synchronized<Shared> shared_;
-  // Reads, parses and resolves the candidate config. Runs on the main EventBase
+  // Main writes it; admin reads it.
+  folly::Synchronized<State> state_;
   LoaderFn loader_;
   uint64_t generation_{1}; // 1 is the startup config; advances only when a service is applied
 };

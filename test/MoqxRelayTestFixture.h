@@ -221,8 +221,25 @@ protected:
         session,
         relay_->getRelayExec(),
         peering_.get(),
-        accessLogContextOf(session)
+        accessLogContextOf(session),
+        depTrackerOf(session)
     );
+  }
+
+  // Makes the relay's requests to session pass through a DependentRequestTracker, as with auth on.
+  std::shared_ptr<DependentRequestTracker> addDepTracker(const std::shared_ptr<MoQSession>& session
+  ) {
+    auto& depTracker = depTracker_[session.get()];
+    if (!depTracker) {
+      depTracker = std::make_shared<DependentRequestTracker>();
+    }
+    return depTracker;
+  }
+
+  std::shared_ptr<DependentRequestTracker> depTrackerOf(const std::shared_ptr<MoQSession>& session
+  ) const {
+    auto it = depTracker_.find(session.get());
+    return it == depTracker_.end() ? nullptr : it->second;
   }
 
   template <typename Func>
@@ -258,6 +275,7 @@ protected:
 
   std::map<MoQSession*, std::shared_ptr<MockSessionState>> mockSessions_;
   std::map<MoQSession*, std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> peerHandles_;
+  std::map<MoQSession*, std::shared_ptr<DependentRequestTracker>> depTracker_;
 
   std::shared_ptr<MockSessionState> getOrCreateMockState(std::shared_ptr<MoQSession> session);
   void cleanupMockSession(std::shared_ptr<MoQSession> session);

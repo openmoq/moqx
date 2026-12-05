@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # GET/POST /config/reload against a real relay process: the status codes and JSON a script sees, and
-# the behaviour that needs a real process (POST together with SIGTERM). A reload held open is
-# covered by ConfigReloaderTest: the config is read on the main EventBase, so a script cannot hold
-# one open from outside.
+# POST together with SIGTERM.
 set -euo pipefail
 
 BINARY="${1:-$(dirname "$0")/../build/default/moqx}"
@@ -87,8 +85,7 @@ build_config "$TMPDIR/with_extra2.yaml" "" "extra:extra.test" "extra2:extra2.tes
 build_config "$TMPDIR/threads.yaml" "threads: 3" "extra:extra.test"
 printf 'not: [valid yaml\n' > "$TMPDIR/bad.yaml"
 
-# The relay is started on a symlink, so the file it reads can be repointed atomically, including at
-# a FIFO to hold a reload open.
+# The relay is started on a symlink, so the file it reads can be repointed atomically.
 point_at() {
   ln -sfn "$1" "$TMPDIR/active.next"
   mv -f "$TMPDIR/active.next" "$TMPDIR/active.yaml"

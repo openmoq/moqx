@@ -6,16 +6,9 @@
 
 #pragma once
 
-#include <cstdint>
-#include <memory>
-#include <string_view>
-
 #include <folly/CancellationToken.h>
 #include <folly/coro/Task.h>
-#include <folly/io/IOBuf.h>
 #include <proxygen/httpserver/ResponseHandler.h>
-
-#include "reload/ReloadResult.h"
 
 namespace openmoq::moqx::reload {
 class ConfigReloader;
@@ -25,33 +18,21 @@ namespace openmoq::moqx::admin {
 
 class AdminServer;
 
-struct ReloadHttpResponse {
-  uint16_t status{500};               // a path that forgets to set it fails safe
-  std::unique_ptr<folly::IOBuf> body; // always JSON, newline-terminated
-};
-
-// Completed -> 200 (including certificate rejection/partial/unsupported results
-// and per-service errors), LoadFailed -> 400, Busy -> 409, ShuttingDown -> 503.
-ReloadHttpResponse reloadResponse(const reload::ReloadResult& result);
-
-// GET always returns 200 with the current state and last completed attempt.
-ReloadHttpResponse reloadStatusResponse(const reload::ReloadStatus& status);
-
-// 503 from the admin side, where there is no ReloadResult: "shutting down".
-ReloadHttpResponse reloadUnavailable(std::string_view reason);
-
-// 500 for an exception that escaped the hop or the reload.
-ReloadHttpResponse reloadInternalError();
-
 // GET and POST /config/reload. `reloader` must outlive the server.
 void registerConfigReloadRoute(AdminServer& adminServer, reload::ConfigReloader& reloader);
 
-// The whole request, driven by the route and by tests with a fake `downstream`. Run it on the
-// admin EventBase.
+// POST, as the route runs it. Exposed so tests can drive it with a fake `downstream`.
+// Run it on the admin EventBase.
 folly::coro::Task<void> respondToReload(
     reload::ConfigReloader& reloader,
     proxygen::ResponseHandler* downstream,
     folly::CancellationToken cancelToken
+);
+
+// GET: 200 with the reload state and the last run's result. Run it on the admin EventBase.
+void respondToReloadStatus(
+    const reload::ConfigReloader& reloader,
+    proxygen::ResponseHandler* downstream
 );
 
 } // namespace openmoq::moqx::admin

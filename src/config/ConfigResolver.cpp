@@ -465,10 +465,14 @@ std::optional<AuthorityInfo> validateAuthority(
       const auto& pat = alt.wildcard.value();
       if (pat.size() < 3 || pat[0] != '*' || pat[1] != '.') {
         errors.push_back(
-            prefix + ".authority: wildcard must start with '*.' (e.g. '*.example.com')"
+            prefix + ".authority: wildcard must start with '*.' (e.g. '*.example.com'), got '" +
+            pat + "'"
         );
       } else if (pat.substr(2).find('*') != std::string::npos) {
-        errors.push_back(prefix + ".authority: wildcard must contain exactly one '*' at the start");
+        errors.push_back(
+            prefix + ".authority: wildcard must contain exactly one '*' at the start, got '" + pat +
+            "'"
+        );
       } else {
         result = AuthorityInfo{"wildcard", pat};
       }
@@ -505,7 +509,7 @@ bool validatePath(
       errors.push_back(prefix + ".path: value must be non-empty");
       valid = false;
     } else if (pathVal[0] != '/') {
-      errors.push_back(prefix + ".path: value must start with '/'");
+      errors.push_back(prefix + ".path: value must start with '/', got '" + pathVal + "'");
       valid = false;
     }
   });
@@ -558,31 +562,63 @@ void validateAuth(
 ) {
   if (auth.enabled.value()) {
     const auto& keys = auth.hmac_keys.value();
-    if (!keys.has_value() || keys->empty()) {
+    const auto& esKeys = auth.es256_keys.value();
+    if ((!keys || keys->empty()) && (!esKeys || esKeys->empty())) {
       errors.push_back(
-          "Service '" + serviceName + "': auth.hmac_keys is required when auth is enabled"
+          "Service '" + serviceName +
+          "': auth.hmac_keys or auth.es256_keys is required when auth is enabled"
       );
-    } else {
-      std::unordered_set<std::string> keyIDs;
+    }
+    std::unordered_set<std::string> keyIDs;
+    auto validateId = [&](const std::string& id, const std::string& prefix) {
+      if (id.empty()) {
+        errors.push_back(prefix + ".id must be non-empty");
+      } else if (!keyIDs.insert(id).second) {
+        errors.push_back(prefix + ".id duplicates another auth key");
+      }
+    };
+    if (keys) {
       for (size_t i = 0; i < keys->size(); ++i) {
         const auto& key = (*keys)[i];
         const auto prefix =
             "Service '" + serviceName + "': auth.hmac_keys[" + std::to_string(i) + "]";
-        if (key.id.value().empty()) {
-          errors.push_back(prefix + ".id must be non-empty");
-        } else if (!keyIDs.insert(key.id.value()).second) {
-          errors.push_back(prefix + ".id duplicates another auth key");
-        }
+        validateId(key.id.value(), prefix);
         if (key.secret.value().empty()) {
           errors.push_back(prefix + ".secret must be non-empty");
         }
       }
     }
-    // token_type 0 is a valid MOQT AUTHORIZATION_TOKEN type, accepted as-is
-    // and not treated as "unset". An omitted token_type also resolves to 0
-    // (see resolveAuth): omitting it and setting token_type: 0 are identical.
-    if (auth.token_type.value().value_or(0) >= kQuicVarintExclusiveUpperBound) {
+    if (esKeys) {
+      for (size_t i = 0; i < esKeys->size(); ++i) {
+        const auto& key = (*esKeys)[i];
+        const auto prefix =
+            "Service '" + serviceName + "': auth.es256_keys[" + std::to_string(i) + "]";
+        validateId(key.id.value(), prefix);
+        if (key.public_key_file.value().empty()) {
+          errors.push_back(prefix + ".public_key_file must be non-empty");
+        }
+      }
+    }
+    // Type 0 remains an explicit private override; the C4M default is 1.
+    if (auth.token_type.value().value_or(1) >= kQuicVarintExclusiveUpperBound) {
       errors.push_back("Service '" + serviceName + "': auth.token_type must fit in a QUIC varint");
+    }
+    for (const auto& [field, values] :
+         {std::pair{"audiences", &auth.audiences.value()},
+          std::pair{"issuers", &auth.issuers.value()}}) {
+      if (!values->has_value()) {
+        continue;
+      }
+      if ((*values)->empty()) {
+        errors.push_back("Service '" + serviceName + "': auth." + field + " must not be empty");
+      }
+      for (const auto& v : **values) {
+        if (v.empty()) {
+          errors.push_back(
+              "Service '" + serviceName + "': auth." + field + " entries must be non-empty"
+          );
+        }
+      }
     }
     const auto& maxTokens = auth.max_tokens_per_message.value();
     if (!maxTokens.has_value()) {
@@ -622,8 +658,8 @@ void validateAuth(
     for (const auto& name : actions) {
       auto action = auth::canonicalAction(name);
       if (!action) {
-        errors.push_back(prefix + ".actions: '" + name + "' is not a recognized CAT4MOQ action");
-      } else if (*action == auth::Action::ClientSetup || *action == auth::Action::ServerSetup) {
+        errors.push_back(prefix + ".actions: '" + name + "' is not a recognized C4M action");
+      } else if (*action == auth::Action::ClientSetup) {
         errors.push_back(
             prefix + ".actions: '" + name +
             "' is not allowed here -- the anonymous claim never authorizes session setup"
@@ -692,17 +728,31 @@ AuthConfig resolveAuth(const std::optional<ParsedAuthConfig>& parsed) {
     return out;
   }
   out.enabled = parsed->enabled.value();
-  out.tokenType = parsed->token_type.value().value_or(0);
+  out.tokenType = parsed->token_type.value().value_or(1);
   out.requireSetupToken = parsed->require_setup_token.value().value_or(true);
   out.allowRequestTokenOverride = parsed->allow_request_token_override.value().value_or(true);
   out.strictClaims = parsed->strict_claims.value().value_or(false);
   out.maxTokensPerMessage = parsed->max_tokens_per_message.value().value_or(0);
+  out.minRevalidationSeconds = parsed->min_revalidation_interval_seconds.value().value_or(10);
+  if (parsed->audiences.value()) {
+    out.audiences = *parsed->audiences.value();
+  }
+  if (parsed->issuers.value()) {
+    out.issuers = *parsed->issuers.value();
+  }
   if (parsed->hmac_keys.value()) {
     for (const auto& key : *parsed->hmac_keys.value()) {
       out.hmacKeys.push_back(AuthConfig::HmacKey{
           .id = key.id.value(),
           .secret = key.secret.value(),
       });
+    }
+  }
+  if (parsed->es256_keys.value()) {
+    for (const auto& key : *parsed->es256_keys.value()) {
+      out.es256Keys.push_back(
+          AuthConfig::Es256Key{.id = key.id.value(), .publicKeyFile = key.public_key_file.value()}
+      );
     }
   }
   if (parsed->anonymous_claim.value()) {
@@ -781,18 +831,12 @@ std::vector<std::string> resolveServiceListeners(
   return resolved;
 }
 
-// The service and match[] index that hold a rule.
-struct RuleOwner {
-  std::string service;
-  size_t match;
-};
-
 void validateService(
     const std::string& name,
     const ParsedServiceConfig& svc,
     const ParsedConfig& config,
     const std::vector<std::string>& serviceListeners,
-    std::map<std::pair<std::string, std::string>, RuleOwner>& ruleOwners,
+    std::map<std::pair<std::string, std::string>, std::string>& ruleOwners,
     std::unordered_map<std::string, ParsedCacheConfig>& mergedCaches,
     std::unordered_map<std::string, ParsedAuthConfig>& mergedAuths,
     std::vector<std::string>& errors,
@@ -800,7 +844,7 @@ void validateService(
 ) {
 
   // Validate each match entry
-  std::unordered_map<std::string, size_t> ownKeys; // rule key → first match[] index
+  std::unordered_set<std::string> ownKeys;
   const auto& matchEntries = svc.match.value();
   for (size_t j = 0; j < matchEntries.size(); ++j) {
     const auto& entry = matchEntries[j];
@@ -816,28 +860,23 @@ void validateService(
     }
 
     auto key = makeCompositeKey(authInfo->type, authInfo->value, entry.path.value());
-    if (auto [first, inserted] = ownKeys.try_emplace(key, j); !inserted) {
-      errors.push_back(
-          "Duplicate (authority, path) combination in service '" + name + "': match[" +
-          std::to_string(j) + "] repeats match[" + std::to_string(first->second) + "]"
-      );
+    if (!ownKeys.insert(key).second) {
+      errors.push_back("Duplicate (authority, path) combination in service '" + name + "': " + key);
       continue;
     }
     // Rules of different services only collide when both are reachable on the same listener.
-    // other service and its rule → shared listeners
-    std::map<std::pair<std::string, size_t>, std::vector<std::string>> clashes;
+    std::map<std::string, std::vector<std::string>> clashes; // other service → shared listeners
     for (const auto& listener : serviceListeners) {
-      auto [it, inserted] = ruleOwners.try_emplace({listener, key}, RuleOwner{name, j});
+      auto [it, inserted] = ruleOwners.try_emplace({listener, key}, name);
       if (!inserted) {
-        clashes[{it->second.service, it->second.match}].push_back(listener);
+        clashes[it->second].push_back(listener);
       }
     }
     for (const auto& [other, shared] : clashes) {
       errors.push_back(
           "Duplicate (authority, path) combination on listener" +
           std::string(shared.size() > 1 ? "s" : "") + " '" + folly::join("', '", shared) +
-          "' in services '" + other.first + "' (match[" + std::to_string(other.second) +
-          "]) and '" + name + "' (match[" + std::to_string(j) + "])"
+          "' in services '" + other + "' and '" + name + "': " + key
       );
     }
   }
@@ -1735,8 +1774,8 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     errors.push_back("At least one service is required");
   }
 
-  // (listener, rule key) → the service and match[] index that hold the rule there
-  std::map<std::pair<std::string, std::string>, RuleOwner> ruleOwners;
+  // (listener, rule key) → the service that holds the rule there
+  std::map<std::pair<std::string, std::string>, std::string> ruleOwners;
   std::unordered_map<std::string, std::vector<std::string>> serviceListeners;
   std::unordered_set<std::string> boundListeners;
   std::unordered_map<std::string, ParsedCacheConfig> mergedCaches;

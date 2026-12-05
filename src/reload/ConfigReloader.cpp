@@ -12,45 +12,50 @@
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace openmoq::moqx::reload {
 
 namespace {
 
-void logResult(const ReloadResult& r) {
-  if (r.certificates) {
-    XLOG(INFO) << "TLS certificate reload attempt " << r.certificates->attempt << ": "
-               << r.certificates->status;
-    for (const auto& listener : r.certificates->listeners) {
-      XLOG(INFO) << "TLS certificate listener " << listener.listener << " (" << listener.backend
-                 << "): " << listener.status
-                 << (listener.error.empty() ? "" : ", reason=" + listener.error);
-      if (listener.applied) {
-        XLOG(INFO) << "TLS certificate listener " << listener.listener
-                   << " applied generation=" << listener.applied->generation
-                   << " fingerprint_sha256=" << listener.applied->fingerprintSha256
-                   << " expires_at=" << listener.applied->expiresAt;
-      }
+void logCertificates(const CertificateReloadResult& c) {
+  XLOG(INFO) << "TLS certificate reload attempt " << c.attempt << ": " << c.status;
+  for (const auto& l : c.listeners) {
+    XLOG(INFO) << "TLS certificate listener " << l.listener << " (" << l.backend
+               << "): " << l.status << (l.error.empty() ? "" : ", reason=" + l.error);
+    if (l.applied) {
+      XLOG(INFO) << "TLS certificate listener " << l.listener
+                 << " serving generation=" << l.applied->generation
+                 << " fingerprint_sha256=" << l.applied->fingerprintSha256
+                 << " expires_at=" << l.applied->expiresAt;
     }
   }
-  // Service/configuration result, separate from certificate generations.
+}
+
+void logResult(const ReloadResult& r) {
+  if (r.certificates) {
+    logCertificates(*r.certificates);
+  }
   switch (r.outcome) {
   case Outcome::LoadFailed:
     for (const auto& e : r.errors) {
       XLOG(ERR) << "Config reload failed to load: " << e.message;
     }
-    return; // nothing was planned, so there are no details to add
+    return;
   case Outcome::Busy:
+    XLOG(ERR) << "Config reload refused: another reload is running";
+    return;
   case Outcome::ShuttingDown:
-    return; // refused before a run, so it never reaches here
+    XLOG(INFO) << "Config reload refused: shutting down";
+    return;
   case Outcome::Completed:
     if (!r.applied.empty()) {
       XLOG(INFO) << "Config reload applied: generation " << r.generation << ", added "
                  << folly::join(", ", r.applied);
     } else if (r.certificates && r.certificates->status != "unchanged" &&
                r.certificates->status != "not_applicable") {
-      XLOG(INFO) << "Config reload certificates: " << r.certificates->status << " (attempt "
-                 << r.certificates->attempt << ")";
+      XLOG(INFO) << "Config reload: certificates " << r.certificates->status
+                 << ", no services added (generation " << r.generation << ")";
     } else if (r.ignored.empty() && r.errors.empty()) {
       XLOG(INFO) << "Config reload: no changes (generation " << r.generation << ")";
     } else {
@@ -59,7 +64,6 @@ void logResult(const ReloadResult& r) {
     break;
   }
 
-  // Then the details behind it.
   for (const auto& w : r.warnings) {
     XLOG(WARNING) << "Config reload warning: " << w;
   }
@@ -67,75 +71,41 @@ void logResult(const ReloadResult& r) {
     XLOG(WARNING) << "Config reload ignored " << c.path << ": " << c.reason;
   }
   for (const auto& e : r.errors) {
-    if (!e.service.empty()) { // the abort error has no service and is covered by the headline
-      XLOG(ERR) << "Config reload skipped service " << e.service << ": " << e.message;
-    }
+    XLOG(ERR) << "Config reload skipped service " << e.service << ": " << e.message;
   }
 }
-
-constexpr const char* kSignalDropped =
-    "Config reload dropped: another reload is running; send the signal again once it has finished";
 
 } // namespace
 
-void ConfigReloader::requestReload() {
-  XDCHECK(deps_.mainEvb->isInEventBaseThread());
-  // Read unlocked: main is the only writer.
-  if (shared_.unsafeGetUnlocked().shuttingDown) {
-    XLOG(INFO) << "Config reload ignored: shutting down";
-    return;
-  }
-  // start() queues the run, so reload()'s own check happens a loop turn later. Checked here too,
-  // so a signal that arrives during a run is dropped now and cannot start a second run if the
-  // first ends before this one would have run.
-  if (shared_.unsafeGetUnlocked().inFlight) {
-    XLOG(ERR) << kSignalDropped;
-    return;
-  }
-  // Two signals can arrive before either run starts, so reload() still refuses the second. Nobody
-  // awaits this run, so a busy refusal has no caller to report to and is logged here.
-  folly::coro::co_withExecutor(deps_.mainEvb, reload())
-      .start()
-      .toUnsafeFuture()
-      .thenValue([](ReloadResult&& r) {
-        if (r.outcome == Outcome::Busy) {
-          XLOG(ERR) << kSignalDropped;
-        }
-      });
-}
-
 folly::coro::Task<ReloadResult> ConfigReloader::reload() {
   XDCHECK(deps_.mainEvb->isInEventBaseThread());
-  {
-    auto locked = shared_.wlock();
-    if (locked->shuttingDown || locked->inFlight) {
-      // Refusals are not attempts and do not overwrite the retained result.
-      ReloadResult refused;
-      refused.generation = generation_;
-      refused.outcome = locked->shuttingDown ? Outcome::ShuttingDown : Outcome::Busy;
-      co_return refused;
-    }
-    locked->inFlight = true;
-  }
-  XLOG(INFO) << "Config reload requested";
-  auto result = co_await runOnce();
-  logResult(result);
-  {
-    auto locked = shared_.wlock();
-    locked->lastResult = result;
+  ReloadResult result;
+  result.generation = generation_;
+  auto [shuttingDown, inFlight] = state_.withRLock([](const State& s) {
+    return std::pair{s.shuttingDown, s.inFlight};
+  });
+  if (shuttingDown) {
+    result.outcome = Outcome::ShuttingDown;
+  } else if (inFlight) {
+    result.outcome = Outcome::Busy;
+  } else {
+    state_.wlock()->inFlight = true;
+    XLOG(INFO) << "Config reload requested";
+    result = co_await runOnce();
+    auto locked = state_.wlock();
     locked->inFlight = false;
+    locked->lastResult = result;
   }
-  co_return std::move(result);
+  logResult(result);
+  co_return result;
 }
 
 folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
   ReloadResult out;
   out.generation = generation_;
-  // Anything thrown past the stages below can leave a batch half-added, so it is fatal instead of
-  // an error result. It also keeps state_ from ever being stuck at Running.
+  // A throw after the backends start could leave a batch partly applied, so any throw is fatal.
   try {
-    // Reads on main. A blocking read here holds up the signal handler, so the config path must
-    // be a local file.
+    // A slow read blocks main, including signal handling.
     auto loaded = [&]() -> folly::Expected<config::ResolvedConfig, std::vector<std::string>> {
       try {
         return loader_();
@@ -159,22 +129,21 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
 
     if (deps_.certificates) {
       out.certificates = deps_.certificates->reload(candidate.config);
-      auto locked = shared_.wlock();
-      deps_.certificates->applyConfig(locked->current.config, candidate.config, *out.certificates);
+      // Before planning, so an applied certificate source is not reported as ignored.
+      auto locked = state_.wlock();
+      deps_.certificates->applyConfig(locked->running.config, candidate.config, *out.certificates);
     }
 
-    // Compare against the updated running TLS fields, so successfully applied
-    // certificate changes are not also described as ignored listener changes.
-    // New services can then be applied; remaining differences are ignored.
-    // Read unlocked: main is the only writer.
-    auto plan = config::planReload(shared_.unsafeGetUnlocked().current, candidate);
+    // Only new services and certificates are applied. Every other difference is reported in
+    // `ignored`.
+    auto plan = config::planReload(state_.rlock()->running, candidate);
     out.ignored = std::move(plan.ignored);
     if (plan.addedServices.empty()) {
       co_return out;
     }
 
-    // plan.effective holds each new service with its bindings already narrowed to running
-    // listeners, so what runs and what /config reports cannot differ.
+    // plan.effective has each new service's bindings narrowed to the running listeners, so /config
+    // reports what runs.
     folly::F14FastMap<std::string, config::ServiceConfig> newServices;
     newServices.reserve(plan.addedServices.size());
     for (const auto& name : plan.addedServices) {
@@ -190,14 +159,12 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
       co_return out;
     }
 
-    // The map's iteration order is unspecified; keep the log line and response stable.
     std::sort(added.applied.begin(), added.applied.end());
     {
-      // One write lock for the whole batch, so /config shows all of it or none of it. It is taken
-      // before the result is reported, so a client that has the response sees these services.
-      auto locked = shared_.wlock();
+      // One write lock for the whole batch, so /config shows all of it or none of it.
+      auto locked = state_.wlock();
       for (const auto& name : added.applied) {
-        locked->current.config.services.emplace(name, std::move(plan.effective.services.at(name)));
+        locked->running.config.services.emplace(name, std::move(plan.effective.services.at(name)));
       }
     }
     out.applied = std::move(added.applied);
@@ -210,17 +177,17 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
 
 void ConfigReloader::beginShutdown() {
   XDCHECK(deps_.mainEvb->isInEventBaseThread());
-  // The write lock waits for any submit() inside its read-locked section, so every request is
-  // either already posted to main or sees the flag.
-  shared_.wlock()->shuttingDown = true;
+  // Waits for any submit() holding the read lock, so each one either posted its run or sees the
+  // flag.
+  state_.wlock()->shuttingDown = true;
 }
 
 std::optional<folly::SemiFuture<ReloadResult>> ConfigReloader::submit() {
-  auto locked = shared_.rlock();
+  auto locked = state_.rlock();
   if (locked->shuttingDown) {
     return std::nullopt;
   }
-  // start() posts to mainEvb without running anything here, so nothing suspends under the lock.
+  // start() only posts to mainEvb, so nothing runs under the lock.
   return folly::coro::co_withExecutor(deps_.mainEvb, reload()).start();
 }
 
@@ -229,7 +196,7 @@ void ConfigReloader::drain() {
   // The queue is FIFO, so once the sentinel has run, every callback queued before drain() has too.
   bool sentinel = false;
   deps_.mainEvb->runInEventBaseThread([&sentinel]() { sentinel = true; });
-  while (!sentinel || inFlight()) {
+  while (!sentinel || state_.rlock()->inFlight) {
     deps_.mainEvb->loopOnce();
   }
 }

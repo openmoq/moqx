@@ -501,6 +501,8 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     case auth::AuthError::Missing:
     case auth::AuthError::WrongTokenType:
     case auth::AuthError::TooManyTokens:
+    case auth::AuthError::NotYetValid:
+    case auth::AuthError::UnsupportedClaim:
       return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
     }
     return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
@@ -509,21 +511,33 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   // a null grants pointer means auth is disabled, so install the relay directly.
   std::shared_ptr<Publisher> pub = entry.relay->createPublisherFilter();
   std::shared_ptr<Subscriber> sub = entry.relay->createSubscriberFilter();
+  std::shared_ptr<DependentRequestTracker> depTracker;
   if (grants.value()) {
+    depTracker = std::make_shared<DependentRequestTracker>();
     pub = std::make_shared<AuthPublisherFilter>(
         std::move(pub),
         entry.verifier,
         grants.value(),
-        entry.peering->reciprocalMoqtPeerHandler()
+        entry.peering->reciprocalMoqtPeerHandler(),
+        session->getExecutor(),
+        session->getNegotiatedVersion(),
+        depTracker
     );
-    sub = std::make_shared<AuthSubscriberFilter>(std::move(sub), entry.verifier, grants.value());
+    sub = std::make_shared<AuthSubscriberFilter>(
+        std::move(sub),
+        entry.verifier,
+        grants.value(),
+        session->getExecutor(),
+        depTracker
+    );
   }
   auto participant = std::make_shared<SessionParticipant>(
       std::move(pub),
       std::move(sub),
       entry.relay->getRelayExec(),
       entry.peering.get(),
-      std::move(accessLogContext)
+      std::move(accessLogContext),
+      std::move(depTracker)
   );
   session->setPublishHandler(participant);
   session->setSubscribeHandler(std::move(participant));

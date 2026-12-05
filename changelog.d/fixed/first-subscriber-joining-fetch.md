@@ -1,0 +1,1 @@
+- A joining FETCH sent before its SUBSCRIBE's SUBSCRIBE_OK could fail when that SUBSCRIBE was the track's first and [`use_local_forwarders`](/docs/config.md#threading) was on. ([#1112](https://github.com/openmoq/moqx/pull/1112), [#1113](https://github.com/openmoq/moqx/pull/1113))

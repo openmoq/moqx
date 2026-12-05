@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <rfl/internal/num_fields.hpp>
+#include <rfl/num_fields.hpp>
 
 // Drift guard: rfl reflects the field count of each resolved Config struct. If
 // you add or remove a field in Config.h, the matching assert fails and you must
@@ -23,111 +23,91 @@
 namespace {
 using namespace openmoq::moqx::config;
 
-static_assert(rfl::internal::num_fields<Config> == 10, "Config changed — update serializeConfig()");
+static_assert(rfl::num_fields<Config> == 10, "Config changed — update serializeConfig()");
 static_assert(
-    rfl::internal::num_fields<ClusterConfig> == 1,
+    rfl::num_fields<ClusterConfig> == 1,
     "ClusterConfig changed — update serializeConfig()"
 );
 static_assert(
-    rfl::internal::num_fields<ListenerConfig> == 7,
+    rfl::num_fields<ListenerConfig> == 7,
     "ListenerConfig changed — update serializeConfig()"
 );
+static_assert(rfl::num_fields<TlsConfig> == 4, "TlsConfig changed — update serializeTls()");
+static_assert(rfl::num_fields<QuicConfig> == 12, "QuicConfig changed — update serializeQuic()");
+static_assert(rfl::num_fields<MvfstConfig> == 16, "MvfstConfig changed — update serializeMvfst()");
 static_assert(
-    rfl::internal::num_fields<TlsConfig> == 4,
-    "TlsConfig changed — update serializeTls()"
-);
-static_assert(
-    rfl::internal::num_fields<QuicConfig> == 12,
-    "QuicConfig changed — update serializeQuic()"
-);
-static_assert(
-    rfl::internal::num_fields<MvfstConfig> == 16,
-    "MvfstConfig changed — update serializeMvfst()"
-);
-static_assert(
-    rfl::internal::num_fields<MvfstConfig::BBR> == 5,
+    rfl::num_fields<MvfstConfig::BBR> == 5,
     "MvfstConfig::BBR changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::internal::num_fields<MvfstConfig::BBR2> == 11,
+    rfl::num_fields<MvfstConfig::BBR2> == 11,
     "MvfstConfig::BBR2 changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::internal::num_fields<MvfstConfig::Cubic> == 3,
+    rfl::num_fields<MvfstConfig::Cubic> == 3,
     "MvfstConfig::Cubic changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::internal::num_fields<MvfstConfig::Copa> == 1,
+    rfl::num_fields<MvfstConfig::Copa> == 1,
     "MvfstConfig::Copa changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::internal::num_fields<MvfstConfig::L4S> == 1,
+    rfl::num_fields<MvfstConfig::L4S> == 1,
     "MvfstConfig::L4S changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::internal::num_fields<ServiceConfig> == 8,
+    rfl::num_fields<ServiceConfig> == 8,
     "ServiceConfig changed — update serializeConfig()"
 );
 static_assert(
-    rfl::internal::num_fields<ServiceConfig::MatchEntry> == 2,
+    rfl::num_fields<ServiceConfig::MatchEntry> == 2,
     "MatchEntry changed — update serializeMatch()"
 );
+static_assert(rfl::num_fields<CacheConfig> == 6, "CacheConfig changed — update serializeCache()");
+static_assert(rfl::num_fields<AuthConfig> == 12, "AuthConfig changed — update serializeAuth()");
 static_assert(
-    rfl::internal::num_fields<CacheConfig> == 6,
-    "CacheConfig changed — update serializeCache()"
-);
-static_assert(
-    rfl::internal::num_fields<AuthConfig> == 8,
-    "AuthConfig changed — update serializeAuth()"
-);
-static_assert(
-    rfl::internal::num_fields<AuthConfig::HmacKey> == 2,
+    rfl::num_fields<AuthConfig::HmacKey> == 2,
     "HmacKey changed — update serializeAuth()"
 );
 static_assert(
-    rfl::internal::num_fields<AuthConfig::AnonymousScope> == 5,
+    rfl::num_fields<AuthConfig::Es256Key> == 2,
+    "Es256Key changed — update serializeAuth()"
+);
+static_assert(
+    rfl::num_fields<AuthConfig::AnonymousScope> == 5,
     "AnonymousScope changed — update serializeAuth()"
 );
 static_assert(
-    rfl::internal::num_fields<UpstreamConfig> == 5,
+    rfl::num_fields<UpstreamConfig> == 5,
     "UpstreamConfig changed — update serializeUpstream()"
 );
 static_assert(
-    rfl::internal::num_fields<UpstreamTlsConfig> == 2,
+    rfl::num_fields<UpstreamTlsConfig> == 2,
     "UpstreamTlsConfig changed — update serializeUpstream()"
 );
+static_assert(rfl::num_fields<AdminConfig> == 6, "AdminConfig changed — update serializeConfig()");
 static_assert(
-    rfl::internal::num_fields<AdminConfig> == 6,
-    "AdminConfig changed — update serializeConfig()"
-);
-static_assert(
-    rfl::internal::num_fields<LoggingConfig> == 3,
+    rfl::num_fields<LoggingConfig> == 3,
     "LoggingConfig changed — update serializeLogging()"
 );
 static_assert(
-    rfl::internal::num_fields<AccessLogConfig> == 4,
+    rfl::num_fields<AccessLogConfig> == 4,
     "AccessLogConfig changed — update serializeLogging()"
 );
 static_assert(
-    rfl::internal::num_fields<AccessLogSinkConfig> == 6,
+    rfl::num_fields<AccessLogSinkConfig> == 6,
     "AccessLogSinkConfig changed — update serializeLogging()"
 );
 static_assert(
-    rfl::internal::num_fields<AccessLogServiceConfig> == 4,
+    rfl::num_fields<AccessLogServiceConfig> == 4,
     "AccessLogServiceConfig changed — update serializeAccessLogService()"
 );
 static_assert(
-    rfl::internal::num_fields<AccessLogSinkSelectionConfig> == 5,
+    rfl::num_fields<AccessLogSinkSelectionConfig> == 5,
     "AccessLogSinkSelectionConfig changed — update serializeAccessLogService()"
 );
-static_assert(
-    rfl::internal::num_fields<MLogConfig> == 2,
-    "MLogConfig changed — update serializeLogging()"
-);
-static_assert(
-    rfl::internal::num_fields<QLogConfig> == 2,
-    "QLogConfig changed — update serializeLogging()"
-);
+static_assert(rfl::num_fields<MLogConfig> == 2, "MLogConfig changed — update serializeLogging()");
+static_assert(rfl::num_fields<QLogConfig> == 2, "QLogConfig changed — update serializeLogging()");
 
 // Sink that records every emitted scalar leaf as a flat path -> value map, so
 // tests can assert on both structure (paths visited) and values.
@@ -359,6 +339,20 @@ TEST(ConfigSerializerTest, RedactsHmacSecret) {
   for (const auto& [_, value] : sink.scalars) {
     EXPECT_NE(value, "super-secret-value") << "secret leaked into serialized config";
   }
+}
+
+TEST(ConfigSerializerTest, SerializesEs256PublicKeyConfiguration) {
+  Config cfg = makeFullConfig();
+  cfg.services.at("default").auth.es256Keys = {
+      {.id = "es-key", .publicKeyFile = "/etc/moqx/token-public.pem"}
+  };
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+  EXPECT_EQ(sink.scalars["services.default.auth.es256_keys.*.id"], "es-key");
+  EXPECT_EQ(
+      sink.scalars["services.default.auth.es256_keys.*.public_key_file"],
+      "/etc/moqx/token-public.pem"
+  );
 }
 
 } // namespace

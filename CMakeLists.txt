@@ -410,6 +410,15 @@ target_link_libraries(moqx_access_log_format PUBLIC
 
 target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
 
+# --- C4M draft-02 bearer-token codec (no relay dependencies) ---
+
+add_library(moqx_c4m STATIC src/auth/C4m.cpp src/auth/Es256Key.cpp)
+target_include_directories(moqx_c4m PUBLIC ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(moqx_c4m
+  PUBLIC OpenSSL::Crypto catapult Folly::folly_string
+  PRIVATE moqx_warnings
+)
+
 # --- Core library ---
 
 add_library(moqx_core STATIC
@@ -450,6 +459,7 @@ add_library(moqx_core STATIC
   src/peering/MoqtRelayBackend.cpp
   src/relay/MoqClusterRouteCodec.cpp
   src/relay/AuthFilters.cpp
+  src/relay/DependentRequestTracker.cpp
   src/relay/Participant.cpp
   src/relay/SessionParticipant.cpp
   src/relay/TopNFilter.cpp
@@ -508,7 +518,7 @@ target_link_libraries(moqx_core PUBLIC
   Folly::folly_io_async_fdsock_async_fd_socket
   moxygen::moxygen_moqclient
   OpenSSL::Crypto
-  catapult
+  moqx_c4m
   moxygen::moxygen_mlog_file_mlogger
   moxygen::moxygen_mlog_mlogger_factory
   moxygen::moxygen_mlog_sampling_mlogger_factory
@@ -516,7 +526,7 @@ target_link_libraries(moqx_core PUBLIC
 )
 
 target_link_libraries(moqx_core PRIVATE moqx_warnings)
-# PUBLIC so dependents can include moqx/Version.h.
+# PUBLIC so dependentRequests can include moqx/Version.h.
 target_link_libraries(moqx_core PUBLIC moqx_version)
 
 # --- Config types and planReload (no rfl/yaml-cpp dependency) ---
@@ -591,7 +601,7 @@ endif()
 
 target_link_libraries(moqx PRIVATE moqx_core moqx_config_loader)
 
-# --- CAT4MOQ token issuer (signing) library, shared by the CLI and tests ---
+# --- C4M token issuer (signing) library, shared by the CLI and tests ---
 
 add_library(moqx_issuer_lib STATIC
   src/auth/AuthTokenIssuer.cpp
@@ -605,7 +615,7 @@ target_include_directories(moqx_issuer_lib
 target_link_libraries(moqx_issuer_lib PUBLIC
   moqx_hmac_key
   moqx_config
-  catapult
+  moqx_c4m
   moxygen::moxygen_moq_types
 )
 

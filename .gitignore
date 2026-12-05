@@ -39,7 +39,6 @@ __pycache__/
 .claude/
 .gemini/
 .cache/
-AGENTS.md
 
 # Docker secrets (never commit)
 docker/.env
@@ -56,3 +55,6 @@ docker/grafana/provisioning/dashboards/archive/
 __pycache__/
 *.pyc
 .ruff_cache/
+
+# Node dependencies (e.g. test/playa)
+node_modules/
