@@ -227,6 +227,11 @@ struct AuthConfig {
     std::string secret;
     bool operator==(const HmacKey&) const = default;
   };
+  struct Es256Key {
+    std::string id;
+    std::string publicKeyFile;
+    bool operator==(const Es256Key&) const = default;
+  };
 
   // A statically-granted scope applied to every request, regardless of
   // token.
@@ -241,11 +246,15 @@ struct AuthConfig {
   };
 
   bool enabled{false};
-  uint64_t tokenType{0};
+  uint64_t tokenType{1}; // C4M CAT token type, draft-ietf-moq-c4m-02 section 8.2.
   std::vector<HmacKey> hmacKeys;
+  std::vector<Es256Key> es256Keys;
   bool requireSetupToken{true};
   bool allowRequestTokenOverride{true};
   bool strictClaims{false};
+  uint32_t minRevalidationSeconds{10}; // smallest moqt-reval accepted; 0 rejects any nonzero one
+  std::vector<std::string> audiences;  // CWT aud values this relay accepts; empty = reject aud
+  std::vector<std::string> issuers;    // CWT iss values accepted; empty = iss not checked
   std::vector<AnonymousScope> anonymousClaim; // empty = no anonymous access (default)
   uint32_t maxTokensPerMessage{0};
   bool operator==(const AuthConfig&) const = default;

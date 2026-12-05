@@ -68,10 +68,14 @@ static_assert(
     "MatchEntry changed — update serializeMatch()"
 );
 static_assert(rfl::num_fields<CacheConfig> == 6, "CacheConfig changed — update serializeCache()");
-static_assert(rfl::num_fields<AuthConfig> == 8, "AuthConfig changed — update serializeAuth()");
+static_assert(rfl::num_fields<AuthConfig> == 12, "AuthConfig changed — update serializeAuth()");
 static_assert(
     rfl::num_fields<AuthConfig::HmacKey> == 2,
     "HmacKey changed — update serializeAuth()"
+);
+static_assert(
+    rfl::num_fields<AuthConfig::Es256Key> == 2,
+    "Es256Key changed — update serializeAuth()"
 );
 static_assert(
     rfl::num_fields<AuthConfig::AnonymousScope> == 5,
@@ -353,6 +357,20 @@ TEST(ConfigSerializerTest, RedactsHmacSecret) {
   for (const auto& [_, value] : sink.scalars) {
     EXPECT_NE(value, "super-secret-value") << "secret leaked into serialized config";
   }
+}
+
+TEST(ConfigSerializerTest, SerializesEs256PublicKeyConfiguration) {
+  Config cfg = makeFullConfig();
+  cfg.services.at("default").auth.es256Keys = {
+      {.id = "es-key", .publicKeyFile = "/etc/moqx/token-public.pem"}
+  };
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+  EXPECT_EQ(sink.scalars["services.default.auth.es256_keys.*.id"], "es-key");
+  EXPECT_EQ(
+      sink.scalars["services.default.auth.es256_keys.*.public_key_file"],
+      "/etc/moqx/token-public.pem"
+  );
 }
 
 } // namespace

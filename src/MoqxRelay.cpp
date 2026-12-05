@@ -2293,7 +2293,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
           std::move(installPublisherForwarder(ftn, publisherFwd, InstallKind::FromSubscribe).claim);
     }
 
-    if (publisherExec == subscriberExec) {
+    if (&localRegistry() == subscriberReg) {
       // This thread's entry holds publisherFwd, and joining FETCHes resolve against it.
       attach.directPublisherSub = publisherFwd->addSubscriber(subscriberId, subReq, consumer);
       if (!attach.directPublisherSub) {
@@ -2342,7 +2342,12 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       );
       if (upstreamResult->hasValue()) {
         const auto& ok = upstreamResult->value();
-        publisherClaim.markReady(InitialTrackState{ok.largest, ok.extensions});
+        InitialTrackState initial{ok.largest, ok.extensions};
+        if (attach.directPublisherSub) {
+          // markReady() wakes a pipelined joining FETCH, which resolves against this subscriber.
+          initial.applyTo(*attach.directPublisherSub);
+        }
+        publisherClaim.markReady(initial);
       }
     }
     // Capture largest/extensions on publisherExec to set the initial state for the
