@@ -119,6 +119,41 @@ protected:
     });
     return handle;
   }
+
+  // The upstream side of a track pulled by SUBSCRIBE.
+  struct Upstream {
+    std::shared_ptr<NiceMock<MockSubscriptionHandle>> handle;
+    ForwardUpdates updates;
+    std::atomic<int> unsubscribes{0};
+    std::atomic<bool> forward{false};
+    std::shared_ptr<TrackConsumer> consumer;
+  };
+
+  // The publisher receives exactly one SUBSCRIBE; later subscribers join it.
+  void
+  expectOneUpstreamSubscribe(const std::shared_ptr<MockMoQSession>& publisher, Upstream& upstream) {
+    SubscribeOk ok;
+    ok.requestID = RequestID(1);
+    ok.trackAlias = TrackAlias(1);
+    ok.expires = std::chrono::milliseconds(0);
+    ok.groupOrder = GroupOrder::OldestFirst;
+    upstream.handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+    countForwardUpdates(upstream.handle, upstream.updates);
+    ON_CALL(*upstream.handle, unsubscribe(_)).WillByDefault([&upstream]() {
+      upstream.unsubscribes.fetch_add(1);
+    });
+    EXPECT_CALL(*publisher, subscribe(_, _))
+        .WillOnce([&upstream](
+                      const SubscribeRequest& req,
+                      std::shared_ptr<TrackConsumer> consumer
+                  ) {
+          upstream.forward.store(req.forward);
+          upstream.consumer = std::move(consumer);
+          return folly::coro::makeTask<Publisher::SubscribeResult>(
+              folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(upstream.handle)
+          );
+        });
+  }
 };
 
 TEST_P(MoQRelayActiveTrackTest, PublishIsAnsweredUnpausedWithNoSubscriber) {
@@ -245,43 +280,21 @@ TEST_P(MoQRelayActiveTrackTest, OwnTrackFilterDoesNotStartAForward0Publish) {
 TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesIt) {
   auto publisher = createMockSession();
   doPublishNamespace(publisher, kTestNamespace);
-
-  SubscribeOk ok;
-  ok.requestID = RequestID(1);
-  ok.trackAlias = TrackAlias(1);
-  ok.expires = std::chrono::milliseconds(0);
-  ok.groupOrder = GroupOrder::OldestFirst;
-  auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
-  ForwardUpdates updates;
-  std::atomic<int> unsubscribes{0};
-  countForwardUpdates(upstreamHandle, updates);
-  ON_CALL(*upstreamHandle, unsubscribe(_)).WillByDefault([&unsubscribes]() {
-    unsubscribes.fetch_add(1);
-  });
-  std::shared_ptr<TrackConsumer> upstreamConsumer;
-  std::atomic<bool> upstreamForward{false};
-  // Once: a later subscriber joins the same upstream subscription.
-  EXPECT_CALL(*publisher, subscribe(_, _))
-      .WillOnce([&](const SubscribeRequest& req, std::shared_ptr<TrackConsumer> consumer) {
-        upstreamForward.store(req.forward);
-        upstreamConsumer = std::move(consumer);
-        return folly::coro::makeTask<Publisher::SubscribeResult>(
-            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(upstreamHandle)
-        );
-      });
+  Upstream upstream;
+  expectOneUpstreamSubscribe(publisher, upstream);
 
   auto standby = createMockSession();
   ASSERT_NE(subscribe(standby, kTestTrackName, RequestID(0), false, createMockConsumer()), nullptr);
-  ASSERT_NE(upstreamConsumer, nullptr);
-  EXPECT_TRUE(upstreamForward.load());
+  ASSERT_NE(upstream.consumer, nullptr);
+  EXPECT_TRUE(upstream.forward.load());
 
   removeSession(standby);
   drive();
-  EXPECT_EQ(unsubscribes.load(), 0);
-  EXPECT_EQ(updates.pauses.load(), 0);
+  EXPECT_EQ(upstream.unsubscribes.load(), 0);
+  EXPECT_EQ(upstream.updates.pauses.load(), 0);
 
   // Objects keep reaching the cache with no subscriber.
-  auto group0 = upstreamConsumer->beginSubgroup(0, 0, 0);
+  auto group0 = upstream.consumer->beginSubgroup(0, 0, 0);
   ASSERT_TRUE(group0.hasValue()) << group0.error().describe();
   EXPECT_TRUE(group0.value()->object(0, folly::IOBuf::copyBuffer("abc")).hasValue());
   EXPECT_TRUE(group0.value()->endOfSubgroup().hasValue());
@@ -319,19 +332,87 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
       });
   ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(1), true, consumer), nullptr);
 
-  auto group1 = upstreamConsumer->beginSubgroup(1, 0, 0);
+  auto group1 = upstream.consumer->beginSubgroup(1, 0, 0);
   ASSERT_TRUE(group1.hasValue());
   EXPECT_TRUE(group1.value()->endOfSubgroup().hasValue());
   EXPECT_TRUE(driveUntil([&] { return gotGroup1.load(); }));
 
-  upstreamConsumer->publishDone(
+  upstream.consumer->publishDone(
       {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}
   );
   drive();
-  EXPECT_EQ(updates.pauses.load(), 0);
+  EXPECT_EQ(upstream.updates.pauses.load(), 0);
 
   removeSession(viewer);
   removeSession(fetchSession);
+  removeSession(publisher);
+  driveIfMultiThread();
+}
+
+// The forwarding subscriber that pulled the track leaves without pausing or ending it upstream,
+// and a later subscriber joins the same upstream subscription.
+TEST_P(MoQRelayActiveTrackTest, ForwardingSubscriberLeavesAPulledTrackRunning) {
+  auto publisher = createMockSession();
+  doPublishNamespace(publisher, kTestNamespace);
+  Upstream upstream;
+  expectOneUpstreamSubscribe(publisher, upstream);
+
+  auto first = createMockSession();
+  ASSERT_NE(subscribe(first, kTestTrackName, RequestID(0), true, createMockConsumer()), nullptr);
+  ASSERT_NE(upstream.consumer, nullptr);
+  EXPECT_TRUE(upstream.forward.load());
+  removeSession(first);
+  drive();
+  EXPECT_EQ(upstream.unsubscribes.load(), 0);
+  EXPECT_EQ(upstream.updates.pauses.load(), 0);
+
+  auto second = createMockSession();
+  ASSERT_NE(subscribe(second, kTestTrackName, RequestID(0), true, createMockConsumer()), nullptr);
+  removeSession(second);
+  drive();
+  EXPECT_EQ(upstream.unsubscribes.load(), 0);
+  EXPECT_EQ(upstream.updates.pauses.load(), 0);
+
+  removeSession(publisher);
+  driveIfMultiThread();
+}
+
+// A PUBLISH after PUBLISH_DONE is active again: answered unpaused, not paused when its subscriber
+// leaves, and cached with no subscriber.
+TEST_P(MoQRelayActiveTrackTest, RepublishAfterPublishDoneIsActiveAgain) {
+  auto publisher = createMockSession();
+  EXPECT_TRUE(publishOkForward(publisher, kTestTrackName, makePublishHandle()));
+  auto first = getOrCreateMockState(publisher)->publishConsumers.back();
+  withSessionContext(publisher, [&]() {
+    first->publishDone({RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "track ended"});
+  });
+  drive();
+
+  auto handle = makePublishHandle();
+  ForwardUpdates updates;
+  countForwardUpdates(handle, updates);
+  EXPECT_TRUE(publishOkForward(publisher, kTestTrackName, handle));
+  auto second = getOrCreateMockState(publisher)->publishConsumers.back();
+
+  auto viewer = createMockSession();
+  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(0), true, createMockConsumer()), nullptr);
+  drive();
+  removeSession(viewer);
+  drive();
+  EXPECT_EQ(updates.pauses.load(), 0);
+
+  withSessionContext(publisher, [&]() {
+    auto group = second->beginSubgroup(0, 0, 0);
+    ASSERT_TRUE(group.hasValue()) << group.error().describe();
+    EXPECT_TRUE(group.value()->object(0, folly::IOBuf::copyBuffer("abc")).hasValue());
+    EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
+  });
+  drive();
+  verifyOnRelayExec([&] {
+    auto match = relay_->matchTracks(kTestNamespace, &kTestTrackName.trackName, 1);
+    EXPECT_EQ(match.cachedBytes[kTestTrackName], 3);
+  });
+
   removeSession(publisher);
   driveIfMultiThread();
 }
@@ -346,5 +427,70 @@ INSTANTIATE_TEST_SUITE_P(
       return os.str();
     }
 );
+
+namespace {
+
+bool isActive(const MoqxRelay& relay, std::vector<std::string> ns, std::string track) {
+  return relay.isActiveTrack(FullTrackName{TrackNamespace{std::move(ns)}, std::move(track)});
+}
+
+} // namespace
+
+// Namespace modes compare whole segments; track modes compare the name's bytes.
+TEST(MoqxRelayActiveTrackRules, MatchModes) {
+  using auth::MatchRuleType;
+  MoqxRelay relay;
+  relay.setActiveTracks({
+      {.namespaceSegments = std::vector<std::string>{"live"},
+       .namespaceMatchMode = MatchRuleType::Prefix},
+      {.namespaceSegments = std::vector<std::string>{"cam"},
+       .namespaceMatchMode = MatchRuleType::Suffix,
+       .trackName = "-hd",
+       .trackMatchMode = MatchRuleType::Suffix},
+      {.namespaceSegments = std::vector<std::string>{"studio"},
+       .namespaceMatchMode = MatchRuleType::Contains,
+       .trackName = "audio",
+       .trackMatchMode = MatchRuleType::Contains},
+  });
+
+  EXPECT_TRUE(isActive(relay, {"live"}, "x"));
+  EXPECT_TRUE(isActive(relay, {"live", "a"}, "x"));
+  EXPECT_FALSE(isActive(relay, {"lively"}, "x"));
+  EXPECT_FALSE(isActive(relay, {"a", "live"}, "x"));
+
+  EXPECT_TRUE(isActive(relay, {"a", "cam"}, "video-hd"));
+  EXPECT_FALSE(isActive(relay, {"a", "cam"}, "video-sd"));
+  EXPECT_FALSE(isActive(relay, {"a", "webcam"}, "video-hd"));
+  EXPECT_FALSE(isActive(relay, {"cam", "a"}, "video-hd"));
+
+  EXPECT_TRUE(isActive(relay, {"a", "studio", "b"}, "main-audio-1"));
+  EXPECT_FALSE(isActive(relay, {"a", "studio", "b"}, "video"));
+  EXPECT_FALSE(isActive(relay, {"a", "studios"}, "audio"));
+}
+
+// A rule with no namespace matches every namespace; one with no track name matches every track.
+TEST(MoqxRelayActiveTrackRules, OmittedFieldsMatchAnything) {
+  MoqxRelay none;
+  EXPECT_FALSE(isActive(none, {"live"}, "video"));
+
+  MoqxRelay all;
+  all.setActiveTracks({config::ActiveTrackRule{}});
+  EXPECT_TRUE(isActive(all, {"live"}, "video"));
+  EXPECT_TRUE(isActive(all, {}, ""));
+
+  MoqxRelay byTrack;
+  byTrack.setActiveTracks({{.trackName = "video"}});
+  EXPECT_TRUE(isActive(byTrack, {"live"}, "video"));
+  EXPECT_TRUE(isActive(byTrack, {"a", "b"}, "video"));
+  EXPECT_FALSE(isActive(byTrack, {"live"}, "audio"));
+}
+
+// An empty namespace list is a namespace to match, not an omitted one.
+TEST(MoqxRelayActiveTrackRules, EmptyNamespaceMatchesOnlyTheEmptyNamespace) {
+  MoqxRelay relay;
+  relay.setActiveTracks({{.namespaceSegments = std::vector<std::string>{}}});
+  EXPECT_TRUE(isActive(relay, {}, "video"));
+  EXPECT_FALSE(isActive(relay, {"live"}, "video"));
+}
 
 } // namespace openmoq::moqx::test

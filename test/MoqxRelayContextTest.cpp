@@ -589,6 +589,33 @@ TEST_F(MoqxRelayContextTest, ValidateAuthority_BindsMatchedServiceRelay) {
   EXPECT_EQ(MoqxRelaySession::relayOf(*b), MoqxRelaySession::relayOf(*otherB));
 }
 
+TEST_F(MoqxRelayContextTest, ServiceActiveTracksReachOnlyItsRelay) {
+  auto withRule = makeService("a.example.com");
+  withRule.activeTracks = {config::ActiveTrackRule{.trackName = "video"}};
+  MoqxRelayContext ctx(
+      {{"svc-a", std::move(withRule)}, {"svc-b", makeService("b.example.com")}},
+      "test-relay"
+  );
+
+  auto bind = [&](std::string authority) {
+    auto session = makeRelaySession(exec_, std::move(authority));
+    EXPECT_TRUE(
+        ctx.validateAuthority(ctx.listenerMatcher(kListener), emptySetup_, anyVersion_, session)
+            .hasValue()
+    );
+    return session;
+  };
+  auto a = bind("a.example.com");
+  auto b = bind("b.example.com");
+  auto* relayA = MoqxRelaySession::relayOf(*a);
+  auto* relayB = MoqxRelaySession::relayOf(*b);
+  ASSERT_NE(relayA, nullptr);
+  ASSERT_NE(relayB, nullptr);
+  const FullTrackName video{TrackNamespace({"live"}), "video"};
+  EXPECT_TRUE(relayA->isActiveTrack(video));
+  EXPECT_FALSE(relayB->isActiveTrack(video));
+}
+
 TEST_F(MoqxRelayContextTest, OnSessionEnd_KeepsBindingInsteadOfRematching) {
   MoqxRelayContext ctx(
       {{"svc-a", makeService("a.example.com")}, {"svc-b", makeService("b.example.com")}},
