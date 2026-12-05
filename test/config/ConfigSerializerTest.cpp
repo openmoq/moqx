@@ -56,8 +56,12 @@ static_assert(
     "MvfstConfig::L4S changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::num_fields<ServiceConfig> == 8,
+    rfl::num_fields<ServiceConfig> == 9,
     "ServiceConfig changed — update serializeConfig()"
+);
+static_assert(
+    rfl::num_fields<ActiveTrackRule> == 4,
+    "ActiveTrackRule changed — update serializeTrackScope()"
 );
 static_assert(
     rfl::num_fields<ServiceConfig::MatchEntry> == 2,
@@ -295,6 +299,20 @@ TEST(ConfigSerializerTest, AnonymousClaimEmptyNamespaceMatchSerializesAsEmptyArr
   serializeConfig(cfg, sink);
   // An empty array emits no scalar leaf; the null sentinel must be absent.
   EXPECT_EQ(sink.scalars.count("services.default.auth.anonymous_claim.*.namespace_segments"), 0u);
+}
+
+TEST(ConfigSerializerTest, SerializesActiveTracks) {
+  Config cfg = makeFullConfig();
+  cfg.services.at("default").activeTracks.push_back(ActiveTrackRule{
+      .namespaceSegments = std::vector<std::string>{"contrib"},
+      .namespaceMatchMode = openmoq::moqx::auth::MatchRuleType::Prefix,
+  });
+
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+  EXPECT_EQ(sink.scalars["services.default.active_tracks.*.namespace_segments.[]"], "contrib");
+  EXPECT_EQ(sink.scalars["services.default.active_tracks.*.namespace_match_mode"], "prefix");
+  EXPECT_EQ(sink.scalars["services.default.active_tracks.*.track_name"], "null");
 }
 
 TEST(ConfigSerializerTest, SerializesUpstreamsList) {

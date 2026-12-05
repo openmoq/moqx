@@ -615,6 +615,17 @@ struct ParsedServiceConfig {
     rfl::Description<"Path matcher", PathMatch> path;
   };
 
+  struct ActiveTrack {
+    rfl::Description<
+        "Namespace match; omit to match any namespace",
+        std::optional<ParsedAuthConfig::AnonymousScope::NamespaceMatch>>
+        namespace_match;
+    rfl::Description<
+        "Track match; omit to match any track",
+        std::optional<ParsedAuthConfig::AnonymousScope::TrackMatch>>
+        track_match;
+  };
+
   rfl::Description<"Match rules for routing", std::vector<MatchRule>> match;
   rfl::Description<
       "Names of the listeners this service is available on (absent = all listeners)",
@@ -646,6 +657,10 @@ struct ParsedServiceConfig {
       "Access log settings; sample overrides service_defaults key by key, sinks replaces its list",
       std::optional<ParsedAccessLogServiceConfig>>
       access_log;
+  rfl::Description<
+      "Tracks kept unpaused upstream until their publisher ends them (default: none)",
+      std::optional<std::vector<ActiveTrack>>>
+      active_tracks;
 };
 
 struct ParsedListenerDefaultsConfig {

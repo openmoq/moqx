@@ -53,6 +53,7 @@ services:                  # required; at least one
     cache: { ... }
     upstream: { ... }
     access_log: { ... }
+    active_tracks: [ ... ] # optional
 
 admin:                     # optional; omit to disable the admin server
   { ... }
@@ -303,6 +304,32 @@ services:
 
 `/config` reports each service's resolved `listeners`. `/state` reports the
 listener each downstream peer connected on.
+
+### Active Tracks
+
+`active_tracks` lists tracks the relay keeps unpaused upstream, with or without
+subscribers, until their publisher ends them, so a standby relay's cache stays
+warm. Other tracks are paused upstream while no subscriber forwards them.
+
+```yaml
+services:
+  contribution:
+    active_tracks:
+      - namespace_match: {prefix: ["contrib"]}
+      - namespace_match: {exact: ["live", "cam1"]}
+        track_match: {prefix: "video"}
+```
+
+- Entries take the `namespace_match` and `track_match` forms of
+  [`anonymous_claim`](#anonymous-claim). An omitted field matches anything.
+- A PUBLISH is answered unpaused; one with FORWARD=0 waits for its first
+  forwarding subscriber. A SUBSCRIBE, even a paused one, pulls the track
+  unpaused. Once flowing, the track keeps flowing after its subscribers pause
+  or leave.
+- [Cache](#cache) limits apply as usual. With the cache disabled, objects no
+  subscriber takes are dropped.
+- Any authorized subscriber can start a pulled active track, so list only the
+  namespaces that need a standby.
 
 ---
 
@@ -956,7 +983,7 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
 | `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
-| `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
+| `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
 | `POST` | `/config/reload` | Re-reads the `--config` file and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored or a new service failed to start (check `errors` and `ignored`). `400` with the same body when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
 
 The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever

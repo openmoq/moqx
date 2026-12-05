@@ -368,6 +368,21 @@ std::vector<AuthToken> findAuthTokens(const Parameters& params, uint64_t tokenTy
   return tokens;
 }
 
+bool matches(const MatchRule& rule, std::string_view actual) {
+  const auto expected = std::string_view(rule.value);
+  switch (rule.type) {
+  case MatchRule::Type::Exact:
+    return actual == expected;
+  case MatchRule::Type::Prefix:
+    return actual.starts_with(expected);
+  case MatchRule::Type::Suffix:
+    return actual.ends_with(expected);
+  case MatchRule::Type::Contains:
+    return actual.find(expected) != std::string_view::npos;
+  }
+  return false;
+}
+
 namespace {
 
 // A namespace-level check passes std::nullopt for trackName (the track match
@@ -390,19 +405,7 @@ bool allowsImpl(
     }
     auto rulesMatch = [](std::string_view actual, const std::vector<MatchRule>& rules) {
       return std::all_of(rules.begin(), rules.end(), [&](const auto& rule) {
-        const auto expected = std::string_view(rule.value);
-        switch (rule.type) {
-        case MatchRule::Type::Exact:
-          return actual == expected;
-        case MatchRule::Type::Prefix:
-          return actual.starts_with(expected);
-        case MatchRule::Type::Suffix:
-          return actual.size() >= expected.size() &&
-                 actual.substr(actual.size() - expected.size()) == expected;
-        case MatchRule::Type::Contains:
-          return actual.find(expected) != std::string_view::npos;
-        }
-        return false;
+        return matches(rule, actual);
       });
     };
     if (rulesMatch(nsBytes, scope.namespaceMatches) && rulesMatch(trackBytes, scope.trackMatches)) {

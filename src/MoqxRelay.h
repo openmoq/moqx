@@ -13,6 +13,7 @@
 #include "PendingRendezvousTree.h"
 #include "SubscriptionRegistry.h"
 #include "TracksTree.h"
+#include "auth/Auth.h"
 #include "config/Config.h"
 #include "peering/PeeringBackend.h"
 #include "relay/ChannelSubscriber.h"
@@ -77,6 +78,7 @@ public:
     uint64_t totalGroupsReceived{0};
     uint64_t totalObjectsReceived{0};
     std::string_view sourceAddress;
+    bool active{false};
   };
   virtual void onSubscription(const SubscriptionInfo& info) = 0;
   virtual void onSubscriptionsEnd() = 0;
@@ -175,6 +177,8 @@ public:
 
   struct TrackMatch {
     std::vector<moxygen::FullTrackName> keys;
+    // Cached payload bytes of each key.
+    folly::F14FastMap<moxygen::FullTrackName, size_t, moxygen::FullTrackName::hash> cachedBytes;
     // Total matches before the limit was applied.
     size_t matched{0};
   };
@@ -187,6 +191,11 @@ public:
   void setAllowedNamespacePrefix(moxygen::TrackNamespace allowed) {
     allowedNamespacePrefix_ = std::move(allowed);
   }
+
+  // Tracks kept unpaused upstream until their publisher ends them. Set before the relay
+  // serves requests; read from any executor.
+  void setActiveTracks(const std::vector<config::ActiveTrackRule>& rules);
+  bool isActiveTrack(const moxygen::FullTrackName& ftn) const;
 
   // Returns the per-session publish/subscribe handler: a local-forwarder or
   // cross-exec filter when relayExec_ is set, otherwise the relay itself.
@@ -475,6 +484,11 @@ private:
   void onTrackEvicted(const moxygen::FullTrackName& ftn, const Participant& subscriber);
 
   moxygen::TrackNamespace allowedNamespacePrefix_;
+  struct ActiveTrackMatcher {
+    std::optional<auth::MatchRule> ns; // nullopt matches any namespace
+    std::optional<auth::MatchRule> track;
+  };
+  std::vector<ActiveTrackMatcher> activeTracks_;
   // Operational identity used by relay authentication and upstream routing.
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.

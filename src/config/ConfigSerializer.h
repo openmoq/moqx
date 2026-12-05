@@ -204,6 +204,28 @@ inline void serializeCache(ConfigSink& s, const CacheConfig& c) {
   s.endObject();
 }
 
+// The namespace and track fields shared by AnonymousScope and ActiveTrackRule.
+template <typename Scope> void serializeTrackScope(ConfigSink& s, const Scope& scope) {
+  // null (match any namespace) must stay distinguishable from an explicit
+  // empty list, which matches only the zero-segment namespace.
+  if (scope.namespaceSegments) {
+    s.beginArray("namespace_segments");
+    for (const auto& seg : *scope.namespaceSegments) {
+      s.stringField("", seg);
+    }
+    s.endArray();
+  } else {
+    s.nullField("namespace_segments");
+  }
+  s.stringField("namespace_match_mode", matchRuleTypeName(scope.namespaceMatchMode));
+  if (scope.trackName) {
+    s.stringField("track_name", *scope.trackName);
+  } else {
+    s.nullField("track_name");
+  }
+  s.stringField("track_match_mode", matchRuleTypeName(scope.trackMatchMode));
+}
+
 inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
   s.beginObject("auth");
   s.boolField("enabled", a.enabled);
@@ -230,25 +252,7 @@ inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
       s.stringField("", auth::actionName(action));
     }
     s.endArray();
-    // null (match any namespace) must stay distinguishable from an explicit
-    // empty list, which matches only the zero-segment namespace (see
-    // Config.h's AnonymousScope).
-    if (scope.namespaceSegments) {
-      s.beginArray("namespace_segments");
-      for (const auto& seg : *scope.namespaceSegments) {
-        s.stringField("", seg);
-      }
-      s.endArray();
-    } else {
-      s.nullField("namespace_segments");
-    }
-    s.stringField("namespace_match_mode", matchRuleTypeName(scope.namespaceMatchMode));
-    if (scope.trackName) {
-      s.stringField("track_name", *scope.trackName);
-    } else {
-      s.nullField("track_name");
-    }
-    s.stringField("track_match_mode", matchRuleTypeName(scope.trackMatchMode));
+    serializeTrackScope(s, scope);
     s.endObject();
   }
   s.endArray();
@@ -457,6 +461,13 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.beginArray("upstreams");
     for (const auto& upstream : svc.upstreams) {
       serializeUpstream(s, upstream, "");
+    }
+    s.endArray();
+    s.beginArray("active_tracks");
+    for (const auto& rule : svc.activeTracks) {
+      s.beginObject("");
+      serializeTrackScope(s, rule);
+      s.endObject();
     }
     s.endArray();
     s.endObject();

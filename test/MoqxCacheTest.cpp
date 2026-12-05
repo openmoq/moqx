@@ -621,6 +621,8 @@ CO_TEST_F(MoqxCacheTest, TestFetchAllHit) {
 
   // Verify cache stat APIs: 10 objects × 100 bytes each in 1 group
   EXPECT_EQ(cache_.totalCachedBytes(), 1000u);
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 1000u);
+  EXPECT_EQ(cache_.cachedBytes(FullTrackName{kTestTrackName.trackNamespace, "other"}), 0u);
   auto stats = cache_.getTrackStats();
   EXPECT_EQ(stats.size(), 1u);
   if (!stats.empty()) {
