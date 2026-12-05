@@ -383,10 +383,12 @@ A token with `moqt-reval` N (seconds, at least
 `min_revalidation_interval_seconds` and at most 365 days) and an `exp` stays good
 for an ongoing action only until it expires. Nothing else the relay validates can
 change while a token is live, so it does not poll: it arms one timer for the
-expiry and then ends only that action. The peer whose token expired gets
-PUBLISH_DONE `EXPIRED` or a stream reset with `EXPIRED_AUTH_TOKEN`, depending on
-the action. Subscribers of an ended publication are still authorized, so they
-get `INTERNAL_ERROR`.
+expiry and then ends only that action. When the protocol has a way to tell the
+peer whose token expired, the relay sends PUBLISH_DONE `EXPIRED` or resets the
+stream with `EXPIRED_AUTH_TOKEN`, depending on the action. The table lists the
+exceptions: the signals that drafts before 18 use instead, and the cases where
+the peer does not get an end message. Subscribers of an ended publication are
+still authorized, so they get `INTERNAL_ERROR`.
 
 | Action | What happens |
 |---|---|

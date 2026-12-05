@@ -12,6 +12,7 @@
 
 #include "auth/AuthTokenIssuer.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
@@ -625,6 +626,13 @@ private:
   std::shared_ptr<std::promise<void>> promise_{std::make_shared<std::promise<void>>()};
   std::shared_future<void> future_{promise_->get_future().share()};
 };
+
+// Releases a test's handle on the event base, where its revalidation timer runs, however the test
+// exits.
+template <typename Held> auto releaseOnEventBase(folly::EventBase* evb, Held& held) {
+  return folly::makeGuard([evb, &held] { evb->runInEventBaseThreadAndWait([&] { held = Held(); }); }
+  );
+}
 } // namespace
 
 // A setup can wait for a publisher past the token's deadline. The late success is not passed on.
@@ -681,6 +689,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredSubscriptionOnly) {
   auto subscribed = folly::coro::blockingWait(
       folly::coro::co_withExecutor(eventBase.getEventBase(), filter->subscribe(request, consumer))
   );
+  auto releaseSubscribed = releaseOnEventBase(eventBase_.getEventBase(), subscribed);
   ASSERT_TRUE(subscribed.hasValue());
   ASSERT_TRUE(publishDone.waited());
   ASSERT_TRUE(unsubscribed.waited());
@@ -747,6 +756,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespacePublication) {
       eventBase.getEventBase(),
       subscriber->publishNamespace(publish, callback)
   ));
+  auto releasePublished = releaseOnEventBase(eventBase_.getEventBase(), published);
   ASSERT_TRUE(published.hasValue());
   ASSERT_TRUE(cancelled.waited());
   ASSERT_TRUE(done.waited());
@@ -805,6 +815,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredFetch) {
   auto fetched = folly::coro::blockingWait(
       folly::coro::co_withExecutor(eventBase.getEventBase(), filter->fetch(fetch, consumer))
   );
+  auto releaseFetched = releaseOnEventBase(eventBase_.getEventBase(), fetched);
   ASSERT_TRUE(fetched.hasValue());
   EXPECT_TRUE(cancelled.waited());
   EXPECT_TRUE(reset.waited());
@@ -836,6 +847,7 @@ TEST_F(AuthFiltersTest, RevalidationResetsAnExpiredDraft16FetchAsCancelled) {
   auto fetched = folly::coro::blockingWait(
       folly::coro::co_withExecutor(eventBase.getEventBase(), filter->fetch(fetch, consumer))
   );
+  auto releaseFetched = releaseOnEventBase(eventBase_.getEventBase(), fetched);
   ASSERT_TRUE(fetched.hasValue());
   EXPECT_TRUE(cancelled.waited());
   EXPECT_TRUE(reset.waited());
@@ -866,8 +878,9 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespaceSubscription) {
   subNs.trackNamespacePrefix = TrackNamespace{{"live"}};
   auto namespaces = folly::coro::blockingWait(folly::coro::co_withExecutor(
       eventBase.getEventBase(),
-      filter->subscribeNamespace(subNs, subscriber)
+      filter->subscribeNamespace(subNs, std::move(subscriber))
   ));
+  auto releaseNamespaces = releaseOnEventBase(eventBase_.getEventBase(), namespaces);
   ASSERT_TRUE(namespaces.hasValue());
   EXPECT_TRUE(unsubscribed.waited());
   EXPECT_TRUE(ended.waited());
@@ -906,8 +919,10 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredTracksSubscription) {
   subTracks.trackNamespacePrefix = TrackNamespace{{"live"}};
   auto tracks = folly::coro::blockingWait(folly::coro::co_withExecutor(
       eventBase.getEventBase(),
-      filter->subscribeTracks(subTracks, subscriber)
+      // Handed over: only the filter can keep the subscriber's handle alive until expiry.
+      filter->subscribeTracks(subTracks, std::move(subscriber))
   ));
+  auto releaseTracks = releaseOnEventBase(eventBase_.getEventBase(), tracks);
   ASSERT_TRUE(tracks.hasValue());
   EXPECT_TRUE(unsubscribed.waited());
   EXPECT_TRUE(ended.waited());
@@ -1190,6 +1205,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheActionInsideTheRequestContextThatStar
         folly::coro::co_withExecutor(eventBase.getEventBase(), filter->subscribe(request, consumer))
     ));
   }
+  auto releaseSubscribed = releaseOnEventBase(eventBase_.getEventBase(), subscribed);
   ASSERT_TRUE(subscribed.hasValue());
   auto future = sawMarker->get_future();
   ASSERT_EQ(future.wait_for(kRevalWait), std::future_status::ready);
@@ -1245,6 +1261,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheSubscribesUnderARevokedNamespace) {
   auto published = folly::coro::blockingWait(
       folly::coro::co_withExecutor(evb, subscriber->publishNamespace(publish, callback))
   );
+  auto releasePublished = releaseOnEventBase(eventBase_.getEventBase(), published);
   ASSERT_TRUE(published.hasValue());
   auto child = folly::coro::blockingWait(folly::coro::co_withExecutor(
       evb,
