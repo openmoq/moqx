@@ -80,6 +80,14 @@ set_source_files_properties(C4mTest.cpp AuthTest.cpp AuthTokenIssuerTest.cpp PRO
   COMPILE_DEFINITIONS "TEST_C4M_KEY_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
 )
 
+# moq-fabric on moxygen's picoquic, with no relay code in the binary.
+moqx_add_gtest(moqx_fabric_test
+  SRCS FabricPeerManagerTest.cpp
+  LIBS moq::fabric GTest::gtest_main
+)
+target_compile_definitions(moqx_fabric_test PRIVATE
+  TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
 # In-process relay through MoqxRelayTestFixture.
 moqx_add_gtest(moqx_relay_test
   SRCS

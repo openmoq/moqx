@@ -341,6 +341,21 @@ CPMAddPackage(
     "CATAPULT_ENABLE_JSON OFF"
 )
 
+# --- moq-fabric (relay peering) ---
+# moq-fabric fetches its own picoquic unless a picoquic-core target exists, and
+# builds spdlog on an external fmt when fmt::fmt exists. Both come from the
+# moxygen install, so the binary carries one picoquic and one fmt.
+find_package(fmt CONFIG REQUIRED)
+find_package(picoquic CONFIG REQUIRED)
+add_library(picoquic-core ALIAS picoquic::picoquic-core)
+message(STATUS "moq-fabric: fmt ${fmt_VERSION} from ${fmt_DIR}, picoquic from ${picoquic_DIR}")
+CPMAddPackage(
+  NAME moq-fabric
+  GITHUB_REPOSITORY ${MOQ_FABRIC_REPOSITORY}
+  GIT_TAG ${MOQ_FABRIC_VERSION}
+  EXCLUDE_FROM_ALL YES
+)
+
 # Strict warnings for first-party code; linked PRIVATE per target so nothing
 # propagates to consumers.
 # -Wmissing-field-initializers off: GCC fires it on C++20 designated initializers
