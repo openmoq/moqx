@@ -657,7 +657,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredSubscriptionOnly) {
   std::promise<void> publishDone;
   EXPECT_CALL(*inner, unsubscribe(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
   EXPECT_CALL(*consumer, publishDone(_)).WillOnce([&](PublishDone done) {
-    EXPECT_EQ(done.statusCode, PublishDoneStatusCode::UNAUTHORIZED);
+    EXPECT_EQ(done.statusCode, PublishDoneStatusCode::EXPIRED);
     EXPECT_EQ(done.requestID, RequestID(1));
     publishDone.set_value();
     return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
@@ -828,6 +828,74 @@ TEST_F(AuthFiltersTest, RevalidationResetsAnExpiredDraft16FetchAsCancelled) {
   ASSERT_TRUE(fetched.hasValue());
   EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
   EXPECT_EQ(reset.get_future().wait_for(kRevalWait), std::future_status::ready);
+}
+
+TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespaceSubscription) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::SubscribeNamespace})});
+  auto inner = std::make_shared<NiceMock<MockSubscribeNamespaceHandle>>(SubscribeNamespaceOk{});
+  auto subscriber = std::make_shared<NiceMock<MockNamespacePublishHandle>>();
+  EXPECT_CALL(*publisherInner_, subscribeNamespace(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeNamespaceResult>(
+        std::shared_ptr<Publisher::SubscribeNamespaceHandle>(inner)
+    );
+  });
+  std::promise<void> unsubscribed;
+  std::promise<void> ended;
+  EXPECT_CALL(*inner, unsubscribeNamespace(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  EXPECT_CALL(
+      *subscriber,
+      subscribeNamespaceDone(std::optional(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN))
+  )
+      .WillOnce([&](auto) { ended.set_value(); });
+
+  auto& eventBase = eventBase_;
+  SubscribeNamespace subNs;
+  subNs.trackNamespacePrefix = TrackNamespace{{"live"}};
+  auto namespaces = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      eventBase.getEventBase(),
+      filter->subscribeNamespace(subNs, subscriber)
+  ));
+  ASSERT_TRUE(namespaces.hasValue());
+  EXPECT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_EQ(ended.get_future().wait_for(kRevalWait), std::future_status::ready);
+}
+
+namespace {
+class MockTracksPublishHandle : public Publisher::TracksPublishHandle {
+public:
+  MOCK_METHOD(void, publishBlocked, (const TrackNamespace&, const std::string&), (override));
+  MOCK_METHOD(void, subscribeTracksDone, (std::optional<ResetStreamErrorCode>), (override));
+};
+} // namespace
+
+TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredTracksSubscription) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::SubscribeTracks})});
+  auto inner = std::make_shared<NiceMock<MockSubscribeTracksHandle>>(SubscribeTracksOk{});
+  auto subscriber = std::make_shared<NiceMock<MockTracksPublishHandle>>();
+  EXPECT_CALL(*publisherInner_, subscribeTracks(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeTracksResult>(
+        std::shared_ptr<Publisher::SubscribeTracksHandle>(inner)
+    );
+  });
+  std::promise<void> unsubscribed;
+  std::promise<void> ended;
+  EXPECT_CALL(*inner, unsubscribeTracks(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  EXPECT_CALL(
+      *subscriber,
+      subscribeTracksDone(std::optional(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN))
+  )
+      .WillOnce([&](auto) { ended.set_value(); });
+
+  auto& eventBase = eventBase_;
+  SubscribeTracks subTracks;
+  subTracks.trackNamespacePrefix = TrackNamespace{{"live"}};
+  auto tracks = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      eventBase.getEventBase(),
+      filter->subscribeTracks(subTracks, subscriber)
+  ));
+  ASSERT_TRUE(tracks.hasValue());
+  EXPECT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_EQ(ended.get_future().wait_for(kRevalWait), std::future_status::ready);
 }
 
 TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {

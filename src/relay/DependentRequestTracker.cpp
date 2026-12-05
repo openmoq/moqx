@@ -130,7 +130,7 @@ void DependentRequestTracker::endChildBothWays(ChildRequest& child) {
     (void)consumer->publishDone(
         subscribe
             ? PublishDone{RequestID(0), PublishDoneStatusCode::INTERNAL_ERROR, 0, "publisher authorization ended"}
-            : PublishDone{RequestID(0), PublishDoneStatusCode::UNAUTHORIZED, 0, "subscriber authorization ended"}
+            : PublishDone{RequestID(0), PublishDoneStatusCode::EXPIRED, 0, "subscriber authorization expired"}
     );
   }
 }

@@ -383,15 +383,18 @@ A token with `moqt-reval` N (seconds, at least
 `min_revalidation_interval_seconds` and at most 365 days) and an `exp` stays good
 for an ongoing action only until it expires. Nothing else the relay validates can
 change while a token is live, so it does not poll: it arms one timer for the
-expiry and then ends only that action:
+expiry and then ends only that action. The peer whose token expired gets
+PUBLISH_DONE `EXPIRED` or a stream reset with `EXPIRED_AUTH_TOKEN`, depending on
+the action. Subscribers of an ended publication are still authorized, so they
+get `INTERNAL_ERROR`.
 
 | Action | What happens |
 |---|---|
-| `subscribe` | The relay unsubscribes and sends PUBLISH_DONE with status `UNAUTHORIZED` ("no longer authorized") for that subscription. |
-| `fetch` | The fetch is cancelled and its stream is reset with `EXPIRED_AUTH_TOKEN`, or with `CANCELLED` before draft 18, which has no code for an expired token. |
-| `subscribe_namespace` | The relay stops sending NAMESPACE updates for that subscription. The subscriber gets no explicit end message. Before draft 18, the PUBLISHes the subscription asked for also end with PUBLISH_DONE `UNAUTHORIZED`. |
-| `subscribe_tracks` | The relay ends that SUBSCRIBE_TRACKS and the PUBLISHes it sent the subscriber under it: each is unsubscribed and the subscriber gets PUBLISH_DONE `UNAUTHORIZED`. |
-| `publish_namespace` | The namespace is withdrawn from the relay, then the publisher is told: on draft 18 and later by resetting the request stream (`CANCELLED`, since the draft removed PUBLISH_NAMESPACE_CANCEL), before that by PUBLISH_NAMESPACE_CANCEL with `EXPIRED_AUTH_TOKEN`. The relay's SUBSCRIBEs to that publisher under the namespace are ended too: it unsubscribes and sends the tracks' subscribers PUBLISH_DONE `INTERNAL_ERROR`, since they are still authorized, so a publisher that ignores the cancel cannot keep feeding open subscriptions. A SUBSCRIBE that another live PUBLISH_NAMESPACE from the same session covers, such as one that re-announced the namespace, carries on. Tracks the publisher sent with PUBLISH end with their own `publish` authorization. |
+| `subscribe` | The relay unsubscribes and sends PUBLISH_DONE `EXPIRED` for that subscription. |
+| `fetch` | The fetch is cancelled and its stream is reset with `EXPIRED_AUTH_TOKEN`. Before draft 18 the reset uses `CANCELLED`, because those drafts do not have a code for an expired token. |
+| `subscribe_namespace` | The relay stops sending NAMESPACE updates for that subscription. On draft 18 and later it resets the request stream with `EXPIRED_AUTH_TOKEN`. Before draft 18 the request shares the control stream, and the subscriber does not get an end message. Before draft 18, the PUBLISHes the subscription asked for also end with PUBLISH_DONE `EXPIRED`. |
+| `subscribe_tracks` | The relay ends that SUBSCRIBE_TRACKS, resetting its request stream with `EXPIRED_AUTH_TOKEN`, and the PUBLISHes it sent the subscriber under it: each is unsubscribed and the subscriber gets PUBLISH_DONE `EXPIRED`. |
+| `publish_namespace` | The namespace is withdrawn from the relay, then the publisher is told: on draft 18 and later by resetting the request stream with `EXPIRED_AUTH_TOKEN`, before that by PUBLISH_NAMESPACE_CANCEL with `EXPIRED_AUTH_TOKEN`. The relay's SUBSCRIBEs to that publisher under the namespace are ended too: it unsubscribes and sends the tracks' subscribers PUBLISH_DONE `INTERNAL_ERROR`, since they are still authorized, so a publisher that ignores the cancel cannot keep feeding open subscriptions. A SUBSCRIBE that another live PUBLISH_NAMESPACE from the same session covers, such as one that re-announced the namespace, carries on. Tracks the publisher sent with PUBLISH end with their own `publish` authorization. |
 | `publish` | The relay unsubscribes from the publisher's track and sends the track's subscribers PUBLISH_DONE `INTERNAL_ERROR`, since they are still authorized. The publisher is not sent a separate error. |
 
 The session and every other action on it are left alone. An action is ended only
