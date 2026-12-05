@@ -152,6 +152,25 @@ TEST_F(CertificateReloaderTest, ListenerTopologyChangesDoNotInstallCertificates)
   EXPECT_EQ(second_->metadata(), original);
 }
 
+TEST_F(CertificateReloaderTest, ATopologyChangeLeavesAnInsecureListenerNotApplicable) {
+  CertificateReloader controller({
+      {"first", config::QuicStack::Mvfst, true, first_},
+      {"second", config::QuicStack::ProxygenQmux, false, nullptr},
+  });
+  auto candidate = config(b_);
+  candidate.listeners[1].tlsMode = config::Insecure{};
+  candidate.listeners.push_back(listener("third", config::QuicStack::Mvfst, b_));
+  const auto result = folly::coro::blockingWait(controller.reload(candidate));
+  EXPECT_EQ(result.status, "rejected");
+  ASSERT_EQ(result.listeners.size(), 2);
+  EXPECT_EQ(result.listeners[0].status, "not_applied");
+  EXPECT_EQ(result.listeners[0].error, "listener_change_requires_restart");
+  EXPECT_EQ(result.listeners[1].status, "not_applicable");
+  EXPECT_TRUE(result.listeners[1].error.empty());
+  EXPECT_FALSE(result.listeners[1].applied.has_value());
+  EXPECT_EQ(first_->metadata().generation, 1);
+}
+
 TEST_F(CertificateReloaderTest, LoadFailureReportsAppliedIdentityAndRetainsRunningConfig) {
   auto controller = reloader();
   auto running = config(a_);

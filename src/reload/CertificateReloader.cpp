@@ -101,8 +101,7 @@ CertificateReloader::reload(const config::Config& candidate) {
   if (topologyChanged) {
     out.status = "rejected";
     for (auto& r : out.listeners) {
-      if (r.status != "unsupported") {
-        r.status = "not_applied";
+      if (r.status == "not_applied") {
         r.error = "listener_change_requires_restart";
       }
     }
