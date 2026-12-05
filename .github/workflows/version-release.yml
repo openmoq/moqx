@@ -433,7 +433,7 @@ jobs:
           TAG_ARG=()
           [ "$MOX_REF" != "snapshot-latest" ] && TAG_ARG=(-DMOXYGEN_RELEASE_TAG="$MOX_REF")
           # Linux: $ORIGIN/../lib plus the bundle step below make the tarball run
-          # on noble / RHEL 9 / AL2023 unaided.
+          # on noble / AL2023 / Oracle Linux 10 unaided. Not EL9: its libstdc++ is too old.
           LINUX_ARGS=()
           if [ "$RUNNER_OS" = Linux ]; then
             LINUX_ARGS=(
@@ -494,7 +494,9 @@ jobs:
           # libboost_context: jammy=1.74, noble=1.83 — must bundle.
           # libunwind intentionally NOT bundled — disabled via
           # CMAKE_DISABLE_FIND_PACKAGE_LibUnwind to match moxygen portable.
+          # libatomic: a toolchain library, but absent from minimal images.
           for lib in \
+              libatomic.so.1 \
               libboost_context.so.1.74.0 \
               libgflags.so.2.2 \
               libsodium.so.23 \
@@ -527,13 +529,16 @@ jobs:
         run: |
           mkdir -p /tmp/moqx-smoke
           tar xzf "moqx-${{ matrix.platform }}.tar.gz" -C /tmp/moqx-smoke
+          # A clean image, so a library only the runner has fails here.
+          docker pull -q ubuntu:22.04
+          RUN=(docker run --rm -v /tmp/moqx-smoke:/opt/moqx:ro ubuntu:22.04)
           echo "==> ldd"
-          ldd /tmp/moqx-smoke/bin/moqx | tee /tmp/ldd.out
+          "${RUN[@]}" ldd /opt/moqx/bin/moqx | tee /tmp/ldd.out
           if grep -q "not found" /tmp/ldd.out; then
             echo "ERROR: missing shared libraries"
             exit 1
           fi
-          REPORTED=$(/tmp/moqx-smoke/bin/moqx --version 2>&1 || true)
+          REPORTED=$("${RUN[@]}" /opt/moqx/bin/moqx --version 2>&1 || true)
           echo "==> reported version: $REPORTED"
           case "$REPORTED" in
             *"$TAG"*) ;;

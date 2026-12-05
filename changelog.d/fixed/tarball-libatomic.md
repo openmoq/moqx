@@ -1,0 +1,1 @@
+- The `linux-amd64` and `linux-arm64` release tarballs include `libatomic.so.1`, so the relay starts on hosts without the `libatomic1` package, such as minimal Ubuntu and Debian images.
