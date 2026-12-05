@@ -103,6 +103,11 @@ A numeric setting where `0` means "off" takes its default only when the field is
 omitted, so resolve it with `value_or(<default>)` and let an explicit `0` through.
 `auth.min_revalidation_interval_seconds` works this way (default 10).
 
+When a new field has a default, a rule that compares it with another field should
+check only a value the operator wrote, or an upgrade can reject a config that was
+valid before. `auth.dpop_token_type` (default 17) must differ from `token_type`
+only when it is set.
+
 ### 4. Serialize it (`src/config/ConfigSerializer.h`)
 
 Add the field to the matching `serialize*()` helper. This walk is the single

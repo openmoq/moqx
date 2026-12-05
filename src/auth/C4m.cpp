@@ -7,6 +7,8 @@
 #include "auth/C4m.h"
 
 #include "auth/CborReader.h"
+#include "auth/CborWriter.h"
+#include "auth/CoseLabels.h"
 
 #include <catapult/crypto.hpp>
 #include <catapult/error.hpp>
@@ -20,37 +22,20 @@
 namespace openmoq::moqx::auth {
 namespace {
 
+using cbor::appendBytes;
+using cbor::appendHead;
+using cbor::appendInt;
+
 constexpr size_t kMaxTokenBytes = 65536;
+constexpr uint64_t kMaxDpopWindowSeconds = 86400;
 constexpr uint64_t kMaxAudiences = 16;
 constexpr uint64_t kMaxScopes = 1024;
 constexpr uint64_t kMaxNamespaceMatches = 32;
 constexpr int64_t kMinActionId = 1;
 constexpr int64_t kMaxActionId = 9;
 
-// CWT claim keys.
-constexpr int64_t kClaimIss = 1;
-constexpr int64_t kClaimSub = 2;
-constexpr int64_t kClaimAud = 3;
-constexpr int64_t kClaimExp = 4;
-constexpr int64_t kClaimNbf = 5;
-constexpr int64_t kClaimIat = 6;
-constexpr int64_t kClaimCti = 7;
-constexpr int64_t kClaimCatReplay = 308;
-constexpr int64_t kClaimCatVersion = 310;
 constexpr uint64_t kSupportedCatVersion = 1;
 constexpr int64_t kMoqtScopesKey = 0; // the only entry of the moqt claim map
-
-// COSE tags, header labels and algorithms.
-constexpr uint64_t kTagMac0 = 17;
-constexpr uint64_t kTagSign1 = 18;
-constexpr uint64_t kTagCwt = 61;
-constexpr int64_t kHeaderAlg = 1;
-constexpr int64_t kHeaderCrit = 2;
-constexpr int64_t kHeaderKid = 4;
-constexpr int64_t kHeaderType = 16;
-constexpr int64_t kAlgHmac256 = 5;
-constexpr int64_t kAlgEs256 = -7;
-constexpr uint64_t kEnvelopeElements = 4; // protected, unprotected, payload, tag
 
 constexpr size_t kMinHmacKeyBytes = 32;
 constexpr size_t kMaxHmacKeyBytes = 64;
@@ -78,38 +63,6 @@ void require(bool condition) {
   if (!condition) {
     malformed();
   }
-}
-
-// Writes a CBOR data item head (RFC 8949 section 3): the major type, then the argument in its
-// shortest big-endian form.
-void appendHead(std::string& out, uint8_t major, uint64_t value) {
-  const auto prefix = static_cast<uint8_t>(major << cbor::kMajorShift);
-  if (value < cbor::kAddlInfoDirectMax) {
-    out.push_back(static_cast<char>(prefix | value));
-    return;
-  }
-  const unsigned width = value <= 0xff ? 1 : value <= 0xffff ? 2 : value <= 0xffffffff ? 4 : 8;
-  const unsigned additional = width == 1   ? cbor::kAddlInfo1Byte
-                              : width == 2 ? cbor::kAddlInfo2Byte
-                              : width == 4 ? cbor::kAddlInfo4Byte
-                                           : cbor::kAddlInfo8Byte;
-  out.push_back(static_cast<char>(prefix | additional));
-  for (unsigned i = width; i > 0; --i) {
-    out.push_back(static_cast<char>(value >> ((i - 1) * 8)));
-  }
-}
-
-void appendInt(std::string& out, int64_t value) {
-  appendHead(
-      out,
-      value < 0 ? cbor::kMajorNegative : cbor::kMajorUnsigned,
-      value < 0 ? static_cast<uint64_t>(-(value + 1)) : static_cast<uint64_t>(value)
-  );
-}
-
-void appendBytes(std::string& out, std::string_view bytes, uint8_t major = cbor::kMajorByteString) {
-  appendHead(out, major, bytes.size());
-  out.append(bytes);
 }
 
 std::string cryptoInput(int64_t algorithm, std::string_view header, std::string_view payload) {
@@ -334,6 +287,10 @@ Grants readClaims(
   Grants grants;
   std::optional<std::chrono::system_clock::time_point> notBefore;
   bool hasInformationalClaims = false;
+  std::optional<DpopBinding> dpopBinding;
+  std::chrono::seconds dpopWindow = kDefaultDpopWindow;
+  bool dpopReplay = true; // catdpop jti absent: detect replay (the safer reading)
+  bool hasCatDpop = false;
   bool hasCti = false;
   for (uint64_t i = 0; i < count; ++i) {
     int64_t key = 0;
@@ -365,6 +322,39 @@ Grants readClaims(
         }
         grants.revalidateEvery = std::chrono::seconds(static_cast<int64_t>(value));
       }
+    } else if (key == kClaimCnf) {
+      uint64_t entries = 0;
+      require(reader.readMapLen(entries) && entries == 1);
+      int64_t method = 0;
+      std::string_view thumbprint;
+      require(reader.readInt(method) && reader.readByteString(thumbprint));
+      require(thumbprint.size() == 32);
+      if (method != kCnfCkt && method != kCnfJkt) {
+        unsupported(); // Only ckt (5) and jkt (323) confirmation methods.
+      }
+      dpopBinding = DpopBinding{
+          method == kCnfCkt ? DpopBinding::Kind::Ckt : DpopBinding::Kind::Jkt,
+          std::string(thumbprint)
+      };
+    } else if (key == kClaimCatDpop) {
+      uint64_t entries = 0;
+      require(reader.readMapLen(entries) && entries <= 2);
+      std::unordered_set<int64_t> dpopSeen;
+      for (uint64_t j = 0; j < entries; ++j) {
+        int64_t field = 0;
+        uint64_t value = 0;
+        require(reader.readInt(field) && dpopSeen.insert(field).second && reader.readUInt(value));
+        if (field == kCatDpopWindow) {
+          require(value >= 1 && value <= kMaxDpopWindowSeconds);
+          dpopWindow = std::chrono::seconds(value);
+        } else if (field == kCatDpopJti) {
+          require(value <= 1);
+          dpopReplay = value == 1;
+        } else {
+          unsupported();
+        }
+      }
+      hasCatDpop = true;
     } else if (key == kClaimCatVersion) {
       uint64_t version = 0;
       require(reader.readUInt(version));
@@ -413,6 +403,12 @@ Grants readClaims(
   }
   if (notBefore && *notBefore > now) {
     throw C4mError(AuthError::NotYetValid, "C4M token not yet valid");
+  }
+  if (hasCatDpop && !dpopBinding) {
+    unsupported(); // catdpop without cnf has no key to bind.
+  }
+  if (dpopBinding) {
+    grants.dpop = DpopRequirement{*dpopBinding, dpopWindow, dpopReplay};
   }
   if (grants.replayProtected &&
       (!grants.cti.has_value() || grants.expiresAt == std::chrono::system_clock::time_point::max()
@@ -473,15 +469,28 @@ std::string encodeClaims(const Grants& grants) {
           static_cast<unsigned>(!grants.audiences.empty()) +
           static_cast<unsigned>(grants.revalidateEvery.count() > 0) +
           static_cast<unsigned>(grants.cti.has_value()) +
-          static_cast<unsigned>(grants.replayProtected)
+          static_cast<unsigned>(grants.replayProtected) +
+          2 * static_cast<unsigned>(grants.dpop.has_value())
   );
+  if (grants.dpop) {
+    appendInt(out, kClaimCnf);
+    appendHead(out, cbor::kMajorMap, 1);
+    appendInt(out, grants.dpop->binding.kind == DpopBinding::Kind::Ckt ? kCnfCkt : kCnfJkt);
+    appendBytes(out, grants.dpop->binding.thumbprint);
+    appendInt(out, kClaimCatDpop);
+    appendHead(out, cbor::kMajorMap, 2);
+    appendInt(out, kCatDpopWindow);
+    appendInt(out, grants.dpop->window.count());
+    appendInt(out, kCatDpopJti);
+    appendInt(out, grants.dpop->detectReplay ? 1 : 0);
+  }
   if (grants.revalidateEvery.count() > 0) {
     appendInt(out, kC4mRevalidationClaim);
     appendInt(out, grants.revalidateEvery.count());
   }
   if (grants.cti) {
-    appendInt(out, 7);
-    appendHead(out, 2, grants.cti->size());
+    appendInt(out, kClaimCti);
+    appendHead(out, cbor::kMajorByteString, grants.cti->size());
     out += *grants.cti;
   }
   if (grants.replayProtected) {
@@ -489,8 +498,8 @@ std::string encodeClaims(const Grants& grants) {
         grants.expiresAt == std::chrono::system_clock::time_point::max()) {
       throw std::invalid_argument("catreplay requires cti and an expiry");
     }
-    appendInt(out, 308);
-    appendInt(out, 1);
+    appendInt(out, kClaimCatReplay);
+    appendInt(out, 1); // single connection
   }
   if (grants.issuer) {
     appendInt(out, kClaimIss);

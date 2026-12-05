@@ -344,10 +344,11 @@ services:
 | `allow_request_token_override` | `true` | Lets a token on a request count as one more candidate grant for that request, alongside the session's setup-token grants and `anonymous_claim`. If `false`, request tokens are ignored and authorization uses only the setup token grants and `anonymous_claim`. |
 | `audiences` | none | CWT `aud` values this relay accepts. When set, a token must carry `aud` (a string or array of strings) and at least one value must equal an entry, otherwise it is rejected. When omitted, any token carrying `aud` is rejected. Entries must be non-empty. |
 | `issuers` | none | CWT `iss` values this relay accepts. When set, a token must carry a matching `iss`. When omitted, `iss` is informational. Entries must be non-empty. |
+| `dpop_token_type` | `17` | AUTHORIZATION_TOKEN type carrying DPoP proofs for `cnf`-bound tokens. The draft does not register a type for proofs; this value is provisional, must fit in a QUIC variable integer, and must differ from `token_type` when set. A service whose `token_type` is already `17` stays valid without it, but cannot use DPoP until it sets a distinct value. Proofs count toward `max_tokens_per_message`. |
 | `min_revalidation_interval_seconds` | `10` | Smallest `moqt-reval` interval, in seconds, that tokens may request. A token with a shorter interval is rejected, and `0` rejects every token carrying a nonzero `moqt-reval` (the draft's "unable to revalidate" case). See [Revalidation](#revalidation-moqt-reval). |
 | `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims (a `cti` required by `catreplay` 1 is not informational and is accepted). Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
 | `replay_cache_size` | `131072` | How many `catreplay` 1 tokens this service remembers. Must be at least 1. See the note on replay state below the table. |
-| `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
+| `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` and `dpop_token_type`, counted together, a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. A DPoP-bound token therefore needs at least 2. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
 | `anonymous_claim` | empty | Statically-granted scopes applied to every request on this service, regardless of what token (if any) authenticated it. See [Anonymous Claim](#anonymous-claim) below. |
 
 The relay only verifies tokens; it does not call an external grant handler.
@@ -377,12 +378,16 @@ are enforced, including duplicate-key and timestamp-range checks. Integer
 NumericDates are supported; floating-point time values are rejected. Optional
 `catv` must be `1`. `catreplay` 1 (single connection) is enforced: the token must carry `cti` and
 `exp`, and is bound to the connection that first presents a validly signed copy;
-any other connection is refused until the token expires. State is held in
+any other connection is refused until the token expires. A token that is also
+DPoP-bound is bound only once its proof validates, so someone holding the token
+but not the key cannot claim the binding and lock the holder out. State is held in
 memory per service, is lost on restart, and is not shared between relays, so
 behind a load balancer a token is only refused by the relay process that first
 saw it. The relay remembers `replay_cache_size` tokens. When all of them are still
 unexpired, a new `catreplay` 1 token is refused until space frees up, so size the
-cache for the number of such tokens that can be live at once.
+cache for the number of such tokens that can be live at once. Seen DPoP proof `cti`s are kept
+in a second cache of the same size, which instead forgets the least recently used one when full,
+so a full one can let an old proof be replayed within its window.
 `catreplay` 2 is rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
 
 ### Revalidation (`moqt-reval`)
@@ -431,8 +436,25 @@ for a `publish` starts when PUBLISH_OK arrives, so a refused PUBLISH never gets
 one. A token that carries `moqt-reval` without `exp` never changes, so there is
 nothing to end. N may be an integer or a float; a fraction is dropped.
 
-DPoP (draft section 4) is not supported: tokens carrying `cnf` or `catdpop` are
-rejected.
+DPoP (draft section 4) is enforced for tokens carrying `cnf` with `ckt` (key 5,
+RFC 9679 COSE Key Thumbprint) or `jkt` (key 323, RFC 7638 JWK Thumbprint) and
+optional `catdpop` (`0` window seconds, default 300; `1` proof `cti` replay
+detection, on unless `0`). Such a token is not a bearer token: SETUP and every
+later action it would authorize, including actions covered by the session's
+setup grants, must carry a COSE_Sign1 proof in an AUTHORIZATION_TOKEN of type
+`dpop_token_type`. The proof must have `typ` `dpop-proof+cwt` and carry the
+client key in a `kccs` header; its key thumbprint must match `cnf`, `ath` must
+be the SHA-256 of the token as presented, `iat` must be within the window, and
+`actx` must name the exact action, namespace fields, and track name. With
+detection on, a proof `cti` is accepted once per token within its window for as
+long as the relay remembers it; that memory is in the process and bounded. The
+claim labels for `actx` and `ath` are unassigned; moqx uses the provisional
+private-use values -65539 and -65540, so until final labels are assigned,
+another implementation interoperates only if it uses the same values. Proofs
+may be signed with ES256, ES384 (P-384), or EdDSA (Ed25519); the proof's key
+type must match its `alg`, and a `cnf` thumbprint is computed over that key
+(`ckt`: RFC 9679, `jkt`: RFC 7638 and RFC 8037). Ed448 and other curves are not
+supported.
 `iss`/`sub`/`iat`/`cti` are informational and do not authenticate identities.
 The decoder accepts definite-length CBOR, at most 64 KiB per token, 1024 scopes,
 and 32 namespace fields per scope. Unsupported encodings are rejected.
@@ -510,6 +532,9 @@ moqx-issuer \
 value below its
 [`min_revalidation_interval_seconds`](#authentication-and-authorization), and
 rejects every nonzero value when that setting is 0.
+`--auth_dpop_window_seconds` must be 1 to 86400, the range the relay accepts.
+`--auth_dpop_key_file <pem>` binds the token to a client P-256, P-384, or Ed25519 key with `cnf`
+(`ckt`, or `jkt` with `--auth_dpop_jkt`) and `catdpop` (`--auth_dpop_window_seconds`).
 `--auth_replay_protect` adds `catreplay` 1 with a random `cti`. `--auth_issuer` adds an `iss`
 claim and `--auth_audience` (comma-separated for several audiences) adds an `aud` claim, for
 relays that configure `issuers`/`audiences`.
@@ -614,7 +639,8 @@ verified for HMAC tokens over MoQT draft 18 and WebTransport: the relay accepts
 a correctly scoped publisher, rejects a missing or wrong-scope token, and
 delivers media to a subscriber. Its legacy CAT4MOQ issuer/wrapper must not be
 assumed compatible: action IDs, claim labels, namespace matching, COSE tags, and
-MAC context have changed.
+MAC context have changed, and its DPoP proofs use the draft-01 JWT form, which
+this relay does not accept.
 
 ### Docker Usage
 

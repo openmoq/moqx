@@ -43,6 +43,8 @@ constexpr uint8_t kAddlInfoHalf = kAddlInfo2Byte;
 constexpr uint8_t kAddlInfoSingle = kAddlInfo4Byte;
 constexpr uint8_t kAddlInfoDouble = kAddlInfo8Byte;
 
+constexpr char kFalse = '\xf4';
+constexpr char kTrue = '\xf5';
 constexpr char kNull = '\xf6';
 constexpr char kEmptyMap = '\xa0';
 } // namespace cbor
@@ -140,6 +142,15 @@ public:
     default:
       return false;
     }
+  }
+
+  bool readBool(bool& out) {
+    // Match the whole initial byte: floats share the major type and could carry the same bits.
+    if (eof() || (data_[pos_] != cbor::kFalse && data_[pos_] != cbor::kTrue)) {
+      return false;
+    }
+    out = data_[pos_++] == cbor::kTrue;
+    return true;
   }
 
   bool readBytes(std::string_view& out) {

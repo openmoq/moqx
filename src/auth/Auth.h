@@ -49,6 +49,7 @@ public:
 
   bool enabled() const { return config_.enabled; }
   uint64_t tokenType() const { return config_.tokenType; }
+  uint64_t dpopTokenType() const { return config_.dpopTokenType; }
   bool requireSetupToken() const { return config_.requireSetupToken; }
   bool allowRequestTokenOverride() const { return config_.allowRequestTokenOverride; }
 
@@ -97,6 +98,29 @@ private:
   static bool reclaimReplayEntry(ReplayCache& replay, std::chrono::system_clock::time_point now);
   bool bindReplay(const Grants& grants, uint64_t connectionId) const;
 
+public:
+  // DPoP: keeps the grants whose cnf binding is satisfied by a valid proof among `params` for this
+  // exact action (draft-02 section 4.3). Grants without cnf pass through unchanged.
+  std::vector<Grants> applyDpop(
+      const std::vector<Grants>& grants,
+      const moxygen::Parameters& params,
+      const DpopContext& context,
+      uint64_t connectionId
+  ) const;
+
+private:
+  // True the first time a proof cti is seen within its window. now must be the time the proof's
+  // freshness was checked against, so a stall between the two checks cannot let a replay through.
+  bool noteProofCti(
+      const Grants& grants,
+      const std::string& cti,
+      std::chrono::system_clock::time_point expiresAt,
+      std::chrono::system_clock::time_point now
+  ) const;
+  // Seen proofs: token hash and cti -> when the proof goes stale. Sized by replay_cache_size.
+  mutable folly::Synchronized<
+      folly::EvictingCacheMap<std::string, std::chrono::system_clock::time_point>>
+      proofCtis_;
   mutable folly::Synchronized<ReplayCache> replay_;
 };
 
