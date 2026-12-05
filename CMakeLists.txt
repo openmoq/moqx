@@ -786,6 +786,7 @@ target_link_libraries(moqx_core PUBLIC
   # Workaround: wangle::wangle_acceptor_acceptor_core uses AsyncFdSocket from
   # FizzAcceptorHandshakeHelper but omits this dep from its cmake config.
   Folly::folly_io_async_fdsock_async_fd_socket
+  Folly::folly_synchronization_rcu
   moxygen::moxygen_moqclient
   OpenSSL::Crypto
   moqx_c4m
