@@ -21,7 +21,7 @@ The OpenMOQ Relay — a MoQT relay server based on
 (upstream: [facebookexperimental/moxygen](https://github.com/facebookexperimental/moxygen)).
 
 moqx relays [Media over QUIC Transport](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/)
-(MoQT), the protocol the IETF is standardizing. Publishers and subscribers
+(MoQT), a draft standard under the IETF MoQ WG. Publishers and subscribers
 connect to it over QUIC or WebTransport; it fans each object out to every
 subscriber, caches recent objects, and links with other relays into one
 network. Use it to deliver live media or other real-time data from publishers
