@@ -26,8 +26,13 @@ listener `moqt_versions`.
 
 ## Configuration Model
 
-MoQ Cluster negotiation is on by default. The optional top-level `cluster`
-block controls it:
+MoQ Cluster is the default peering method. `peering.method: fabric` starts
+the moq-fabric node instead, and this process does not negotiate MoQ Cluster.
+The two do not run in the same process. See [moq-fabric.md](moq-fabric.md) and
+[config.md](config.md#peering-method).
+
+The optional top-level `cluster` block controls MoQ Cluster when that method is
+selected:
 
 ```yaml
 cluster:

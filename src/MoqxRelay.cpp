@@ -7,6 +7,7 @@
  */
 
 #include "MoqxRelay.h"
+#include "peering/MoqPeeringParticipant.h"
 #include "relay/ChannelSubscriber.h"
 #include "relay/ClusterPath.h"
 #include "relay/CrossExecFilter.h"
@@ -26,7 +27,10 @@
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
 
+#include "SafeTrackName.h"
 #include "relay/SessionConfined.h"
+#include <moxygen/MoQVersions.h>
+#include <thread>
 
 namespace {
 constexpr uint8_t kDefaultUpstreamPriority = 128;
@@ -38,9 +42,99 @@ void launchUpdate(folly::Executor* exec, folly::coro::Task<void> task) {
   folly::coro::co_withExecutor(folly::getKeepAliveToken(exec), std::move(task)).start();
 }
 
+// Runs the function on the calling thread. A coroutine that does not hop
+// finishes before start() returns, so a subscriber can be paused before it is
+// removed.
+class CallingThreadExecutor final : public folly::Executor {
+public:
+  void add(folly::Func func) override { func(); }
+};
+
+CallingThreadExecutor& callingThreadExecutor() {
+  static CallingThreadExecutor exec;
+  return exec;
+}
+
+// The last subscriber leaving while a subgroup is open does not fire
+// forwardChanged: removal waits for onEmpty, and onEmpty waits for the
+// subgroup. Clear forward first so the publisher is paused while the stream
+// is still open. With no subgroup, removal fires onEmpty immediately, and
+// that path unsubscribes or sends the forward update itself.
+void dropForward(const std::shared_ptr<moxygen::MoQForwarder::Subscriber>& subscriber) {
+  if (!subscriber || subscriber->passive || !subscriber->shouldForward || !subscriber->forwarder) {
+    return;
+  }
+  // A subscriber with no subgroup of its own can still be the last reader of a
+  // publisher subgroup that is keeping onEmpty waiting. Pause that publisher.
+  // Someone else still forwarding does not need a pause from this removal.
+  const bool lastForwarding = subscriber->forwarder->numForwardingSubscribers() == 1;
+  if (subscriber->subgroups.empty() && !lastForwarding) {
+    return;
+  }
+  moxygen::RequestUpdate update;
+  update.forward = false;
+  folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(callingThreadExecutor()),
+      subscriber->requestUpdate(std::move(update))
+  )
+      .start();
+}
+
+class ClearForwardOnUnsubscribe : public moxygen::SubscriptionHandle {
+public:
+  explicit ClearForwardOnUnsubscribe(std::shared_ptr<moxygen::MoQForwarder::Subscriber> inner)
+      : inner_(std::move(inner)) {
+    if (inner_ && inner_->hasSubscribeOk()) {
+      setSubscribeOk(inner_->subscribeOk());
+    }
+  }
+
+  void unsubscribe(moxygen::ResetStreamErrorCode code) override {
+    if (!inner_) {
+      return;
+    }
+    auto inner = std::move(inner_);
+    dropForward(inner);
+    inner->unsubscribe(code);
+  }
+
+  void cancelFill(moxygen::RequestID id, moxygen::ResetStreamErrorCode code) override {
+    if (inner_) {
+      inner_->cancelFill(id, code);
+    }
+  }
+
+  folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
+    if (!inner_) {
+      co_return folly::makeUnexpected(moxygen::RequestError{
+          update.requestID,
+          moxygen::RequestErrorCode::INTERNAL_ERROR,
+          "unsubscribed"
+      });
+    }
+    co_return co_await inner_->requestUpdate(std::move(update));
+  }
+
+private:
+  std::shared_ptr<moxygen::MoQForwarder::Subscriber> inner_;
+};
+
+std::shared_ptr<moxygen::SubscriptionHandle>
+pauseOnUnsubscribe(std::shared_ptr<moxygen::SubscriptionHandle> handle) {
+  auto subscriber = std::dynamic_pointer_cast<moxygen::MoQForwarder::Subscriber>(handle);
+  if (!subscriber) {
+    return handle;
+  }
+  return std::make_shared<ClearForwardOnUnsubscribe>(std::move(subscriber));
+}
+
 // Free coroutines, not inline lambdas — captures would dangle past suspension.
 folly::coro::Task<void>
 doSubscribeUpdate(std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle, bool forward) {
+  // PUBLISH handles carry no SUBSCRIBE_OK. requestUpdate cannot name one.
+  if (!handle || !handle->hasSubscribeOk()) {
+    co_return;
+  }
   auto res = co_await handle->requestUpdate(moxygen::RequestUpdate{
       .requestID = moxygen::RequestID(0),
       .existingRequestID = handle->subscribeOk().requestID,
@@ -55,6 +149,9 @@ folly::coro::Task<void> doNewGroupRequestUpdate(
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
     uint64_t group
 ) {
+  if (!handle || !handle->hasSubscribeOk()) {
+    co_return;
+  }
   XLOG(DBG4) << "Sending NEW_GROUP_REQUEST update: " << group;
   moxygen::RequestUpdate update;
   update.requestID = moxygen::RequestID(0);
@@ -603,6 +700,131 @@ void MoqxRelay::doPublishNamespaceDone(
   }
 }
 
+namespace {
+
+// Run callbacks already queued on evb. A session evb in tests is driven by the
+// caller and is not looping; a background evb is.
+void drainEvb(folly::EventBase* evb) {
+  if (!evb) {
+    return;
+  }
+  if (evb->inRunningEventBaseThread()) {
+    evb->loopOnce();
+    return;
+  }
+  if (evb->isRunning()) {
+    evb->runInEventBaseThreadAndWait([] {});
+    return;
+  }
+  const auto loopThread = evb->getLoopThreadId();
+  if (loopThread == std::this_thread::get_id() || loopThread == std::thread::id{}) {
+    evb->loopOnce();
+    return;
+  }
+  evb->runInEventBaseThreadAndWait([] {});
+}
+
+} // namespace
+
+MoqxRelay::~MoqxRelay() {
+  releaseFabricPublications();
+  // The namespace tree, the tracks tree, and the peering fallback keep the
+  // fabric participant alive. Dropping its ingress filters posts deletes and
+  // subscriber resets onto other executors, and those resets hop back here.
+  // Drain them before this executor, and the delivery thread, are destroyed.
+  std::vector<std::shared_ptr<MoqPeeringParticipant>> held;
+  auto collect = [&](const Participant& participant) {
+    auto peering = std::dynamic_pointer_cast<MoqPeeringParticipant>(participant.subscriber);
+    if (!peering) {
+      return;
+    }
+    for (const auto& existing : held) {
+      if (existing == peering) {
+        return;
+      }
+    }
+    held.push_back(std::move(peering));
+  };
+  auto gather = [&] {
+    namespaceTree_.walkTree(
+        [&](std::string_view, const NamespaceNode& node) {
+          node.forEachSubscriber([&](const Participant& participant, const auto&) {
+            collect(participant);
+          });
+          node.forEachPublish([&](const std::string&, const Participant& participant) {
+            collect(participant);
+          });
+        },
+        [] {}
+    );
+    tracksTree_.forEachSubscriber(collect);
+    if (peeringFallback_) {
+      collect(*peeringFallback_);
+    }
+    for (auto& peering : held) {
+      peering->releaseState(/*stopDelivery=*/false);
+    }
+    registry_.removeIf([](const SubscriptionRegistry::EntryView&) { return true; });
+    peeringFallback_.reset();
+    tracksTree_.clear();
+    namespaceTree_.clear();
+    // This thread's local forwarders. Dropping one can queue a reset on the
+    // subscriber's executor; that reset is drained below, while relayExec_ lives.
+    tlForwarders_.reset();
+  };
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(gather));
+  } else {
+    gather();
+  }
+  tlForwarders_.reset();
+  if (relayEvb_) {
+    drainEvb(relayEvb_);
+  }
+  auto stopDelivery = [&] {
+    for (auto& peering : held) {
+      // relay_.lock() fails during ~MoqxRelay, so drop this thread's forwarders
+      // here, while the delivery event base and this executor are both alive.
+      if (auto* evb = peering->publisherEvb()) {
+        evb->runInEventBaseThreadAndWait([this] { clearLocalForwarders(); });
+        evb->runInEventBaseThreadAndWait([] {});
+      }
+      peering->stopDeliveryThread();
+    }
+  };
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(stopDelivery));
+    relayEvb_->runInEventBaseThreadAndWait([] {});
+  } else {
+    stopDelivery();
+  }
+  held.clear();
+  if (relayEvb_) {
+    drainEvb(relayEvb_);
+  }
+}
+
+void MoqxRelay::releaseFabricPublications() {
+  auto drop = [this] {
+    registry_.removeIf([](const SubscriptionRegistry::EntryView& entry) {
+      if (!entry.upstream) {
+        return false;
+      }
+      // Cluster peers also set fromPeering, and they carry relay hops. Fabric
+      // publications are the ones whose handle is bound to this relay.
+      const auto& routing = entry.upstream->routing;
+      return routing.fromPeering && !routing.relayHops;
+    });
+  };
+  // Run the drop on the relay executor when there is one, so an ExecBound
+  // release posts while that executor can still drain it.
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(drop));
+    return;
+  }
+  drop();
+}
+
 void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
   XDCHECK(onRelayExec());
   XLOG(DBG1) << __func__ << " ftn=" << ftn;
@@ -623,6 +845,73 @@ void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
       XLOG(DBG1) << "Publisher terminated with no subscribers, cleaning up " << ftn;
     }
   }
+}
+
+void MoqxRelay::bindSessionExecutor(
+    folly::Executor* exec,
+    std::shared_ptr<folly::Executor> keep,
+    bool inlineOnCaller
+) {
+  if (!exec || relayExec_) {
+    return;
+  }
+  std::vector<folly::Function<void()>> pending;
+  {
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    if (sessionExec_) {
+      return;
+    }
+    ownedSessionExec_ = std::move(keep);
+    sessionExec_ = exec;
+    if (inlineOnCaller) {
+      sessionThread_ = std::this_thread::get_id();
+    }
+    pending = std::move(pendingOnRelay_);
+  }
+  for (auto& queued : pending) {
+    if (inlineOnCaller) {
+      queued();
+    } else {
+      exec->add(std::move(queued));
+    }
+  }
+}
+
+bool MoqxRelay::runsRelayWorkInline() const {
+  if (relayExec_) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(sessionExecMu_);
+  if (!sessionExec_) {
+    return true;
+  }
+  return sessionThread_ && *sessionThread_ == std::this_thread::get_id();
+}
+
+void MoqxRelay::deferOnRelay(folly::Function<void()> fn) {
+  // Peering callbacks arrive on a peering thread. runInLoop() is only valid on
+  // the EventBase thread, so a foreign caller has to use the thread-safe hop.
+  if (relayExec_) {
+    relayExec_->add(std::move(fn));
+    return;
+  }
+  folly::Executor* exec = nullptr;
+  bool inlineHere = false;
+  {
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    if (!sessionExec_) {
+      // No session thread yet. Queue instead of touching relay state here.
+      pendingOnRelay_.push_back(std::move(fn));
+      return;
+    }
+    exec = sessionExec_;
+    inlineHere = sessionThread_ && *sessionThread_ == std::this_thread::get_id();
+  }
+  if (inlineHere) {
+    fn();
+    return;
+  }
+  exec->add(std::move(fn));
 }
 
 // Validates a publish namespace against allowedNamespacePrefix_ (UNINTERESTED)
@@ -674,11 +963,36 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
 
 // Called from LocalPublishFilter::publish() on publisherExec. Creates the publisher's
 // local forwarder and sets up the publisher forwarder on relayExec_.
+bool MoqxRelay::trackServedBy(const FullTrackName& ftn, SessionId session) const {
+  XDCHECK(onRelayExec());
+  if (!registry_.exists(ftn)) {
+    return false;
+  }
+  // No upstream yet: the first subscribe is in flight and is the one that will
+  // pull this track. A different session is a publisher we still replace.
+  // Callers apply this only to the fabric participant. A client or cluster
+  // publish in that window replaces the forwarder and moves the subscribers over.
+  auto upstream = registry_.upstreamSessionId(ftn);
+  return !upstream || *upstream == session;
+}
+
 Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
     PublishRequest pub,
     std::shared_ptr<Publisher::SubscriptionHandle> handle,
     const Participant& publisher
 ) {
+  // Only the fabric participant. Cluster peers also set fromPeering, and they
+  // negotiate relay hops; their PUBLISH still replaces. The fabric participant's
+  // injected PUBLISH must not evict the pull it just started.
+  const auto& routing = publisher.info->routing;
+  if (routing.fromPeering && !routing.relayHops && onRelayExec() &&
+      trackServedBy(pub.fullTrackName, publisher.info->sessionId)) {
+    return folly::makeUnexpected(PublishError{
+        pub.requestID,
+        PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric track already served"
+    });
+  }
   if (auto err = validatePublishNamespace(
           pub.fullTrackName,
           pub.requestID,
@@ -805,6 +1119,17 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     ForwarderRef publisherRef
 ) {
   const auto publisherId = publisher.info->sessionId;
+  // Only the fabric participant. Cluster peers also set fromPeering, and they
+  // negotiate relay hops; their PUBLISH still replaces. The fabric participant's
+  // injected PUBLISH must not evict the pull it just started.
+  const auto& routing = publisher.info->routing;
+  if (routing.fromPeering && !routing.relayHops && trackServedBy(pub.fullTrackName, publisherId)) {
+    return folly::makeUnexpected(PublishError{
+        pub.requestID,
+        PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric track already served"
+    });
+  }
   std::shared_ptr<MoQForwarder> chainForwarder;
   if (mode() != Mode::LocalForwarder) {
     // Strong ref to forwarder is allowed in non-LF modes
@@ -901,9 +1226,9 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     }
   }
 
-  // Forward if a direct subscriber is forwarding, or for any TRACK_FILTER subscriber
-  // (PropertyRanking needs objects to evaluate property values for ranking).
-  // When subscribers join later via subscribeNamespace, forwardChanged() sends REQUEST_UPDATE.
+  // Forward if a direct subscriber is forwarding, or any TRACK_FILTER subscriber
+  // needs objects to rank. When subscribers join later, forwardChanged() sends
+  // REQUEST_UPDATE.
   bool shouldForward = (nForwardingSubscribers > 0) || hasTrackFilterSub;
 
   // Wake any SUBSCRIBE that's parked waiting for this exact track (draft 18+
@@ -1466,13 +1791,15 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
   // Only a PUBLISH or BOTH subscription made a tracks entry to remove.
@@ -1510,21 +1837,22 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeTracks(trackNamespacePrefix_, session_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeTracks(trackNamespacePrefix_, session_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
 };
 
 namespace {
 
-// Records ingested objects for one subgroup; the group ID is fixed at
-// beginSubgroup, so only the object ID varies per call.
+// Records ingested objects for one subgroup. The group id is fixed at beginSubgroup.
 class RelayIngestSubgroupFilter : public moxygen::SubgroupConsumerFilter {
 public:
   RelayIngestSubgroupFilter(
@@ -2028,6 +2356,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
   for (auto& match : trackMatches) {
     if (!addSubscriberAndPublish(requester, match.forwarder, subTracks.forward, /*pinned=*/true)) {
       XLOG(ERR) << "addSubscriberAndPublish failed for " << match.ftn;
+      continue;
     }
   }
 
@@ -2381,8 +2710,7 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
       [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
       [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
-        upstream =
-            namespaceTree_.findPublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
+        upstream = resolvePublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
         if (!upstream) {
           return std::nullopt;
         }
@@ -2515,7 +2843,14 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     if (auto err = checkRangeNotInPast(readyFwd, subReq, subscriber.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(readyFwd, subscriber.sessionId, subReq, std::move(consumer));
+
+    // The forwarder is still here because a subgroup stayed open after the previous
+    // subscriber left. Clear forward before removal on this handle too.
+    auto attached = attachSubscriber(readyFwd, subscriber.sessionId, subReq, std::move(consumer));
+    if (attached.hasError()) {
+      co_return folly::makeUnexpected(std::move(attached.error()));
+    }
+    co_return pauseOnUnsubscribe(std::move(attached.value()));
   }
 
   // This thread owns setup. The claim stays open until the tail, so same-thread attachers
@@ -2607,7 +2942,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
   if (subReq.fill) {
     sub->requestFill(subReq.requestID, *subReq.fill, attach.fillLargest);
   }
-  co_return sub;
+  co_return pauseOnUnsubscribe(std::move(sub));
 }
 
 // === End multi-iothread subscribe helpers ===
@@ -2664,8 +2999,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
       [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
       [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
-        upstream =
-            namespaceTree_.findPublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
+        upstream = resolvePublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
         if (!upstream) {
           return std::nullopt;
         }
@@ -2733,7 +3067,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     if (fill) {
       subscriber->requestFill(clientRequestID, *fill, ok.largest);
     }
-    co_return subscriber;
+    co_return pauseOnUnsubscribe(std::move(subscriber));
 
   } else {
     auto sub = co_await std::get<folly::coro::Task<SubscriptionRegistry::SubsequentSubscriber>>(
@@ -2753,7 +3087,11 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     if (auto err = checkRangeNotInPast(*forwarder, subReq, requester.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(*forwarder, requester.sessionId, subReq, std::move(consumer));
+    auto attached = attachSubscriber(*forwarder, requester.sessionId, subReq, std::move(consumer));
+    if (attached.hasError()) {
+      co_return folly::makeUnexpected(std::move(attached.error()));
+    }
+    co_return pauseOnUnsubscribe(std::move(attached.value()));
   }
 }
 
@@ -3043,12 +3381,23 @@ void MoqxRelay::forwardChangedImpl(
   if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
-  if (!upstreamView->isReady) {
-    // Ignore: it's the first subscriber, forward update not needed
+  // A subscribe still in flight already carries this forward value. A PUBLISH
+  // may already have been answered with forward=false, and that publisher stays
+  // paused until REQUEST_UPDATE turns forwarding on.
+  if (!upstreamView->isReady && !upstreamView->isPublish) {
     return;
   }
   if (!upstreamView->upstreamLive) {
     XLOG(DBG4) << "Ignoring forward change for " << ftn << " - publisher terminated";
+    return;
+  }
+  // A subscribe upstream is removed from onEmpty once nobody is left, so
+  // forward=false would be a second request on the same handle. It also pauses
+  // a publisher that keeps writing into the open subgroup: the next object
+  // cancels that subgroup, and a subscriber that joins afterward is answered
+  // but receives no objects. Publish upstreams still pause below; onEmpty
+  // unsubscribes a subscribe.
+  if (!forward && !upstreamView->isPublish) {
     return;
   }
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;
@@ -3380,6 +3729,20 @@ void MoqxRelay::dumpState(RelayStateVisitor& visitor) const {
   }
 }
 
+std::optional<Participant>
+MoqxRelay::resolvePublisher(const TrackNamespace& ns, const RouteExclusion& exclusion) {
+  if (auto publisher = namespaceTree_.findPublisher(ns, exclusion)) {
+    return publisher;
+  }
+  if (!peeringFallback_) {
+    return std::nullopt;
+  }
+  if (exclusion.session && *exclusion.session == peeringFallback_->info->sessionId) {
+    return std::nullopt;
+  }
+  return peeringFallback_;
+}
+
 // Parks (at most once) until a publisher resolves for ftn or `timeout` elapses. A wake
 // is only a hint: if the publisher is gone again by the time we resume, the caller's
 // ordinary no-publisher path reports it.
@@ -3389,7 +3752,11 @@ folly::coro::Task<std::optional<SubscribeError>> MoqxRelay::rendezvousWithPublis
 ) {
   const auto& ftn = subReq.fullTrackName;
 
-  if (registry_.exists(ftn) || namespaceTree_.findPublisher(ftn.trackNamespace)) {
+  // A peering fallback can accept the subscribe now and pull the track. Waiting
+  // here would drop that interest if the publisher starts on another relay
+  // only after this timeout.
+  if (registry_.exists(ftn) || namespaceTree_.findPublisher(ftn.trackNamespace) ||
+      peeringFallback_) {
     co_return std::nullopt;
   }
 

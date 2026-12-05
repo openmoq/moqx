@@ -7,6 +7,7 @@
 #include "MoqxRelayContext.h"
 #include "MoqxRelaySession.h"
 #include "logging/access/MoQSessionAccessLog.h"
+#include "peering/MoqPeeringBackend.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/AuthFilters.h"
 #include "relay/ExecutorCheck.h"
@@ -39,10 +40,14 @@ MoqxRelayContext::MoqxRelayContext(
     const std::string& relayID,
     bool useRelayThread,
     bool useLocalForwarders,
-    std::optional<config::ClusterConfig> cluster
+    std::optional<config::ClusterConfig> cluster,
+    std::shared_ptr<peering::MoqPeeringRuntime> moqPeering
 )
     : relayID_(relayID), cluster_(cluster), useRelayThread_(useRelayThread),
       useLocalForwarders_(useLocalForwarders) {
+  if (moqPeering) {
+    moqPeering_ = std::make_shared<MoqPeeringCore>(std::move(moqPeering));
+  }
   for (const auto& [name, svc] : services) {
     // A throw here unwinds the services built so far; none has been started.
     try {
@@ -53,9 +58,38 @@ MoqxRelayContext::MoqxRelayContext(
     }
   }
 
+  if (moqPeering_) {
+    moqPeering_->arm();
+  }
+
   // Lets tests route on the constructing thread; the I/O threads get theirs from
   // installServiceViews().
   *tlServiceView_ = buildView(*services_.rlock());
+}
+
+MoqxRelayContext::~MoqxRelayContext() {
+  if (moqPeering_) {
+    moqPeering_->disarm();
+  }
+}
+
+std::optional<peering::PeeringStatus> MoqxRelayContext::moqPeeringStatus() const {
+  if (!moqPeering_) {
+    return std::nullopt;
+  }
+  return moqPeering_->status();
+}
+
+folly::coro::Task<PeerAdminResult> MoqxRelayContext::executePeerAdminOp(PeerAdminOp op) {
+  if (!moqPeering_) {
+    co_return PeerAdminResult{
+        .error = PeerAdminResult::Error::Unsupported,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "peering method is cluster"
+    };
+  }
+  co_return moqPeering_->execute(std::move(op));
 }
 
 std::vector<std::shared_ptr<MoQExtension>> MoqxRelayContext::makeServerExtensions() const {
@@ -163,7 +197,7 @@ MoqxRelayContext::stageService(const std::string& name, const config::ServiceCon
 }
 
 std::unique_ptr<MoqxRelayContext::ServiceEntry>
-MoqxRelayContext::prepareService(const std::string& name, const config::ServiceConfig& svc) const {
+MoqxRelayContext::prepareService(const std::string& name, const config::ServiceConfig& svc) {
   // The relay's own thread, or none in single-thread mode. Local forwarders need a relay
   // EventBase; without one they stay off.
   auto relayThread =
@@ -180,9 +214,23 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
       MoqxRelay::kDefaultIdleTimeout,
       MoqxRelay::kDefaultActivityThreshold
   );
-  auto peering = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
-  relay->setPeering(peering.get());
-  relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
+  // A service added after startup already has an I/O thread. Initial services
+  // are bound later, from installServiceViews, once that thread exists.
+  if (!evb && ioEvbs_.size() == 1) {
+    auto sessionExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(ioEvbs_[0]);
+    relay->bindSessionExecutor(sessionExec.get(), sessionExec, false);
+  }
+  std::unique_ptr<PeeringBackend> peering;
+  if (moqPeering_) {
+    moqPeering_->addRelay(relay);
+    peering = std::make_unique<MoqPeeringBackend>(relay, moqPeering_);
+    relay->setPeering(peering.get());
+  } else {
+    auto moqt = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
+    relay->setPeering(moqt.get());
+    relay->setReciprocalPeerHandler(moqt->reciprocalMoqtPeerHandler());
+    peering = std::move(moqt);
+  }
   return std::make_unique<ServiceEntry>(
       name,
       svc,
@@ -679,6 +727,12 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
     activeSessions = (co_await statsRegistry_->aggregateAsync()).moqActiveSessions;
   }
   visitor.onRelayBegin(relayID_, activeSessions);
+  if (moqPeering_) {
+    visitor.onMoqPeering(moqPeeringStatus());
+  } else {
+    visitor.onClusterPeering(cluster_.has_value(), getRelayHopID());
+  }
+  visitor.onServicesBegin();
 
   // Copied before the first hop below; the lock is not held across it.
   auto services = snapshotServices();
@@ -695,7 +749,9 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
         exec ? exec : static_cast<folly::Executor*>(workerEvb_),
         dumpOnOwner(service.relay, &rv)
     );
-    co_await reportPeers(*service.peering, service.upstreamList, visitor, rv);
+    if (!moqPeering_) {
+      co_await reportPeers(*service.peering, service.upstreamList, visitor, rv);
+    }
     visitor.onServiceEnd();
   }
   visitor.onRelayEnd();
@@ -754,6 +810,16 @@ void MoqxRelayContext::installServiceViews(
   XCHECK(ioEvbs_.empty()) << "installServiceViews must run only once";
   for (const auto& ka : evbs) {
     ioEvbs_.push_back(ka.get());
+  }
+  // Single-thread mode has one I/O thread and no relay executor. Publish that
+  // thread's executor before sessions are accepted, and move peering work that
+  // arrived during startup onto it.
+  if (!useRelayThread_) {
+    XCHECK_EQ(evbs.size(), 1u);
+    auto sessionExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(evbs[0].get());
+    for (auto* entry : entries()) {
+      entry->relay->bindSessionExecutor(sessionExec.get(), sessionExec, false);
+    }
   }
   folly::coro::blockingWait(installServiceViewsAsync(evbs));
 }

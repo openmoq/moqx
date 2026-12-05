@@ -12,6 +12,7 @@
 #include "admin/ConfigHandler.h"
 #include "admin/ConnectionLogsHandler.h"
 #include "admin/MetricsHandler.h"
+#include "admin/PeeringHandler.h"
 #include "admin/QLogCaptureHandler.h"
 #include "admin/ReloadHandler.h"
 #include "admin/ReopenLogsHandler.h"
@@ -22,6 +23,7 @@
 #include "logging/LogSetup.h"
 #include "logging/access/AccessLogSetup.h"
 #include "moqx/Version.h"
+#include "peering/MoqPeeringRuntime.h"
 #include "reload/ConfigReloader.h"
 #include "stats/StatsRegistry.h"
 
@@ -109,6 +111,21 @@ private:
   reload::ConfigReloader* reloader_{nullptr};
 };
 
+void logPeering(peering::PeeringLogLevel level, const char* message) {
+  const std::string text = message ? message : "";
+  switch (level) {
+  case peering::PeeringLogLevel::Warning:
+    XLOG(WARNING) << text;
+    break;
+  case peering::PeeringLogLevel::Error:
+    XLOG(ERR) << text;
+    break;
+  case peering::PeeringLogLevel::Info:
+    XLOG(INFO) << text;
+    break;
+  }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -194,6 +211,23 @@ int main(int argc, char* argv[]) {
   SignalHandler signalHandler(&evb, accessLog);
 
   // === 4. Initialize resources ===
+  // One peering method per process. moq-fabric binds its UDP port here, before
+  // listeners, so a failure exits without accepting MoQT sessions.
+  std::shared_ptr<peering::MoqPeeringRuntime> peeringRuntime;
+  if (config.peeringMethod == cfg::PeeringMethod::MoqPeering) {
+    if (!config.moqPeering) {
+      std::cerr << "Error: peering.method is fabric but it has no configuration\n";
+      return 1;
+    }
+    peering::MoqPeeringRuntime::setLogger(&logPeering);
+    try {
+      peeringRuntime = std::make_shared<peering::MoqPeeringRuntime>(*config.moqPeering);
+    } catch (const std::exception& ex) {
+      std::cerr << "Error: failed to start moq-fabric: " << ex.what() << "\n";
+      return 1;
+    }
+  }
+
   quicReuseportSetEnabled(config.mvfstBpfSteering);
 
   // waitForAll: workers loop at exit until the EVB is idle, so a closing QUIC
@@ -218,7 +252,8 @@ int main(int argc, char* argv[]) {
         config.relayID,
         config.useRelayThread,
         config.useLocalForwarders,
-        config.cluster
+        config.cluster,
+        peeringRuntime
     );
   } catch (const std::exception& e) {
     // An unreadable upstream CA throws here, before any thread starts.
@@ -281,6 +316,12 @@ int main(int argc, char* argv[]) {
   }
   admin::registerTrackMetricsRoute(adminServer, context, trackLimits);
   admin::registerConfigRoute(adminServer, *reloader);
+  admin::registerPeeringRoutes(
+      adminServer,
+      config.peeringMethod,
+      config.cluster ? std::optional<uint64_t>(config.cluster->hopID) : std::nullopt,
+      context
+  );
   admin::registerConnectionLogsRoutes(adminServer, config.logging);
   admin::registerQLogCaptureRoutes(adminServer, qlogCapture, qlogConfig ? qlogConfig->dir : "");
   admin::registerReopenLogsRoute(adminServer, accessLog);
@@ -367,6 +408,10 @@ int main(int argc, char* argv[]) {
   // === 13. Clean up resources ===
   // Stop admin last — allows a final metrics scrape during drain.
   adminServer.stop();
+  // stop() already cleared the moq-fabric callback. Drop the runtime while the
+  // context still holds the backend, so a callback that already entered can finish
+  // and the peering threads join before the IO pool drains.
+  peeringRuntime.reset();
   reloader.reset();
 
   // Stop servers before joining the IO pool — stop() needs worker EVBs alive,

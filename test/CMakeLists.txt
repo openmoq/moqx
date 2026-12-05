@@ -97,6 +97,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelayStateTests.cpp
     MoqxRelayRendezvousTests.cpp
     MoqxRelayTestModes.cpp
+    peering/PeeringAnnounceTest.cpp
     MoqxTrackFilterTest.cpp
     MoqxNamespaceTooLargeTest.cpp
     MoqxRelayContextTest.cpp
@@ -154,6 +155,8 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/ExecBoundTest.cpp
     relay/RouteCodecTest.cpp
     relay/SessionParticipantTest.cpp
+    peering/PeerJsonTest.cpp
+    peering/PeeringObjectTest.cpp
   LIBS
     moqx_core
     moqx_cache

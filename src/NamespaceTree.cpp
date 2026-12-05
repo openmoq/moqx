@@ -121,6 +121,17 @@ NamespaceTree::findPublisher(const TrackNamespace& ns, const RouteExclusion& exc
   return route ? std::optional(route->participant) : std::nullopt;
 }
 
+std::optional<Participant> NamespaceTree::findLocalPublisher(const TrackNamespace& ns) const {
+  for (const auto* node = findRouteNode(ns); node; node = node->parent_) {
+    for (const auto* route : node->rankedRoutes()) {
+      if (!route->fromPeering && route->participant.publisher) {
+        return route->participant;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 const NamespaceTree::NamespaceNode::Route*
 NamespaceTree::NamespaceNode::findRoute(SessionId sessionId) const {
   auto it = std::find_if(routes_.begin(), routes_.end(), [&](const Route& r) {

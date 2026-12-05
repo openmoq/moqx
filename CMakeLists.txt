@@ -350,6 +350,272 @@ add_library(moqx_warnings INTERFACE)
 target_compile_options(moqx_warnings INTERFACE
   -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 
+# --- moq-fabric --------------------------------------------------------------
+# A static archive. moq-fabric's picoquic is linked into one relocatable
+# object and every symbol except MoqPeeringRuntime is made local, so this copy
+# stays separate from the picoquic moxygen links into the relay. Objects are
+# built hidden and position-independent.
+set(MOQ_FABRIC_BUILD_TESTS OFF CACHE BOOL "Build moq-fabric tests")
+set(MOQ_FABRIC_BUILD_EXAMPLES OFF CACHE BOOL "Build moq-fabric examples")
+set(MOQ_FABRIC_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../moq-fabric" CACHE PATH
+    "Local moq-fabric checkout. Used when that directory contains CMakeLists.txt.")
+
+set(_moqx_peering_src "")
+if(EXISTS "${MOQ_FABRIC_SOURCE_DIR}/CMakeLists.txt")
+  set(_moqx_peering_src "${MOQ_FABRIC_SOURCE_DIR}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../ws-media10x/moq-fabric/CMakeLists.txt")
+  set(_moqx_peering_src "${CMAKE_CURRENT_SOURCE_DIR}/../../ws-media10x/moq-fabric")
+endif()
+
+# spdlog 1.17 does not compile against the fmt folly already provides. Bundle
+# fmt inside spdlog, and add that target before moq-fabric so the library
+# keeps it instead of switching on SPDLOG_FMT_EXTERNAL.
+set(SPDLOG_FMT_EXTERNAL OFF CACHE BOOL
+    "Bundle fmt inside the moq-fabric library" FORCE)
+CPMAddPackage("gh:gabime/spdlog@1.17.0")
+
+if(_moqx_peering_src)
+  message(STATUS "moq-fabric: using ${_moqx_peering_src}")
+  CPMAddPackage(
+    NAME moq-fabric
+    SOURCE_DIR "${_moqx_peering_src}"
+  )
+else()
+  message(STATUS "moq-fabric: fetching ${MOQ_FABRIC_REPOSITORY}@${MOQ_FABRIC_REV}")
+  CPMAddPackage(
+    NAME moq-fabric
+    GITHUB_REPOSITORY ${MOQ_FABRIC_REPOSITORY}
+    GIT_TAG ${MOQ_FABRIC_REV}
+  )
+endif()
+
+function(moqx_hide_peering_target tgt)
+  if(NOT TARGET ${tgt})
+    return()
+  endif()
+  get_target_property(_moqx_type ${tgt} TYPE)
+  if(_moqx_type STREQUAL "INTERFACE_LIBRARY" OR _moqx_type STREQUAL "UTILITY")
+    return()
+  endif()
+  set_target_properties(${tgt} PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
+  )
+  # Localization happens on the native object. LTO bytecode would undo it.
+  if(MOQX_LTO)
+    target_compile_options(${tgt} PRIVATE -fno-lto)
+  endif()
+  set_property(GLOBAL APPEND PROPERTY MOQX_HIDDEN_PEERING_TARGETS "${tgt}")
+endfunction()
+
+function(moqx_hide_peering_dir dir)
+  get_property(_moqx_tgts DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_moqx_tgt IN LISTS _moqx_tgts)
+    moqx_hide_peering_target(${_moqx_tgt})
+  endforeach()
+  get_property(_moqx_subs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+  foreach(_moqx_sub IN LISTS _moqx_subs)
+    moqx_hide_peering_dir("${_moqx_sub}")
+  endforeach()
+endfunction()
+
+set_property(GLOBAL PROPERTY MOQX_HIDDEN_PEERING_TARGETS "")
+if(DEFINED spdlog_SOURCE_DIR)
+  moqx_hide_peering_dir("${spdlog_SOURCE_DIR}")
+endif()
+if(DEFINED moq-fabric_SOURCE_DIR)
+  moqx_hide_peering_dir("${moq-fabric_SOURCE_DIR}")
+endif()
+get_property(_moqx_hidden_targets GLOBAL PROPERTY MOQX_HIDDEN_PEERING_TARGETS)
+list(LENGTH _moqx_hidden_targets _moqx_hidden_count)
+if(_moqx_hidden_count EQUAL 0)
+  message(FATAL_ERROR "moq-fabric: failed to mark its targets hidden")
+endif()
+message(STATUS "moq-fabric: hid ${_moqx_hidden_count} targets inside libmoqx_peering")
+
+# Static libraries in the moq::fabric closure are absorbed into one object.
+# Shared libraries and link flags (OpenSSL, brotli) stay on the final link.
+# picotls records brotli with link_directories() plus -lbrotlidec, which does
+# not travel with a bare -l flag, so resolve those against the collected dirs.
+function(moqx_peering_resolve_link item dirs out)
+  set(_name "")
+  if(item MATCHES "^-l(.+)$")
+    set(_name "${CMAKE_MATCH_1}")
+  elseif(item MATCHES "^[A-Za-z0-9_.+-]+$")
+    # picotls records brotli as a bare library name, not a target.
+    set(_name "${item}")
+  endif()
+  if(_name)
+    foreach(_dir IN LISTS dirs)
+      foreach(_ext IN ITEMS .dylib .so .a .tbd)
+        if(EXISTS "${_dir}/lib${_name}${_ext}")
+          set(${out} "${_dir}/lib${_name}${_ext}" PARENT_SCOPE)
+          return()
+        endif()
+      endforeach()
+    endforeach()
+  endif()
+  set(${out} "${item}" PARENT_SCOPE)
+endfunction()
+
+function(moqx_peering_closure root static_out link_out)
+  set(_queue "${root}")
+  set(_seen "")
+  set(_static "")
+  set(_raw_link "")
+  set(_dirs "")
+  while(_queue)
+    list(POP_FRONT _queue _item)
+    if(_item IN_LIST _seen)
+      continue()
+    endif()
+    list(APPEND _seen "${_item}")
+    if(_item MATCHES "^\\$<")
+      if(_item MATCHES "^\\$<LINK_ONLY:(.+)>$")
+        list(APPEND _queue "${CMAKE_MATCH_1}")
+      else()
+        message(FATAL_ERROR "moq-fabric: unrecognized link item '${_item}'")
+      endif()
+      continue()
+    endif()
+    if(NOT TARGET "${_item}")
+      list(APPEND _raw_link "${_item}")
+      continue()
+    endif()
+    get_target_property(_aliased "${_item}" ALIASED_TARGET)
+    if(_aliased)
+      list(APPEND _queue "${_aliased}")
+      continue()
+    endif()
+    get_target_property(_type "${_item}" TYPE)
+    if(_type STREQUAL "STATIC_LIBRARY")
+      list(APPEND _static "${_item}")
+    elseif(_type STREQUAL "SHARED_LIBRARY" OR _type STREQUAL "UNKNOWN_LIBRARY")
+      list(APPEND _raw_link "${_item}")
+      continue()
+    elseif(NOT _type STREQUAL "INTERFACE_LIBRARY")
+      continue()
+    endif()
+    foreach(_prop LINK_DIRECTORIES INTERFACE_LINK_DIRECTORIES)
+      get_target_property(_ldirs "${_item}" ${_prop})
+      if(_ldirs)
+        list(APPEND _dirs ${_ldirs})
+      endif()
+    endforeach()
+    foreach(_dirprop BINARY_DIR SOURCE_DIR)
+      get_target_property(_tdir "${_item}" ${_dirprop})
+      if(_tdir)
+        get_property(_dldirs DIRECTORY "${_tdir}" PROPERTY LINK_DIRECTORIES)
+        if(_dldirs)
+          list(APPEND _dirs ${_dldirs})
+        endif()
+      endif()
+    endforeach()
+    foreach(_prop LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+      get_target_property(_deps "${_item}" ${_prop})
+      if(_deps)
+        list(APPEND _queue ${_deps})
+      endif()
+    endforeach()
+  endwhile()
+  if(_dirs)
+    list(REMOVE_DUPLICATES _dirs)
+  endif()
+  set(_link "")
+  foreach(_item IN LISTS _raw_link)
+    moqx_peering_resolve_link("${_item}" "${_dirs}" _resolved)
+    list(APPEND _link "${_resolved}")
+  endforeach()
+  if(_link)
+    list(REMOVE_DUPLICATES _link)
+  endif()
+  set(${static_out} "${_static}" PARENT_SCOPE)
+  set(${link_out} "${_link}" PARENT_SCOPE)
+endfunction()
+
+moqx_peering_closure(moq::fabric _moqx_peering_static _moqx_peering_link)
+if(NOT _moqx_peering_static)
+  message(FATAL_ERROR "moq-fabric: no static libraries to bundle")
+endif()
+message(STATUS "moq-fabric: bundling ${_moqx_peering_static}")
+message(STATUS "moq-fabric: linking ${_moqx_peering_link}")
+
+if(NOT APPLE)
+  find_program(MOQX_OBJCOPY NAMES objcopy llvm-objcopy REQUIRED)
+  get_filename_component(_moqx_objcopy_dir "${MOQX_OBJCOPY}" DIRECTORY)
+  # Match the readelf to the objcopy (llvm-readelf beside llvm-objcopy).
+  if(MOQX_OBJCOPY MATCHES "llvm-objcopy$")
+    find_program(MOQX_READELF NAMES llvm-readelf readelf
+      HINTS "${_moqx_objcopy_dir}"
+      REQUIRED)
+  else()
+    find_program(MOQX_READELF NAMES readelf llvm-readelf
+      HINTS "${_moqx_objcopy_dir}"
+      REQUIRED)
+  endif()
+endif()
+
+add_library(moqx_peering_obj OBJECT
+  src/peering/MoqPeeringRuntime.cpp
+)
+target_include_directories(moqx_peering_obj
+  PUBLIC
+    ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(moqx_peering_obj
+  PRIVATE
+    moq::fabric
+    moqx_warnings
+)
+set_target_properties(moqx_peering_obj PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  POSITION_INDEPENDENT_CODE ON
+)
+if(MOQX_LTO)
+  target_compile_options(moqx_peering_obj PRIVATE -fno-lto)
+endif()
+
+set(_moqx_peering_bundle "${CMAKE_CURRENT_BINARY_DIR}/moqx_peering_bundle.o")
+set(_moqx_peering_archives "")
+foreach(_moqx_tgt IN LISTS _moqx_peering_static)
+  list(APPEND _moqx_peering_archives "$<TARGET_FILE:${_moqx_tgt}>")
+endforeach()
+add_custom_command(
+  OUTPUT "${_moqx_peering_bundle}"
+  COMMAND ${CMAKE_COMMAND}
+    -DMOQX_COMPILER=${CMAKE_CXX_COMPILER}
+    -DMOQX_NM=${CMAKE_NM}
+    -DMOQX_OUTPUT=${_moqx_peering_bundle}
+    -DMOQX_APPLE=${APPLE}
+    -DMOQX_OBJCOPY=${MOQX_OBJCOPY}
+    -DMOQX_READELF=${MOQX_READELF}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle-peering.cmake
+    --
+    $<TARGET_OBJECTS:moqx_peering_obj>
+    ${_moqx_peering_archives}
+  DEPENDS moqx_peering_obj ${_moqx_peering_static}
+    "$<TARGET_OBJECTS:moqx_peering_obj>"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle-peering.cmake"
+  COMMENT "Bundling moq-fabric into a static object"
+  VERBATIM
+)
+set_source_files_properties("${_moqx_peering_bundle}" PROPERTIES
+  EXTERNAL_OBJECT TRUE
+  GENERATED TRUE
+)
+add_library(moqx_peering STATIC "${_moqx_peering_bundle}")
+set_target_properties(moqx_peering PROPERTIES LINKER_LANGUAGE CXX)
+target_include_directories(moqx_peering
+  PUBLIC
+    ${PROJECT_SOURCE_DIR}/src
+)
+if(_moqx_peering_link)
+  target_link_libraries(moqx_peering PRIVATE ${_moqx_peering_link})
+endif()
+
 # --- Cache library (forked from moxygen) ---
 
 add_library(moqx_cache STATIC
@@ -442,12 +708,17 @@ add_library(moqx_core STATIC
   src/admin/ConfigHandler.cpp
   src/admin/ConnectionLogsHandler.cpp
   src/admin/MetricsHandler.cpp
+  src/admin/PeeringHandler.cpp
   src/admin/QLogCaptureHandler.cpp
   src/admin/ReopenLogsHandler.cpp
   src/admin/TrackMetricsHandler.cpp
   src/admin/StateHandler.cpp
   src/admin/StateResponse.cpp
   src/admin/ReloadHandler.cpp
+  src/peering/PeerJson.cpp
+  src/peering/MoqPeeringBackend.cpp
+  src/peering/MoqPeeringParticipant.cpp
+  src/peering/PeeringObject.cpp
   src/stats/StatsRegistry.cpp
   src/stats/TrackStatsRegistry.cpp
   src/stats/MoQStatsCollector.cpp
@@ -496,6 +767,7 @@ target_link_libraries(moqx_core PUBLIC
   moqx_access_log_format
   moqx_cache
   moqx_hmac_key
+  moqx_peering
   moqx_config
   moxygen::moxygen_relay_moq_forwarder
   moxygen::moxygen_moq_relay_session
@@ -514,6 +786,7 @@ target_link_libraries(moqx_core PUBLIC
   # Workaround: wangle::wangle_acceptor_acceptor_core uses AsyncFdSocket from
   # FizzAcceptorHandshakeHelper but omits this dep from its cmake config.
   Folly::folly_io_async_fdsock_async_fd_socket
+  Folly::folly_synchronization_rcu
   moxygen::moxygen_moqclient
   OpenSSL::Crypto
   moqx_c4m

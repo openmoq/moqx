@@ -14,6 +14,7 @@
 #include "UpstreamProvider.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
+#include "peering/MoqPeeringRuntime.h"
 #include "stats/MoQStatsCollector.h"
 #include "stats/StatsRegistry.h"
 #include <moxygen/MoQExtension.h>
@@ -40,12 +41,17 @@ class AccessLog;
 class AccessLogSessionContext;
 } // namespace logging
 
+class MoqPeeringCore;
+
 // Visitor interface for the top-level relay context state dump.
 // onServiceBegin returns the RelayStateVisitor to use for that service's relay.
 class RelayContextVisitor {
 public:
   virtual ~RelayContextVisitor() = default;
   virtual void onRelayBegin(std::string_view relayID, int64_t activeSessions) = 0;
+  virtual void onServicesBegin() = 0;
+  virtual void onClusterPeering(bool enabled, std::optional<uint64_t> hopID) = 0;
+  virtual void onMoqPeering(const std::optional<peering::PeeringStatus>& status) = 0;
   // Called before relay->dumpState(). Returns the visitor to pass into dumpState.
   virtual RelayStateVisitor& onServiceBegin(std::string_view name) = 0;
   struct UpstreamState {
@@ -103,19 +109,30 @@ public:
     const MoqxRelayContext* ctx_;
   };
 
+  // moqPeering is set when the process selected moq-fabric. Each service then uses
+  // that backend instead of MoqtRelayBackend. Null selects MoQT relay peering.
   MoqxRelayContext(
       const folly::F14FastMap<std::string, config::ServiceConfig>& services,
       const std::string& relayID,
       bool useRelayThread = true,
       bool useLocalForwarders = false,
-      std::optional<config::ClusterConfig> cluster = config::ClusterConfig{}
+      std::optional<config::ClusterConfig> cluster = config::ClusterConfig{},
+      std::shared_ptr<peering::MoqPeeringRuntime> moqPeering = nullptr
   );
+  ~MoqxRelayContext();
 
   // If listenerName is unknown or no service is bound to it,
   // the matcher does not match any service.
   ListenerMatcher listenerMatcher(std::string_view listenerName) const;
 
   void setStatsRegistry(std::shared_ptr<stats::StatsRegistry> registry);
+
+  // The local moq-fabric node, when this process selected that method and the
+  // runtime is still alive.
+  std::optional<peering::PeeringStatus> moqPeeringStatus() const;
+
+  // Runs the op on the moq-fabric backend. Cluster peering answers Unsupported.
+  folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op);
 
   // The HOP_ID to declare in SETUP. Unset when MoQ Cluster is disabled.
   std::optional<uint64_t> getRelayHopID() const {
@@ -253,7 +270,7 @@ private:
   // an entry that was never started can be discarded. Throws if the backend rejects the service,
   // e.g. an upstream CA that cannot be loaded.
   std::unique_ptr<ServiceEntry>
-  prepareService(const std::string& name, const config::ServiceConfig& svc) const;
+  prepareService(const std::string& name, const config::ServiceConfig& svc);
 
   using ServiceTable = folly::F14FastMap<std::string, std::unique_ptr<ServiceEntry>>;
 
@@ -316,6 +333,9 @@ private:
   folly::ThreadLocal<std::shared_ptr<stats::MoQStatsCollector>> tlStatsCollector_;
   folly::ThreadLocal<std::shared_ptr<const ThreadServiceView>> tlServiceView_;
   folly::EventBase* workerEvb_{nullptr};
+  // Process-wide moq-fabric state. Null when the method is cluster.
+  // The destructor disarms it while the relays in services_ are still alive.
+  std::shared_ptr<MoqPeeringCore> moqPeering_;
   // Set at startup (installServiceViews, initThreadStatsCollectors) and read only by main when
   // adding services. Raw pointers: holding keep-alives would pin the I/O pool past
   // ioExecutor.reset().
