@@ -10,7 +10,7 @@ the end of this file.
 
 ## What to Flag
 
-- Violations of the **Code rules** in `AGENTS.md`: lifetimes across coroutine suspension points and executor hops, delivery-path work on `relayExec_`, cross-executor access outside the `CrossExec*` wrappers, and any new lock, atomic, `shared_ptr` or `weak_ptr` without a stated reason.
+- Violations of the **Code rules** in `AGENTS.md`: lifetimes across coroutine suspension points and executor hops, delivery-path work on `relayExec_` in LocalForwarder mode, cross-executor access outside the `CrossExec*` wrappers, and any new lock, atomic, `shared_ptr` or `weak_ptr` without a stated reason.
 - Wire changes that break any negotiated MOQT draft or the cluster draft.
 - Code changes missing the doc, schema, metrics or changelog updates listed under **Docs that change with the code**.
 

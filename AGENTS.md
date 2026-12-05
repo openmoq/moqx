@@ -14,6 +14,11 @@ with CAT tokens. It is built on [moxygen](https://github.com/openmoq/moxygen)
 and folly; `MoqxRelay` is a hard fork of moxygen's `MoQRelay`. License: Apache
 2.0.
 
+Its scaling mode is LocalForwarder: each subscriber is served from its own IO
+thread, so fan-out to many subscribers spreads across cores instead of queuing
+on one relay thread. `moqx-run.sh` and the Docker image run it (4 threads,
+`use_local_forwarders: true`); the binary's defaults are 1 thread with it off.
+
 The supported MoQT drafts and the default are stated in one place, the
 `moqt_versions` entry under [Listeners in docs/config.md](docs/config.md#listeners).
 Read it there when a question involves drafts. When editing docs, link to it
@@ -57,8 +62,12 @@ A bug fix includes a regression test.
 ## Writing a config
 
 Start from `config.example.yaml`. Every field is described in
-`config.schema.json` and [docs/config.md](docs/config.md). A config is done
-only when `validate-config` accepts it. Use the first of these that works:
+`config.schema.json` and [docs/config.md](docs/config.md). For a relay that
+serves many subscribers, set `threads` above 1 and `use_local_forwarders: true`,
+as the Docker image does (`docker/config.docker.yaml`).
+
+A config is done only when `validate-config` accepts it. Use the first of these
+that works:
 
 ```bash
 build/default/moqx validate-config --config moqx.yaml   # after a build
@@ -77,8 +86,13 @@ is destroyed, including on teardown and cancellation. Check every reference,
 raw pointer and `this` held across a `co_await` or `co_yield`, and every
 capture of a lambda scheduled on a `folly::Executor` or `EventBase`.
 
-**Threading.** Read [docs/dev/local-forwarder-flow.md](docs/dev/local-forwarder-flow.md)
-before changing relay threading.
+**Threading.** LocalForwarder is the primary delivery mode and the one that
+scales; design and test data-path changes for it first. Read
+[docs/dev/local-forwarder-flow.md](docs/dev/local-forwarder-flow.md) before
+changing relay threading.
+- Modes: `use_relay_thread: false` is SingleThread, `use_relay_thread: true`
+  is RelayExec, and adding `use_local_forwarders: true` is LocalForwarder. All
+  three must keep working.
 - In `LocalForwarder` mode, per-subscriber delivery stays off `relayExec_`,
   which carries only one passive copy of each object (for the cache and
   ranking) and control events. In `RelayExec` mode, delivery runs on
