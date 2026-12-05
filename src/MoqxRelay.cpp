@@ -919,11 +919,13 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
 
   uint64_t nForwardingSubscribers = 0;
   bool hasTrackFilterSub = false;
+  bool hasForwardingTrackFilterSub = false;
   for (auto& [subscriber, info] :
        tracksTree_.subscribersCovering(pub.fullTrackName.trackNamespace)) {
     if (info.trackFilter) {
       // PropertyRanking selects these through onTrackSelected.
       hasTrackFilterSub = true;
+      hasForwardingTrackFilterSub = hasForwardingTrackFilterSub || info.forward;
       continue;
     }
     if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID)) {
@@ -938,9 +940,13 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   // Forward if a direct subscriber is forwarding, or for any TRACK_FILTER subscriber
   // (PropertyRanking needs objects to evaluate property values for ranking).
   // When subscribers join later via subscribeNamespace, forwardChanged() sends REQUEST_UPDATE.
-  // An active track forwards unless its publisher sent FORWARD=0.
+  // An active track forwards unless its publisher sent FORWARD=0; then it waits for a forwarding
+  // subscriber, so a paused TRACK_FILTER subscriber does not start it.
   const bool active = isActiveTrack(pub.fullTrackName);
-  bool shouldForward = (nForwardingSubscribers > 0) || hasTrackFilterSub || (active && pub.forward);
+  const bool awaitForwarding = active && !pub.forward;
+  bool shouldForward =
+      (nForwardingSubscribers > 0) ||
+      (awaitForwarding ? hasForwardingTrackFilterSub : hasTrackFilterSub || active);
   if (active) {
     logActiveTrack(pub.fullTrackName);
   }

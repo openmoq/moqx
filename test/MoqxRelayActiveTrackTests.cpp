@@ -5,6 +5,7 @@
  */
 
 #include "MoqxRelayTestFixture.h"
+#include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
 namespace openmoq::moqx::test {
 
@@ -174,6 +175,42 @@ TEST_P(MoQRelayActiveTrackTest, Forward0PublishWaitsForAForwardingSubscriber) {
   EXPECT_EQ(updates.resumes.load(), 1);
 
   removeSession(publisher);
+  driveIfMultiThread();
+}
+
+// A paused TRACK_FILTER subscriber does not start an active track PUBLISHed with FORWARD=0, but
+// still starts a FORWARD=0 track that is not active, for ranking.
+TEST_P(MoQRelayActiveTrackTest, PausedTrackFilterDoesNotStartAForward0Publish) {
+  auto viewer = createMockSession();
+  setupPublishSucceeds(viewer);
+  SubscribeNamespace subNs;
+  subNs.trackNamespacePrefix = kTestNamespace;
+  subNs.options = SubscribeNamespaceOptions::PUBLISH;
+  subNs.forward = false;
+  subNs.params.insertParam(TopTracksExtension::encode(
+      TrackFilter{/*propertyType=*/0x100, /*maxSelected=*/1},
+      kVersionDraft16
+  ));
+  auto viewerHandle = withSessionContext(viewer, [&]() {
+    return folly::coro::blockingWait(
+        publisherInterface()->subscribeNamespace(std::move(subNs), nullptr),
+        exec_.get()
+    );
+  });
+  ASSERT_TRUE(viewerHandle.hasValue());
+
+  auto publisher = createMockSession();
+  auto handle = makePublishHandle();
+  ForwardUpdates updates;
+  countForwardUpdates(handle, updates);
+  EXPECT_FALSE(publishOkForward(publisher, kTestTrackName, handle, /*forward=*/false));
+  EXPECT_TRUE(publishOkForward(publisher, kSiblingTrackName, makePublishHandle(), false));
+  drive();
+  EXPECT_EQ(updates.resumes.load(), 0);
+
+  (*viewerHandle)->unsubscribeNamespace();
+  removeSession(publisher);
+  removeSession(viewer);
   driveIfMultiThread();
 }
 
