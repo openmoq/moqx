@@ -132,7 +132,12 @@ protected:
     ended_ = true;
     cancelTimerCallback();
     if (parentRequest_) {
-      parentRequest_->done();
+      // Past the deadline the children lost their authorization even if the timer has yet to run.
+      if (deadline_ && std::chrono::system_clock::now() >= *deadline_) {
+        parentRequest_->revoke();
+      } else {
+        parentRequest_->done();
+      }
     }
     return expired_;
   }
@@ -162,9 +167,11 @@ private:
 
   void schedule(const std::optional<auth::Revalidation>& revalidation) {
     cancelTimerCallback();
+    deadline_.reset();
     if (!revalidation) {
       return;
     }
+    deadline_ = revalidation->deadline;
     folly::RequestContextScopeGuard guard(requestContext_);
     exec_->scheduleTimeout(
         this,
@@ -203,6 +210,7 @@ private:
   folly::Function<void(Handle&)> endAction_;
   MoQExecutor* exec_{nullptr};
   std::shared_ptr<folly::RequestContext> requestContext_;
+  std::optional<std::chrono::system_clock::time_point> deadline_;
   bool expired_{false};
   // The peer ended the action; a pending update must not start the timer again.
   bool ended_{false};

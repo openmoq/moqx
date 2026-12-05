@@ -496,7 +496,10 @@ moqx-issuer \
   --auth-ttl-seconds 3600
 ```
 
-`--auth_revalidate_seconds` must be 0 to 31536000, the range the relay accepts.
+`--auth_revalidate_seconds` must be 0 to 31536000. A relay also rejects a nonzero
+value below its
+[`min_revalidation_interval_seconds`](#authentication-and-authorization), and
+rejects every nonzero value when that setting is 0.
 `--auth_issuer` adds an `iss` claim and `--auth_audience` (comma-separated for several
 audiences) adds an `aud` claim, for relays that configure `issuers`/`audiences`.
 
