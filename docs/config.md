@@ -528,15 +528,15 @@ moqx-issuer \
   --auth-ttl-seconds 3600
 ```
 
-`--auth_revalidate_seconds` must be 0 to 31536000. A relay also rejects a nonzero
+`--auth-revalidate-seconds` must be 0 to 31536000. A relay also rejects a nonzero
 value below its
 [`min_revalidation_interval_seconds`](#authentication-and-authorization), and
 rejects every nonzero value when that setting is 0.
-`--auth_dpop_window_seconds` must be 1 to 86400, the range the relay accepts.
-`--auth_dpop_key_file <pem>` binds the token to a client P-256, P-384, or Ed25519 key with `cnf`
-(`ckt`, or `jkt` with `--auth_dpop_jkt`) and `catdpop` (`--auth_dpop_window_seconds`).
-`--auth_replay_protect` adds `catreplay` 1 with a random `cti`. `--auth_issuer` adds an `iss`
-claim and `--auth_audience` (comma-separated for several audiences) adds an `aud` claim, for
+`--auth-dpop-window-seconds` must be 1 to 86400, the range the relay accepts.
+`--auth-dpop-key-file <pem>` binds the token to a client P-256, P-384, or Ed25519 key with `cnf`
+(`ckt`, or `jkt` with `--auth-dpop-jkt`) and `catdpop` (`--auth-dpop-window-seconds`).
+`--auth-replay-protect` adds `catreplay` 1 with a random `cti`. `--auth-issuer` adds an `iss`
+claim and `--auth-audience` (comma-separated for several audiences) adds an `aud` claim, for
 relays that configure `issuers`/`audiences`.
 
 The default output is `base64:<token>`, which is suitable for tools that accept
