@@ -5,8 +5,8 @@ this file through `CLAUDE.md` and Gemini through `GEMINI.md`.
 
 ## What moqx is
 
-moqx is the OpenMOQ relay: a C++20 relay server for IETF MoQT (Media over QUIC
-Transport). It accepts MoQT over raw QUIC and WebTransport on mvfst (the
+moqx is the OpenMOQ relay: a C++20 relay server for Media over QUIC Transport
+(MoQT). It accepts MoQT over raw QUIC and WebTransport on mvfst (the
 default) or picoquic, and over QMux on TCP with proxygen qmux. Each listener
 picks one with `quic_stack`: `mvfst`, `picoquic` or `proxygen_qmux`. It caches
 objects, chains to upstream relays, clusters, and authorizes clients
