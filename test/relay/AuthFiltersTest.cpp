@@ -267,8 +267,7 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateAcceptsRequestTokenForOriginalTrack) {
   EXPECT_EQ(changedNamespace.error().errorCode, RequestErrorCode::NOT_SUPPORTED);
 }
 
-// A fill needs no authorization of its own: its REQUEST_UPDATE is checked like any other. moxygen
-// can split a fill from a coalesced update, and that part carries no token.
+// A fill needs no authorization of its own: its REQUEST_UPDATE is checked like any other.
 TEST_F(AuthFiltersTest, C4mRequestUpdateAuthorizesFillsLikeAnyUpdate) {
   auto filter = makePublisherFilter({makeGrants({Action::Subscribe})});
   SubscribeOk ok;
@@ -302,12 +301,12 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateAuthorizesFillsLikeAnyUpdate) {
   );
   EXPECT_TRUE(folly::coro::blockingWait(subscribed.value()->requestUpdate(update)).hasValue());
 
-  // The split-off form of the same fill: no token, and the session grants do not cover updates.
+  // Without a token, this session's grants (subscribe only) decide.
   update.requestID = RequestID(3);
   update.params = Parameters(FrameType::REQUEST_UPDATE);
-  auto splitOff = folly::coro::blockingWait(subscribed.value()->requestUpdate(update));
-  ASSERT_TRUE(splitOff.hasError());
-  EXPECT_EQ(splitOff.error().errorCode, RequestErrorCode::UNAUTHORIZED);
+  auto noToken = folly::coro::blockingWait(subscribed.value()->requestUpdate(update));
+  ASSERT_TRUE(noToken.hasError());
+  EXPECT_EQ(noToken.error().errorCode, RequestErrorCode::UNAUTHORIZED);
 }
 
 TEST_F(AuthFiltersTest, C4mAllReturnedHandleKindsGateRequestUpdates) {
