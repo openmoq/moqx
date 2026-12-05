@@ -12,12 +12,37 @@
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace openmoq::moqx::reload {
 
 namespace {
 
+void logCertificates(const CertificateReloadResult& c) {
+  XLOG(INFO) << "TLS certificate reload attempt " << c.attempt << ": " << c.status;
+  for (const auto& l : c.listeners) {
+    XLOG(INFO) << "TLS certificate listener " << l.listener << " (" << l.backend
+               << "): " << l.status << (l.error.empty() ? "" : ", reason=" + l.error);
+    if (l.applied) {
+      XLOG(INFO) << "TLS certificate listener " << l.listener
+                 << " serving generation=" << l.applied->generation
+                 << " fingerprint_sha256=" << l.applied->fingerprintSha256
+                 << " expires_at=" << l.applied->expiresAt;
+    }
+  }
+}
+
+// A listener installed a new certificate or rejected one. Unsupported backends report every run.
+bool certificatesChanged(const ReloadResult& r) {
+  return r.certificates && std::ranges::any_of(r.certificates->listeners, [](const auto& l) {
+           return l.status == "applied" || l.status == "rejected";
+         });
+}
+
 void logResult(const ReloadResult& r) {
+  if (r.certificates) {
+    logCertificates(*r.certificates);
+  }
   switch (r.outcome) {
   case Outcome::LoadFailed:
     for (const auto& e : r.errors) {
@@ -34,6 +59,9 @@ void logResult(const ReloadResult& r) {
     if (!r.applied.empty()) {
       XLOG(INFO) << "Config reload applied: generation " << r.generation << ", added "
                  << folly::join(", ", r.applied);
+    } else if (certificatesChanged(r)) {
+      XLOG(INFO) << "Config reload: certificates " << r.certificates->status
+                 << ", no services added (generation " << r.generation << ")";
     } else if (r.ignored.empty() && r.errors.empty()) {
       XLOG(INFO) << "Config reload: no changes (generation " << r.generation << ")";
     } else {
@@ -59,15 +87,19 @@ folly::coro::Task<ReloadResult> ConfigReloader::reload() {
   XDCHECK(deps_.mainEvb->isInEventBaseThread());
   ReloadResult result;
   result.generation = generation_;
-  if (state_.rlock()->shuttingDown) {
+  auto [shuttingDown, inFlight] =
+      state_.withRLock([](const State& s) { return std::pair{s.shuttingDown, s.inFlight}; });
+  if (shuttingDown) {
     result.outcome = Outcome::ShuttingDown;
-  } else if (inFlight_) {
+  } else if (inFlight) {
     result.outcome = Outcome::Busy;
   } else {
-    inFlight_ = true;
+    state_.wlock()->inFlight = true;
     XLOG(INFO) << "Config reload requested";
     result = co_await runOnce();
-    inFlight_ = false;
+    auto locked = state_.wlock();
+    locked->inFlight = false;
+    locked->lastResult = result;
   }
   logResult(result);
   co_return result;
@@ -89,6 +121,9 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
 
     if (loaded.hasError()) {
       out.outcome = Outcome::LoadFailed;
+      if (deps_.certificates) {
+        out.certificates = deps_.certificates->loadFailed();
+      }
       for (auto& line : loaded.error()) {
         out.errors.push_back({"", std::move(line)});
       }
@@ -97,7 +132,15 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
     auto candidate = std::move(*loaded);
     out.warnings = std::move(candidate.warnings);
 
-    // Only new services are applied. Every other difference is reported in `ignored`.
+    if (deps_.certificates) {
+      out.certificates = co_await deps_.certificates->reload(candidate.config);
+      // Before planning, so an applied certificate source is not reported as ignored.
+      auto locked = state_.wlock();
+      deps_.certificates->applyConfig(locked->running.config, candidate.config, *out.certificates);
+    }
+
+    // Only new services and certificates are applied. Every other difference is reported in
+    // `ignored`.
     auto plan = config::planReload(state_.rlock()->running, candidate);
     out.ignored = std::move(plan.ignored);
     if (plan.addedServices.empty()) {
@@ -158,7 +201,7 @@ void ConfigReloader::drain() {
   // The queue is FIFO, so once the sentinel has run, every callback queued before drain() has too.
   bool sentinel = false;
   deps_.mainEvb->runInEventBaseThread([&sentinel]() { sentinel = true; });
-  while (!sentinel || inFlight_) {
+  while (!sentinel || state_.rlock()->inFlight) {
     deps_.mainEvb->loopOnce();
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# POST /config/reload against a real relay process: the status codes and JSON a script sees, and
+# GET/POST /config/reload against a real relay process: the status codes and JSON a script sees, and
 # POST together with SIGTERM.
 set -euo pipefail
 
@@ -171,9 +171,15 @@ expect_body '"errors":[{"service":null' "load failure"
 [[ "$(get_config)" == "$CONFIG_BEFORE" ]] || fail "/config changed after a failed load"
 point_at with_extra.yaml
 
-echo "== 5. wrong method"
-CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$RELOAD_URL" || true)
-[[ "$CODE" == 404 ]] || fail "GET /config/reload: expected 404, got $CODE"
+echo "== 5. retained result and wrong method"
+CODE=$(curl -s -o "$TMPDIR/reload-status.json" -w '%{http_code}' --max-time 5 "$RELOAD_URL" || true)
+[[ "$CODE" == 200 ]] || fail "GET /config/reload: expected 200, got $CODE"
+grep -qF '"in_progress":false' "$TMPDIR/reload-status.json" || fail "GET reports a reload in progress"
+grep -qF '"shutting_down":false' "$TMPDIR/reload-status.json" || fail "GET reports shutdown"
+grep -qF '"last_result":{' "$TMPDIR/reload-status.json" || fail "GET did not retain the last result"
+grep -qF '"errors":[{"service":null' "$TMPDIR/reload-status.json" || fail "GET lost the load failure"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X DELETE "$RELOAD_URL" || true)
+[[ "$CODE" == 404 ]] || fail "DELETE /config/reload: expected 404, got $CODE"
 
 kill -TERM "$MOQX_PID"
 reap_relays "$MOQX_PID" || fail "relay exited non-zero after SIGTERM"

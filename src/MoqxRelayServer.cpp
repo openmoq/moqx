@@ -31,9 +31,8 @@ std::vector<std::string> buildAlpns(const std::string& versions) {
   return alpns;
 }
 
-std::shared_ptr<const fizz::server::FizzServerContext>
-buildFizzContext(const config::ListenerConfig& cfg) {
-  return tls::buildFizzServerContext(cfg.tlsMode, buildAlpns(cfg.moqtVersions));
+tls::FizzContextBundle buildFizzContext(const config::ListenerConfig& cfg) {
+  return tls::buildReloadableFizzServerContext(cfg.tlsMode, buildAlpns(cfg.moqtVersions));
 }
 
 quic::TransportSettings
@@ -132,8 +131,16 @@ MoqxRelayServer::MoqxRelayServer(
     std::shared_ptr<MoqxRelayContext> context,
     folly::IOThreadPoolExecutor* ioExecutor
 )
+    : MoqxRelayServer(listenerCfg, std::move(context), ioExecutor, buildFizzContext(listenerCfg)) {}
+
+MoqxRelayServer::MoqxRelayServer(
+    const config::ListenerConfig& listenerCfg,
+    std::shared_ptr<MoqxRelayContext> context,
+    folly::IOThreadPoolExecutor* ioExecutor,
+    tls::FizzContextBundle tlsContext
+)
     : MoQServer(
-          buildFizzContext(listenerCfg),
+          std::move(tlsContext.context),
           std::string(kAnyEndpoint),
           MoQServer::Options{
               .transportSettings = buildTransportSettings(listenerCfg.quic, listenerCfg.mvfst),
@@ -142,8 +149,9 @@ MoqxRelayServer::MoqxRelayServer(
               .txnTimeout = h3TxnTimeout(listenerCfg.mvfst),
           }
       ),
-      listenerCfg_(listenerCfg), context_(std::move(context)),
-      listenerMatcher_(context_->listenerMatcher(listenerCfg_.name)), ioExecutor_(ioExecutor) {
+      certificateManager_(std::move(tlsContext.certificateManager)), listenerCfg_(listenerCfg),
+      context_(std::move(context)), listenerMatcher_(context_->listenerMatcher(listenerCfg_.name)),
+      ioExecutor_(ioExecutor) {
   // Advertise on every listener: activation is bilateral and loop protection
   // must not vary by listener configuration.
   for (auto& extension : context_->makeServerExtensions()) {
@@ -182,6 +190,9 @@ void MoqxRelayServer::start() {
     evbs.push_back(ka.get());
   }
   ioExecutor_ = nullptr;
+  if (certificateManager_) {
+    certificateManager_->serveOn(evbs); // before the first handshake
+  }
   MoQServer::start(listenerCfg_.address, std::move(evbs));
 }
 

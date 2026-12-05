@@ -50,51 +50,123 @@ ReloadHttpResponse errorResponse(uint16_t status, std::string_view message) {
           })};
 }
 
+void writeCertificates(JsonWriter& w, const reload::CertificateReloadResult& certificates) {
+  w.beginObject();
+  w.key("attempt");
+  w.uintVal(certificates.attempt);
+  w.key("status");
+  w.strVal(certificates.status);
+  w.key("listeners");
+  w.beginArray();
+  for (const auto& listener : certificates.listeners) {
+    w.beginObject();
+    w.key("listener");
+    w.strVal(listener.listener);
+    w.key("backend");
+    w.strVal(listener.backend);
+    w.key("status");
+    w.strVal(listener.status);
+    w.key("error");
+    if (listener.error.empty()) {
+      w.nullVal();
+    } else {
+      w.strVal(listener.error);
+    }
+    w.key("applied");
+    if (listener.applied) {
+      w.beginObject();
+      w.key("generation");
+      w.uintVal(listener.applied->generation);
+      w.key("fingerprint_sha256");
+      w.strVal(listener.applied->fingerprintSha256);
+      w.key("expires_at");
+      w.strVal(listener.applied->expiresAt);
+      w.endObject();
+    } else {
+      w.nullVal();
+    }
+    w.endObject();
+  }
+  w.endArray();
+  w.endObject();
+}
+
+void writeResult(JsonWriter& w, const reload::ReloadResult& r) {
+  w.beginObject();
+  w.key("generation");
+  w.uintVal(r.generation);
+  w.key("applied");
+  w.beginArray();
+  for (const auto& name : r.applied) {
+    w.strVal(name);
+  }
+  w.endArray();
+  w.key("ignored");
+  w.beginArray();
+  for (const auto& c : r.ignored) {
+    w.beginObject();
+    w.key("path");
+    w.strVal(c.path);
+    w.key("reason");
+    w.strVal(c.reason);
+    w.endObject();
+  }
+  w.endArray();
+  w.key("errors");
+  w.beginArray();
+  for (const auto& e : r.errors) {
+    w.beginObject();
+    w.key("service");
+    if (e.service.empty()) {
+      w.nullVal();
+    } else {
+      w.strVal(e.service);
+    }
+    w.key("message");
+    w.strVal(e.message);
+    w.endObject();
+  }
+  w.endArray();
+  w.key("warnings");
+  w.beginArray();
+  for (const auto& warning : r.warnings) {
+    w.strVal(warning);
+  }
+  w.endArray();
+  if (r.certificates) {
+    w.key("certificates");
+    writeCertificates(w, *r.certificates);
+  }
+  w.endObject();
+}
+
 ReloadHttpResponse resultResponse(uint16_t status, const reload::ReloadResult& r) {
-  return {status, jsonBody([&](JsonWriter& w) {
+  return {status, jsonBody([&](JsonWriter& w) { writeResult(w, r); })};
+}
+
+ReloadHttpResponse statusResponse(const reload::ReloadStatus& status) {
+  return {200, jsonBody([&](JsonWriter& w) {
             w.beginObject();
-            w.key("generation");
-            w.uintVal(r.generation);
-            w.key("applied");
-            w.beginArray();
-            for (const auto& name : r.applied) {
-              w.strVal(name);
+            w.key("in_progress");
+            w.boolVal(status.inProgress);
+            w.key("shutting_down");
+            w.boolVal(status.shuttingDown);
+            w.key("last_result");
+            if (status.lastResult) {
+              writeResult(w, *status.lastResult);
+            } else {
+              w.nullVal();
             }
-            w.endArray();
-            w.key("ignored");
-            w.beginArray();
-            for (const auto& c : r.ignored) {
-              w.beginObject();
-              w.key("path");
-              w.strVal(c.path);
-              w.key("reason");
-              w.strVal(c.reason);
-              w.endObject();
-            }
-            w.endArray();
-            w.key("errors");
-            w.beginArray();
-            for (const auto& e : r.errors) {
-              w.beginObject();
-              w.key("service");
-              if (e.service.empty()) {
-                w.nullVal();
-              } else {
-                w.strVal(e.service);
-              }
-              w.key("message");
-              w.strVal(e.message);
-              w.endObject();
-            }
-            w.endArray();
-            w.key("warnings");
-            w.beginArray();
-            for (const auto& warning : r.warnings) {
-              w.strVal(warning);
-            }
-            w.endArray();
             w.endObject();
           })};
+}
+
+void send(proxygen::ResponseHandler* downstream, ReloadHttpResponse resp) {
+  proxygen::ResponseBuilder(downstream)
+      .status(resp.status, proxygen::HTTPMessage::getDefaultReason(resp.status))
+      .header("Content-Type", "application/json")
+      .body(std::move(resp.body))
+      .sendWithEOM();
 }
 
 ReloadHttpResponse reloadResponse(const reload::ReloadResult& result) {
@@ -134,14 +206,32 @@ folly::coro::Task<void> respondToReload(
   if (cancelToken.isCancellationRequested()) {
     co_return;
   }
-  proxygen::ResponseBuilder(downstream)
-      .status(resp.status, proxygen::HTTPMessage::getDefaultReason(resp.status))
-      .header("Content-Type", "application/json")
-      .body(std::move(resp.body))
-      .sendWithEOM();
+  send(downstream, std::move(resp));
+}
+
+void respondToReloadStatus(
+    const reload::ConfigReloader& reloader,
+    proxygen::ResponseHandler* downstream
+) {
+  send(downstream, statusResponse(reloader.status()));
 }
 
 void registerConfigReloadRoute(AdminServer& adminServer, reload::ConfigReloader& reloader) {
+  adminServer.addRoute(
+      "GET",
+      "/config/reload",
+      [&reloader](
+          auto /*req*/,
+          auto /*body*/,
+          proxygen::ResponseHandler* downstream,
+          folly::CancellationToken cancelToken,
+          const auto& /*egress*/
+      ) {
+        if (!cancelToken.isCancellationRequested()) {
+          respondToReloadStatus(reloader, downstream);
+        }
+      }
+  );
   adminServer.addRoute(
       "POST",
       "/config/reload",

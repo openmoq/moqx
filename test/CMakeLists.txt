@@ -111,6 +111,8 @@ moqx_add_gtest(moqx_relay_integration_test
     RelaySessionCloseTest.cpp
     UpstreamProviderTest.cpp
     tls/FizzContextBuilderTest.cpp
+    tls/CertificateReloadTest.cpp
+    reload/CertificateReloaderTest.cpp
   LIBS
     moqx_core
     moqx_config_loader
@@ -367,6 +369,14 @@ moqx_add_dual_stack_test(admin_config_endpoint
 )
 moqx_add_dual_stack_test(admin_config_reload_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_config_reload.sh $<TARGET_FILE:moqx>
+)
+add_test(NAME certificate_reload
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_certificate_reload.py $<TARGET_FILE:moqx>
+)
+set_tests_properties(certificate_reload PROPERTIES
+  TIMEOUT 120
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+  RESOURCE_LOCK certificate_reload_ports
 )
 moqx_add_dual_stack_test(admin_state_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_state.sh $<TARGET_FILE:moqx>

@@ -7,10 +7,12 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "config/ConfigDiff.h"
+#include "reload/CertificateReloader.h"
 
 namespace openmoq::moqx::reload {
 
@@ -35,6 +37,14 @@ struct ReloadResult {
   std::vector<std::string> warnings; // non-strict config warnings
   uint64_t generation{0};            // the running generation after this reload
   Outcome outcome{Outcome::Completed};
+  std::optional<CertificateReloadResult> certificates;
+};
+
+// GET /config/reload. lastResult is the last run; a refused request does not replace it.
+struct ReloadStatus {
+  bool inProgress{false};
+  bool shuttingDown{false};
+  std::optional<ReloadResult> lastResult;
 };
 
 } // namespace openmoq::moqx::reload
