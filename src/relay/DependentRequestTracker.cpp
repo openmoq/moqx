@@ -8,6 +8,7 @@
 
 #include <moxygen/MoQSession.h>
 
+#include <folly/coro/Error.h>
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
@@ -68,7 +69,12 @@ folly::coro::Task<Publisher::SubscribeResult> DependentRequestTracker::awaitSubs
     std::weak_ptr<TrackConsumer> consumer,
     folly::coro::Task<Publisher::SubscribeResult> send
 ) {
-  auto result = co_await std::move(send);
+  auto attempt = co_await folly::coro::co_awaitTry(std::move(send));
+  if (attempt.hasException()) {
+    child->state_ = ChildRequest::State::Ended;
+    co_yield folly::coro::co_error(std::move(attempt.exception()));
+  }
+  auto result = std::move(attempt.value());
   if (result.hasError()) {
     child->state_ = ChildRequest::State::Ended;
     co_return result;
@@ -104,7 +110,14 @@ Subscriber::PublishResult DependentRequestTracker::sendPublish(
         "subscriber is not authorized for the track"
     });
   }
-  auto result = send();
+  auto result = [&] {
+    try {
+      return send();
+    } catch (...) {
+      child->state_ = ChildRequest::State::Ended;
+      throw;
+    }
+  }();
   if (result.hasError()) {
     child->state_ = ChildRequest::State::Ended;
     return result;
@@ -145,15 +158,16 @@ DependentRequestTracker::ParentRequest* DependentRequestTracker::findCoveringPar
     const TrackNamespace& ns
 ) const {
   const auto& parents = parentsByPrefix_[static_cast<size_t>(type)];
-  const auto& parts = ns.trackNamespace;
-  for (size_t len = parts.size() + 1; len-- > 0;) {
-    auto it =
-        parents.find(TrackNamespace(std::vector<std::string>(parts.begin(), parts.begin() + len)));
-    if (it != parents.end()) {
+  TrackNamespace prefix = ns;
+  while (true) {
+    if (auto it = parents.find(prefix); it != parents.end()) {
       return it->second.front();
     }
+    if (prefix.trackNamespace.empty()) {
+      return nullptr;
+    }
+    prefix.trackNamespace.pop_back();
   }
-  return nullptr;
 }
 
 std::shared_ptr<ChildRequest>

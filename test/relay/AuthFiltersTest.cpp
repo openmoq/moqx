@@ -613,6 +613,18 @@ Grants revalidatedGrants(std::vector<Action> actions) {
 }
 
 constexpr auto kRevalWait = std::chrono::seconds(8);
+
+// Copies share one promise, so a callback that captured it by value can still run after a failed
+// wait has ended the test.
+class Signal {
+public:
+  void set() const { promise_->set_value(); }
+  bool waited() const { return future_.wait_for(kRevalWait) == std::future_status::ready; }
+
+private:
+  std::shared_ptr<std::promise<void>> promise_{std::make_shared<std::promise<void>>()};
+  std::shared_future<void> future_{promise_->get_future().share()};
+};
 } // namespace
 
 // A setup can wait for a publisher past the token's deadline. The late success is not passed on.
@@ -652,13 +664,13 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredSubscriptionOnly) {
         std::shared_ptr<SubscriptionHandle>(inner)
     );
   });
-  std::promise<void> unsubscribed;
-  std::promise<void> publishDone;
-  EXPECT_CALL(*inner, unsubscribe(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
-  EXPECT_CALL(*consumer, publishDone(_)).WillOnce([&](PublishDone done) {
+  Signal unsubscribed;
+  Signal publishDone;
+  EXPECT_CALL(*inner, unsubscribe(_)).Times(1).WillOnce([unsubscribed] { unsubscribed.set(); });
+  EXPECT_CALL(*consumer, publishDone(_)).WillOnce([publishDone](PublishDone done) {
     EXPECT_EQ(done.statusCode, PublishDoneStatusCode::EXPIRED);
     EXPECT_EQ(done.requestID, RequestID(1));
-    publishDone.set_value();
+    publishDone.set();
     return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
   });
 
@@ -670,8 +682,8 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredSubscriptionOnly) {
       folly::coro::co_withExecutor(eventBase.getEventBase(), filter->subscribe(request, consumer))
   );
   ASSERT_TRUE(subscribed.hasValue());
-  ASSERT_EQ(publishDone.get_future().wait_for(kRevalWait), std::future_status::ready);
-  ASSERT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
+  ASSERT_TRUE(publishDone.waited());
+  ASSERT_TRUE(unsubscribed.waited());
   // The session's own cleanup afterwards must not tear the subscription down a second time. It
   // runs on the event base, where the revalidation timer also runs.
   eventBase.getEventBase()->runInEventBaseThreadAndWait([&] { subscribed.value()->unsubscribe(); });
@@ -713,19 +725,19 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespacePublication) {
         std::shared_ptr<Subscriber::PublishNamespaceHandle>(pubHandle)
     );
   });
-  std::promise<void> cancelled;
-  std::promise<void> done;
+  Signal cancelled;
+  Signal done;
   // The route is dropped before the publisher is told: cancelling makes the session discard its
   // handle, after which the relay's route could no longer be removed.
   testing::InSequence order;
-  EXPECT_CALL(*pubHandle, publishNamespaceDone(_)).Times(1).WillOnce([&] { done.set_value(); });
+  EXPECT_CALL(*pubHandle, publishNamespaceDone(_)).Times(1).WillOnce([done] { done.set(); });
   EXPECT_CALL(
       *callback,
       publishNamespaceCancel(
           std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)
       )
   )
-      .WillOnce([&] { cancelled.set_value(); });
+      .WillOnce([cancelled] { cancelled.set(); });
 
   auto& eventBase = eventBase_;
   PublishNamespace publish;
@@ -736,8 +748,8 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespacePublication) {
       subscriber->publishNamespace(publish, callback)
   ));
   ASSERT_TRUE(published.hasValue());
-  ASSERT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
-  ASSERT_EQ(done.get_future().wait_for(kRevalWait), std::future_status::ready);
+  ASSERT_TRUE(cancelled.waited());
+  ASSERT_TRUE(done.waited());
   // Not repeated; run on the event base where the revalidation timer runs.
   eventBase.getEventBase()->runInEventBaseThreadAndWait([&] {
     published.value()->publishNamespaceDone();
@@ -779,11 +791,11 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredFetch) {
         std::shared_ptr<Publisher::FetchHandle>(inner)
     );
   });
-  std::promise<void> cancelled;
-  std::promise<void> reset;
-  EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([&] { cancelled.set_value(); });
-  EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)).WillOnce([&](auto) {
-    reset.set_value();
+  Signal cancelled;
+  Signal reset;
+  EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([cancelled] { cancelled.set(); });
+  EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)).WillOnce([reset](auto) {
+    reset.set();
   });
 
   auto& eventBase = eventBase_;
@@ -794,8 +806,8 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredFetch) {
       folly::coro::co_withExecutor(eventBase.getEventBase(), filter->fetch(fetch, consumer))
   );
   ASSERT_TRUE(fetched.hasValue());
-  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
-  EXPECT_EQ(reset.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_TRUE(cancelled.waited());
+  EXPECT_TRUE(reset.waited());
 }
 
 // Draft 16 has no reset code for an expired token, and would carry it as INTERNAL_ERROR.
@@ -810,11 +822,11 @@ TEST_F(AuthFiltersTest, RevalidationResetsAnExpiredDraft16FetchAsCancelled) {
         std::shared_ptr<Publisher::FetchHandle>(inner)
     );
   });
-  std::promise<void> cancelled;
-  std::promise<void> reset;
-  EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([&] { cancelled.set_value(); });
-  EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::CANCELLED)).WillOnce([&](auto) {
-    reset.set_value();
+  Signal cancelled;
+  Signal reset;
+  EXPECT_CALL(*inner, fetchCancel(_)).Times(1).WillOnce([cancelled] { cancelled.set(); });
+  EXPECT_CALL(*consumer, reset(ResetStreamErrorCode::CANCELLED)).WillOnce([reset](auto) {
+    reset.set();
   });
 
   auto& eventBase = eventBase_;
@@ -825,8 +837,8 @@ TEST_F(AuthFiltersTest, RevalidationResetsAnExpiredDraft16FetchAsCancelled) {
       folly::coro::co_withExecutor(eventBase.getEventBase(), filter->fetch(fetch, consumer))
   );
   ASSERT_TRUE(fetched.hasValue());
-  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
-  EXPECT_EQ(reset.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_TRUE(cancelled.waited());
+  EXPECT_TRUE(reset.waited());
 }
 
 TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespaceSubscription) {
@@ -838,14 +850,16 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespaceSubscription) {
         std::shared_ptr<Publisher::SubscribeNamespaceHandle>(inner)
     );
   });
-  std::promise<void> unsubscribed;
-  std::promise<void> ended;
-  EXPECT_CALL(*inner, unsubscribeNamespace(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  Signal unsubscribed;
+  Signal ended;
+  EXPECT_CALL(*inner, unsubscribeNamespace(_)).Times(1).WillOnce([unsubscribed] {
+    unsubscribed.set();
+  });
   EXPECT_CALL(
       *subscriber,
       subscribeNamespaceDone(std::optional(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN))
   )
-      .WillOnce([&](auto) { ended.set_value(); });
+      .WillOnce([ended](auto) { ended.set(); });
 
   auto& eventBase = eventBase_;
   SubscribeNamespace subNs;
@@ -855,8 +869,8 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespaceSubscription) {
       filter->subscribeNamespace(subNs, subscriber)
   ));
   ASSERT_TRUE(namespaces.hasValue());
-  EXPECT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
-  EXPECT_EQ(ended.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_TRUE(unsubscribed.waited());
+  EXPECT_TRUE(ended.waited());
 }
 
 namespace {
@@ -876,14 +890,16 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredTracksSubscription) {
         std::shared_ptr<Publisher::SubscribeTracksHandle>(inner)
     );
   });
-  std::promise<void> unsubscribed;
-  std::promise<void> ended;
-  EXPECT_CALL(*inner, unsubscribeTracks(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  Signal unsubscribed;
+  Signal ended;
+  EXPECT_CALL(*inner, unsubscribeTracks(_)).Times(1).WillOnce([unsubscribed] {
+    unsubscribed.set();
+  });
   EXPECT_CALL(
       *subscriber,
       subscribeTracksDone(std::optional(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN))
   )
-      .WillOnce([&](auto) { ended.set_value(); });
+      .WillOnce([ended](auto) { ended.set(); });
 
   auto& eventBase = eventBase_;
   SubscribeTracks subTracks;
@@ -893,8 +909,8 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredTracksSubscription) {
       filter->subscribeTracks(subTracks, subscriber)
   ));
   ASSERT_TRUE(tracks.hasValue());
-  EXPECT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
-  EXPECT_EQ(ended.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_TRUE(unsubscribed.waited());
+  EXPECT_TRUE(ended.waited());
 }
 
 TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
@@ -914,13 +930,13 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
             .consumerReady = true,
         };
       });
-  std::promise<void> unsubscribed;
-  EXPECT_CALL(*handle, unsubscribe(_)).Times(1).WillOnce([&] { unsubscribed.set_value(); });
+  Signal unsubscribed;
+  EXPECT_CALL(*handle, unsubscribe(_)).Times(1).WillOnce([unsubscribed] { unsubscribed.set(); });
   // unsubscribe() silences the publisher, so the relay has to be told the track ended.
-  std::promise<void> ended;
-  EXPECT_CALL(*consumer, publishDone(_)).WillOnce([&](PublishDone done) {
+  Signal ended;
+  EXPECT_CALL(*consumer, publishDone(_)).WillOnce([ended](PublishDone done) {
     EXPECT_EQ(done.statusCode, PublishDoneStatusCode::INTERNAL_ERROR);
-    ended.set_value();
+    ended.set();
     return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
   });
 
@@ -935,8 +951,8 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
       folly::coro::co_withExecutor(eventBase.getEventBase(), std::move(result.value().reply))
   );
   ASSERT_TRUE(reply.hasValue());
-  EXPECT_EQ(unsubscribed.get_future().wait_for(kRevalWait), std::future_status::ready);
-  EXPECT_EQ(ended.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_TRUE(unsubscribed.waited());
+  EXPECT_TRUE(ended.waited());
 }
 
 TEST_F(AuthFiltersTest, RevalidationIgnoresARefusedPublish) {
@@ -1155,10 +1171,10 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheActionInsideTheRequestContextThatStar
         std::shared_ptr<SubscriptionHandle>(inner)
     );
   });
-  std::promise<bool> sawMarker;
-  EXPECT_CALL(*inner, unsubscribe(_)).WillOnce([&] {
+  auto sawMarker = std::make_shared<std::promise<bool>>();
+  EXPECT_CALL(*inner, unsubscribe(_)).WillOnce([sawMarker] {
     auto* context = folly::RequestContext::try_get();
-    sawMarker.set_value(context != nullptr && context->hasContextData(kMarker));
+    sawMarker->set_value(context != nullptr && context->hasContextData(kMarker));
   });
 
   auto& eventBase = eventBase_;
@@ -1175,7 +1191,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheActionInsideTheRequestContextThatStar
     ));
   }
   ASSERT_TRUE(subscribed.hasValue());
-  auto future = sawMarker.get_future();
+  auto future = sawMarker->get_future();
   ASSERT_EQ(future.wait_for(kRevalWait), std::future_status::ready);
   EXPECT_TRUE(future.get());
 }
@@ -1203,7 +1219,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheSubscribesUnderARevokedNamespace) {
   ok.requestID = RequestID(9);
   auto childHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
   auto childConsumer = std::make_shared<NiceMock<MockTrackConsumer>>();
-  std::promise<void> cancelled;
+  Signal cancelled;
   {
     testing::InSequence order;
     EXPECT_CALL(*childHandle, unsubscribe(_));
@@ -1219,7 +1235,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheSubscribesUnderARevokedNamespace) {
             std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::EXPIRED_AUTH_TOKEN)
         )
     )
-        .WillOnce([&] { cancelled.set_value(); });
+        .WillOnce([cancelled] { cancelled.set(); });
   }
 
   auto* evb = eventBase_.getEventBase();
@@ -1241,7 +1257,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheSubscribesUnderARevokedNamespace) {
       )
   ));
   ASSERT_TRUE(child.hasValue());
-  EXPECT_EQ(cancelled.get_future().wait_for(kRevalWait), std::future_status::ready);
+  EXPECT_TRUE(cancelled.waited());
 }
 
 // ---- moqt-reval: a token in REQUEST_UPDATE replaces the one that authorized the action ----

@@ -146,9 +146,9 @@ TEST_F(DependentRequestTrackerTest, ADoneParentReleasesItsChildrenAndAdmitsNoMor
   auto finished = depTracker_->addParent(ChildRequest::Type::Subscribe, kLive);
   auto child = subscribeNow(kVideo);
   auto narrower = depTracker_->addParent(ChildRequest::Type::Subscribe, kVideo.trackNamespace);
+  expectLive(child);
   finished->done();
   narrower->revoke();
-  expectLive(child);
 
   Sent late{makeHandle(), std::make_shared<NiceMock<MockTrackConsumer>>(), {}};
   bool sent = false;
