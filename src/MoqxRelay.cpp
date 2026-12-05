@@ -671,8 +671,9 @@ bool MoqxRelay::isActiveTrack(const FullTrackName& ftn) const {
   }
   const auto nsBytes = auth::canonicalNamespace(ftn.trackNamespace);
   return std::any_of(activeTracks_.begin(), activeTracks_.end(), [&](const auto& matcher) {
-    return (!matcher.ns || auth::matches(*matcher.ns, nsBytes)) &&
-           (!matcher.track || auth::matches(*matcher.track, ftn.trackName));
+    return (!matcher.ns || auth::matches(nsBytes, matcher.ns->type, matcher.ns->value)) &&
+           (!matcher.track ||
+            auth::matches(ftn.trackName, matcher.track->type, matcher.track->value));
   });
 }
 
