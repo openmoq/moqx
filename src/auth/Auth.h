@@ -6,10 +6,12 @@
 
 #pragma once
 
-#include "auth/C4m.h"
+#include "auth/Action.h"
 #include "config/Config.h"
 
-#include <catapult/crypto.hpp>
+#include <catapult/cwt.hpp>
+#include <catapult/moqt_claims.hpp>
+#include <catapult/validator.hpp>
 
 #include <folly/Expected.h>
 #include <folly/Unit.h>
@@ -22,10 +24,32 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace openmoq::moqx::auth {
+
+enum class AuthError {
+  Missing,
+  WrongTokenType,
+  Malformed,
+  BadSignature,
+  Expired,
+  Forbidden,
+  TooManyTokens,
+  NotYetValid,
+  UnsupportedClaim,
+};
+
+// What one verified token grants: its moqt scopes (draft-ietf-moq-c4m-02 section 2.1), until it
+// expires.
+struct Grants {
+  std::chrono::system_clock::time_point expiresAt{std::chrono::system_clock::time_point::max()};
+  catapult::MoqtClaims scopes;
+  std::chrono::seconds revalidateEvery{0}; // moqt-reval; 0 = none
+};
+
+// Longest moqt-reval interval the relay accepts and moqx-issuer mints.
+constexpr std::chrono::seconds kMaxRevalidationInterval = std::chrono::days(365);
 
 // Encoding for local anonymous-policy matching only. C4M token scopes match
 // individual fields and never use this representation.
@@ -64,17 +88,11 @@ public:
   folly::Expected<Grants, AuthError> verify(const moxygen::AuthToken& token) const;
 
 private:
-  // Key material is loaded once. ES256 entries contain only a public key;
-  // kid routing never changes the key's configured algorithm.
-  struct VerificationKey {
-    std::string id;
-    std::unique_ptr<const catapult::CryptographicAlgorithm> algorithm;
-  };
-
   config::AuthConfig config_;
-  ClaimPolicy claimPolicy_;
-  std::vector<VerificationKey> keys_;
-  std::unordered_map<std::string, std::size_t> keyIdIndex_;
+  // Set when enabled(). Keys are loaded once; ES256 entries hold only a public key, and a key is
+  // used only for the algorithm it was configured with.
+  std::optional<catapult::CwtVerifier> cwtVerifier_;
+  catapult::CatTokenValidator claimValidator_;
 };
 
 // Returns every AUTHORIZATION_TOKEN parameter matching tokenType, not just the

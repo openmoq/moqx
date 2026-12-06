@@ -8,8 +8,10 @@
 // relay. The relay only verifies tokens; issuing/signing lives here.
 
 #include "auth/AuthTokenIssuer.h"
-#include "auth/Es256Key.h"
+#include "auth/Keys.h"
 #include "config/loader/ConfigInit.h"
+
+#include <catapult/cwt.hpp>
 
 #include <folly/String.h>
 #include <folly/base64.h>
@@ -167,18 +169,20 @@ int runIssueCatTokenCommand(const char* programName) {
       const auto key = std::find_if(keys.begin(), keys.end(), [&](const auto& entry) {
         return entry.id == options.keyID;
       });
-      auto publicKey = auth::loadEs256PublicKeyFile(key->publicKeyFile);
-      // Only the signature is being checked, so accept the claims this token was issued with.
-      auth::ClaimPolicy policy;
-      policy.audiences = options.audiences;
-      policy.minRevalidation = std::chrono::seconds(1);
-      try {
-        (void)auth::verifyC4mToken(token.tokenValue, *publicKey, options.now, policy);
-      } catch (const auth::C4mError& error) {
-        if (error.code() == auth::AuthError::BadSignature) {
+      // Only the signature is checked here: the relay judges the claims.
+      const catapult::CwtVerifier verifier(std::shared_ptr<const catapult::CryptographicAlgorithm>(
+          auth::loadEs256PublicKey(key->publicKeyFile)
+      ));
+      const auto verified = verifier.verify(
+          {reinterpret_cast<const uint8_t*>(token.tokenValue.data()), token.tokenValue.size()}
+      );
+      if (!verified) {
+        if (verified.error() == catapult::CwtRejection::BadSignature) {
           throw std::invalid_argument("ES256 private key does not match the selected public key");
         }
-        throw std::invalid_argument(std::string("issued token is invalid: ") + error.what());
+        throw std::invalid_argument(
+            "issued token is invalid: " + std::string(catapult::rejectionToString(verified.error()))
+        );
       }
     }
     if (FLAGS_auth_output == "base64-prefix") {
