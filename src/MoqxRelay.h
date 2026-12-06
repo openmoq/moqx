@@ -133,11 +133,18 @@ public:
   // Below kMaxNamespaceMatches, so a filter from the wire never counts toward that limit.
   static constexpr uint64_t kMaxTopTracks = 100;
 
+  // The parts of a service's config the relay uses, fixed for its life.
+  struct Config {
+    config::CacheConfig cache;
+    // Tracks kept unpaused upstream until their publisher ends them.
+    std::vector<config::ActiveTrackRule> activeTracks;
+  };
+
   // relayExec, when set, is owned by the relay and isolates all state on it;
   // null runs everything on the calling thread. useLocalForwarders (requires
   // relayExec) enables the per-thread local-forwarder data plane.
   explicit MoqxRelay(
-      config::CacheConfig cache = {},
+      Config relayConfig = {},
       std::string relayID = {},
       std::shared_ptr<folly::Executor> relayExec = nullptr,
       bool useLocalForwarders = false,
@@ -145,10 +152,11 @@ public:
       std::chrono::milliseconds idleTimeout = kDefaultIdleTimeout,
       std::chrono::milliseconds activityThreshold = kDefaultActivityThreshold
   )
-      : relayID_(std::move(relayID)), ownedRelayExec_(std::move(relayExec)),
-        relayExec_(ownedRelayExec_.get()), useLocalForwarders_(useLocalForwarders),
-        maxDeselected_(maxDeselected), idleTimeout_(idleTimeout),
-        activityThreshold_(activityThreshold) {
+      : activeTracks_(std::move(relayConfig.activeTracks)), relayID_(std::move(relayID)),
+        ownedRelayExec_(std::move(relayExec)), relayExec_(ownedRelayExec_.get()),
+        useLocalForwarders_(useLocalForwarders), maxDeselected_(maxDeselected),
+        idleTimeout_(idleTimeout), activityThreshold_(activityThreshold) {
+    const auto& cache = relayConfig.cache;
     if (relayExec_) {
       auto* follyExec = dynamic_cast<moxygen::MoQFollyExecutorImpl*>(relayExec_);
       XCHECK(follyExec) << "the relay executor must be EventBase-backed";
@@ -191,9 +199,8 @@ public:
     allowedNamespacePrefix_ = std::move(allowed);
   }
 
-  // Tracks kept unpaused upstream until their publisher ends them. Set before the relay
-  // serves requests; read from any executor.
-  void setActiveTracks(const std::vector<config::ActiveTrackRule>& rules);
+  // Whether `ftn` matches Config::activeTracks. A subscription stores the answer when it is
+  // created. Safe on any executor.
   bool isActiveTrack(const moxygen::FullTrackName& ftn) const;
 
   // Returns the per-session publish/subscribe handler: a local-forwarder or
@@ -431,10 +438,13 @@ private:
   // The displaced forwarder (if any) is released on the publisher's exec after the
   // new forwarder is registered with the relay's registry.
   enum class InstallKind { FromPublish, FromSubscribe };
+  // `active`: the track matches activeTracks_, so a FromSubscribe forwarder outlives its
+  // subscribers.
   LocalForwarderRegistry::ParkResult installPublisherForwarder(
       const moxygen::FullTrackName& ftn,
       const std::shared_ptr<moxygen::MoQForwarder>& fwd,
-      InstallKind kind
+      InstallKind kind,
+      bool active = false
   );
 
   std::optional<moxygen::PublishError> validatePublishNamespace(
@@ -486,7 +496,7 @@ private:
   void onTrackEvicted(const moxygen::FullTrackName& ftn, const Participant& subscriber);
 
   moxygen::TrackNamespace allowedNamespacePrefix_;
-  std::vector<config::ActiveTrackRule> activeTracks_;
+  const std::vector<config::ActiveTrackRule> activeTracks_;
   // Operational identity used by relay authentication and upstream routing.
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
@@ -530,6 +540,7 @@ private:
       std::shared_ptr<moxygen::TrackConsumer> upstreamConsumer;
       SubscriptionRegistry::UpstreamSubscribePending pending;
       moxygen::RequestID clientRequestID;
+      bool active{false}; // the track matches activeTracks_
     };
     std::optional<FirstSubscriberSetup> firstSetup;
   };
@@ -571,6 +582,7 @@ private:
   struct PublisherAttachment {
     ForwarderRef publisherRef;
     bool ownsRelayChain{false}; // firstSetup path installed the passive relay chain
+    bool active{false};         // set with ownsRelayChain: the track matches activeTracks_
     std::shared_ptr<moxygen::MoQForwarder::Callback> finalCallback;
     // Captured off the publisher forwarder on its own exec, the only race-free place.
     InitialTrackState initial;

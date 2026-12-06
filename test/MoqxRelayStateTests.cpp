@@ -274,10 +274,13 @@ TEST_P(MoQRelayStateTest, PublishedTracksAppearInEveryMode) {
 }
 
 TEST_P(MoQRelayStateTest, ActiveTracksAreMarked) {
-  relay_->setActiveTracks({config::ActiveTrackRule{
-      .namespaceSegments = kTestNamespace.trackNamespace,
-      .trackName = kTestTrackName.trackName,
-  }});
+  resetRelay(MoqxRelay::Config{
+      .activeTracks = {{
+          .namespaceSegments = kTestNamespace.trackNamespace,
+          .trackName = kTestTrackName.trackName,
+      }},
+  });
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
   auto publisherSession = createMockSession();
   doPublish(publisherSession, kTestTrackName);
   doPublish(publisherSession, FullTrackName{kTestNamespace, "track2"});

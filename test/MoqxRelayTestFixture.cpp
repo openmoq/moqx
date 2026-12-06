@@ -77,6 +77,14 @@ void MoQRelayTest::resetRelay(
     const std::string& relayID,
     uint64_t relayHopID
 ) {
+  resetRelay(MoqxRelay::Config{.cache = std::move(cache)}, relayID, relayHopID);
+}
+
+void MoQRelayTest::resetRelay(
+    MoqxRelay::Config relayConfig,
+    const std::string& relayID,
+    uint64_t relayHopID
+) {
   std::shared_ptr<folly::Executor> relayExec;
   if (relayEvb_) {
     relayExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(relayEvb_);
@@ -87,7 +95,7 @@ void MoQRelayTest::resetRelay(
     relay_->setReciprocalPeerHandler(nullptr);
   }
   relay_ = std::make_shared<MoqxRelay>(
-      std::move(cache),
+      std::move(relayConfig),
       relayID,
       std::move(relayExec),
       useLocalForwarders,

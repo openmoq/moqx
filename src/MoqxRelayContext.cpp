@@ -172,7 +172,7 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
           : nullptr;
   auto* evb = relayThread ? relayThread->getEventBase() : nullptr;
   auto relay = std::make_shared<MoqxRelay>(
-      svc.cache,
+      MoqxRelay::Config{.cache = svc.cache, .activeTracks = svc.activeTracks},
       relayID_,
       evb ? std::make_shared<moxygen::MoQFollyExecutorImpl>(evb) : nullptr,
       useLocalForwarders_ && evb != nullptr,
@@ -181,7 +181,6 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
       MoqxRelay::kDefaultActivityThreshold
   );
   auto peering = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
-  relay->setActiveTracks(svc.activeTracks);
   relay->setPeering(peering.get());
   relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
   return std::make_unique<ServiceEntry>(

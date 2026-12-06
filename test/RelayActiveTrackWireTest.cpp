@@ -160,15 +160,17 @@ protected:
   void SetUp() override {
     relayExec_ = std::make_shared<MoQFollyExecutorImpl>(relayThread_.getEventBase());
     relay_ = std::make_shared<MoqxRelay>(
-        config::CacheConfig{.maxCachedTracks = 10},
+        MoqxRelay::Config{
+            .cache = {.maxCachedTracks = 10},
+            .activeTracks = {{
+                .namespaceSegments = kTestNamespace.trackNamespace,
+                .trackName = kActiveTrack.trackName,
+            }},
+        },
         /*relayID=*/"",
         relayExec_
     );
     relay_->setAllowedNamespacePrefix(TrackNamespace{});
-    relay_->setActiveTracks({config::ActiveTrackRule{
-        .namespaceSegments = kTestNamespace.trackNamespace,
-        .trackName = kActiveTrack.trackName,
-    }});
     MoQIntegrationTestFixture::SetUp();
   }
 

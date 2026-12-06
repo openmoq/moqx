@@ -39,14 +39,21 @@ class MoQRelayActiveTrackTest : public MoQRelayTest {
 protected:
   void SetUp() override {
     MoQRelayTest::SetUp();
-    resetRelay(config::CacheConfig{.maxCachedTracks = 10});
-    relay_->setAllowedNamespacePrefix(kAllowedPrefix);
-    relay_->setActiveTracks({config::ActiveTrackRule{
+    resetActiveTracks({{
         .namespaceSegments = kTestNamespace.trackNamespace,
         .namespaceMatchMode = auth::MatchRuleType::Exact,
         .trackName = kTestTrackName.trackName,
         .trackMatchMode = auth::MatchRuleType::Exact,
     }});
+  }
+
+  // A cached relay with these active tracks.
+  void resetActiveTracks(std::vector<config::ActiveTrackRule> rules) {
+    resetRelay(MoqxRelay::Config{
+        .cache = {.maxCachedTracks = 10},
+        .activeTracks = std::move(rules),
+    });
+    relay_->setAllowedNamespacePrefix(kAllowedPrefix);
   }
 
   void drive() {
@@ -162,7 +169,7 @@ protected:
   // Two active tracks PUBLISHed with FORWARD=0 and a forwarding TRACK_FILTER for the top one,
   // subscribed before or after them: only the track it selects starts.
   void expectTrackFilterStartsOnlyItsSelection(bool filterFirst) {
-    relay_->setActiveTracks({config::ActiveTrackRule{
+    resetActiveTracks({{
         .namespaceSegments = kTestNamespace.trackNamespace,
         .namespaceMatchMode = auth::MatchRuleType::Exact,
     }});
@@ -509,18 +516,20 @@ bool isActive(const MoqxRelay& relay, std::vector<std::string> ns, std::string t
 // Namespace modes compare whole segments; track modes compare the name's bytes.
 TEST(MoqxRelayActiveTrackRules, MatchModes) {
   using auth::MatchRuleType;
-  MoqxRelay relay;
-  relay.setActiveTracks({
-      {.namespaceSegments = std::vector<std::string>{"live"},
-       .namespaceMatchMode = MatchRuleType::Prefix},
-      {.namespaceSegments = std::vector<std::string>{"cam"},
-       .namespaceMatchMode = MatchRuleType::Suffix,
-       .trackName = "-hd",
-       .trackMatchMode = MatchRuleType::Suffix},
-      {.namespaceSegments = std::vector<std::string>{"studio"},
-       .namespaceMatchMode = MatchRuleType::Contains,
-       .trackName = "audio",
-       .trackMatchMode = MatchRuleType::Contains},
+  MoqxRelay relay(MoqxRelay::Config{
+      .activeTracks =
+          {
+              {.namespaceSegments = std::vector<std::string>{"live"},
+               .namespaceMatchMode = MatchRuleType::Prefix},
+              {.namespaceSegments = std::vector<std::string>{"cam"},
+               .namespaceMatchMode = MatchRuleType::Suffix,
+               .trackName = "-hd",
+               .trackMatchMode = MatchRuleType::Suffix},
+              {.namespaceSegments = std::vector<std::string>{"studio"},
+               .namespaceMatchMode = MatchRuleType::Contains,
+               .trackName = "audio",
+               .trackMatchMode = MatchRuleType::Contains},
+          },
   });
 
   EXPECT_TRUE(isActive(relay, {"live"}, "x"));
@@ -546,13 +555,11 @@ TEST(MoqxRelayActiveTrackRules, OmittedFieldsMatchAnything) {
   MoqxRelay none;
   EXPECT_FALSE(isActive(none, {"live"}, "video"));
 
-  MoqxRelay all;
-  all.setActiveTracks({config::ActiveTrackRule{}});
+  MoqxRelay all(MoqxRelay::Config{.activeTracks = {config::ActiveTrackRule{}}});
   EXPECT_TRUE(isActive(all, {"live"}, "video"));
   EXPECT_TRUE(isActive(all, {}, ""));
 
-  MoqxRelay byTrack;
-  byTrack.setActiveTracks({{.trackName = "video"}});
+  MoqxRelay byTrack(MoqxRelay::Config{.activeTracks = {{.trackName = "video"}}});
   EXPECT_TRUE(isActive(byTrack, {"live"}, "video"));
   EXPECT_TRUE(isActive(byTrack, {"a", "b"}, "video"));
   EXPECT_FALSE(isActive(byTrack, {"live"}, "audio"));
@@ -560,8 +567,9 @@ TEST(MoqxRelayActiveTrackRules, OmittedFieldsMatchAnything) {
 
 // An empty namespace list is a namespace to match, not an omitted one.
 TEST(MoqxRelayActiveTrackRules, EmptyNamespaceMatchesOnlyTheEmptyNamespace) {
-  MoqxRelay relay;
-  relay.setActiveTracks({{.namespaceSegments = std::vector<std::string>{}}});
+  MoqxRelay relay(
+      MoqxRelay::Config{.activeTracks = {{.namespaceSegments = std::vector<std::string>{}}}}
+  );
   EXPECT_TRUE(isActive(relay, {}, "video"));
   EXPECT_FALSE(isActive(relay, {"live"}, "video"));
 }

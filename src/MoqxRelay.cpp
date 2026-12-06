@@ -646,13 +646,9 @@ std::optional<PublishError> MoqxRelay::validatePublishNamespace(
 
 namespace {
 void logActiveTrack(const FullTrackName& ftn) {
-  XLOG(INFO) << "Active track " << ftn << ": once flowing, not paused until its publisher ends it";
+  XLOG(DBG1) << "Active track " << ftn << ": once flowing, not paused until its publisher ends it";
 }
 } // namespace
-
-void MoqxRelay::setActiveTracks(const std::vector<config::ActiveTrackRule>& rules) {
-  activeTracks_ = rules;
-}
 
 bool MoqxRelay::isActiveTrack(const FullTrackName& ftn) const {
   return std::any_of(activeTracks_.begin(), activeTracks_.end(), [&](const auto& rule) {
@@ -675,14 +671,14 @@ bool MoqxRelay::emptyNamespaceAllowed(const ParticipantInfo& participant) {
 LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
     const FullTrackName& ftn,
     const std::shared_ptr<MoQForwarder>& fwd,
-    InstallKind kind
+    InstallKind kind,
+    bool active
 ) {
   auto& localReg = localRegistry();
   auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
   auto crossExec =
       std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter), fwd);
-  // An active track's forwarder outlives its subscribers.
-  bool removeOnEmpty = kind == InstallKind::FromSubscribe && !isActiveTrack(ftn);
+  bool removeOnEmpty = kind == InstallKind::FromSubscribe && !active;
   auto callback =
       std::make_shared<LocalForwarderCallback>(&localReg, ftn, std::move(crossExec), removeOnEmpty);
   // Subscribers on this thread attach to fwd directly, so their fills come through here.
@@ -834,6 +830,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     chainForwarder = publisherRef.getIfOwned();
   }
 
+  const bool active = isActiveTrack(pub.fullTrackName);
   // Handle duplicate publisher at relay level before registering in the tree.
   auto publishEntry = registry_.createFromPublish(
       pub.fullTrackName,
@@ -842,7 +839,8 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
       publisher.publisher,
       pub.requestID,
       std::move(handle),
-      [&] { return buildFilterChain(pub.fullTrackName, chainForwarder); }
+      [&] { return buildFilterChain(pub.fullTrackName, chainForwarder); },
+      active
   );
   if (cache_) {
     cache_->setTrackState(pub.fullTrackName, pub.largest, pub.extensions);
@@ -929,7 +927,6 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   // When subscribers join later via subscribeNamespace, forwardChanged() sends REQUEST_UPDATE.
   // An active track forwards unless its publisher sent FORWARD=0; then it waits for a forwarding
   // subscriber, and a TRACK_FILTER subscriber counts only once it selects the track.
-  const bool active = isActiveTrack(pub.fullTrackName);
   const bool awaitForwarding = active && !pub.forward;
   // Outside LF mode, selections made while registering the track are already on the forwarder,
   // whose callback was not yet installed to report them.
@@ -2276,8 +2273,13 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
 
     LocalForwarderRegistry::Claim publisherClaim;
     if (sr.firstSetup) {
-      publisherClaim =
-          std::move(installPublisherForwarder(ftn, publisherFwd, InstallKind::FromSubscribe).claim);
+      auto parked = installPublisherForwarder(
+          ftn,
+          publisherFwd,
+          InstallKind::FromSubscribe,
+          sr.firstSetup->active
+      );
+      publisherClaim = std::move(parked.claim);
     }
 
     if (&localRegistry() == subscriberReg) {
@@ -2318,7 +2320,8 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
           /*passive=*/true
       );
       attach.ownsRelayChain = true;
-      setup.upstreamSubReq.forward = forward || isActiveTrack(ftn);
+      attach.active = setup.active;
+      setup.upstreamSubReq.forward = forward || setup.active;
       upstreamResult = co_await subscribeUpstreamAndApplyOk(
           upstream->publisher(),
           publisherExec,
@@ -2386,7 +2389,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
     attach.error = folly::makeUnexpected(std::move(*err));
     co_return attach;
   }
-  if (isActiveTrack(ftn)) {
+  if (setup.active) {
     logActiveTrack(ftn);
   }
   co_return attach;
@@ -2410,6 +2413,7 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
 
   // upstream is set by the factory for the first subscriber that needs to go upstream.
   std::optional<Participant> upstream;
+  const bool active = isActiveTrack(ftn);
   auto firstOrSubsequent = registry_.getOrCreateFromSubscribe(
       ftn,
       // installPublisherForwarder puts the real chain on the forwarder's own exec instead;
@@ -2424,7 +2428,9 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
           return std::nullopt;
         }
         return makeForwarderRef(f, upstream->info->executor);
-      }
+      },
+      /*largest=*/std::nullopt,
+      active
   );
 
   if (std::get_if<SubscriptionRegistry::NoPublisher>(&firstOrSubsequent)) {
@@ -2455,7 +2461,8 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
         std::move(upstreamSubReq),
         std::move(upstreamConsumer),
         std::move(first->pending),
-        clientRequestID
+        clientRequestID,
+        active
     });
     co_return result;
 
@@ -2605,7 +2612,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     // PendingForwarderCallback::onEmpty). Drop the channel sub(s); the registry entry +
     // upstream sub remain, so a later subscribe takes the SubsequentSubscriber path.
     // An active track keeps its relay chain, so the cache keeps filling.
-    const bool dropRelayChain = attach.ownsRelayChain && !isActiveTrack(ftn);
+    const bool dropRelayChain = attach.ownsRelayChain && !attach.active;
     teardownLocalForwarderOnFailure(
         attach.publisherRef,
         localReg->channelId(),
@@ -2697,6 +2704,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
 
   // upstream is set by the factory for the first subscriber that needs to go upstream.
   std::optional<Participant> upstream;
+  const bool active = isActiveTrack(ftn);
   auto firstOrSubsequent = registry_.getOrCreateFromSubscribe(
       ftn,
       shared_from_this(),
@@ -2709,7 +2717,9 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
           return std::nullopt;
         }
         return makeForwarderRef(f, upstream->info->executor);
-      }
+      },
+      /*largest=*/std::nullopt,
+      active
   );
 
   if (std::get_if<SubscriptionRegistry::NoPublisher>(&firstOrSubsequent)) {
@@ -2736,7 +2746,6 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     // subscribers, so an idle relay doesn't pull data it won't deliver.
     const auto clientRequestID = subReq.requestID;
     const auto fill = subReq.fill;
-    const bool active = isActiveTrack(ftn);
     subReq = makeUpstreamSubReq(
         std::move(subReq),
         first->forwarder->numForwardingSubscribers() > 0 || active,
@@ -3057,7 +3066,7 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source
   }
 
   // Fires after every subgroup while an active track has no subscriber, so no log.
-  if (isActiveTrack(ftn)) {
+  if (upstreamView->active) {
     return;
   }
 
@@ -3100,7 +3109,7 @@ void MoqxRelay::forwardChangedImpl(
     return;
   }
   // An active track is never paused, but a FORWARD=0 publisher is still resumed.
-  if (!forward && isActiveTrack(ftn)) {
+  if (!forward && upstreamView->active) {
     return;
   }
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;
@@ -3392,7 +3401,7 @@ void MoqxRelay::dumpState(RelayStateVisitor& visitor) const {
         .totalGroupsReceived = e.ingest.groups,
         .totalObjectsReceived = e.ingest.objects,
         .sourceAddress = sourceAddr,
-        .active = isActiveTrack(e.ftn),
+        .active = e.active,
     };
     visitor.onSubscription(info);
   });
