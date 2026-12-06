@@ -1828,6 +1828,7 @@ MoqxCache::getCachedObjectMaybe(CacheTrack& track, AbsoluteLocation current, Tim
       XLOG(DBG1) << "object expired for {" << current.group << "," << current.object << "}";
       auto expiredBytes = objIt->second->payloadSize;
       group->totalBytes -= expiredBytes;
+      track.totalBytes -= expiredBytes;
       totalCachedBytes_ -= expiredBytes;
       track.cachedContent.remove(current, current);
       group->objects.erase(objIt);
@@ -2593,8 +2594,10 @@ void MoqxCache::evictGroup(CacheTrack& track, uint64_t groupID) {
     );
   }
 
-  // Subtract group's bytes from the cache total
+  // Subtract group's bytes from the track and cache totals
+  XCHECK_GE(track.totalBytes, group.totalBytes);
   XCHECK_GE(totalCachedBytes_, group.totalBytes);
+  track.totalBytes -= group.totalBytes;
   totalCachedBytes_ -= group.totalBytes;
 
   // Remove from groups map
@@ -2686,15 +2689,25 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::cacheObjectAndUpdateByt
   );
   if (res.hasValue()) {
     if (group.totalBytes >= oldGroupBytes) {
-      totalCachedBytes_ += group.totalBytes - oldGroupBytes;
+      const size_t added = group.totalBytes - oldGroupBytes;
+      track.totalBytes += added;
+      totalCachedBytes_ += added;
     } else {
-      XCHECK_GE(totalCachedBytes_, oldGroupBytes - group.totalBytes);
-      totalCachedBytes_ -= oldGroupBytes - group.totalBytes;
+      const size_t removed = oldGroupBytes - group.totalBytes;
+      XCHECK_GE(track.totalBytes, removed);
+      XCHECK_GE(totalCachedBytes_, removed);
+      track.totalBytes -= removed;
+      totalCachedBytes_ -= removed;
     }
     track.lastWrite = now;
     evictForByteLimitIfNeeded();
   }
   return res;
+}
+
+size_t MoqxCache::cachedBytes(const moxygen::FullTrackName& ftn) const {
+  auto it = cache_.find(ftn);
+  return it == cache_.end() ? 0 : it->second->totalBytes;
 }
 
 void MoqxCache::forEachTrackStats(folly::FunctionRef<bool(const TrackStatsView&)> fn) const {
