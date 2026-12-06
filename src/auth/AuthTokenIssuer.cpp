@@ -7,8 +7,10 @@
 #include "auth/AuthTokenIssuer.h"
 
 #include "auth/Action.h"
-#include "auth/Es256Key.h"
-#include "auth/HmacKey.h"
+#include "auth/Keys.h"
+
+#include <catapult/cwt.hpp>
+#include <catapult/parse_limits.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -126,78 +128,118 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
     );
   }
 
-  Grants grants;
-  grants.expiresAt = options.now + options.ttl;
-  grants.issuer = options.issuer;
-  grants.audiences = options.audiences;
-  grants.revalidateEvery = options.revalidateEvery;
+  catapult::CatToken claims;
+  claims.core.exp = std::chrono::duration_cast<std::chrono::seconds>(
+                        (options.now + options.ttl).time_since_epoch()
+  )
+                        .count();
+  claims.core.iss = options.issuer;
+  if (!options.audiences.empty()) {
+    claims.core.aud = options.audiences;
+  }
+  if (options.revalidateEvery.count() > 0) {
+    claims.extended.moqt_reval = options.revalidateEvery;
+  }
 
+  auto& scopes = claims.extended.getMoqtClaims();
   if (containsAction(options.actions, Action::ClientSetup)) {
-    grants.scopes.push_back(Scope{
-        .actions = {Action::ClientSetup},
-        .namespaceMatches = {},
-        .trackMatches = {},
-    });
+    scopes.addScope(std::vector<uint64_t>{static_cast<uint64_t>(Action::ClientSetup)});
   }
 
-  std::vector<MatchRule> namespaceMatches;
-  if (!options.trackNamespace.trackNamespace.empty()) {
+  // Each namespace field must match exactly; exactLength also pins the field count.
+  const auto namespaceMatch = [&](bool exactLength) -> std::optional<catapult::MoqtNamespaceMatch> {
+    std::vector<catapult::MoqtBinaryMatch> fields;
     for (const auto& field : options.trackNamespace.trackNamespace) {
-      namespaceMatches.push_back(MatchRule{.value = field});
+      fields.push_back(catapult::MoqtBinaryMatch::exact(field));
     }
-  }
+    if (fields.empty() && !exactLength) {
+      return std::nullopt;
+    }
+    return catapult::MoqtNamespaceMatch(std::move(fields), exactLength);
+  };
 
-  std::vector<Action> namespaceActions;
-  namespaceActions.reserve(options.actions.size());
-  std::vector<Action> trackActions;
-  trackActions.reserve(options.actions.size());
+  std::vector<uint64_t> namespaceActions;
+  std::vector<uint64_t> prefixActions;
+  std::vector<uint64_t> trackActions;
   for (auto action : options.actions) {
     if (action == Action::ClientSetup) {
       continue;
     }
-    if (isNamespaceAction(action)) {
-      namespaceActions.push_back(action);
-    } else {
-      trackActions.push_back(action);
-    }
+    // A prefix subscription reaches longer namespaces, so the relay never grants one under a
+    // length-pinned scope: those actions get the namespace and everything under it.
+    auto& group = action == Action::SubscribeNamespace || action == Action::SubscribeTracks
+                      ? prefixActions
+                      : (isNamespaceAction(action) ? namespaceActions : trackActions);
+    group.push_back(static_cast<uint64_t>(action));
   }
-
+  const bool hasNamespace = !options.trackNamespace.trackNamespace.empty();
   if (!namespaceActions.empty()) {
-    grants.scopes.push_back(Scope{
-        .actions = std::move(namespaceActions),
-        .namespaceMatches = namespaceMatches,
-        .trackMatches = {},
-        .exactNamespace = !options.trackNamespace.trackNamespace.empty(),
-    });
+    scopes.addScope(namespaceActions, namespaceMatch(hasNamespace));
   }
-
+  if (!prefixActions.empty()) {
+    scopes.addScope(prefixActions, namespaceMatch(false));
+  }
   if (!trackActions.empty()) {
-    std::vector<MatchRule> trackMatches;
-    if (options.trackName.has_value()) {
-      trackMatches.push_back(MatchRule{
-          .type = MatchRule::Type::Exact,
-          .value = *options.trackName,
-      });
+    std::optional<catapult::MoqtBinaryMatch> track;
+    if (options.trackName) {
+      track = catapult::MoqtBinaryMatch::exact(*options.trackName);
     }
-
-    grants.scopes.push_back(Scope{
-        .actions = std::move(trackActions),
-        .namespaceMatches = std::move(namespaceMatches),
-        .trackMatches = std::move(trackMatches),
-        .exactNamespace =
-            !options.trackNamespace.trackNamespace.empty() || options.trackName.has_value(),
-    });
+    scopes.addScope(
+        trackActions,
+        namespaceMatch(hasNamespace || options.trackName.has_value()),
+        std::move(track)
+    );
   }
 
-  if (!options.privateKeyFile.empty()) {
-    auto signer = loadEs256PrivateKeyFile(options.privateKeyFile);
-    return IssuedToken{.tokenValue = signC4mToken(options.keyID, *signer, grants)};
+  const auto key = options.privateKeyFile.empty() ? hmacKey(options.secret)
+                                                  : loadEs256PrivateKey(options.privateKeyFile);
+  auto token = signClaims(options.keyID, *key, claims);
+  // The relay refuses larger tokens as malformed.
+  const auto maxBytes = catapult::ParseLimits::defaults().max_decoded_cbor_bytes;
+  if (token.size() > maxBytes) {
+    throw std::invalid_argument(
+        "C4M token is " + std::to_string(token.size()) + " bytes; the relay accepts at most " +
+        std::to_string(maxBytes)
+    );
   }
-  return IssuedToken{.tokenValue = signGrants(options.keyID, options.secret, grants)};
+  return IssuedToken{.tokenValue = std::move(token)};
+}
+
+std::string signClaims(
+    std::string_view keyID,
+    const catapult::CryptographicAlgorithm& key,
+    const catapult::CatToken& claims
+) {
+  catapult::CwtIssueOptions options;
+  if (!keyID.empty()) {
+    options.kid = std::string(keyID);
+  }
+  const auto token = catapult::issueCwt(claims, key, options);
+  return std::string(token.begin(), token.end());
+}
+
+std::string signGrants(
+    std::string_view keyID,
+    const catapult::CryptographicAlgorithm& key,
+    const Grants& grants
+) {
+  catapult::CatToken claims;
+  if (grants.expiresAt != std::chrono::system_clock::time_point::max()) {
+    claims.core.exp =
+        std::chrono::duration_cast<std::chrono::seconds>(grants.expiresAt.time_since_epoch())
+            .count();
+  }
+  if (!grants.scopes.empty()) {
+    claims.extended.setMoqtClaims(grants.scopes);
+  }
+  if (grants.revalidateEvery.count() > 0) {
+    claims.extended.moqt_reval = grants.revalidateEvery;
+  }
+  return signClaims(keyID, key, claims);
 }
 
 std::string signGrants(std::string_view keyID, std::string_view secret, const Grants& grants) {
-  return signC4mToken(keyID, deriveHmacKey(secret), grants);
+  return signGrants(keyID, *hmacKey(secret), grants);
 }
 
 config::AuthConfig::HmacKey selectHmacKey(const config::AuthConfig& auth, std::string_view keyID) {
