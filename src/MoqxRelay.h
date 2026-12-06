@@ -13,7 +13,6 @@
 #include "PendingRendezvousTree.h"
 #include "SubscriptionRegistry.h"
 #include "TracksTree.h"
-#include "auth/Auth.h"
 #include "config/Config.h"
 #include "peering/PeeringBackend.h"
 #include "relay/ChannelSubscriber.h"
@@ -484,11 +483,7 @@ private:
   void onTrackEvicted(const moxygen::FullTrackName& ftn, const Participant& subscriber);
 
   moxygen::TrackNamespace allowedNamespacePrefix_;
-  struct ActiveTrackMatcher {
-    std::optional<auth::MatchRule> ns; // nullopt matches any namespace
-    std::optional<auth::MatchRule> track;
-  };
-  std::vector<ActiveTrackMatcher> activeTracks_;
+  std::vector<config::ActiveTrackRule> activeTracks_;
   // Operational identity used by relay authentication and upstream routing.
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.

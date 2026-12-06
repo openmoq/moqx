@@ -436,6 +436,13 @@ INSTANTIATE_TEST_SUITE_P(
 
 namespace {
 
+// One segment whose bytes end in the length field and bytes of `segment`.
+std::string segmentEndingIn(const std::string& segment) {
+  std::string out("x\0\0\0", 4);
+  out.push_back(static_cast<char>(segment.size()));
+  return out + segment;
+}
+
 bool isActive(const MoqxRelay& relay, std::vector<std::string> ns, std::string track) {
   return relay.isActiveTrack(FullTrackName{TrackNamespace{std::move(ns)}, std::move(track)});
 }
@@ -472,6 +479,9 @@ TEST(MoqxRelayActiveTrackRules, MatchModes) {
   EXPECT_TRUE(isActive(relay, {"a", "studio", "b"}, "main-audio-1"));
   EXPECT_FALSE(isActive(relay, {"a", "studio", "b"}, "video"));
   EXPECT_FALSE(isActive(relay, {"a", "studios"}, "audio"));
+
+  EXPECT_FALSE(isActive(relay, {segmentEndingIn("cam")}, "video-hd"));
+  EXPECT_FALSE(isActive(relay, {segmentEndingIn("studio")}, "audio"));
 }
 
 // A rule with no namespace matches every namespace; one with no track name matches every track.

@@ -13,7 +13,6 @@
 
 #include <folly/Expected.h>
 #include <folly/Unit.h>
-#include <folly/lang/Bits.h>
 #include <moxygen/MoQTypes.h>
 
 #include <chrono>
@@ -27,21 +26,16 @@
 
 namespace openmoq::moqx::auth {
 
-// Encoding for local policy matching (anonymous_claim, active_tracks) only. C4M token scopes match
-// individual fields and never use this representation.
-inline std::string canonicalNamespace(const moxygen::TrackNamespace& ns) {
-  std::string out;
-  for (const auto& field : ns.trackNamespace) {
-    const uint32_t lenBigEndian = folly::Endian::big(static_cast<uint32_t>(field.size()));
-    out.append(reinterpret_cast<const char*>(&lenBigEndian), sizeof(lenBigEndian));
-    out.append(field);
-  }
-  return out;
-}
-
-// Local policy match (anonymous_claim, active_tracks). A namespace value and `actual` are both
-// canonicalNamespace() bytes.
+// Local policy matching (anonymous_claim, active_tracks). C4M token scopes use their own rules.
+// Track names compare as bytes.
 bool matches(std::string_view actual, MatchRuleType mode, std::string_view value);
+// Namespaces compare whole segments: prefix and suffix are leading and trailing segments, contains
+// is a run of consecutive segments.
+bool matchesNamespace(
+    const moxygen::TrackNamespace& actual,
+    MatchRuleType mode,
+    const std::vector<std::string>& value
+);
 
 class AuthTokenVerifier {
 public:

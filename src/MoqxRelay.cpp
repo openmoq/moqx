@@ -7,6 +7,7 @@
  */
 
 #include "MoqxRelay.h"
+#include "auth/Auth.h"
 #include "relay/ChannelSubscriber.h"
 #include "relay/ClusterPath.h"
 #include "relay/CrossExecFilter.h"
@@ -650,30 +651,17 @@ void logActiveTrack(const FullTrackName& ftn) {
 } // namespace
 
 void MoqxRelay::setActiveTracks(const std::vector<config::ActiveTrackRule>& rules) {
-  activeTracks_.clear();
-  for (const auto& rule : rules) {
-    auto& matcher = activeTracks_.emplace_back();
-    if (rule.namespaceSegments) {
-      matcher.ns = auth::MatchRule{
-          .type = rule.namespaceMatchMode,
-          .value = auth::canonicalNamespace(TrackNamespace{*rule.namespaceSegments}),
-      };
-    }
-    if (rule.trackName) {
-      matcher.track = auth::MatchRule{.type = rule.trackMatchMode, .value = *rule.trackName};
-    }
-  }
+  activeTracks_ = rules;
 }
 
 bool MoqxRelay::isActiveTrack(const FullTrackName& ftn) const {
-  if (activeTracks_.empty()) {
-    return false;
-  }
-  const auto nsBytes = auth::canonicalNamespace(ftn.trackNamespace);
-  return std::any_of(activeTracks_.begin(), activeTracks_.end(), [&](const auto& matcher) {
-    return (!matcher.ns || auth::matches(nsBytes, matcher.ns->type, matcher.ns->value)) &&
-           (!matcher.track ||
-            auth::matches(ftn.trackName, matcher.track->type, matcher.track->value));
+  return std::any_of(activeTracks_.begin(), activeTracks_.end(), [&](const auto& rule) {
+    return (!rule.namespaceSegments || auth::matchesNamespace(
+                                           ftn.trackNamespace,
+                                           rule.namespaceMatchMode,
+                                           *rule.namespaceSegments
+                                       )) &&
+           (!rule.trackName || auth::matches(ftn.trackName, rule.trackMatchMode, *rule.trackName));
   });
 }
 
