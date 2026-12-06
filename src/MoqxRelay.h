@@ -337,9 +337,6 @@ private:
 
   void onPublishDone(const moxygen::FullTrackName& ftn);
 
-  // Before every member that can hold its writebacks, so it is destroyed after them.
-  std::unique_ptr<MoqxCache> cache_;
-
   NamespaceTree namespaceTree_;
 
   // Every subscription that wants tracks, from SUBSCRIBE_TRACKS or SUBSCRIBE_NAMESPACE.
@@ -730,6 +727,7 @@ private:
 
   stats::TrackStatsRegistry trackStats_;
 
+  std::unique_ptr<MoqxCache> cache_;
   uint64_t maxDeselected_{kDefaultMaxDeselected};
 
   // === Pending rendezvous (draft 18+ SUBSCRIBE with RENDEZVOUS_TIMEOUT) ===
