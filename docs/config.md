@@ -351,12 +351,12 @@ services:
 
 The relay only verifies tokens; it does not call an external grant handler.
 Grant decisions are encoded by the issuer using
-[`draft-ietf-moq-c4m-02`](ref/draft-ietf-moq-c4m-02.txt). This initial implementation
-accepts tagged COSE_Mac0 with HMAC-SHA256 (algorithm 5, `MAC0` context) and
-tagged COSE_Sign1 with ES256 (algorithm -7, `Signature1` context). The adapter
-uses catapult cryptographic primitives, converts its DER ECDSA signatures
-to/from the COSE fixed-width 64-byte form, and retains draft-02 claim handling.
-The legacy CAT4MOQ token format is rejected; existing clients
+[`draft-ietf-moq-c4m-02`](ref/draft-ietf-moq-c4m-02.txt). Tokens are decoded,
+verified and matched by [catapult](https://github.com/Quicr/catapult), pinned in
+`cmake/dependencies.cmake`. The relay accepts COSE_Mac0 with HMAC-SHA256
+(algorithm 5) and COSE_Sign1 with ES256 (algorithm -7), with or without the COSE
+tag, and optionally inside the CWT tag (61). A protected `typ`, when present,
+must be `CAT`. The legacy CAT4MOQ token format is rejected; existing clients
 must obtain new tokens and send them with the configured `token_type` (default
 `1`).
 
@@ -369,13 +369,21 @@ are byte strings, prefix/suffix matches are `[1, bytes]` / `[2, bytes]`, and a
 final `nil` limits the namespace to exactly that number of fields. Without
 `nil`, matching namespace descendants are included. Track matching permits one
 exact, prefix, or suffix rule. Compound and contains rules are not token formats.
-A track-restricted scope cannot authorize a namespace-only request.
+`setup` is matched on the action alone. The namespace actions
+(`publish_namespace`, `subscribe_namespace`, `subscribe_tracks`) are granted only
+by a scope that does not restrict the track, because they reach every track in
+the namespace; the draft's Appendix A.5 vector, which grants `publish_namespace`
+under a track-restricted scope, is refused. A scope whose namespace list ends in
+`nil` (exact length) does not grant `subscribe_namespace` or `subscribe_tracks`,
+which also reach longer namespaces. A track action is never authorized without a
+track.
 
 This is a bearer-token subset, not full draft-02 conformance. `exp` and `nbf`
-are enforced, including duplicate-key and timestamp-range checks. Integer
-NumericDates are supported; floating-point time values are rejected. Optional
-`catv` must be `1`. `catreplay` is not supported: a token carrying a nonzero value is
-rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
+are enforced and may be integer or floating-point NumericDates. Optional `catv`
+must be `1`. `catreplay` `0` is accepted; a nonzero value is rejected, because
+the relay keeps no replay state. Composites, network and geographic
+restrictions, and every claim not named in this section are rejected, as are
+repeated claims and map keys. `aud` is rejected unless `audiences` is configured.
 
 ### Revalidation (`moqt-reval`)
 
@@ -426,15 +434,17 @@ nothing to end. N may be an integer or a float; a fraction is dropped.
 DPoP (draft section 4) is not supported: tokens carrying `cnf` or `catdpop` are
 rejected.
 `iss`/`sub`/`iat`/`cti` are informational and do not authenticate identities.
-The decoder accepts definite-length CBOR, at most 64 KiB per token, 1024 scopes,
-and 32 namespace fields per scope. Unsupported encodings are rejected.
+Tokens must be strict, definite-length CBOR of at most 3,200 bytes, COSE
+envelope and signature included (catapult's CTA-5007-B limit). `exp` and `nbf`
+must fall before the year 2262.
 
 HMAC keys are derived from configured secrets using the existing HKDF-SHA256
 scheme (`salt=moqx-catapult-v1`, `info=moqx-catapult-hmac-token-verify`, 32 output
 bytes). Those strings remain fixed for configured-secret continuity; independent
 issuers must derive the same key. They are local deployment conventions, not
-requirements of C4M. COSE `kid` is a byte string; the issuer places it in the
-protected header. A configured key is never used with a different algorithm,
+requirements of C4M. `moqx-issuer` writes `kid` as a byte string in the
+protected header; the relay also accepts a text-string `kid`, and a `kid` in the
+unprotected header. A configured key is never used with a different algorithm,
 even if its `kid` matches. Tokens without `kid` are tried only against keys of
 the algorithm named in their protected header.
 
