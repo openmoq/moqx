@@ -6,11 +6,9 @@
 
 #include "auth/Auth.h"
 #include "auth/AuthTokenIssuer.h"
-#include "auth/Es256Key.h"
-#include "auth/HmacKey.h"
+#include "auth/Keys.h"
 
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
+#include <catapult/cwt.hpp>
 
 #include <array>
 #include <folly/String.h>
@@ -20,6 +18,7 @@
 using namespace openmoq::moqx;
 using namespace openmoq::moqx::auth;
 using namespace moxygen;
+using catapult::MoqtBinaryMatch;
 
 namespace {
 
@@ -34,18 +33,34 @@ config::AuthConfig makeConfig() {
   };
 }
 
+catapult::MoqtScope makeScope(
+    std::vector<Action> actions,
+    std::vector<MoqtBinaryMatch> namespaceMatches = {},
+    std::optional<MoqtBinaryMatch> trackMatch = std::nullopt,
+    bool exactNamespace = false
+) {
+  std::vector<uint64_t> codes;
+  for (auto action : actions) {
+    codes.push_back(static_cast<uint64_t>(action));
+  }
+  std::optional<catapult::MoqtNamespaceMatch> ns;
+  if (!namespaceMatches.empty() || exactNamespace) {
+    ns.emplace(std::move(namespaceMatches), exactNamespace);
+  }
+  return catapult::MoqtScope(std::move(codes), std::move(ns), std::move(trackMatch));
+}
+
+// One scope; the namespace match list leaves the namespace length open.
 Grants makeGrants(
     std::vector<Action> actions,
-    std::vector<MatchRule> namespaceMatches,
-    std::vector<MatchRule> trackMatches
+    std::vector<MoqtBinaryMatch> namespaceMatches = {},
+    std::optional<MoqtBinaryMatch> trackMatch = std::nullopt
 ) {
   Grants grants;
   grants.expiresAt = std::chrono::system_clock::now() + std::chrono::hours(1);
-  grants.scopes.push_back(Scope{
-      .actions = std::move(actions),
-      .namespaceMatches = std::move(namespaceMatches),
-      .trackMatches = std::move(trackMatches),
-  });
+  grants.scopes.addScope(
+      makeScope(std::move(actions), std::move(namespaceMatches), std::move(trackMatch))
+  );
   return grants;
 }
 
@@ -70,30 +85,30 @@ std::vector<uint8_t> cborBytes(const std::vector<uint8_t>& data) {
   return out;
 }
 
-// Builds a COSE_Mac0 token from a hex claims map, so that a test can send any claim value.
-AuthToken makeRawCwt(std::string_view claimsHex) {
-  const std::vector<uint8_t> header{0xa1, 0x01, static_cast<uint8_t>(5)};
-  const auto claims = folly::unhexlify(claimsHex);
-  const std::vector<uint8_t> payload(claims.begin(), claims.end());
-  const auto key = deriveHmacKey("secret");
+// Builds a COSE_Mac0 token from hex claims and protected-header maps, so that a test can send any
+// claim or header value. The default header is {alg: HMAC 256/256} with no kid. `tag` is the COSE
+// tag byte: d1 for Mac0, d8 3d d1 for Mac0 wrapped in the CWT tag, empty for none.
+AuthToken makeRawCwt(
+    std::string_view claimsHex,
+    std::string_view headerHex = "a10105",
+    std::string_view unprotectedHex = "a0",
+    std::string_view tagHex = "d1"
+) {
+  const auto bytes = [](std::string_view hex) {
+    const auto raw = folly::unhexlify(hex);
+    return std::vector<uint8_t>(raw.begin(), raw.end());
+  };
+  const auto header = bytes(headerHex);
+  const auto payload = bytes(claimsHex);
   std::vector<uint8_t> input{0x84, 0x64, 'M', 'A', 'C', '0'};
   for (const auto& part : {cborBytes(header), std::vector<uint8_t>{0x40}, cborBytes(payload)}) {
     input.insert(input.end(), part.begin(), part.end());
   }
-  std::vector<uint8_t> tag(32);
-  unsigned tagLen = 0;
-  HMAC(
-      EVP_sha256(),
-      key.data(),
-      static_cast<int>(key.size()),
-      input.data(),
-      input.size(),
-      tag.data(),
-      &tagLen
-  );
-  std::vector<uint8_t> cwt{0xd1, 0x84};
+  const auto tag = hmacKey("secret")->sign(input);
+  auto cwt = bytes(tagHex);
+  cwt.push_back(0x84);
   for (const auto& part :
-       {cborBytes(header), std::vector<uint8_t>{0xa0}, cborBytes(payload), cborBytes(tag)}) {
+       {cborBytes(header), bytes(unprotectedHex), cborBytes(payload), cborBytes(tag)}) {
     cwt.insert(cwt.end(), part.begin(), part.end());
   }
   return AuthToken{
@@ -129,18 +144,17 @@ TEST(AuthTest, MixedAlgorithmKeysRejectAlgorithmConfusionAndTryNoKidWithinFamily
       {.id = "es-key", .publicKeyFile = std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_public.pem"}
   };
   AuthTokenVerifier verifier(config);
-  auto privateKey =
-      loadEs256PrivateKeyFile(std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem");
+  auto privateKey = loadEs256PrivateKey(std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem");
   auto grants = makeGrants({Action::ClientSetup}, {}, {});
   auto token = AuthToken{
       .tokenType = 77,
-      .tokenValue = signC4mToken("es-key", *privateKey, grants),
+      .tokenValue = signGrants("es-key", *privateKey, grants),
       .alias = AuthToken::DontRegister
   };
   EXPECT_TRUE(verifier.verify(token).hasValue());
-  token.tokenValue = signC4mToken("", *privateKey, grants);
+  token.tokenValue = signGrants("", *privateKey, grants);
   EXPECT_TRUE(verifier.verify(token).hasValue());
-  token.tokenValue = signC4mToken("k1", *privateKey, grants);
+  token.tokenValue = signGrants("k1", *privateKey, grants);
   auto confused = verifier.verify(token);
   ASSERT_TRUE(confused.hasError());
   EXPECT_EQ(confused.error(), AuthError::BadSignature);
@@ -148,6 +162,35 @@ TEST(AuthTest, MixedAlgorithmKeysRejectAlgorithmConfusionAndTryNoKidWithinFamily
   confused = verifier.verify(token);
   ASSERT_TRUE(confused.hasError());
   EXPECT_EQ(confused.error(), AuthError::BadSignature);
+}
+
+TEST(AuthTest, TokensWithoutKidAreTriedAgainstEveryKeyOfTheirAlgorithm) {
+  auto config = makeConfig();
+  config.hmacKeys.push_back({.id = "k2", .secret = "second"});
+  AuthTokenVerifier verifier(config);
+  const auto grants = makeGrants({Action::ClientSetup}, {}, {});
+  const auto verify = [&](std::string tokenValue) {
+    return verifier.verify(AuthToken{
+        .tokenType = 77,
+        .tokenValue = std::move(tokenValue),
+        .alias = AuthToken::DontRegister
+    });
+  };
+  EXPECT_TRUE(verify(signGrants("", "secret", grants)).hasValue());
+  EXPECT_TRUE(verify(signGrants("", "second", grants)).hasValue());
+
+  auto unknown = verify(signGrants("", "third", grants));
+  ASSERT_TRUE(unknown.hasError());
+  EXPECT_EQ(unknown.error(), AuthError::BadSignature);
+  // A kid pins the key: k1 is not retried as k2.
+  auto pinned = verify(signGrants("k1", "second", grants));
+  ASSERT_TRUE(pinned.hasError());
+  EXPECT_EQ(pinned.error(), AuthError::BadSignature);
+  // No key of the token's algorithm: nothing to try.
+  auto privateKey = loadEs256PrivateKey(std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem");
+  auto otherAlg = verify(signGrants("", *privateKey, grants));
+  ASSERT_TRUE(otherAlg.hasError());
+  EXPECT_EQ(otherAlg.error(), AuthError::BadSignature);
 }
 
 TEST(AuthTest, DisabledAuthDoesNotLoadEs256FilesAndDuplicateKeyIdsFailClosed) {
@@ -170,10 +213,10 @@ TEST(AuthTest, Es256VerifierCanBeSharedAcrossThreads) {
   };
   const AuthTokenVerifier verifier(config);
   const auto privateKey =
-      loadEs256PrivateKeyFile(std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem");
+      loadEs256PrivateKey(std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem");
   const auto token = AuthToken{
       .tokenType = 77,
-      .tokenValue = signC4mToken("es-key", *privateKey, makeGrants({Action::ClientSetup}, {}, {})),
+      .tokenValue = signGrants("es-key", *privateKey, makeGrants({Action::ClientSetup}, {}, {})),
       .alias = AuthToken::DontRegister
   };
   std::vector<std::future<bool>> workers;
@@ -198,8 +241,8 @@ TEST(AuthTest, VerifiesSignedTokenAndAllowsMatchingAction) {
   AuthTokenVerifier verifier(makeConfig());
   auto token = makeToken(makeGrants(
       {Action::Subscribe},
-      {MatchRule{.value = "live"}, MatchRule{.value = "event"}},
-      {MatchRule{.type = MatchRule::Type::Exact, .value = "video"}}
+      {MoqtBinaryMatch::exact("live"), MoqtBinaryMatch::exact("event")},
+      MoqtBinaryMatch::exact("video")
   ));
   auto grants = verifier.verify(token);
   ASSERT_TRUE(grants.hasValue());
@@ -212,9 +255,8 @@ TEST(AuthTest, AllowsPerFieldPrefixAndSuffixMatchRules) {
   TrackNamespace ns{{"live", "event"}};
   auto grants = makeGrants(
       {Action::Subscribe},
-      {MatchRule{.type = MatchRule::Type::Prefix, .value = "liv"},
-       MatchRule{.type = MatchRule::Type::Suffix, .value = "vent"}},
-      {MatchRule{.type = MatchRule::Type::Prefix, .value = "vid"}}
+      {MoqtBinaryMatch::prefix("liv"), MoqtBinaryMatch::suffix("vent")},
+      MoqtBinaryMatch::prefix("vid")
   );
   EXPECT_TRUE(allows(grants, Action::Subscribe, FullTrackName{ns, "video"}));
   EXPECT_FALSE(
@@ -230,7 +272,7 @@ TEST(AuthTest, EmptyNamespaceAndTrackRulesMatchEverything) {
   auto grants = makeGrants({Action::Subscribe}, {}, {});
 
   EXPECT_TRUE(allows(grants, Action::Subscribe, FullTrackName{TrackNamespace{{"live"}}, "video"}));
-  EXPECT_TRUE(allows(grants, Action::Subscribe, TrackNamespace{}));
+  EXPECT_TRUE(allows(grants, Action::Subscribe, FullTrackName{TrackNamespace{}, ""}));
 }
 
 TEST(AuthTest, AllowsRejectsEmptyScopesAndExpiredGrants) {
@@ -252,11 +294,12 @@ TEST(AuthTest, AllowsAnyPermitsWhenAnyElementAllows) {
   TrackNamespace ns{{"live"}};
   std::vector<Grants> grantsList{
       makeGrants({Action::Publish}, {}, {}),
-      makeGrants({Action::Subscribe}, {}, {}),
+      makeGrants({Action::Subscribe, Action::SubscribeNamespace}, {}, {}),
   };
-  EXPECT_TRUE(allowsAny(grantsList, Action::Subscribe, ns));
+  EXPECT_TRUE(allowsAny(grantsList, Action::SubscribeNamespace, ns));
+  EXPECT_FALSE(allowsAny(grantsList, Action::PublishNamespace, ns));
   EXPECT_TRUE(allowsAny(grantsList, Action::Subscribe, FullTrackName{ns, "video"}));
-  EXPECT_FALSE(allowsAny(grantsList, Action::Fetch, ns));
+  EXPECT_FALSE(allowsAny(grantsList, Action::Fetch, FullTrackName{ns, "video"}));
 }
 
 TEST(AuthTest, AllowsAnyDeniesWhenNoElementAllows) {
@@ -474,14 +517,13 @@ TEST(AuthTest, StrictClaimsReportsExpiryFirst) {
   EXPECT_EQ(strict.error(), AuthError::Expired);
 }
 
-TEST(AuthTest, RejectsCompoundTrackMatchesThatC4mCannotRepresent) {
-  auto grants = makeGrants(
-      {Action::Subscribe},
-      {},
-      {MatchRule{.type = MatchRule::Type::Prefix, .value = "live-"},
-       MatchRule{.type = MatchRule::Type::Suffix, .value = ".mp4"}}
+TEST(AuthTest, RejectsScopesThatC4mCannotRepresent) {
+  // A track match needs a namespace match (draft-02 section 2.1), and a scope needs an action.
+  EXPECT_THROW(
+      makeScope({Action::Subscribe}, {}, MoqtBinaryMatch::prefix("live-")),
+      catapult::CatError
   );
-  EXPECT_THROW(makeToken(grants), std::invalid_argument);
+  EXPECT_THROW(makeScope({}), catapult::CatError);
 }
 
 // --- authorize(): multi-token, any-satisfies pooling ---
@@ -639,7 +681,9 @@ TEST(AuthTest, AuthenticateSetupPoolsAllVerifiedTokensRegardlessOfWhichGrantsCli
   ASSERT_TRUE(result.hasValue());
   ASSERT_TRUE(result.value());
   ASSERT_EQ(result.value()->size(), 2u);
-  EXPECT_TRUE(allowsAny(*result.value(), Action::Subscribe, TrackNamespace{}));
+  EXPECT_TRUE(
+      allowsAny(*result.value(), Action::Subscribe, FullTrackName{TrackNamespace{}, "video"})
+  );
 }
 
 TEST(AuthTest, AuthenticateSetupRejectsWhenNoTokenGrantsClientSetup) {
@@ -727,7 +771,9 @@ TEST(AuthTest, AuthenticateSetupNotRequiredPoolsGrantsWithoutClientSetup) {
   ASSERT_TRUE(result.hasValue());
   ASSERT_TRUE(result.value());
   ASSERT_EQ(result.value()->size(), 1u);
-  EXPECT_TRUE(allowsAny(*result.value(), Action::Subscribe, TrackNamespace{}));
+  EXPECT_TRUE(
+      allowsAny(*result.value(), Action::Subscribe, FullTrackName{TrackNamespace{}, "video"})
+  );
 }
 
 // Regression: same as above, but the only presented token fails to verify
@@ -986,7 +1032,8 @@ TEST(AuthTest, AuthorizeReportsNoRevalidationWhenAnyPermittingSourceDoesNotExpir
 
   // Revalidated grants that do not permit the action are irrelevant to it.
   auto other = revalGrants(std::chrono::seconds(100), std::chrono::seconds(10));
-  other.scopes[0].actions = {Action::Fetch};
+  other.scopes.clear();
+  other.scopes.addScope(makeScope({Action::Fetch}));
   auto onlyOther = authorize(
       verifier,
       Action::Subscribe,
@@ -1029,4 +1076,303 @@ TEST(AuthTest, AuthorizeWithoutRevalidationClaimIsUnchanged) {
   );
   ASSERT_TRUE(decision.hasValue());
   EXPECT_FALSE(decision.value().revalidation.has_value());
+}
+
+// ---- C4M tokens through catapult: the relay's configuration of the verifier ----
+
+namespace {
+
+constexpr std::string_view kFarExp = "041af4865700"; // exp: 4102444800
+
+folly::Expected<Grants, AuthError> verifyRaw(const AuthToken& token, config::AuthConfig config) {
+  return AuthTokenVerifier(std::move(config)).verify(token);
+}
+
+folly::Expected<Grants, AuthError> verifyRaw(const AuthToken& token) {
+  return verifyRaw(token, makeConfig());
+}
+} // namespace
+
+TEST(AuthTest, HmacKeyIsTheDerivationEarlierReleasesUsed) {
+  // Tokens minted by an older moqx-issuer from the same secret must keep verifying. The key is
+  // what deriveHmacKey("secret") in src/auth/HmacKey.cpp returned at 39de2187, before the move to
+  // catapult: HKDF-SHA256, salt "moqx-catapult-v1", info "moqx-catapult-hmac-token-verify".
+  const auto earlier =
+      folly::unhexlify("393ffbbd5b19f8f17e8655d6b0a7bd1bea75b6d59fba9fd4593477cb7e3c336d");
+  const catapult::HmacSha256Algorithm before(std::vector<uint8_t>(earlier.begin(), earlier.end()));
+  const std::vector<uint8_t> input{'c', '4', 'm'};
+  EXPECT_EQ(hmacKey("secret")->sign(input), before.sign(input));
+}
+
+TEST(AuthTest, Es256KeyFilesRejectTheWrongKindOfKeyAndOtherCurves) {
+  const auto dir = std::string(TEST_C4M_KEY_DIR);
+  EXPECT_THROW(loadEs256PublicKey(dir + "/c4m_es256_private.pem"), std::invalid_argument);
+  EXPECT_THROW(loadEs256PrivateKey(dir + "/c4m_es256_public.pem"), std::invalid_argument);
+  EXPECT_THROW(loadEs256PublicKey(dir + "/missing-public-key.pem"), std::runtime_error);
+  EXPECT_THROW(loadEs256PublicKey(dir + "/test_cert.pem"), std::exception);
+  EXPECT_NO_THROW(loadEs256PublicKey(dir + "/c4m_es256_public.pem"));
+  EXPECT_NO_THROW(loadEs256PrivateKey(dir + "/c4m_es256_private.pem"));
+}
+
+TEST(AuthTest, VerifiesThePublishedEs256VectorBeforeCheckingItsClaims) {
+  // draft-ietf-moq-c4m-02 Appendix A.3, token_es256: no kid, and long expired.
+  const auto raw = folly::unhexlify("d28448a201261063434154a05849a401781868747470733a2f2f6175"
+                                    "74682e6578616d706c652e636f6d0381781d68747470733a2f2f6d6f"
+                                    "712d72656c61792e6578616d706c652e636f6d041a65554280051a65"
+                                    "53f1005840ed8cf586f32ba410f2b3097642eb32255c8dc555e9e058"
+                                    "c48084809df557887bc5ee4974a9ef5c4557c1557de799628b634caf"
+                                    "aa1b74c936968e0c9c3a48f222");
+  auto config = makeConfig();
+  config.es256Keys = {
+      {.id = "es-key", .publicKeyFile = std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_public.pem"}
+  };
+  config.audiences = {"https://moq-relay.example.com"};
+  AuthToken token{.tokenType = 77, .tokenValue = raw, .alias = AuthToken::DontRegister};
+  auto expired = verifyRaw(token, config);
+  ASSERT_TRUE(expired.hasError());
+  EXPECT_EQ(expired.error(), AuthError::Expired); // the signature verified first
+
+  token.tokenValue.back() ^= 1;
+  auto tampered = verifyRaw(token, config);
+  ASSERT_TRUE(tampered.hasError());
+  EXPECT_EQ(tampered.error(), AuthError::BadSignature);
+}
+
+TEST(AuthTest, AcceptsTheEnvelopesOtherC4mIssuersProduce) {
+  const auto claims = std::string("a1") + std::string(kFarExp);
+  struct Case {
+    const char* name;
+    AuthToken token;
+  };
+  for (const auto& [name, token] : {
+           Case{"no kid", makeRawCwt(claims)},
+           Case{"kid as a byte string", makeRawCwt(claims, "a2010504426b31")},
+           Case{"kid as a text string", makeRawCwt(claims, "a2010504626b31")},
+           Case{"kid in the unprotected header", makeRawCwt(claims, "a10105", "a104426b31")},
+           Case{"typ CAT", makeRawCwt(claims, "a201051063434154")},
+           Case{"wrapped in the CWT tag", makeRawCwt(claims, "a10105", "a0", "d83dd1")},
+           Case{"untagged", makeRawCwt(claims, "a10105", "a0", "")},
+       }) {
+    SCOPED_TRACE(name);
+    EXPECT_TRUE(verifyRaw(token).hasValue());
+  }
+}
+
+TEST(AuthTest, RejectsMisroutedOrMistypedEnvelopes) {
+  const auto claims = std::string("a1") + std::string(kFarExp);
+  // An unknown kid is never trial-verified against the other keys.
+  auto unknownKid = verifyRaw(makeRawCwt(claims, "a2010504426b39"));
+  ASSERT_TRUE(unknownKid.hasError());
+  EXPECT_EQ(unknownKid.error(), AuthError::BadSignature);
+  for (const auto& [name, token] : {
+           std::pair{"typ other than CAT", makeRawCwt(claims, "a201051063585958")},
+           std::pair{"Mac0 under the Sign1 tag", makeRawCwt(claims, "a10105", "a0", "d2")},
+           std::pair{"CWT tag twice", makeRawCwt(claims, "a10105", "a0", "d83dd83dd1")},
+           std::pair{"critical header", makeRawCwt(claims, "a20105028104")},
+       }) {
+    SCOPED_TRACE(name);
+    auto rejected = verifyRaw(token);
+    ASSERT_TRUE(rejected.hasError());
+    EXPECT_EQ(rejected.error(), AuthError::Malformed);
+  }
+}
+
+TEST(AuthTest, RejectsRestrictionsTheRelayDoesNotEnforce) {
+  for (const auto* claim : {
+           "19013401",       // catreplay 1: no usage store
+           "19013402",       // catreplay 2: no usage store
+           "19013701810102", // catnip: network restriction
+           "190141a0",       // catdpop
+           "190143a0",       // catr renewal
+       }) {
+    SCOPED_TRACE(claim);
+    auto rejected = verifyRaw(makeRawCwt("a2" + std::string(kFarExp) + claim));
+    ASSERT_TRUE(rejected.hasError());
+    EXPECT_NE(rejected.error(), AuthError::Expired);
+  }
+  // catreplay 0 permits reuse, the same as leaving it out.
+  EXPECT_TRUE(verifyRaw(makeRawCwt("a2" + std::string(kFarExp) + "19013400")).hasValue());
+}
+
+TEST(AuthTest, RejectsTextClaimKeysAndUnknownMoqtKeys) {
+  for (const auto* claims : {
+           "a2041af4865700636f72a0",                         // "or": a provisional composite label
+           "a2041af48657003a00010000a200818181040100",       // moqt map key other than 0
+           "a2041af48657003a00010000a10081828104816161",     // tstr namespace field
+           "a2041af48657003a00010000a100818281048182034161", // contains is not a C4M match
+       }) {
+    SCOPED_TRACE(claims);
+    EXPECT_TRUE(verifyRaw(makeRawCwt(claims)).hasError());
+  }
+}
+
+TEST(AuthTest, ChecksTimeClaims) {
+  auto expired = verifyRaw(makeRawCwt("a1041a6553f100"));
+  ASSERT_TRUE(expired.hasError());
+  EXPECT_EQ(expired.error(), AuthError::Expired);
+  auto early = verifyRaw(makeRawCwt("a2" + std::string(kFarExp) + "051af4865600"));
+  ASSERT_TRUE(early.hasError());
+  EXPECT_EQ(early.error(), AuthError::NotYetValid);
+  // No exp: the grants never expire.
+  auto open = verifyRaw(makeRawCwt("a0"));
+  ASSERT_TRUE(open.hasValue());
+  EXPECT_EQ(open.value().expiresAt, std::chrono::system_clock::time_point::max());
+}
+
+TEST(AuthTest, RejectsExpiryDatesTheClockCannotHold) {
+  // 10000000000 is in 2286, past the end of a nanosecond system_clock.
+  auto far = verifyRaw(makeRawCwt("a1041b00000002540be400"));
+  ASSERT_TRUE(far.hasError());
+  EXPECT_EQ(far.error(), AuthError::Malformed);
+  // The same date beside a rejected claim (catdpop): it is not misreported as expired.
+  auto farWithBadClaim = verifyRaw(makeRawCwt("a2041b00000002540be400190141a0"));
+  ASSERT_TRUE(farWithBadClaim.hasError());
+  EXPECT_EQ(farWithBadClaim.error(), AuthError::Malformed);
+}
+
+TEST(AuthTest, ChecksAudienceAndIssuerAgainstTheConfiguration) {
+  const auto withAud = [](std::string_view aud) {
+    return makeRawCwt("a2" + std::string(kFarExp) + std::string(aud));
+  };
+  // No configured audience: a token naming one cannot be honored.
+  EXPECT_TRUE(verifyRaw(withAud("036772656c61792d61")).hasError());
+
+  auto config = makeConfig();
+  config.audiences = {"relay-a", "relay-b"};
+  EXPECT_TRUE(verifyRaw(withAud("036772656c61792d61"), config).hasValue()); // "relay-a"
+  EXPECT_TRUE(verifyRaw(withAud("03826578787878786772656c61792d62"), config).hasValue());
+  auto other = verifyRaw(withAud("036772656c61792d63"), config); // "relay-c"
+  ASSERT_TRUE(other.hasError());
+  EXPECT_EQ(other.error(), AuthError::Forbidden);
+  auto none = verifyRaw(makeRawCwt("a1" + std::string(kFarExp)), config);
+  ASSERT_TRUE(none.hasError());
+  EXPECT_EQ(none.error(), AuthError::Forbidden);
+
+  config = makeConfig();
+  config.issuers = {"issuer-1"};
+  EXPECT_TRUE(verifyRaw(withAud("01686973737565722d31"), config).hasValue());
+}
+
+TEST(AuthTest, RevalidationIntervalMayBeAnyCborNumber) {
+  const auto token = [](std::string_view value) {
+    return makeRawCwt("a2" + std::string(kFarExp) + "3a00010001" + std::string(value));
+  };
+  // 300.0 at each float width, then 300.5, which counts as 300.
+  for (const auto* value :
+       {"19012c", "f95cb0", "fa43960000", "fb4072c00000000000", "fb4072c80000000000"}) {
+    SCOPED_TRACE(value);
+    auto grants = verifyRaw(token(value));
+    ASSERT_TRUE(grants.hasValue());
+    EXPECT_EQ(grants.value().revalidateEvery, std::chrono::seconds(300));
+  }
+  auto zero = verifyRaw(token("f90000"));
+  ASSERT_TRUE(zero.hasValue());
+  EXPECT_EQ(zero.value().revalidateEvery, std::chrono::seconds(0));
+  // 4.5 is below the configured minimum (10 s by default) and two years above the cap.
+  for (const auto* value : {"f94480", "1a03c26700"}) {
+    SCOPED_TRACE(value);
+    auto rejected = verifyRaw(token(value));
+    ASSERT_TRUE(rejected.hasError());
+    EXPECT_EQ(rejected.error(), AuthError::UnsupportedClaim);
+  }
+  // Negative, NaN, infinity and a simple value are not intervals.
+  for (const auto* value : {"fbbff0000000000000", "f97e00", "f97c00", "20", "f5"}) {
+    SCOPED_TRACE(value);
+    EXPECT_TRUE(verifyRaw(token(value)).hasError());
+  }
+}
+
+TEST(AuthTest, RejectsEveryTruncatedTokenAndOversizedOnes) {
+  const auto token = makeRawCwt("a2" + std::string(kFarExp) + "3a00010000a10081818101");
+  ASSERT_TRUE(verifyRaw(token).hasValue());
+  for (size_t size = 1; size < token.tokenValue.size(); ++size) {
+    SCOPED_TRACE(size);
+    auto truncated = token;
+    truncated.tokenValue.resize(size);
+    EXPECT_TRUE(verifyRaw(truncated).hasError());
+  }
+  auto huge = token;
+  huge.tokenValue = std::string(65537, '\0');
+  auto rejected = verifyRaw(huge);
+  ASSERT_TRUE(rejected.hasError());
+  EXPECT_EQ(rejected.error(), AuthError::Malformed);
+}
+
+TEST(AuthTest, FinalNilPinsTheNamespaceLength) {
+  Grants exact;
+  exact.scopes.addScope(makeScope(
+      {Action::Subscribe, Action::SubscribeNamespace},
+      {MoqtBinaryMatch::exact("a"), MoqtBinaryMatch::prefix("b")},
+      std::nullopt,
+      true
+  ));
+  auto verified = AuthTokenVerifier(makeConfig()).verify(makeToken(exact));
+  ASSERT_TRUE(verified.hasValue());
+  const auto& grants = verified.value();
+  EXPECT_TRUE(allows(grants, Action::Subscribe, FullTrackName{TrackNamespace{{"a", "bee"}}, "t"}));
+  EXPECT_FALSE(
+      allows(grants, Action::Subscribe, FullTrackName{TrackNamespace{{"a", "bee", "c"}}, "t"})
+  );
+  EXPECT_FALSE(allows(grants, Action::Subscribe, FullTrackName{TrackNamespace{{"abee"}}, "t"}));
+  // A prefix subscription reaches longer namespaces, so a pinned length never grants one.
+  EXPECT_FALSE(allows(grants, Action::SubscribeNamespace, TrackNamespace{{"a", "b"}}));
+
+  // Without the nil, longer namespaces are included.
+  const auto open = makeGrants({Action::Subscribe}, {MoqtBinaryMatch::exact("a")});
+  EXPECT_TRUE(allows(open, Action::Subscribe, FullTrackName{TrackNamespace{{"a", "child"}}, "t"}));
+  EXPECT_FALSE(allows(open, Action::Subscribe, FullTrackName{TrackNamespace{{"ab"}}, "t"}));
+}
+
+TEST(AuthTest, MatchesBinaryFieldsAndTellsAnEmptyTrackFromNone) {
+  const std::string field("a\0b", 3);
+  const auto grants =
+      makeGrants({Action::Subscribe}, {MoqtBinaryMatch::exact(field)}, MoqtBinaryMatch::exact(""));
+  auto verified = AuthTokenVerifier(makeConfig()).verify(makeToken(grants));
+  ASSERT_TRUE(verified.hasValue());
+  EXPECT_TRUE(
+      allows(verified.value(), Action::Subscribe, FullTrackName{TrackNamespace{{field}}, ""})
+  );
+  EXPECT_FALSE(allows(verified.value(), Action::Subscribe, TrackNamespace{{field}}));
+  EXPECT_FALSE(allows(verified.value(), Action::Subscribe, FullTrackName{TrackNamespace{{"a"}}, ""})
+  );
+}
+
+TEST(AuthTest, TrackActionsNeedATrack) {
+  // catapult fails closed when a track action is checked without its track.
+  const auto grants = makeGrants({Action::Subscribe, Action::Publish});
+  EXPECT_FALSE(allows(grants, Action::Subscribe, TrackNamespace{{"live"}}));
+  EXPECT_TRUE(allows(grants, Action::Subscribe, FullTrackName{TrackNamespace{{"live"}}, "v"}));
+}
+
+TEST(AuthTest, TrackRestrictedScopesGrantNoNamespaceActions) {
+  // A namespace action reaches every track in the namespace, so a scope limited to some tracks
+  // grants only the track actions. (draft-02 Appendix A.5 grants PUBLISH_NAMESPACE here.)
+  const std::vector<Action> namespaceActions{
+      Action::PublishNamespace,
+      Action::SubscribeNamespace,
+      Action::SubscribeTracks
+  };
+  std::vector<Action> actions = namespaceActions;
+  actions.push_back(Action::Publish);
+  const TrackNamespace ns{{"example.com", "alice"}};
+  const auto restricted = makeGrants(
+      actions,
+      {MoqtBinaryMatch::exact("example.com"), MoqtBinaryMatch::exact("alice")},
+      MoqtBinaryMatch::prefix("video-")
+  );
+  const auto unrestricted =
+      makeGrants(actions, {MoqtBinaryMatch::exact("example.com"), MoqtBinaryMatch::exact("alice")});
+  for (const auto action : namespaceActions) {
+    SCOPED_TRACE(static_cast<int>(action));
+    EXPECT_FALSE(allows(restricted, action, ns));
+    EXPECT_TRUE(allows(unrestricted, action, ns));
+  }
+  EXPECT_TRUE(allows(restricted, Action::Publish, FullTrackName{ns, "video-hd"}));
+  EXPECT_FALSE(allows(restricted, Action::Publish, FullTrackName{ns, "audio-main"}));
+}
+
+TEST(AuthTest, SetupScopesNeedOnlyTheAction) {
+  // SETUP addresses no namespace, so a namespace restriction in its scope does not apply.
+  const auto grants = makeGrants({Action::ClientSetup}, {MoqtBinaryMatch::exact("live")});
+  EXPECT_TRUE(allows(grants, Action::ClientSetup, TrackNamespace{}));
 }
