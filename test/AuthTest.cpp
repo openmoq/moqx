@@ -166,6 +166,35 @@ TEST(AuthTest, MixedAlgorithmKeysRejectAlgorithmConfusionAndTryNoKidWithinFamily
   EXPECT_EQ(confused.error(), AuthError::BadSignature);
 }
 
+TEST(AuthTest, TokensWithoutKidAreTriedAgainstEveryKeyOfTheirAlgorithm) {
+  auto config = makeConfig();
+  config.hmacKeys.push_back({.id = "k2", .secret = "second"});
+  AuthTokenVerifier verifier(config);
+  const auto grants = makeGrants({Action::ClientSetup}, {}, {});
+  const auto verify = [&](std::string tokenValue) {
+    return verifier.verify(AuthToken{
+        .tokenType = 77,
+        .tokenValue = std::move(tokenValue),
+        .alias = AuthToken::DontRegister
+    });
+  };
+  EXPECT_TRUE(verify(signGrants("", "secret", grants)).hasValue());
+  EXPECT_TRUE(verify(signGrants("", "second", grants)).hasValue());
+
+  auto unknown = verify(signGrants("", "third", grants));
+  ASSERT_TRUE(unknown.hasError());
+  EXPECT_EQ(unknown.error(), AuthError::BadSignature);
+  // A kid pins the key: k1 is not retried as k2.
+  auto pinned = verify(signGrants("k1", "second", grants));
+  ASSERT_TRUE(pinned.hasError());
+  EXPECT_EQ(pinned.error(), AuthError::BadSignature);
+  // No key of the token's algorithm: nothing to try.
+  auto privateKey = loadEs256PrivateKey(std::string(TEST_C4M_KEY_DIR) + "/c4m_es256_private.pem");
+  auto otherAlg = verify(signGrants("", *privateKey, grants));
+  ASSERT_TRUE(otherAlg.hasError());
+  EXPECT_EQ(otherAlg.error(), AuthError::BadSignature);
+}
+
 TEST(AuthTest, DisabledAuthDoesNotLoadEs256FilesAndDuplicateKeyIdsFailClosed) {
   auto config = makeConfig();
   config.enabled = false;
