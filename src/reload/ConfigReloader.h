@@ -62,12 +62,6 @@ public:
   void beginShutdown();
   void drain();
 
-  // Any thread.
-  ReloadStatus status() const {
-    auto locked = state_.rlock();
-    return {locked->inFlight, locked->shuttingDown, locked->lastResult};
-  }
-
 private:
   folly::coro::Task<ReloadResult> reload();
   folly::coro::Task<ReloadResult> runOnce();
@@ -75,8 +69,6 @@ private:
   struct State {
     config::ResolvedConfig running;
     bool shuttingDown;
-    bool inFlight{false};
-    std::optional<ReloadResult> lastResult; // the last run; refusals do not replace it
   };
 
   Deps deps_;
@@ -84,6 +76,7 @@ private:
   folly::Synchronized<State> state_;
   LoaderFn loader_;
   uint64_t generation_{1}; // 1 is the startup config; advances only when a service is applied
+  bool inFlight_{false};
 };
 
 } // namespace openmoq::moqx::reload

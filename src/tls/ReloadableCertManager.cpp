@@ -19,7 +19,6 @@
 #include <array>
 #include <cstdio>
 #include <ctime>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -29,8 +28,6 @@ namespace openmoq::moqx::tls {
 struct CertificateSnapshot {
   std::shared_ptr<const fizz::server::CertManager> manager;
   CertificateMetadata metadata;
-  // Compared to detect an unchanged chain: intermediates and order count, the key does not.
-  std::vector<std::string> derChain;
 };
 
 namespace {
@@ -99,21 +96,13 @@ std::shared_ptr<CertificateSnapshot> loadCertificate(const config::TlsMode& tlsM
       ) == fizz::Status::Fail) {
     throw std::runtime_error("invalid TLS certificate or private key");
   }
-  fizz::CertificateMsg message;
-  if (cert->getCertMessage(message, err) == fizz::Status::Fail ||
-      message.certificate_list.empty()) {
-    throw std::runtime_error("cannot read TLS certificate chain");
+  const auto leaf = cert->getDER();
+  if (!leaf) {
+    throw std::runtime_error("cannot read TLS certificate");
   }
-
   auto snapshot = std::make_shared<CertificateSnapshot>();
-  for (const auto& entry : message.certificate_list) {
-    if (!entry.cert_data) {
-      throw std::runtime_error("invalid TLS certificate chain");
-    }
-    snapshot->derChain.push_back(entry.cert_data->to<std::string>());
-  }
-  snapshot->metadata.fingerprintSha256 = fingerprint(snapshot->derChain.front());
-  snapshot->metadata.expiresAt = expiry(snapshot->derChain.front());
+  snapshot->metadata.fingerprintSha256 = fingerprint(*leaf);
+  snapshot->metadata.expiresAt = expiry(*leaf);
   auto manager = std::make_shared<fizz::server::DefaultCertManager>();
   manager->addCertAndSetDefault(std::move(cert));
   snapshot->manager = std::move(manager);
@@ -122,38 +111,13 @@ std::shared_ptr<CertificateSnapshot> loadCertificate(const config::TlsMode& tlsM
 
 } // namespace
 
-PreparedCertificateUpdate::PreparedCertificateUpdate(
-    std::shared_ptr<const CertificateSnapshot> expected,
-    std::shared_ptr<const CertificateSnapshot> replacement
-)
-    : expected_(std::move(expected)), replacement_(std::move(replacement)) {}
-
-CertificateMetadata PreparedCertificateUpdate::metadata() const {
-  return replacement_->metadata;
-}
-
-ReloadableCertManager::ReloadableCertManager(const config::TlsMode& tlsMode) {
-  auto initial = loadCertificate(tlsMode);
-  initial->metadata.generation = 1;
-  current_ = std::move(initial);
+ReloadableCertManager::ReloadableCertManager(const config::TlsMode& tlsMode)
+    : current_(loadCertificate(tlsMode)) {
   *served_ = current_;
 }
 
 CertificateMetadata ReloadableCertManager::metadata() const {
   return current_->metadata;
-}
-
-PreparedCertificateUpdate ReloadableCertManager::prepare(const config::TlsMode& tlsMode) const {
-  auto expected = current_;
-  auto replacement = loadCertificate(tlsMode);
-  if (replacement->derChain == expected->derChain) {
-    return PreparedCertificateUpdate(expected, expected);
-  }
-  if (expected->metadata.generation == std::numeric_limits<uint64_t>::max()) {
-    throw std::runtime_error("TLS certificate generation exhausted");
-  }
-  replacement->metadata.generation = expected->metadata.generation + 1;
-  return PreparedCertificateUpdate(std::move(expected), std::move(replacement));
 }
 
 void ReloadableCertManager::serveOn(std::vector<folly::EventBase*> evbs) {
@@ -166,18 +130,10 @@ void ReloadableCertManager::serveOn(std::vector<folly::EventBase*> evbs) {
   folly::coro::blockingWait(publish(current_));
 }
 
-folly::coro::Task<CertificateInstallResult>
-ReloadableCertManager::install(PreparedCertificateUpdate prepared) {
-  if (!prepared.replacement_ || prepared.expected_ != current_) {
-    co_return CertificateInstallResult::Stale;
-  }
-  if (prepared.replacement_ == current_) {
-    co_return CertificateInstallResult::Unchanged;
-  }
-  current_ = std::move(prepared.replacement_);
+folly::coro::Task<void> ReloadableCertManager::install(config::TlsMode tlsMode) {
+  current_ = loadCertificate(tlsMode);
   *served_ = current_;
   co_await publish(current_);
-  co_return CertificateInstallResult::Applied;
 }
 
 folly::coro::Task<void>

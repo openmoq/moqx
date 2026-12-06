@@ -1093,8 +1093,7 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
 | `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
 | `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
-| `POST` | `/config/reload` | Re-reads the `--config` file, reloads supported listener certificates and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings","certificates"}` whenever the file loaded, including partial or rejected certificate updates (check `certificates`, `errors` and `ignored`). `400` with the same body when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
-| `GET` | `/config/reload` | Returns `{"in_progress","shutting_down","last_result"}`. `last_result` is the most recent completed POST or SIGHUP reload result, or `null` before any reload. A busy or shutdown refusal does not replace it. |
+| `POST` | `/config/reload` | Re-reads the `--config` file, reloads listener certificates and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored, a new service failed to start or a certificate was rejected (check `errors`, `ignored` and `certificates`). The body has `certificates` when the relay has a secure listener; see [Certificate reload](#certificate-reload). `400` with the same body when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
 
 The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever
 file is at the configured path, so bind the admin listener to loopback or a management network
@@ -1109,13 +1108,12 @@ supported listeners and adds every service the file contains that is not already
 New sessions can use these changes at once. Existing sessions and services continue, and the
 process keeps its PID.
 
-Other changes a reload finds are reported and ignored: a changed or removed
-service, listener settings other than supported TLS credentials, and every global setting.
-A new service is ignored too if its
-route rules collide with a running service on a shared listener, as a renamed service's do, or if
-it names an access log sink that is not running, or if its access log settings differ from the
-running `service_defaults`. Each ignored change is logged
-as a warning naming its path and the reason. The running value, for example `threads`, stays in
+Everything else a reload finds is reported and ignored, never applied: a changed or removed
+service, a changed or added listener apart from its certificate, and every global setting. A new
+service is ignored too if its route rules collide with a running service on a shared listener, as a
+renamed service's do, or if it names an access log sink that is not running, or if its access log
+settings differ from the running `service_defaults`. Each ignored change is logged as a warning
+naming its path and the reason. The running value, for example `threads`, stays in
 effect until the relay restarts. The file is compared with what is *running*, not with the
 previous file, so an ignored change is reported again on every reload until a restart. A new
 service that fails to start, for example
@@ -1142,82 +1140,26 @@ handles the signal.
 [Endpoints](#endpoints). It answers `409` while a reload is already running instead of queueing
 another.
 
-### Certificate reload results
+### Certificate reload
 
-Secure `mvfst` and `proxygen_qmux` listeners reload PEM certificate/key files or a PKCS#12
-bundle. PEM files are reread even when their paths are unchanged; PKCS#12 material is resolved
-again from the configured bundle and password source. Publish complete matching files before
-triggering reload. The certificate/key pair is parsed and matched before installation.
-Certificate expiry is reported, but reload adds no expiry, trust or hostname policy
-beyond the existing server-certificate loader.
+A reload re-reads the certificate and key of each secure `mvfst` and `proxygen_qmux` listener:
+its PEM files, even at unchanged paths, or its PKCS#12 bundle. Write complete, matching files
+before triggering it. New handshakes get the new certificate and established sessions continue.
+Tickets issued before the reload still resume while the certificate's subject name is unchanged.
+A certificate that does not load, or a key that does not match it, leaves that listener on its
+current certificate, and the other listeners still reload. Picoquic listeners keep their startup
+certificate.
 
-Supported listeners use a stable certificate manager shared with the TLS context and ticket
-cipher. Installation hands each of the listener's I/O threads the new certificate without
-replacing the listener, its context or ticket keys. Already established sessions continue. Tickets issued before rotation
-can still resume for the same certificate identity; changing that identity may require a full
-handshake. An in-progress handshake that already selected a certificate can finish with it.
-
-Every supported listener is prepared before any installation. An invalid candidate retains
-all supported listeners' previous certificates. Listeners are installed one after another.
-Each I/O thread switches between events, so a handshake uses one complete certificate, and
-a listener's installation completes once all its threads have switched. There is no
-simultaneous switch across threads or listeners. If a preparation is
-superseded before its commit, later commits stop and any earlier installations remain reported.
-Changing the listener set, backend, or secure/insecure mode rejects the certificate batch and
-requires a restart. Other listener changes remain subject to the usual reload rules.
-
-Picoquic certificate replacement is not implemented by this interface. It reports `unsupported`
-with `applied: null`; a configured file is not evidence of what that backend currently serves.
-Supported listeners can still apply in the same reload, producing an aggregate `partial`
-result. Insecure listeners report `not_applicable`. Admin-server TLS is outside this operation.
-Service additions run independently of certificate success and retain their existing result
-fields.
-
-The response's `certificates` object contains:
+The response lists each secure listener under `certificates`:
 
 | Field | Meaning |
 |---|---|
-| `attempt` | Process-local count of reloads that ran, including config-load failures. Busy/shutdown refusals do not increment it. |
-| `status` | `applied`, `unchanged`, `rejected`, `partial`, `unsupported`, or `not_applicable`. `partial` means at least one supported listener was confirmed and another was rejected or unsupported; it does not imply a rollback. |
-| `listeners[].listener`, `backend` | Startup listener name and backend (`mvfst`, `qmux`, or `picoquic`). |
-| `listeners[].status` | Per-listener result; also allows `not_applied` when another preparation failed, installation stopped, or config could not load. |
-| `listeners[].error` | Fixed error code, or `null`. Certificate errors do not include private material, password contents, file paths or parser diagnostics. |
-| `listeners[].applied` | Public metadata read from the serving manager after the attempt: `generation`, `fingerprint_sha256` (lowercase leaf DER SHA-256), and `expires_at` (leaf expiry in UTC). `null` for a backend without a reporting handle or an insecure listener. |
+| `listener` | Listener name. |
+| `status` | `applied`; `rejected`, when the listener keeps its current certificate; or `unsupported` for picoquic. |
+| `fingerprint_sha256`, `expires_at` | The certificate the listener now serves: lowercase SHA-256 of the leaf DER, and its expiry in UTC. `null` when `unsupported`. |
+| `error` | Why the certificate was not applied, or `null`. It names no file path or key material. |
 
-Certificate generations start at 1 and increase only when the DER chain changes. Reapplying
-the same chain retains its generation. Intermediate-chain changes can advance the generation
-while retaining the leaf fingerprint. These generations and `attempt` are distinct from the
-top-level service-config `generation`. They reset at process restart.
-
-For example, a rejected update after a successful rotation still identifies the last good
-certificate:
-
-```json
-{
-  "attempt": 3,
-  "status": "rejected",
-  "listeners": [{
-    "listener": "public",
-    "backend": "mvfst",
-    "status": "rejected",
-    "error": "invalid_certificate",
-    "applied": {
-      "generation": 2,
-      "fingerprint_sha256": "65f89e975a0c12b78cb98a80ed903a72a52c3e5e28366f98e2159ed41af3786b",
-      "expires_at": "2027-12-03T00:00:00Z"
-    }
-  }]
-}
-```
-
-Read `GET /config/reload` to inspect a SIGHUP result or recover it after a lost POST response.
-While a reload runs, GET retains the previous completed result with `in_progress: true`.
-It is an operation history snapshot, not a promise that no subsequent reload can change the
-certificate. The config reloader owns certificate updates in the running relay; integrations
-must use that operation rather than independently calling listener-manager installation.
-After completion, `GET /config` reflects supported updates confirmed as applied or unchanged:
-PEM paths, or `pkcs12_in_memory: true` for PKCS#12 material without its bundle/password source.
-Check each listener result and its applied metadata;
-HTTP 200 alone means the reload was processed, not that every requested change took effect.
+HTTP 200 means the file was processed, so check each listener's `status`. `GET /config` shows the
+new certificate source of each applied listener.
 
 `SIGUSR1` reopens the access log files, as [Rotation](#rotation) describes.

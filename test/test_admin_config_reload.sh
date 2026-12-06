@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# GET/POST /config/reload against a real relay process: the status codes and JSON a script sees, and
-# POST together with SIGTERM.
+# POST /config/reload against a real relay process: the status codes and JSON a script sees,
+# POST together with SIGTERM, and a listener certificate rotated by SIGHUP.
 set -euo pipefail
 
 BINARY="${1:-$(dirname "$0")/../build/default/moqx}"
@@ -12,6 +12,7 @@ source "$(dirname "$0")/test_relay_lifecycle.sh"
 source "$(dirname "$0")/test_quic_stack.sh"
 LISTEN_PORT=$TEST_CONFIG_RELOAD_LISTEN
 ADMIN_PORT=$TEST_CONFIG_RELOAD_ADMIN
+QMUX_PORT=$TEST_CONFIG_RELOAD_QMUX
 ADMIN_URL="http://localhost:${ADMIN_PORT}"
 RELOAD_URL="${ADMIN_URL}/config/reload"
 
@@ -112,8 +113,8 @@ get_config() {
   curl -sf --max-time 5 "${ADMIN_URL}/config"
 }
 
-start_relay() {
-  point_at base.yaml
+start_relay() { # [config file in $TMPDIR, default base.yaml]
+  point_at "${1:-base.yaml}"
   "$BINARY" --config="$TMPDIR/active.yaml" > "$TMPDIR/relay.log" 2>&1 &
   MOQX_PID=$!
   local i
@@ -171,15 +172,9 @@ expect_body '"errors":[{"service":null' "load failure"
 [[ "$(get_config)" == "$CONFIG_BEFORE" ]] || fail "/config changed after a failed load"
 point_at with_extra.yaml
 
-echo "== 5. retained result and wrong method"
-CODE=$(curl -s -o "$TMPDIR/reload-status.json" -w '%{http_code}' --max-time 5 "$RELOAD_URL" || true)
-[[ "$CODE" == 200 ]] || fail "GET /config/reload: expected 200, got $CODE"
-grep -qF '"in_progress":false' "$TMPDIR/reload-status.json" || fail "GET reports a reload in progress"
-grep -qF '"shutting_down":false' "$TMPDIR/reload-status.json" || fail "GET reports shutdown"
-grep -qF '"last_result":{' "$TMPDIR/reload-status.json" || fail "GET did not retain the last result"
-grep -qF '"errors":[{"service":null' "$TMPDIR/reload-status.json" || fail "GET lost the load failure"
-CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X DELETE "$RELOAD_URL" || true)
-[[ "$CODE" == 404 ]] || fail "DELETE /config/reload: expected 404, got $CODE"
+echo "== 5. wrong method"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$RELOAD_URL" || true)
+[[ "$CODE" == 404 ]] || fail "GET /config/reload: expected 404, got $CODE"
 
 kill -TERM "$MOQX_PID"
 reap_relays "$MOQX_PID" || fail "relay exited non-zero after SIGTERM"
@@ -202,5 +197,69 @@ for n in 1 2 3; do
   reap_relays "$MOQX_PID" || fail "relay exited non-zero (round $n)"
   MOQX_PID=""
 done
+
+echo "== 7. certificate rotation"
+for name in a b; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" -keyout "$TMPDIR/$name.key" -out "$TMPDIR/$name.pem" > /dev/null 2>&1 || fail "openssl could not generate certificate $name"
+done
+
+serve() { # <cert name> <key name>: the files the QMUX listener reads
+  cp "$TMPDIR/$1.pem" "$TMPDIR/served.pem"
+  cp "$TMPDIR/$2.key" "$TMPDIR/served.key"
+}
+
+fingerprint() { # PEM certificate on stdin
+  openssl x509 -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr 'A-F' 'a-f'
+}
+
+served_fingerprint() {
+  openssl s_client -connect "127.0.0.1:$QMUX_PORT" -servername localhost -alpn moqt-18 < /dev/null 2> /dev/null | fingerprint
+}
+
+applied_count() {
+  grep -c "TLS certificate for listener qmux: applied" "$TMPDIR/relay.log" || true
+}
+
+cat > "$TMPDIR/qmux.yaml" <<EOF
+  qmux:
+    quic_stack: proxygen_qmux
+    udp:
+      socket:
+        address: "127.0.0.1"
+        port: $QMUX_PORT
+    tls:
+      insecure: false
+      cert_file: "$TMPDIR/served.pem"
+      key_file: "$TMPDIR/served.key"
+    moqt_versions: [18]
+EOF
+awk -v f="$TMPDIR/qmux.yaml" '{ print } /^listeners:/ { while ((getline line < f) > 0) print line }' "$TMPDIR/base.yaml" > "$TMPDIR/certificates.yaml"
+
+A=$(fingerprint < "$TMPDIR/a.pem")
+B=$(fingerprint < "$TMPDIR/b.pem")
+serve a a
+start_relay certificates.yaml
+[[ "$(served_fingerprint)" == "$A" ]] || fail "the QMUX listener does not serve certificate a"
+
+serve b b
+BEFORE=$(applied_count)
+kill -HUP "$MOQX_PID"
+for _ in $(seq 1 50); do
+  if (( $(applied_count) > BEFORE )); then
+    break
+  fi
+  sleep 0.1
+done
+[[ "$(served_fingerprint)" == "$B" ]] || fail "SIGHUP did not rotate the QMUX certificate"
+
+serve a b
+post_reload
+expect_code 200 "mismatched key"
+expect_body "{\"listener\":\"qmux\",\"status\":\"rejected\",\"fingerprint_sha256\":\"$B\"" "mismatched key"
+[[ "$(served_fingerprint)" == "$B" ]] || fail "a rejected update changed the served certificate"
+
+kill -TERM "$MOQX_PID"
+reap_relays "$MOQX_PID" || fail "relay exited non-zero after the rotation"
+MOQX_PID=""
 
 echo "PASS"

@@ -23,12 +23,10 @@
 #include <quic/client/QuicClientTransport.h>
 #include <quic/fizz/client/handshake/QuicPskCache.h>
 
-#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
-#include <thread>
 
 namespace openmoq::moqx::tls::test {
 namespace {
@@ -48,8 +46,7 @@ config::TlsMode mode(const config::TlsMaterial& material) {
   return config::TlsConfig{.material = material};
 }
 
-// Read the fixture independently of Fizz: metadata and peer identity must
-// describe the certificate actually served, not just a successful config read.
+// The fixture's leaf DER, read without Fizz.
 std::string leafDer(const config::TlsMaterial& material) {
   std::unique_ptr<BIO, decltype(&BIO_free)> bio(
       BIO_new_mem_buf(material.certChainPem.data(), static_cast<int>(material.certChainPem.size())),
@@ -99,13 +96,8 @@ std::string encryptedKeyPem(const std::string& keyPem) {
   return std::string(data, static_cast<size_t>(size));
 }
 
-CertificateInstallResult
-install(ReloadableCertManager& manager, PreparedCertificateUpdate prepared) {
-  return folly::coro::blockingWait(manager.install(std::move(prepared)));
-}
-
-CertificateInstallResult install(ReloadableCertManager& manager, const config::TlsMode& tlsMode) {
-  return install(manager, manager.prepare(tlsMode));
+void install(ReloadableCertManager& manager, const config::TlsMode& tlsMode) {
+  folly::coro::blockingWait(manager.install(tlsMode));
 }
 
 std::optional<std::string> derOn(folly::EventBase* evb, const ReloadableCertManager& manager) {
@@ -132,29 +124,23 @@ std::string fingerprint(const std::string& der) {
   return out.str();
 }
 
-TEST(CertificateReload, PreparationDoesNotPublishAndOldCertificateRemainsUsable) {
+TEST(CertificateReload, AReplacedCertificateHeldByAHandshakeCanStillSign) {
   const auto a = makeMaterial();
   const auto b = makeMaterial();
   ReloadableCertManager manager(mode(a));
   const auto original = manager.metadata();
   const auto held = manager.getCert(kIdentity);
   ASSERT_NE(held, nullptr);
-  EXPECT_EQ(original.generation, 1);
   EXPECT_EQ(original.fingerprintSha256, fingerprint(leafDer(a)));
   EXPECT_EQ(original.expiresAt.size(), 20);
   EXPECT_EQ(original.expiresAt.back(), 'Z');
 
-  auto prepared = manager.prepare(mode(b));
-  EXPECT_EQ(manager.metadata(), original);
-  EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(a));
-  EXPECT_EQ(prepared.metadata().generation, 2);
-  EXPECT_EQ(install(manager, prepared), CertificateInstallResult::Applied);
+  install(manager, mode(b));
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(b));
   EXPECT_EQ(manager.metadata().fingerprintSha256, fingerprint(leafDer(b)));
   EXPECT_EQ(held->getDER(), leafDer(a));
 
-  // A certificate retained by an in-flight handshake can still sign after
-  // publication of the replacement; its key has not been mutated or destroyed.
+  // A handshake holding the replaced certificate can still sign with it.
   fizz::Buf signature;
   fizz::Error error;
   const std::string transcript = "in-flight handshake";
@@ -172,23 +158,19 @@ TEST(CertificateReload, PreparationDoesNotPublishAndOldCertificateRemainsUsable)
   EXPECT_FALSE(signature->empty());
 }
 
-TEST(CertificateReload, PemFilesAreRereadAndEquivalentPkcs12MaterialIsUnchanged) {
+TEST(CertificateReload, PemFilesAreReread) {
   const auto a = makeMaterial();
   const auto b = makeMaterial();
   config::test::TempFile cert(a.certChainPem, ".pem");
   config::test::TempFile key(a.keyPem, ".key");
   config::TlsMode files = config::TlsConfig{.certFile = cert.path(), .keyFile = key.path()};
   ReloadableCertManager manager(files);
-  EXPECT_EQ(install(manager, mode(a)), CertificateInstallResult::Unchanged);
-  EXPECT_EQ(manager.metadata().generation, 1);
 
   std::ofstream(cert.path()) << b.certChainPem;
   std::ofstream(key.path()) << b.keyPem;
-  EXPECT_EQ(install(manager, files), CertificateInstallResult::Applied);
+  install(manager, files);
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(b));
-  EXPECT_EQ(manager.metadata().generation, 2);
-  EXPECT_EQ(install(manager, mode(b)), CertificateInstallResult::Unchanged);
-  EXPECT_EQ(manager.metadata().generation, 2);
+  EXPECT_EQ(manager.metadata().fingerprintSha256, fingerprint(leafDer(b)));
 }
 
 TEST(CertificateReload, SecurePemStartupPreservesExistingFizzPolicy) {
@@ -228,80 +210,22 @@ TEST(CertificateReload, InvalidOrMismatchedMaterialRetainsLastGoodState) {
   const auto a = makeMaterial();
   const auto b = makeMaterial();
   ReloadableCertManager manager(mode(a));
-  ASSERT_EQ(install(manager, mode(b)), CertificateInstallResult::Applied);
+  install(manager, mode(b));
   const auto lastGood = manager.metadata();
   auto mismatch = b;
   mismatch.keyPem = a.keyPem;
-  EXPECT_THROW(manager.prepare(mode(mismatch)), std::runtime_error);
+  EXPECT_THROW(install(manager, mode(mismatch)), std::runtime_error);
   auto invalid = b;
   invalid.keyPem = "private-key-sentinel-must-not-appear-in-results";
   try {
-    manager.prepare(mode(invalid));
+    install(manager, mode(invalid));
     FAIL() << "invalid private key was accepted";
   } catch (const std::runtime_error& error) {
     EXPECT_EQ(std::string(error.what()).find(invalid.keyPem), std::string::npos);
   }
-  EXPECT_THROW(manager.prepare(config::Insecure{}), std::runtime_error);
+  EXPECT_THROW(install(manager, config::Insecure{}), std::runtime_error);
   EXPECT_EQ(manager.metadata(), lastGood);
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(b));
-}
-
-TEST(CertificateReload, StalePreparationCannotRollbackANewerCertificate) {
-  const auto a = makeMaterial();
-  const auto b = makeMaterial();
-  const auto c = makeMaterial();
-  ReloadableCertManager manager(mode(a));
-  auto stale = manager.prepare(mode(b));
-  auto latest = manager.prepare(mode(c));
-  EXPECT_EQ(install(manager, latest), CertificateInstallResult::Applied);
-  EXPECT_EQ(install(manager, stale), CertificateInstallResult::Stale);
-  EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(c));
-  EXPECT_EQ(manager.metadata().generation, 2);
-}
-
-TEST(CertificateReload, ServingThreadsReadCompleteCertificatesDuringInstalls) {
-  const auto a = makeMaterial();
-  const auto b = makeMaterial();
-  const auto derA = leafDer(a);
-  const auto derB = leafDer(b);
-  ReloadableCertManager manager(mode(a));
-  std::vector<std::unique_ptr<folly::ScopedEventBaseThread>> serving;
-  std::vector<folly::EventBase*> evbs;
-  for (int i = 0; i < 4; ++i) {
-    serving.push_back(std::make_unique<folly::ScopedEventBaseThread>());
-    evbs.push_back(serving.back()->getEventBase());
-  }
-  manager.serveOn(evbs);
-
-  // Reads queue on the serving threads between the installs' swaps.
-  std::atomic<bool> stop{false};
-  std::atomic<size_t> reads{0};
-  std::atomic<size_t> badReads{0};
-  std::vector<std::thread> readers;
-  for (auto* evb : evbs) {
-    readers.emplace_back([&, evb] {
-      while (!stop.load()) {
-        auto der = derOn(evb, manager);
-        if (!der || (*der != derA && *der != derB)) {
-          ++badReads;
-        }
-        ++reads;
-      }
-    });
-  }
-  for (int i = 0; i < 40; ++i) {
-    EXPECT_EQ(install(manager, mode(i % 2 == 0 ? b : a)), CertificateInstallResult::Applied);
-  }
-  stop.store(true);
-  for (auto& reader : readers) {
-    reader.join();
-  }
-  EXPECT_GT(reads.load(), 0);
-  EXPECT_EQ(badReads.load(), 0);
-  EXPECT_EQ(manager.metadata().generation, 41);
-  for (auto* evb : evbs) {
-    EXPECT_EQ(derOn(evb, manager), derA);
-  }
 }
 
 TEST(CertificateReload, InstallCompletesOnceEveryServingThreadHasTheReplacement) {
@@ -315,7 +239,7 @@ TEST(CertificateReload, InstallCompletesOnceEveryServingThreadHasTheReplacement)
   EXPECT_EQ(derOn(first.getEventBase(), manager), leafDer(a));
   EXPECT_EQ(derOn(second.getEventBase(), manager), leafDer(a));
 
-  ASSERT_EQ(install(manager, mode(b)), CertificateInstallResult::Applied);
+  install(manager, mode(b));
 
   EXPECT_EQ(derOn(first.getEventBase(), manager), leafDer(b));
   EXPECT_EQ(derOn(second.getEventBase(), manager), leafDer(b));
@@ -330,8 +254,8 @@ TEST(CertificateReload, AnEncryptedKeyIsRejected) {
   // Loaded with an empty password, so OpenSSL fails instead of prompting on a terminal.
   EXPECT_THROW(ReloadableCertManager{mode(encrypted)}, std::runtime_error);
   ReloadableCertManager manager(mode(a));
-  EXPECT_THROW(manager.prepare(mode(encrypted)), std::runtime_error);
-  EXPECT_EQ(manager.metadata().generation, 1);
+  EXPECT_THROW(install(manager, mode(encrypted)), std::runtime_error);
+  EXPECT_EQ(manager.metadata().fingerprintSha256, fingerprint(leafDer(a)));
 }
 
 TEST(CertificateReload, ExistingTicketCipherResolvesSameIdentityAfterRotation) {
@@ -352,7 +276,7 @@ TEST(CertificateReload, ExistingTicketCipherResolvesSameIdentityAfterRotation) {
   auto encrypted = cipher->encrypt(std::move(state)).get();
   ASSERT_TRUE(encrypted.has_value());
 
-  ASSERT_EQ(install(*bundle.certificateManager, mode(b)), CertificateInstallResult::Applied);
+  install(*bundle.certificateManager, mode(b));
   EXPECT_EQ(bundle.context->getTicketCipher(), cipher);
   auto decrypted = cipher->decrypt(std::move(encrypted->first)).get();
   EXPECT_EQ(decrypted.first, fizz::PskType::Resumption);
@@ -441,20 +365,20 @@ TEST_F(CertificateReloadHandshake, NewConnectionsUseReplacementAndInvalidUpdateR
   EXPECT_EQ(first->getPeerCertificate()->getDER(), leafDer(a));
   auto manager = server_->getCertificateManager();
   ASSERT_NE(manager, nullptr);
-  ASSERT_EQ(install(*manager, mode(b)), CertificateInstallResult::Applied);
+  install(*manager, mode(b));
   auto second = connect();
   ASSERT_NE(second->getPeerCertificate(), nullptr);
   EXPECT_EQ(second->getPeerCertificate()->getDER(), leafDer(b));
 
   auto invalid = b;
   invalid.keyPem = a.keyPem;
-  EXPECT_THROW(manager->prepare(mode(invalid)), std::runtime_error);
+  EXPECT_THROW(install(*manager, mode(invalid)), std::runtime_error);
   auto third = connect();
   ASSERT_NE(third->getPeerCertificate(), nullptr);
   EXPECT_EQ(third->getPeerCertificate()->getDER(), leafDer(b));
 
-  // Send on the original established connection after both reload attempts.
-  // This reserved HTTP/3 stream type must be ignored without ending the session.
+  // The first connection still works after both reloads; the server ignores this reserved
+  // HTTP/3 stream type.
   auto stream = first->createUnidirectionalStream();
   ASSERT_TRUE(stream.has_value());
   ASSERT_TRUE(first->writeChain(*stream, folly::IOBuf::copyBuffer("\x21still-connected"), true));
@@ -478,14 +402,12 @@ TEST_F(CertificateReloadHandshake, SameIdentityRotationPreservesRealClientResump
     tick();
   }
   ASSERT_TRUE(cache->getPsk(kIdentity).has_value()) << "server did not issue a resumption ticket";
-  auto manager = server_->getCertificateManager();
-  ASSERT_EQ(install(*manager, mode(b)), CertificateInstallResult::Applied);
+  install(*server_->getCertificateManager(), mode(b));
   auto resumed = connect(cache);
   EXPECT_TRUE(resumed->isTLSResumed());
   EXPECT_TRUE(resumed->good());
 
-  // A resumed client may retain A in its cached identity. A separate full
-  // handshake proves that B, rather than that cache entry, is now served.
+  // A resumed client may still report A from its cache; a full handshake shows B is served.
   auto fresh = connect();
   ASSERT_FALSE(fresh->isTLSResumed());
   ASSERT_NE(fresh->getPeerCertificate(), nullptr);

@@ -13,63 +13,38 @@
 #include <folly/coro/Task.h>
 #include <folly/io/async/EventBase.h>
 
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace openmoq::moqx::tls {
 
-// Only public certificate metadata is exposed. Generation starts at one and
-// advances when the served DER certificate chain changes.
+// Public identity of a served certificate.
 struct CertificateMetadata {
-  uint64_t generation{0};
-  std::string fingerprintSha256;
-  std::string expiresAt; // Leaf notAfter, UTC ISO 8601.
+  std::string fingerprintSha256; // Leaf DER, lowercase hex.
+  std::string expiresAt;         // Leaf notAfter, UTC ISO 8601.
   bool operator==(const CertificateMetadata&) const = default;
 };
 
 struct CertificateSnapshot;
-class ReloadableCertManager;
-
-class PreparedCertificateUpdate {
-public:
-  CertificateMetadata metadata() const;
-
-private:
-  friend class ReloadableCertManager;
-  PreparedCertificateUpdate(
-      std::shared_ptr<const CertificateSnapshot> expected,
-      std::shared_ptr<const CertificateSnapshot> replacement
-  );
-
-  std::shared_ptr<const CertificateSnapshot> expected_;
-  std::shared_ptr<const CertificateSnapshot> replacement_;
-};
-
-enum class CertificateInstallResult { Applied, Unchanged, Stale };
 
 // Shared by the Fizz context and its ticket cipher, so a reload keeps both and the ticket keys.
-// Each serving thread reads its own copy of the current certificate, swapped on its EventBase, so a
-// handshake takes no lock. The constructing and installing thread also holds a copy.
-// All but getCert() run on one thread at a time: main in the relay.
+// Each serving thread reads its own copy, swapped on its EventBase, so a handshake takes no lock.
+// All but getCert() run on one thread at a time (main in the relay), which also holds a copy.
 class ReloadableCertManager final : public fizz::server::CertManager {
 public:
   explicit ReloadableCertManager(const config::TlsMode& tlsMode);
 
   CertificateMetadata metadata() const;
 
-  // Reads and validates a candidate without changing what is served. Throws an error that names
-  // no path or material. Insecure mode is unsupported.
-  PreparedCertificateUpdate prepare(const config::TlsMode& tlsMode) const;
-
   // The listener's I/O threads. Gives each the current certificate and blocks until all have it.
   // Call once, before the listener accepts, and never from one of `evbs`.
   void serveOn(std::vector<folly::EventBase*> evbs);
 
-  // Makes `prepared` current and completes once every serving thread has it. Refuses a preparation
-  // made before another install. Never await it from a serving thread.
-  folly::coro::Task<CertificateInstallResult> install(PreparedCertificateUpdate prepared);
+  // Loads `tlsMode` and completes once every serving thread has it. If it does not load, throws an
+  // error that names no path or material and keeps the current certificate. Insecure mode is
+  // unsupported. Never await it from a serving thread.
+  folly::coro::Task<void> install(config::TlsMode tlsMode);
 
   // A thread that holds no copy finds no certificate.
   fizz::Status getCert(

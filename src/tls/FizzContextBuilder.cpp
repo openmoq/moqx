@@ -77,7 +77,7 @@ FizzContextBundle buildReloadableFizzServerContext(
   } catch (const std::exception& error) {
     const auto& tlsConfig = std::get<config::TlsConfig>(tlsMode);
     if (!tlsConfig.material) {
-      // Startup errors name the files; prepare() errors do not, as they reach the reload result.
+      // Startup errors name the files; install() errors do not, as they reach the reload result.
       throw std::runtime_error(
           "failed to load TLS certificate/key (cert='" + tlsConfig.certFile + "', key='" +
           tlsConfig.keyFile + "'): " + error.what() +

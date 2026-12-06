@@ -235,7 +235,7 @@ int main(int argc, char* argv[]) {
   std::vector<reload::CertificateListener> certificateListeners;
   try {
     for (const auto& listenerCfg : config.listeners) {
-      servers.emplace_back(makeRelayServer(
+      auto relay = makeRelayServer(
           listenerCfg,
           context,
           ioExecutor.get(),
@@ -243,19 +243,11 @@ int main(int argc, char* argv[]) {
           mlog.factory,
           qlogConfig,
           qlogCapture
-      ));
-      std::shared_ptr<tls::ReloadableCertManager> certificateManager;
-      if (auto server = std::dynamic_pointer_cast<MoqxRelayServer>(servers.back())) {
-        certificateManager = server->getCertificateManager();
-      } else if (auto server = std::dynamic_pointer_cast<MoqxQmuxRelayServer>(servers.back())) {
-        certificateManager = server->getCertificateManager();
+      );
+      servers.push_back(std::move(relay.server));
+      if (std::holds_alternative<cfg::TlsConfig>(listenerCfg.tlsMode)) {
+        certificateListeners.push_back({listenerCfg.name, std::move(relay.certificateManager)});
       }
-      certificateListeners.push_back({
-          listenerCfg.name,
-          listenerCfg.quicStack,
-          std::holds_alternative<cfg::TlsConfig>(listenerCfg.tlsMode),
-          std::move(certificateManager),
-      });
     }
   } catch (const std::exception& e) {
     // Listener setup (e.g. TLS cert loading) can throw. Report cleanly and exit
