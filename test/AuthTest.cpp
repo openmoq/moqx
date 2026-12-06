@@ -9,8 +9,6 @@
 #include "auth/Keys.h"
 
 #include <catapult/cwt.hpp>
-#include <openssl/evp.h>
-#include <openssl/kdf.h>
 
 #include <array>
 #include <folly/String.h>
@@ -1124,46 +1122,16 @@ folly::Expected<Grants, AuthError> verifyRaw(const AuthToken& token, config::Aut
 folly::Expected<Grants, AuthError> verifyRaw(const AuthToken& token) {
   return verifyRaw(token, makeConfig());
 }
-
-// The derivation moqx used before catapult, written out with OpenSSL.
-std::vector<uint8_t> opensslHkdf(std::string_view secret) {
-  std::vector<uint8_t> key(32);
-  size_t length = key.size();
-  std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
-      EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr),
-      EVP_PKEY_CTX_free
-  );
-  const std::string_view salt = "moqx-catapult-v1";
-  const std::string_view info = "moqx-catapult-hmac-token-verify";
-  EXPECT_TRUE(
-      ctx && EVP_PKEY_derive_init(ctx.get()) > 0 &&
-      EVP_PKEY_CTX_set_hkdf_md(ctx.get(), EVP_sha256()) > 0 &&
-      EVP_PKEY_CTX_set1_hkdf_salt(
-          ctx.get(),
-          reinterpret_cast<const unsigned char*>(salt.data()),
-          static_cast<int>(salt.size())
-      ) > 0 &&
-      EVP_PKEY_CTX_set1_hkdf_key(
-          ctx.get(),
-          reinterpret_cast<const unsigned char*>(secret.data()),
-          static_cast<int>(secret.size())
-      ) > 0 &&
-      EVP_PKEY_CTX_add1_hkdf_info(
-          ctx.get(),
-          reinterpret_cast<const unsigned char*>(info.data()),
-          static_cast<int>(info.size())
-      ) > 0 &&
-      EVP_PKEY_derive(ctx.get(), key.data(), &length) > 0
-  );
-  return key;
-}
-
 } // namespace
 
 TEST(AuthTest, HmacKeyIsTheDerivationEarlierReleasesUsed) {
-  // Tokens minted by an older moqx-issuer from the same secret must keep verifying.
+  // Tokens minted by an older moqx-issuer from the same secret must keep verifying. The key is
+  // what deriveHmacKey("secret") in src/auth/HmacKey.cpp returned at 39de2187, before the move to
+  // catapult: HKDF-SHA256, salt "moqx-catapult-v1", info "moqx-catapult-hmac-token-verify".
+  const auto earlier =
+      folly::unhexlify("393ffbbd5b19f8f17e8655d6b0a7bd1bea75b6d59fba9fd4593477cb7e3c336d");
+  const catapult::HmacSha256Algorithm before(std::vector<uint8_t>(earlier.begin(), earlier.end()));
   const std::vector<uint8_t> input{'c', '4', 'm'};
-  const catapult::HmacSha256Algorithm before(opensslHkdf("secret"));
   EXPECT_EQ(hmacKey("secret")->sign(input), before.sign(input));
 }
 
