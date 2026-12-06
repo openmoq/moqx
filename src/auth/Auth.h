@@ -26,17 +26,6 @@
 
 namespace openmoq::moqx::auth {
 
-// Local policy matching (anonymous_claim, active_tracks). C4M token scopes use their own rules.
-// Track names compare as bytes.
-bool matches(std::string_view actual, MatchRuleType mode, std::string_view value);
-// Namespaces compare whole segments: prefix and suffix are leading and trailing segments, contains
-// is a run of consecutive segments.
-bool matchesNamespace(
-    const moxygen::TrackNamespace& actual,
-    MatchRuleType mode,
-    const std::vector<std::string>& value
-);
-
 class AuthTokenVerifier {
 public:
   explicit AuthTokenVerifier(config::AuthConfig config);

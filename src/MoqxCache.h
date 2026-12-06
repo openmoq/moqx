@@ -280,6 +280,8 @@ private:
 
   struct CacheTrack {
     folly::F14FastMap<uint64_t, std::shared_ptr<CacheGroup>> groups;
+    // Payload bytes across groups, kept in step with totalCachedBytes_.
+    size_t totalBytes{0};
     moxygen::LocationIntervalSet gaps;
     moxygen::LocationIntervalSet cachedContent;
     size_t liveWritebackCount{0};

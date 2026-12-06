@@ -183,9 +183,12 @@ public:
   const stats::TrackStatsRegistry& trackStatsRegistry() const { return trackStats_; }
 
   struct TrackMatch {
-    std::vector<moxygen::FullTrackName> keys;
-    // Cached payload bytes of each key.
-    folly::F14FastMap<moxygen::FullTrackName, size_t, moxygen::FullTrackName::hash> cachedBytes;
+    struct Track {
+      moxygen::FullTrackName ftn;
+      size_t cachedBytes{0}; // payload bytes held in the cache
+      bool active{false};    // matches Config::activeTracks
+    };
+    std::vector<Track> tracks;
     // Total matches before the limit was applied.
     size_t matched{0};
   };

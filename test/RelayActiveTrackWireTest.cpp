@@ -280,8 +280,8 @@ protected:
     size_t bytes = 0;
     relayThread_.getEventBase()->runInEventBaseThreadAndWait([&] {
       auto match = relay_->matchTracks(ftn.trackNamespace, &ftn.trackName, 1);
-      if (auto it = match.cachedBytes.find(ftn); it != match.cachedBytes.end()) {
-        bytes = it->second;
+      if (!match.tracks.empty() && match.tracks[0].ftn == ftn) {
+        bytes = match.tracks[0].cachedBytes;
       }
     });
     return bytes;

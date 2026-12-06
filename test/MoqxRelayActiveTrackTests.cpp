@@ -367,7 +367,9 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
   drive();
   verifyOnRelayExec([&] {
     auto match = relay_->matchTracks(kTestNamespace, &kTestTrackName.trackName, 1);
-    EXPECT_EQ(match.cachedBytes[kTestTrackName], 3);
+    ASSERT_EQ(match.tracks.size(), 1);
+    EXPECT_EQ(match.tracks[0].cachedBytes, 3);
+    EXPECT_TRUE(match.tracks[0].active);
   });
 
   EXPECT_CALL(*publisher, fetch(_, _)).Times(0);
@@ -480,7 +482,9 @@ TEST_P(MoQRelayActiveTrackTest, RepublishAfterPublishDoneIsActiveAgain) {
   drive();
   verifyOnRelayExec([&] {
     auto match = relay_->matchTracks(kTestNamespace, &kTestTrackName.trackName, 1);
-    EXPECT_EQ(match.cachedBytes[kTestTrackName], 3);
+    ASSERT_EQ(match.tracks.size(), 1);
+    EXPECT_EQ(match.tracks[0].cachedBytes, 3);
+    EXPECT_TRUE(match.tracks[0].active);
   });
 
   removeSession(publisher);

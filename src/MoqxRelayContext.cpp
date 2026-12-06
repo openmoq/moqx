@@ -597,25 +597,32 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
   counted.reserve(services.size());
   countTasks.reserve(services.size());
   for (size_t i = 0; i < services.size(); ++i) {
-    if (matches[i].keys.empty()) {
+    if (matches[i].tracks.empty()) {
       continue;
     }
+    std::vector<FullTrackName> keys;
+    keys.reserve(matches[i].tracks.size());
+    for (const auto& track : matches[i].tracks) {
+      keys.push_back(track.ftn);
+    }
     counted.push_back(i);
-    countTasks.push_back(services[i].relay->trackStatsRegistry().aggregateAsync(matches[i].keys));
+    countTasks.push_back(services[i].relay->trackStatsRegistry().aggregateAsync(std::move(keys)));
   }
 
+  // Only tracks with counters are reported.
   auto counters = co_await folly::coro::collectAllRange(std::move(countTasks));
   for (size_t i = 0; i < counted.size(); ++i) {
-    const auto& service = services[counted[i]];
-    const auto& cachedBytes = matches[counted[i]].cachedBytes;
-    for (auto& [ftn, trackCounters] : counters[i]) {
-      auto bytes = cachedBytes.find(ftn);
+    for (const auto& track : matches[counted[i]].tracks) {
+      auto trackCounters = counters[i].find(track.ftn);
+      if (trackCounters == counters[i].end()) {
+        continue;
+      }
       result.tracks.push_back(
-          {service.name,
-           ftn,
-           trackCounters,
-           service.relay->isActiveTrack(ftn),
-           bytes != cachedBytes.end() ? bytes->second : 0}
+          {services[counted[i]].name,
+           track.ftn,
+           trackCounters->second,
+           track.cachedBytes,
+           track.active}
       );
     }
   }

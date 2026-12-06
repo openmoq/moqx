@@ -7,7 +7,7 @@
  */
 
 #include "MoqxRelay.h"
-#include "auth/Auth.h"
+#include "config/MatchRule.h"
 #include "relay/ChannelSubscriber.h"
 #include "relay/ClusterPath.h"
 #include "relay/CrossExecFilter.h"
@@ -652,12 +652,13 @@ void logActiveTrack(const FullTrackName& ftn) {
 
 bool MoqxRelay::isActiveTrack(const FullTrackName& ftn) const {
   return std::any_of(activeTracks_.begin(), activeTracks_.end(), [&](const auto& rule) {
-    return (!rule.namespaceSegments || auth::matchesNamespace(
-                                           ftn.trackNamespace,
+    return (!rule.namespaceSegments || config::matchesNamespace(
+                                           ftn.trackNamespace.trackNamespace,
                                            rule.namespaceMatchMode,
                                            *rule.namespaceSegments
                                        )) &&
-           (!rule.trackName || auth::matches(ftn.trackName, rule.trackMatchMode, *rule.trackName));
+           (!rule.trackName ||
+            config::matchesTrackName(ftn.trackName, rule.trackMatchMode, *rule.trackName));
   });
 }
 
@@ -3367,17 +3368,16 @@ MoqxRelay::TrackMatch
 MoqxRelay::matchTracks(const TrackNamespace& nsPrefix, const std::string* trackName, size_t limit)
     const {
   TrackMatch match;
-  registry_.forEachName([&](const FullTrackName& ftn) {
-    if (!ftn.trackNamespace.startsWith(nsPrefix)) {
+  registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
+    if (!e.ftn.trackNamespace.startsWith(nsPrefix)) {
       return;
     }
-    if (trackName && ftn.trackName != *trackName) {
+    if (trackName && e.ftn.trackName != *trackName) {
       return;
     }
     ++match.matched;
-    if (match.keys.size() < limit) {
-      match.keys.push_back(ftn);
-      match.cachedBytes[ftn] = cache_ ? cache_->cachedBytes(ftn) : 0;
+    if (match.tracks.size() < limit) {
+      match.tracks.push_back({e.ftn, cache_ ? cache_->cachedBytes(e.ftn) : 0, e.active});
     }
   });
   return match;

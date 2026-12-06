@@ -105,9 +105,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ARGs do not cross stages, so it is redeclared here.
 ARG MOQX_VERSION_STRING=""
 LABEL org.opencontainers.image.title="moqx" \
-      org.opencontainers.image.description="MoQ relay" \
+      org.opencontainers.image.description="C++ relay server for Media over QUIC Transport (MoQT), over QUIC and WebTransport" \
       org.opencontainers.image.version="${MOQX_VERSION_STRING}" \
+      org.opencontainers.image.url="https://github.com/openmoq/moqx" \
+      org.opencontainers.image.documentation="https://github.com/openmoq/moqx/blob/main/RUNNING.md#docker" \
       org.opencontainers.image.source="https://github.com/openmoq/moqx" \
+      org.opencontainers.image.vendor="OpenMOQ" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
