@@ -294,6 +294,13 @@ void MoqPeeringCore::arm() {
   }
   if (auto runtime = runtime_.lock()) {
     runtime->setEvents(this);
+    // A session that connected before setEvents() raised no onPeerUp. With
+    // peerSessions_ empty, every object is written as the start of a subgroup.
+    for (const auto& peer : runtime->status().peers) {
+      if (peer.status == "connected") {
+        onPeerUp(peer.sessionId);
+      }
+    }
   }
 }
 
