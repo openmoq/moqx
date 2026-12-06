@@ -138,6 +138,8 @@ protected:
     ok.expires = std::chrono::milliseconds(0);
     ok.groupOrder = GroupOrder::OldestFirst;
     upstream.handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+    ON_CALL(*upstream.handle, requestUpdateResult())
+        .WillByDefault(Return(folly::makeExpected<RequestError>(RequestOk{})));
     countForwardUpdates(upstream.handle, upstream.updates);
     ON_CALL(*upstream.handle, unsubscribe(_)).WillByDefault([&upstream]() {
       upstream.unsubscribes.fetch_add(1);
@@ -373,6 +375,10 @@ TEST_P(MoQRelayActiveTrackTest, ForwardingSubscriberLeavesAPulledTrackRunning) {
   EXPECT_EQ(upstream.unsubscribes.load(), 0);
   EXPECT_EQ(upstream.updates.pauses.load(), 0);
 
+  upstream.consumer->publishDone(
+      {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}
+  );
+  drive();
   removeSession(publisher);
   driveIfMultiThread();
 }
