@@ -5,11 +5,11 @@
  */
 
 #include "auth/Auth.h"
-#include "auth/Es256Key.h"
-#include "auth/HmacKey.h"
+#include "auth/Keys.h"
 #include "config/MatchRule.h"
 
-#include <catapult/crypto.hpp>
+#include <catapult/claims.hpp>
+#include <catapult/key_resolver.hpp>
 
 #include <folly/Conv.h>
 #include <folly/Expected.h>
@@ -17,17 +17,34 @@
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
-#include <array>
-#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 using namespace moxygen;
 
 namespace openmoq::moqx::auth {
+
+// moqx's actions are the draft's action codes, which catapult matches scopes on.
+static_assert(static_cast<int>(Action::ClientSetup) == catapult::moqt_actions::SETUP);
+static_assert(
+    static_cast<int>(Action::PublishNamespace) == catapult::moqt_actions::PUBLISH_NAMESPACE
+);
+static_assert(
+    static_cast<int>(Action::SubscribeNamespace) == catapult::moqt_actions::SUBSCRIBE_NAMESPACE
+);
+static_assert(static_cast<int>(Action::Subscribe) == catapult::moqt_actions::SUBSCRIBE);
+static_assert(static_cast<int>(Action::RequestUpdate) == catapult::moqt_actions::REQUEST_UPDATE);
+static_assert(static_cast<int>(Action::Publish) == catapult::moqt_actions::PUBLISH);
+static_assert(static_cast<int>(Action::Fetch) == catapult::moqt_actions::FETCH);
+static_assert(static_cast<int>(Action::TrackStatus) == catapult::moqt_actions::TRACK_STATUS);
+static_assert(
+    static_cast<int>(Action::SubscribeTracks) == catapult::moqt_actions::SUBSCRIBE_TRACKS
+);
+
 namespace {
 
 struct VerifiedTokens {
@@ -62,32 +79,148 @@ verifyTokens(const AuthTokenVerifier& verifier, const std::vector<AuthToken>& to
   return result;
 }
 
+AuthError toAuthError(catapult::CwtRejection rejection) {
+  using catapult::CwtRejection;
+  switch (rejection) {
+  case CwtRejection::AlgorithmMismatch:
+  case CwtRejection::UnknownKey:
+  case CwtRejection::BadSignature:
+    return AuthError::BadSignature;
+  case CwtRejection::IssuerNotAllowed:
+    return AuthError::Forbidden;
+  case CwtRejection::TooLarge:
+  case CwtRejection::MalformedBase64:
+  case CwtRejection::MalformedCbor:
+  case CwtRejection::BadStructure:
+  case CwtRejection::BadHeader:
+  case CwtRejection::MissingAlgorithm:
+  case CwtRejection::UnsupportedAlgorithm:
+  case CwtRejection::BadClaims:
+    return AuthError::Malformed;
+  }
+  return AuthError::Malformed;
+}
+
+AuthError toAuthError(catapult::CatErrorCode code) {
+  using catapult::CatErrorCode;
+  switch (code) {
+  case CatErrorCode::TOKEN_EXPIRED:
+    return AuthError::Expired;
+  case CatErrorCode::TOKEN_NOT_YET_VALID:
+    return AuthError::NotYetValid;
+  case CatErrorCode::INVALID_AUDIENCE:
+  case CatErrorCode::INVALID_ISSUER:
+  case CatErrorCode::MISSING_REQUIRED_CLAIM: // iss or aud absent where one is required
+    return AuthError::Forbidden;
+  case CatErrorCode::INVALID_TOKEN_FORMAT:
+  case CatErrorCode::INVALID_CBOR:
+  case CatErrorCode::INVALID_BASE64:
+    return AuthError::Malformed;
+  default:
+    // A claim the relay does not enforce, a moqt-reval it cannot honor, or a replay or DPoP
+    // restriction it has no store for.
+    return AuthError::UnsupportedClaim;
+  }
+}
+
+// A NumericDate as a time point, or nullopt outside the range of a nanosecond clock (1677 to
+// April 2262). That is system_clock's range on libstdc++; the same cutoff applies on platforms
+// whose clock reaches further, and catapult accepts dates beyond it.
+std::optional<std::chrono::system_clock::time_point> asTimePoint(int64_t seconds) {
+  using std::chrono::duration_cast;
+  using std::chrono::nanoseconds;
+  using std::chrono::system_clock;
+  constexpr auto kMax = std::min(
+      duration_cast<std::chrono::seconds>(nanoseconds::max()).count(),
+      duration_cast<std::chrono::seconds>(system_clock::duration::max()).count()
+  );
+  constexpr auto kMin = std::max(
+      duration_cast<std::chrono::seconds>(nanoseconds::min()).count(),
+      duration_cast<std::chrono::seconds>(system_clock::duration::min()).count()
+  );
+  if (seconds > kMax || seconds < kMin) {
+    return std::nullopt;
+  }
+  return system_clock::time_point(std::chrono::seconds(seconds));
+}
+
+// Claims the relay enforces, plus informational ones it may ignore. Any other claim restricts the
+// token in a way the relay does not check (cnf, catdpop, composites, network or geographic
+// restrictions, ...), so the token is refused rather than taken as a broader grant. With
+// strict_claims, an informational claim is refused too, and so is iss unless it is checked.
+std::vector<int64_t> acceptedClaims(const config::AuthConfig& config) {
+  std::vector<int64_t> claims{
+      catapult::CLAIM_AUD,
+      catapult::CLAIM_EXP,
+      catapult::CLAIM_NBF,
+      catapult::CLAIM_CATREPLAY,
+      catapult::CLAIM_CATV,
+      catapult::CLAIM_MOQT,
+      catapult::CLAIM_MOQT_REVAL,
+  };
+  if (!config.strictClaims || !config.issuers.empty()) {
+    claims.push_back(catapult::CLAIM_ISS);
+  }
+  if (!config.strictClaims) {
+    claims.insert(claims.end(), {catapult::CLAIM_SUB, catapult::CLAIM_IAT, catapult::CLAIM_CTI});
+  }
+  return claims;
+}
+
+catapult::CatTokenValidator makeClaimValidator(const config::AuthConfig& config) {
+  catapult::CatTokenValidator validator;
+  validator.withAllowedClaims(acceptedClaims(config))
+      .withRejectUnexpectedAudience()
+      // Scopes are matched per request against the pooled grants (see allows()), not here.
+      .withMoqtScopeContextOptional();
+  if (!config.issuers.empty()) {
+    validator.withExpectedIssuers(config.issuers);
+  }
+  if (!config.audiences.empty()) {
+    validator.withExpectedAudiences(config.audiences);
+  }
+  if (config.minRevalidationSeconds > 0) {
+    validator.withMoqtRevalidation(std::chrono::seconds(config.minRevalidationSeconds));
+  }
+  return validator;
+}
+
+std::shared_ptr<const catapult::KeyResolver> loadKeys(const config::AuthConfig& config) {
+  auto keys = std::make_shared<catapult::StaticKeyResolver>();
+  std::unordered_set<std::string> ids;
+  auto add = [&](const std::string& id,
+                 std::unique_ptr<const catapult::CryptographicAlgorithm> key) {
+    if (id.empty() || !ids.insert(id).second) {
+      throw std::invalid_argument("auth key IDs must be non-empty and unique across algorithms");
+    }
+    const auto alg = key->algorithmId();
+    keys->add(id, alg, std::move(key));
+  };
+  for (const auto& key : config.hmacKeys) {
+    add(key.id, hmacKey(key.secret));
+  }
+  for (const auto& key : config.es256Keys) {
+    add(key.id, loadEs256PublicKey(key.publicKeyFile));
+  }
+  return keys;
+}
+
+std::span<const uint8_t> asBytes(std::string_view value) {
+  return {reinterpret_cast<const uint8_t*>(value.data()), value.size()};
+}
+
 } // namespace
 
-AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config) : config_(std::move(config)) {
-  claimPolicy_ = ClaimPolicy{
-      .strict = config_.strictClaims,
-      .audiences = config_.audiences,
-      .issuers = config_.issuers,
-      .minRevalidation = std::chrono::seconds(config_.minRevalidationSeconds),
-  };
+AuthTokenVerifier::AuthTokenVerifier(config::AuthConfig config)
+    : config_(std::move(config)), claimValidator_(makeClaimValidator(config_)) {
   if (!config_.enabled) {
     return;
   }
-  keys_.reserve(config_.hmacKeys.size() + config_.es256Keys.size());
-  auto addKey = [&](std::string id,
-                    std::unique_ptr<const catapult::CryptographicAlgorithm> algorithm) {
-    if (id.empty() || !keyIdIndex_.emplace(id, keys_.size()).second) {
-      throw std::invalid_argument("auth key IDs must be non-empty and unique across algorithms");
-    }
-    keys_.push_back(VerificationKey{.id = std::move(id), .algorithm = std::move(algorithm)});
-  };
-  for (const auto& key : config_.hmacKeys) {
-    addKey(key.id, std::make_unique<catapult::HmacSha256Algorithm>(deriveHmacKey(key.secret)));
-  }
-  for (const auto& key : config_.es256Keys) {
-    addKey(key.id, loadEs256PublicKeyFile(key.publicKeyFile));
-  }
+  // Tokens from other C4M issuers may omit kid; they are tried against each key of their alg.
+  cwtVerifier_.emplace(
+      loadKeys(config_),
+      catapult::CwtVerifyOptions{.expected_typ = "CAT", .try_keys_without_kid = true}
+  );
 }
 
 folly::Expected<Grants, AuthError> AuthTokenVerifier::verify(const AuthToken& token) const {
@@ -101,45 +234,45 @@ folly::Expected<Grants, AuthError> AuthTokenVerifier::verify(const AuthToken& to
     return folly::makeUnexpected(AuthError::Malformed);
   }
 
-  C4mHeader header;
-  try {
-    header = c4mHeader(token.tokenValue);
-  } catch (const C4mError& error) {
-    return folly::makeUnexpected(error.code());
+  auto cwt = cwtVerifier_->verify(asBytes(token.tokenValue));
+  if (!cwt) {
+    return folly::makeUnexpected(toAuthError(cwt.error()));
   }
-
-  auto tryVerify = [&](const VerificationKey& key) -> folly::Expected<Grants, AuthError> {
-    try {
-      return verifyC4mToken(
-          token.tokenValue,
-          *key.algorithm,
-          std::chrono::system_clock::now(),
-          claimPolicy_
-      );
-    } catch (const C4mError& error) {
-      return folly::makeUnexpected(error.code());
-    }
-  };
-
-  if (header.keyId.has_value()) {
-    auto it = keyIdIndex_.find(*header.keyId);
-    if (it == keyIdIndex_.end()) {
-      return folly::makeUnexpected(AuthError::BadSignature);
-    }
-    return tryVerify(keys_[it->second]);
-  }
-
-  // No kid — trial-verify against all configured keys.
-  for (const auto& key : keys_) {
-    if (key.algorithm->algorithmId() != header.algorithm) {
-      continue;
-    }
-    auto result = tryVerify(key);
-    if (result.hasValue() || result.error() != AuthError::BadSignature) {
-      return result;
+  std::optional<std::chrono::system_clock::time_point> expiresAt;
+  if (const auto exp = cwt->claims.core.exp) {
+    expiresAt = asTimePoint(*exp);
+    if (!expiresAt) {
+      return folly::makeUnexpected(AuthError::Malformed);
     }
   }
-  return folly::makeUnexpected(AuthError::BadSignature);
+  if (const auto nbf = cwt->claims.core.nbf; nbf && !asTimePoint(*nbf)) {
+    return folly::makeUnexpected(AuthError::Malformed);
+  }
+  auto validated = claimValidator_.tryIntoValidated(std::move(cwt->claims));
+  if (!validated) {
+    // Expiry outranks every other claim error: it is the one a client fixes by fetching a new
+    // token, and the only one with its own wire code.
+    if (expiresAt && std::chrono::system_clock::now() >= *expiresAt) {
+      return folly::makeUnexpected(AuthError::Expired);
+    }
+    return folly::makeUnexpected(toAuthError(validated.error()));
+  }
+
+  const auto& claims = validated->token();
+  Grants grants;
+  if (expiresAt) {
+    grants.expiresAt = *expiresAt;
+  }
+  if (const auto* moqt = claims.extended.getMoqtClaimsReadOnly()) {
+    grants.scopes = *moqt;
+  }
+  if (const auto interval = validated->revalidationInterval()) {
+    if (*interval > kMaxRevalidationInterval) {
+      return folly::makeUnexpected(AuthError::UnsupportedClaim);
+    }
+    grants.revalidateEvery = std::chrono::duration_cast<std::chrono::seconds>(*interval);
+  }
+  return grants;
 }
 
 bool AuthTokenVerifier::allowsAnonymous(
@@ -296,8 +429,7 @@ std::vector<AuthToken> findAuthTokens(const Parameters& params, uint64_t tokenTy
 
 namespace {
 
-// A namespace-level check passes std::nullopt for trackName (the track match
-// rules then see empty bytes).
+// A namespace-level check passes std::nullopt for trackName.
 bool allowsImpl(
     const Grants& grants,
     Action action,
@@ -308,9 +440,25 @@ bool allowsImpl(
   if (grants.expiresAt <= now) {
     return false;
   }
-  return std::any_of(grants.scopes.begin(), grants.scopes.end(), [&](const Scope& scope) {
-    return matchesC4mScope(scope, action, ns.trackNamespace, trackName);
-  });
+  std::vector<catapult::MoqtBytes> fields;
+  fields.reserve(ns.trackNamespace.size());
+  for (const auto& field : ns.trackNamespace) {
+    fields.push_back(catapult::moqtBytes(field));
+  }
+  std::optional<catapult::MoqtBytes> track;
+  if (trackName) {
+    track = catapult::moqtBytes(*trackName);
+  }
+  // Strict: a scope that restricts the track never grants a namespace action, and one that pins
+  // the namespace length never grants a prefix subscription. The relay forwards every track under
+  // an authorized namespace (SUBSCRIBE_TRACKS publishes them with only a namespace-prefix check),
+  // so a laxer match would hand out tracks the scope excludes.
+  return grants.scopes.isAuthorized(
+      static_cast<int>(action),
+      catapult::MoqtNamespace(fields),
+      track,
+      /*strict_namespace_actions=*/true
+  );
 }
 
 } // namespace

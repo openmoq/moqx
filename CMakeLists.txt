@@ -91,7 +91,7 @@ set(GFLAGS_SHARED ON CACHE BOOL "" FORCE)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 # Some fetched deps declare pre-3.5 minimums that CMake >= 4 refuses to
-# configure (yaml-cpp 0.8.0: 3.4; catapult's bundled libcbor/doctest: 3.5).
+# configure (yaml-cpp 0.8.0: 3.4).
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
 # MOQX_DEPS_CACHE + CPM_SOURCE_CACHE, shared with the superbuild.
@@ -327,10 +327,9 @@ add_compile_options(
   -fdebug-prefix-map=${_moqx_root_rel}=.)
 add_compile_definitions("FOLLY_XLOG_STRIP_PREFIXES=\"moqx-build\"")
 
-# --- catapult (CAT/CWT/MOQT auth implementation) ---
-# Nested deps (external/libcbor, …) arrive through FetchContent's recursive
-# submodule clone. Develop against a local checkout with -DCPM_catapult_SOURCE,
-# which must have its own submodules initialised.
+# --- catapult: C4M tokens end to end (CBOR, COSE, keys, claims, moqt scopes) ---
+# With logging, JSON and the reference decoders off, the library needs no
+# submodule. Develop against a local checkout with -DCPM_catapult_SOURCE.
 CPMAddPackage(
   NAME catapult
   GITHUB_REPOSITORY ${CATAPULT_REPOSITORY}
@@ -339,6 +338,8 @@ CPMAddPackage(
   OPTIONS
     "ENABLE_LOGGING OFF"
     "CATAPULT_ENABLE_JSON OFF"
+    "CATAPULT_REFERENCE_DECODERS OFF"
+    "CATAPULT_INSTALL OFF"
 )
 
 # Strict warnings for first-party code; linked PRIVATE per target so nothing
@@ -392,20 +393,20 @@ target_link_libraries(moqx_cache PUBLIC
 
 target_link_libraries(moqx_cache PRIVATE moqx_warnings)
 
-# --- HMAC key derivation (shared by the relay's verifier and the issuer) ---
+# --- Token keys (shared by the relay's verifier and the issuer) ---
 
-add_library(moqx_hmac_key STATIC
-  src/auth/HmacKey.cpp
+add_library(moqx_auth_keys STATIC
+  src/auth/Keys.cpp
 )
 
-target_include_directories(moqx_hmac_key
+target_include_directories(moqx_auth_keys
   PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
-target_link_libraries(moqx_hmac_key PUBLIC OpenSSL::Crypto)
+target_link_libraries(moqx_auth_keys PUBLIC catapult)
 
-target_link_libraries(moqx_hmac_key PRIVATE moqx_warnings)
+target_link_libraries(moqx_auth_keys PRIVATE moqx_warnings)
 
 # --- Access log record, variables and templates (shared with the config resolver) ---
 
@@ -427,15 +428,6 @@ target_link_libraries(moqx_access_log_format PUBLIC
 )
 
 target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
-
-# --- C4M draft-02 bearer-token codec (no relay dependencies) ---
-
-add_library(moqx_c4m STATIC src/auth/C4m.cpp src/auth/Es256Key.cpp)
-target_include_directories(moqx_c4m PUBLIC ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(moqx_c4m
-  PUBLIC OpenSSL::Crypto catapult Folly::folly_string
-  PRIVATE moqx_warnings
-)
 
 # --- Core library ---
 
@@ -521,7 +513,7 @@ target_include_directories(moqx_core
 target_link_libraries(moqx_core PUBLIC
   moqx_access_log_format
   moqx_cache
-  moqx_hmac_key
+  moqx_auth_keys
   moq::fabric
   moqx_config
   moxygen::moxygen_relay_moq_forwarder
@@ -544,7 +536,7 @@ target_link_libraries(moqx_core PUBLIC
   Folly::folly_synchronization_rcu
   moxygen::moxygen_moqclient
   OpenSSL::Crypto
-  moqx_c4m
+  catapult
   moxygen::moxygen_mlog_file_mlogger
   moxygen::moxygen_mlog_mlogger_factory
   moxygen::moxygen_mlog_sampling_mlogger_factory
@@ -644,9 +636,9 @@ target_include_directories(moqx_issuer_lib
 )
 
 target_link_libraries(moqx_issuer_lib PUBLIC
-  moqx_hmac_key
+  moqx_auth_keys
   moqx_config
-  moqx_c4m
+  catapult
   moxygen::moxygen_moq_types
 )
 
