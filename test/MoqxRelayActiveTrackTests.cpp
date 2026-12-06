@@ -7,6 +7,8 @@
 #include "MoqxRelayTestFixture.h"
 #include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
+#include <array>
+
 namespace openmoq::moqx::test {
 
 namespace {
@@ -156,6 +158,51 @@ protected:
           );
         });
   }
+
+  // Two active tracks PUBLISHed with FORWARD=0 and a forwarding TRACK_FILTER for the top one,
+  // subscribed before or after them: only the track it selects starts.
+  void expectTrackFilterStartsOnlyItsSelection(bool filterFirst) {
+    relay_->setActiveTracks({config::ActiveTrackRule{
+        .namespaceSegments = kTestNamespace.trackNamespace,
+        .namespaceMatchMode = auth::MatchRuleType::Exact,
+    }});
+    auto viewer = createMockSession();
+    setupPublishSucceeds(viewer);
+    std::shared_ptr<Publisher::SubscribeNamespaceHandle> filter;
+    if (filterFirst) {
+      filter = subscribeTopTrack(viewer, /*forward=*/true);
+      ASSERT_NE(filter, nullptr);
+    }
+
+    auto publisher = createMockSession();
+    const std::array<const FullTrackName*, 2> tracks{&kTestTrackName, &kSiblingTrackName};
+    std::array<ForwardUpdates, 2> updates;
+    std::array<bool, 2> okForward{};
+    for (size_t i = 0; i < tracks.size(); ++i) {
+      auto handle = makePublishHandle();
+      countForwardUpdates(handle, updates[i]);
+      okForward[i] = publishOkForward(publisher, *tracks[i], handle, /*forward=*/false);
+    }
+    if (!filterFirst) {
+      filter = subscribeTopTrack(viewer, /*forward=*/true);
+      ASSERT_NE(filter, nullptr);
+    }
+    drive();
+
+    // A track starts in its PUBLISH_OK or by a REQUEST_UPDATE.
+    int started = 0;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+      const int starts = static_cast<int>(okForward[i]) + updates[i].resumes.load();
+      EXPECT_LE(starts, 1) << tracks[i]->trackName;
+      started += starts;
+    }
+    EXPECT_EQ(started, 1);
+
+    filter->unsubscribeNamespace();
+    removeSession(publisher);
+    removeSession(viewer);
+    driveIfMultiThread();
+  }
 };
 
 TEST_P(MoQRelayActiveTrackTest, PublishIsAnsweredUnpausedWithNoSubscriber) {
@@ -276,6 +323,16 @@ TEST_P(MoQRelayActiveTrackTest, OwnTrackFilterDoesNotStartAForward0Publish) {
   filter->unsubscribeNamespace();
   removeSession(session);
   driveIfMultiThread();
+}
+
+// A forwarding TRACK_FILTER starts an active track PUBLISHed with FORWARD=0 only by selecting it,
+// whether it subscribes before or after the PUBLISH.
+TEST_P(MoQRelayActiveTrackTest, TrackFilterBeforePublishStartsOnlyTheForward0TrackItSelects) {
+  expectTrackFilterStartsOnlyItsSelection(/*filterFirst=*/true);
+}
+
+TEST_P(MoQRelayActiveTrackTest, TrackFilterAfterPublishStartsOnlyTheForward0TrackItSelects) {
+  expectTrackFilterStartsOnlyItsSelection(/*filterFirst=*/false);
 }
 
 // A paused subscriber starts the flow, which outlives it until the publisher ends the track.

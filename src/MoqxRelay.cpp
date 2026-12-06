@@ -908,18 +908,14 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
 
   uint64_t nForwardingSubscribers = 0;
   bool hasTrackFilterSub = false;
-  bool hasForwardingTrackFilterSub = false;
   for (auto& [subscriber, info] :
        tracksTree_.subscribersCovering(pub.fullTrackName.trackNamespace)) {
-    const bool ownTrack =
-        subscriber.info->sessionId == publisherId || publishedByPeer(publisherId, info.peerID);
     if (info.trackFilter) {
       // PropertyRanking selects these through onTrackSelected.
       hasTrackFilterSub = true;
-      hasForwardingTrackFilterSub = hasForwardingTrackFilterSub || (info.forward && !ownTrack);
       continue;
     }
-    if (!ownTrack) {
+    if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID)) {
       nForwardingSubscribers += info.forward ? 1 : 0;
       if (!addSubscriberAndPublish(subscriber, publisherRef, info.forward, /*pinned=*/true)) {
         XLOG(ERR) << "addSubscriberAndPublish failed for " << pub.fullTrackName;
@@ -932,12 +928,14 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   // (PropertyRanking needs objects to evaluate property values for ranking).
   // When subscribers join later via subscribeNamespace, forwardChanged() sends REQUEST_UPDATE.
   // An active track forwards unless its publisher sent FORWARD=0; then it waits for a forwarding
-  // subscriber, so a paused TRACK_FILTER subscriber does not start it.
+  // subscriber, and a TRACK_FILTER subscriber counts only once it selects the track.
   const bool active = isActiveTrack(pub.fullTrackName);
   const bool awaitForwarding = active && !pub.forward;
-  bool shouldForward =
-      (nForwardingSubscribers > 0) ||
-      (awaitForwarding ? hasForwardingTrackFilterSub : hasTrackFilterSub || active);
+  // Outside LF mode, selections made while registering the track are already on the forwarder,
+  // whose callback was not yet installed to report them.
+  const bool forwarding = nForwardingSubscribers > 0 ||
+                          (chainForwarder && chainForwarder->numForwardingSubscribers() > 0);
+  bool shouldForward = forwarding || (!awaitForwarding && (hasTrackFilterSub || active));
   if (active) {
     logActiveTrack(pub.fullTrackName);
   }

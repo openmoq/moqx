@@ -323,9 +323,9 @@ services:
 - Entries take the `namespace_match` and `track_match` forms of
   [`anonymous_claim`](#anonymous-claim). An omitted field matches anything.
 - A PUBLISH is answered unpaused; one with FORWARD=0 waits for its first
-  forwarding subscriber. A SUBSCRIBE, even a paused one, pulls the track
-  unpaused. Once flowing, the track keeps flowing after its subscribers pause
-  or leave.
+  forwarding subscriber. A TRACK_FILTER subscriber counts once it selects the
+  track. A SUBSCRIBE, even a paused one, pulls the track unpaused. Once
+  flowing, the track keeps flowing after its subscribers pause or leave.
 - [Cache](#cache) limits apply as usual. With the cache disabled, objects no
   subscriber takes are dropped.
 - Any authorized subscriber can start a pulled active track, so list only the
