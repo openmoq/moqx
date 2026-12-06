@@ -1,0 +1,1 @@
+- An `anonymous_claim` `namespace_match` with `suffix` or `contains` could match inside one namespace segment whose bytes held a length and the configured segment. It now compares whole segments.
