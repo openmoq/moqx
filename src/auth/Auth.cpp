@@ -141,6 +141,41 @@ folly::Expected<Grants, AuthError> AuthTokenVerifier::verify(const AuthToken& to
   return folly::makeUnexpected(AuthError::BadSignature);
 }
 
+bool matches(std::string_view actual, MatchRuleType mode, std::string_view value) {
+  switch (mode) {
+  case MatchRuleType::Exact:
+    return actual == value;
+  case MatchRuleType::Prefix:
+    return actual.starts_with(value);
+  case MatchRuleType::Suffix:
+    return actual.ends_with(value);
+  case MatchRuleType::Contains:
+    return actual.find(value) != std::string_view::npos;
+  }
+  return false;
+}
+
+bool matchesNamespace(
+    const TrackNamespace& actual,
+    MatchRuleType mode,
+    const std::vector<std::string>& value
+) {
+  const auto& fields = actual.trackNamespace;
+  switch (mode) {
+  case MatchRuleType::Exact:
+    return fields == value;
+  case MatchRuleType::Prefix:
+    return fields.size() >= value.size() && std::equal(value.begin(), value.end(), fields.begin());
+  case MatchRuleType::Suffix:
+    return fields.size() >= value.size() &&
+           std::equal(value.rbegin(), value.rend(), fields.rbegin());
+  case MatchRuleType::Contains:
+    return value.empty() ||
+           std::search(fields.begin(), fields.end(), value.begin(), value.end()) != fields.end();
+  }
+  return false;
+}
+
 bool AuthTokenVerifier::allowsAnonymous(
     Action action,
     const TrackNamespace& ns,
@@ -149,29 +184,12 @@ bool AuthTokenVerifier::allowsAnonymous(
   if (action == Action::ClientSetup) {
     return false;
   }
-  const auto nsBytes = canonicalNamespace(ns);
-  const auto matches = [](std::string_view actual, MatchRuleType mode, std::string_view value) {
-    switch (mode) {
-    case MatchRuleType::Exact:
-      return actual == value;
-    case MatchRuleType::Prefix:
-      return actual.starts_with(value);
-    case MatchRuleType::Suffix:
-      return actual.ends_with(value);
-    case MatchRuleType::Contains:
-      return actual.find(value) != std::string_view::npos;
-    }
-    return false;
-  };
   for (const auto& scope : config_.anonymousClaim) {
     if (std::find(scope.actions.begin(), scope.actions.end(), action) == scope.actions.end()) {
       continue;
     }
-    if (scope.namespaceSegments && !matches(
-                                       nsBytes,
-                                       scope.namespaceMatchMode,
-                                       canonicalNamespace(TrackNamespace{*scope.namespaceSegments})
-                                   )) {
+    if (scope.namespaceSegments &&
+        !matchesNamespace(ns, scope.namespaceMatchMode, *scope.namespaceSegments)) {
       continue;
     }
     if (scope.trackName &&

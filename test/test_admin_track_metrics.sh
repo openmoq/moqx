@@ -108,6 +108,8 @@ for metric in \
   moqx_track_subgroups_received_total \
   moqx_track_groups_received_total \
   moqx_track_subscribers \
+  moqx_track_active \
+  moqx_track_cached_bytes \
   moqx_track_publish_start_timestamp_seconds \
   moqx_track_last_object_timestamp_seconds; do
   grep -q "^# TYPE ${metric} " < "$BODY_FILE" || fail "missing TYPE line for ${metric}"

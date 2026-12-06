@@ -273,6 +273,29 @@ TEST_P(MoQRelayStateTest, PublishedTracksAppearInEveryMode) {
   exec_->drive();
 }
 
+TEST_P(MoQRelayStateTest, ActiveTracksAreMarked) {
+  relay_->setActiveTracks({config::ActiveTrackRule{
+      .namespaceSegments = kTestNamespace.trackNamespace,
+      .trackName = kTestTrackName.trackName,
+  }});
+  auto publisherSession = createMockSession();
+  doPublish(publisherSession, kTestTrackName);
+  doPublish(publisherSession, FullTrackName{kTestNamespace, "track2"});
+  driveIfMultiThread();
+
+  auto state = dumpState();
+
+  const auto* active = findSubscription(state, "track1");
+  const auto* onDemand = findSubscription(state, "track2");
+  ASSERT_NE(active, nullptr) << folly::toJson(state);
+  ASSERT_NE(onDemand, nullptr) << folly::toJson(state);
+  EXPECT_TRUE((*active)["active"].asBool());
+  EXPECT_FALSE((*onDemand)["active"].asBool());
+
+  removeSession(publisherSession);
+  exec_->drive();
+}
+
 // The bug this whole change exists for: in LocalForwarder mode the registry's
 // forwarder is owned by another executor, so reading these counters off it
 // reported zeros. They are now counted by RelayIngestFilter on the relay

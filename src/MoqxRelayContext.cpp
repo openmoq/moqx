@@ -181,6 +181,7 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
       MoqxRelay::kDefaultActivityThreshold
   );
   auto peering = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
+  relay->setActiveTracks(svc.activeTracks);
   relay->setPeering(peering.get());
   relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
   return std::make_unique<ServiceEntry>(
@@ -591,8 +592,8 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
   }
 
   // A service with no matches would cost one executor hop per thread for an
-  // empty result, so it contributes no task and no name.
-  std::vector<std::string> counted;
+  // empty result, so it contributes no task.
+  std::vector<size_t> counted; // indices into services
   std::vector<folly::coro::Task<stats::TrackCountersMap>> countTasks;
   counted.reserve(services.size());
   countTasks.reserve(services.size());
@@ -600,14 +601,23 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
     if (matches[i].keys.empty()) {
       continue;
     }
-    counted.push_back(services[i].name);
+    counted.push_back(i);
     countTasks.push_back(services[i].relay->trackStatsRegistry().aggregateAsync(matches[i].keys));
   }
 
   auto counters = co_await folly::coro::collectAllRange(std::move(countTasks));
   for (size_t i = 0; i < counted.size(); ++i) {
+    const auto& service = services[counted[i]];
+    const auto& cachedBytes = matches[counted[i]].cachedBytes;
     for (auto& [ftn, trackCounters] : counters[i]) {
-      result.tracks.push_back({counted[i], ftn, trackCounters});
+      auto bytes = cachedBytes.find(ftn);
+      result.tracks.push_back(
+          {service.name,
+           ftn,
+           trackCounters,
+           service.relay->isActiveTrack(ftn),
+           bytes != cachedBytes.end() ? bytes->second : 0}
+      );
     }
   }
   co_return result;

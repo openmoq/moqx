@@ -77,6 +77,7 @@ public:
     uint64_t totalGroupsReceived{0};
     uint64_t totalObjectsReceived{0};
     std::string_view sourceAddress;
+    bool active{false};
   };
   virtual void onSubscription(const SubscriptionInfo& info) = 0;
   virtual void onSubscriptionsEnd() = 0;
@@ -175,6 +176,8 @@ public:
 
   struct TrackMatch {
     std::vector<moxygen::FullTrackName> keys;
+    // Cached payload bytes of each key.
+    folly::F14FastMap<moxygen::FullTrackName, size_t, moxygen::FullTrackName::hash> cachedBytes;
     // Total matches before the limit was applied.
     size_t matched{0};
   };
@@ -187,6 +190,11 @@ public:
   void setAllowedNamespacePrefix(moxygen::TrackNamespace allowed) {
     allowedNamespacePrefix_ = std::move(allowed);
   }
+
+  // Tracks kept unpaused upstream until their publisher ends them. Set before the relay
+  // serves requests; read from any executor.
+  void setActiveTracks(const std::vector<config::ActiveTrackRule>& rules);
+  bool isActiveTrack(const moxygen::FullTrackName& ftn) const;
 
   // Returns the per-session publish/subscribe handler: a local-forwarder or
   // cross-exec filter when relayExec_ is set, otherwise the relay itself.
@@ -318,6 +326,9 @@ private:
   void unsubscribeTracks(const moxygen::TrackNamespace& prefix, moxygen::SessionId session);
 
   void onPublishDone(const moxygen::FullTrackName& ftn);
+
+  // Before every member that can hold its writebacks, so it is destroyed after them.
+  std::unique_ptr<MoqxCache> cache_;
 
   NamespaceTree namespaceTree_;
 
@@ -475,6 +486,7 @@ private:
   void onTrackEvicted(const moxygen::FullTrackName& ftn, const Participant& subscriber);
 
   moxygen::TrackNamespace allowedNamespacePrefix_;
+  std::vector<config::ActiveTrackRule> activeTracks_;
   // Operational identity used by relay authentication and upstream routing.
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
@@ -703,7 +715,6 @@ private:
 
   stats::TrackStatsRegistry trackStats_;
 
-  std::unique_ptr<MoqxCache> cache_;
   uint64_t maxDeselected_{kDefaultMaxDeselected};
 
   // === Pending rendezvous (draft 18+ SUBSCRIBE with RENDEZVOUS_TIMEOUT) ===
