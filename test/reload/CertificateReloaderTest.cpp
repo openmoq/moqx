@@ -62,11 +62,11 @@ TEST_F(CertificateReloaderTest, ARejectedListenerKeepsItsCertificateAndOthersSti
   const auto results = reload(reloader, candidate);
 
   ASSERT_EQ(results.size(), 2);
-  EXPECT_EQ(results[0].status, "applied");
+  EXPECT_EQ(results[0].status, CertificateStatus::Applied);
   EXPECT_TRUE(results[0].error.empty());
   EXPECT_EQ(results[0].serving, first_->metadata());
   EXPECT_NE(first_->metadata(), original);
-  EXPECT_EQ(results[1].status, "rejected");
+  EXPECT_EQ(results[1].status, CertificateStatus::Rejected);
   EXPECT_FALSE(results[1].error.empty());
   EXPECT_EQ(results[1].serving, original);
   EXPECT_EQ(second_->metadata(), original);
@@ -83,8 +83,8 @@ TEST_F(CertificateReloaderTest, AnUnsupportedListenerIsReportedWhileOthersApply)
   const auto results = reload(reloader, config(b_));
 
   ASSERT_EQ(results.size(), 2);
-  EXPECT_EQ(results[0].status, "applied");
-  EXPECT_EQ(results[1].status, "unsupported");
+  EXPECT_EQ(results[0].status, CertificateStatus::Applied);
+  EXPECT_EQ(results[1].status, CertificateStatus::Unsupported);
   EXPECT_FALSE(results[1].error.empty());
   EXPECT_FALSE(results[1].serving.has_value());
 }
@@ -100,7 +100,7 @@ TEST_F(CertificateReloaderTest, AListenerWithNoCertificateInTheNewConfigIsReject
 
   ASSERT_EQ(results.size(), 2);
   for (const auto& r : results) {
-    EXPECT_EQ(r.status, "rejected");
+    EXPECT_EQ(r.status, CertificateStatus::Rejected);
     EXPECT_EQ(r.serving, original);
   }
   EXPECT_EQ(first_->metadata(), original);

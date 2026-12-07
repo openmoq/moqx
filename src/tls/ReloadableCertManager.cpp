@@ -10,14 +10,13 @@
 
 #include <fizz/backend/openssl/certificate/CertUtils.h>
 #include <fizz/server/DefaultCertManager.h>
+#include <fmt/chrono.h>
 #include <folly/FileUtil.h>
+#include <folly/String.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/logging/xlog.h>
-#include <openssl/evp.h>
-#include <openssl/x509.h>
+#include <folly/ssl/OpenSSLCertUtils.h>
 
-#include <array>
-#include <cstdio>
 #include <ctime>
 #include <stdexcept>
 #include <utility>
@@ -32,37 +31,19 @@ struct CertificateSnapshot {
 
 namespace {
 
-std::string fingerprint(const std::string& der) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> digest;
-  unsigned int size = 0;
-  if (EVP_Digest(der.data(), der.size(), digest.data(), &size, EVP_sha256(), nullptr) != 1) {
-    throw std::runtime_error("cannot fingerprint TLS certificate");
-  }
-  constexpr char hex[] = "0123456789abcdef";
-  std::string result;
-  result.reserve(size * 2);
-  for (unsigned int i = 0; i < size; ++i) {
-    result.push_back(hex[digest[i] >> 4]);
-    result.push_back(hex[digest[i] & 0x0f]);
-  }
-  return result;
-}
-
-std::string expiry(const std::string& der) {
-  const auto* data = reinterpret_cast<const unsigned char*>(der.data());
-  std::unique_ptr<X509, decltype(&X509_free)> cert(
-      d2i_X509(nullptr, &data, static_cast<long>(der.size())),
-      &X509_free
-  );
-  std::tm time{};
-  if (!cert || ASN1_TIME_to_tm(X509_get0_notAfter(cert.get()), &time) != 1) {
+CertificateMetadata readMetadata(const std::string& der) {
+  using folly::ssl::OpenSSLCertUtils;
+  const auto cert = OpenSSLCertUtils::derDecode(folly::StringPiece(der));
+  // Not asnTimeToTimepoint(): its nanosecond time_point overflows after 2262.
+  std::tm expiry{};
+  if (ASN1_TIME_to_tm(X509_get0_notAfter(cert.get()), &expiry) != 1) {
     throw std::runtime_error("cannot read TLS certificate expiry");
   }
-  std::array<char, 32> formatted{};
-  if (std::strftime(formatted.data(), formatted.size(), "%Y-%m-%dT%H:%M:%SZ", &time) == 0) {
-    throw std::runtime_error("cannot format TLS certificate expiry");
-  }
-  return formatted.data();
+  const auto digest = OpenSSLCertUtils::getDigestSha256(*cert);
+  return {
+      .fingerprintSha256 = folly::hexlify(folly::ByteRange(digest)),
+      .expiresAt = fmt::format("{:%FT%TZ}", expiry),
+  };
 }
 
 std::shared_ptr<CertificateSnapshot> loadCertificate(const config::TlsMode& tlsMode) {
@@ -101,8 +82,7 @@ std::shared_ptr<CertificateSnapshot> loadCertificate(const config::TlsMode& tlsM
     throw std::runtime_error("cannot read TLS certificate");
   }
   auto snapshot = std::make_shared<CertificateSnapshot>();
-  snapshot->metadata.fingerprintSha256 = fingerprint(*leaf);
-  snapshot->metadata.expiresAt = expiry(*leaf);
+  snapshot->metadata = readMetadata(*leaf);
   auto manager = std::make_shared<fizz::server::DefaultCertManager>();
   manager->addCertAndSetDefault(std::move(cert));
   snapshot->manager = std::move(manager);

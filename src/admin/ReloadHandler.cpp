@@ -68,7 +68,7 @@ void writeCertificates(JsonWriter& w, const std::vector<reload::ListenerCertific
     w.key("listener");
     w.strVal(c.listener);
     w.key("status");
-    w.strVal(c.status);
+    w.strVal(reload::certificateStatusName(c.status));
     w.key("fingerprint_sha256");
     writeOptional(w, c.serving ? &c.serving->fingerprintSha256 : nullptr);
     w.key("expires_at");

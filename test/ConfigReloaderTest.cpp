@@ -506,7 +506,7 @@ TEST(ConfigReloader, AnAppliedCertificateSourceIsInTheRunningConfigAndNotIgnored
   h.writeYaml(replacement.yaml());
   const auto result = h.wait(h.post());
   ASSERT_EQ(result.certificates.size(), 1u);
-  EXPECT_EQ(result.certificates[0].status, "applied");
+  EXPECT_EQ(result.certificates[0].status, reload::CertificateStatus::Applied);
   EXPECT_EQ(result.certificates[0].serving, manager->metadata());
   EXPECT_EQ(result.generation, 1u); // the service generation is separate
   EXPECT_THAT(result.ignored, IsEmpty());
@@ -514,6 +514,21 @@ TEST(ConfigReloader, AnAppliedCertificateSourceIsInTheRunningConfigAndNotIgnored
     return std::get<config::TlsConfig>(running.listeners.front().tlsMode).certFile;
   });
   EXPECT_EQ(runningSource, replacement.certificate.path());
+}
+
+TEST(ConfigReloader, AnInsecureListenerGivenACertificateStaysInsecure) {
+  CertificateFiles files;
+  reload::CertificateReloader certificates(std::vector<reload::CertificateListener>{});
+  ReloaderHarness h(baseYaml(), false, &certificates);
+
+  h.writeYaml(files.yaml());
+  const auto result = h.wait(h.post());
+  EXPECT_THAT(result.certificates, IsEmpty());
+  ASSERT_EQ(result.ignored.size(), 1u);
+  EXPECT_EQ(result.ignored[0].path, "listeners");
+  EXPECT_TRUE(h.reloader().withConfig([](const config::Config& running) {
+    return std::holds_alternative<config::Insecure>(running.listeners.front().tlsMode);
+  }));
 }
 
 // --- Shutdown ---

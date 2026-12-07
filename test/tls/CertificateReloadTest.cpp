@@ -96,6 +96,36 @@ std::string encryptedKeyPem(const std::string& keyPem) {
   return std::string(data, static_cast<size_t>(size));
 }
 
+// The same key with its certificate re-signed to expire at `notAfter` (YYYYMMDDHHMMSSZ).
+config::TlsMaterial expiringAt(config::TlsMaterial material, const char* notAfter) {
+  std::unique_ptr<BIO, decltype(&BIO_free)> certIn(
+      BIO_new_mem_buf(material.certChainPem.data(), static_cast<int>(material.certChainPem.size())),
+      &BIO_free
+  );
+  std::unique_ptr<X509, decltype(&X509_free)> cert(
+      PEM_read_bio_X509(certIn.get(), nullptr, nullptr, nullptr),
+      &X509_free
+  );
+  std::unique_ptr<BIO, decltype(&BIO_free)> keyIn(
+      BIO_new_mem_buf(material.keyPem.data(), static_cast<int>(material.keyPem.size())),
+      &BIO_free
+  );
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+      PEM_read_bio_PrivateKey(keyIn.get(), nullptr, nullptr, nullptr),
+      &EVP_PKEY_free
+  );
+  std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new(BIO_s_mem()), &BIO_free);
+  if (!cert || !key || ASN1_TIME_set_string(X509_getm_notAfter(cert.get()), notAfter) != 1 ||
+      X509_sign(cert.get(), key.get(), EVP_sha256()) <= 0 ||
+      PEM_write_bio_X509(out.get(), cert.get()) != 1) {
+    throw std::runtime_error("cannot re-sign test certificate");
+  }
+  char* data = nullptr;
+  const auto size = BIO_get_mem_data(out.get(), &data);
+  material.certChainPem.assign(data, static_cast<size_t>(size));
+  return material;
+}
+
 void install(ReloadableCertManager& manager, const config::TlsMode& tlsMode) {
   folly::coro::blockingWait(manager.install(tlsMode));
 }
@@ -132,8 +162,6 @@ TEST(CertificateReload, AReplacedCertificateHeldByAHandshakeCanStillSign) {
   const auto held = manager.getCert(kIdentity);
   ASSERT_NE(held, nullptr);
   EXPECT_EQ(original.fingerprintSha256, fingerprint(leafDer(a)));
-  EXPECT_EQ(original.expiresAt.size(), 20);
-  EXPECT_EQ(original.expiresAt.back(), 'Z');
 
   install(manager, mode(b));
   EXPECT_EQ(manager.getCert(kIdentity)->getDER(), leafDer(b));
@@ -156,6 +184,15 @@ TEST(CertificateReload, AReplacedCertificateHeldByAHandshakeCanStillSign) {
   );
   ASSERT_NE(signature, nullptr);
   EXPECT_FALSE(signature->empty());
+}
+
+TEST(CertificateReload, ExpiryIsIso8601Utc) {
+  const auto material = makeMaterial();
+  // 9999-12-31 is RFC 5280's "no expiration" date.
+  ReloadableCertManager manager(mode(expiringAt(material, "99991231235959Z")));
+  EXPECT_EQ(manager.metadata().expiresAt, "9999-12-31T23:59:59Z");
+  install(manager, mode(expiringAt(material, "20470303120000Z")));
+  EXPECT_EQ(manager.metadata().expiresAt, "2047-03-03T12:00:00Z");
 }
 
 TEST(CertificateReload, PemFilesAreReread) {

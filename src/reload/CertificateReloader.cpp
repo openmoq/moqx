@@ -20,6 +20,18 @@ const config::ListenerConfig* findListener(const config::Config& config, const s
 
 } // namespace
 
+std::string_view certificateStatusName(CertificateStatus status) {
+  switch (status) {
+  case CertificateStatus::Applied:
+    return "applied";
+  case CertificateStatus::Rejected:
+    return "rejected";
+  case CertificateStatus::Unsupported:
+    return "unsupported";
+  }
+  return "unknown";
+}
+
 CertificateReloader::CertificateReloader(std::vector<CertificateListener> listeners)
     : listeners_(std::move(listeners)) {}
 
@@ -30,20 +42,20 @@ CertificateReloader::reload(const config::Config& candidate) {
     auto& r = out.emplace_back();
     r.listener = listener.name;
     if (!listener.manager) {
-      r.status = "unsupported";
+      r.status = CertificateStatus::Unsupported;
       r.error = "this listener's backend cannot reload certificates";
       continue;
     }
     const auto* next = findListener(candidate, listener.name);
     if (!next || !std::holds_alternative<config::TlsConfig>(next->tlsMode)) {
-      r.status = "rejected";
+      r.status = CertificateStatus::Rejected;
       r.error = "the new config has no TLS certificate for this listener";
     } else {
       try {
         co_await listener.manager->install(next->tlsMode);
-        r.status = "applied";
+        r.status = CertificateStatus::Applied;
       } catch (const std::exception& ex) {
-        r.status = "rejected";
+        r.status = CertificateStatus::Rejected;
         r.error = ex.what();
       }
     }
@@ -58,7 +70,7 @@ void CertificateReloader::applyConfig(
     const std::vector<ListenerCertificateResult>& results
 ) const {
   for (const auto& r : results) {
-    if (r.status != "applied") {
+    if (r.status != CertificateStatus::Applied) {
       continue;
     }
     auto it = std::ranges::find(running.listeners, r.listener, &config::ListenerConfig::name);

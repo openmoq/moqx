@@ -19,12 +19,13 @@ namespace {
 
 void logCertificates(const ReloadResult& r) {
   for (const auto& c : r.certificates) {
-    auto line = "TLS certificate for listener " + c.listener + ": " + c.status;
+    auto line = "TLS certificate for listener " + c.listener + ": ";
+    line += certificateStatusName(c.status);
     if (c.serving) {
       line += ", serving fingerprint_sha256=" + c.serving->fingerprintSha256 +
               " expires_at=" + c.serving->expiresAt;
     }
-    if (c.status == "applied") {
+    if (c.status == CertificateStatus::Applied) {
       XLOG(INFO) << line;
     } else {
       XLOG(WARNING) << line << " (" << c.error << ")";
@@ -33,7 +34,9 @@ void logCertificates(const ReloadResult& r) {
 }
 
 bool certificateApplied(const ReloadResult& r) {
-  return std::ranges::any_of(r.certificates, [](const auto& c) { return c.status == "applied"; });
+  return std::ranges::any_of(r.certificates, [](const auto& c) {
+    return c.status == CertificateStatus::Applied;
+  });
 }
 
 void logResult(const ReloadResult& r) {

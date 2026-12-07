@@ -14,18 +14,28 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace openmoq::moqx::reload {
 
+enum class CertificateStatus {
+  Applied,
+  Rejected,    // the listener keeps its current certificate
+  Unsupported, // the listener's backend cannot reload certificates
+};
+
+// As shown in the reload response and the log.
+std::string_view certificateStatusName(CertificateStatus status);
+
 struct ListenerCertificateResult {
   std::string listener;
-  std::string status; // applied, rejected or unsupported
-  std::string error;  // Why it was not applied. Names no path or key material.
+  CertificateStatus status{CertificateStatus::Rejected};
+  std::string error; // Why it was not applied. Names no path or key material.
   std::optional<tls::CertificateMetadata> serving; // Empty when unsupported.
 };
 
-// A secure listener. `manager` is null when its backend cannot reload certificates.
+// A listener that started secure. `manager` is null when its backend cannot reload certificates.
 struct CertificateListener {
   std::string name;
   std::shared_ptr<tls::ReloadableCertManager> manager;
@@ -41,7 +51,8 @@ public:
   // `candidate` must outlive the task.
   folly::coro::Task<std::vector<ListenerCertificateResult>> reload(const config::Config& candidate);
 
-  // Copies the TLS source of each applied listener into `running`.
+  // Copies the TLS source of each applied listener into `running`. A listener that started insecure
+  // has no result, so it stays insecure.
   void applyConfig(
       config::Config& running,
       const config::Config& candidate,
