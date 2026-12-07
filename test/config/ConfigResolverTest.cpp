@@ -874,21 +874,13 @@ TEST(ResolveConfig, AuthMaxTokensPerMessageRequiredWhenEnabled) {
   EXPECT_THAT(result.error(), HasSubstr("auth.max_tokens_per_message is required"));
 }
 
-TEST(ResolveConfig, AuthReplayCacheSizeDefaultsAndRejectsZero) {
+TEST(ResolveConfig, AuthReplayCacheSizeDefaults) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.services.value().clear();
   cfg.services.value().emplace("svc", makeAuthService(makeAuthConfig()));
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasValue());
   EXPECT_EQ(result.value().config.services.at("svc").auth.replayCacheSize, 131072u);
-
-  cfg.services.value().clear();
-  auto auth = makeAuthConfig();
-  auth.replay_cache_size = std::optional<uint32_t>{0};
-  cfg.services.value().emplace("svc", makeAuthService(std::move(auth)));
-  result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("auth.replay_cache_size must be >= 1"));
 }
 
 TEST(ResolveConfig, AuthMaxTokensPerMessageRejectsZero) {

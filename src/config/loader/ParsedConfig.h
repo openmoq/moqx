@@ -559,9 +559,9 @@ struct ParsedAuthConfig {
       std::optional<uint32_t>>
       max_tokens_per_message;
   rfl::Description<
-      "How many catreplay 1 tokens the relay remembers. When full of unexpired ones, new ones are "
-      "refused (default: 131072)",
-      std::optional<uint32_t>>
+      "How many catreplay 1 tokens the relay remembers, at least 1. When full, a new one is "
+      "refused unless an expired entry is found (default: 131072)",
+      std::optional<rfl::Validator<uint32_t, rfl::Minimum<1>>>>
       replay_cache_size;
 };
 

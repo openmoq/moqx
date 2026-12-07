@@ -378,11 +378,17 @@ NumericDates are supported; floating-point time values are rejected. Optional
 `catv` must be `1`. `catreplay` 1 (single connection) is enforced: the token must carry `cti` and
 `exp`, and is bound to the connection that first presents a validly signed copy;
 any other connection is refused until the token expires. State is held in
-memory per service, is lost on restart, and is not shared between relays, so
-behind a load balancer a token is only refused by the relay process that first
-saw it. The relay remembers `replay_cache_size` tokens. When all of them are still
-unexpired, a new `catreplay` 1 token is refused until space frees up, so size the
-cache for the number of such tokens that can be live at once.
+memory per service, is lost on restart, and is not shared between relays: each
+relay process binds a token to the first connection that presents it there, and
+refuses it on its other connections. Behind a load balancer the same token can
+therefore be used on one connection per relay process.
+
+The relay remembers `replay_cache_size` tokens. When the cache is full, a new
+`catreplay` 1 token makes the relay check up to 16 entries for an expired one to
+replace, and it refuses the token if it finds none. It can therefore refuse a
+token while expired entries remain elsewhere in the cache. A later attempt checks
+different entries, so a client can retry. Size the cache well above the number of
+such tokens that can be live at once.
 `catreplay` 2 is rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
 
 ### Revalidation (`moqt-reval`)

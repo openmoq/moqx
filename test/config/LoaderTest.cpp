@@ -766,6 +766,27 @@ services:
   }
 }
 
+TEST(ConfigLoader, AuthReplayCacheSizeRejectsZero) {
+  TempYamlFile yaml(R"(
+listeners:
+  - name: main
+    udp: {socket: {address: "::", port: 9668}}
+    tls: {insecure: true}
+    endpoint: "/moq-relay"
+services:
+  default:
+    match: [{authority: {any: true}, path: {prefix: "/"}}]
+    auth: {enabled: true, replay_cache_size: 0}
+)");
+
+  try {
+    loadConfig(yaml.path());
+    FAIL() << "expected replay_cache_size 0 to fail the load";
+  } catch (const std::runtime_error& e) {
+    EXPECT_THAT(e.what(), HasSubstr("replay_cache_size"));
+  }
+}
+
 #ifdef CONFIG_EXAMPLE_PATH
 TEST(ConfigLoader, ExampleYamlValid) {
   EXPECT_NO_THROW(loadConfig(CONFIG_EXAMPLE_PATH, /*strict=*/true));

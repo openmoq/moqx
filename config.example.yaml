@@ -99,7 +99,7 @@ services:
     #   allow_request_token_override: true   # Let a per-request token count as one more candidate grant, alongside setup-token grants and anonymous_claim
     #   audiences: ["relay.example.com"]   # Accepted CWT aud values. Omitted: any token carrying aud is rejected
     #   issuers: ["https://issuer.example.com"]  # Accepted CWT iss values. Omitted: iss is not checked
-    #   replay_cache_size: 131072  # catreplay 1 tokens remembered; new ones are refused when full of unexpired ones
+    #   replay_cache_size: 131072  # catreplay 1 tokens remembered, at least 1; see docs/config.md on a full cache
     #   min_revalidation_interval_seconds: 10  # Smallest moqt-reval accepted; 0 rejects any nonzero moqt-reval
     #   strict_claims: false       # Reject unsupported restrictions always; true also rejects informational claims
     #   max_tokens_per_message: 4  # Required directly or via service_defaults.auth; caps AUTHORIZATION_TOKEN params verified per message
