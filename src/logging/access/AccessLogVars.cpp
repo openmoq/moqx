@@ -18,7 +18,7 @@ namespace openmoq::moqx::logging {
 
 namespace {
 
-constexpr std::array<std::string_view, 23> kEventNames = {
+constexpr std::array<std::string_view, 25> kEventNames = {
     "SETUP",
     "GOAWAY",
     "SESSION_END",
@@ -33,6 +33,8 @@ constexpr std::array<std::string_view, 23> kEventNames = {
     "PUBLISH_NAMESPACE_CANCEL",
     "UNSUBSCRIBE_NAMESPACE",
     "UNSUBSCRIBE_TRACKS",
+    "SUBSCRIBE_NAMESPACE_DONE",
+    "SUBSCRIBE_TRACKS_DONE",
     "FETCH",
     "TRACK_STATUS",
     "REQUEST_UPDATE",

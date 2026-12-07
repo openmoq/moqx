@@ -44,9 +44,11 @@ AccessLogEvent endEvent(AccessLogEvent startEvent, bool subscriberSide) {
     return subscriberSide ? AccessLogEvent::PUBLISH_NAMESPACE_CANCEL
                           : AccessLogEvent::PUBLISH_NAMESPACE_DONE;
   case AccessLogEvent::SUBSCRIBE_NAMESPACE:
-    return AccessLogEvent::UNSUBSCRIBE_NAMESPACE;
+    return subscriberSide ? AccessLogEvent::UNSUBSCRIBE_NAMESPACE
+                          : AccessLogEvent::SUBSCRIBE_NAMESPACE_DONE;
   case AccessLogEvent::SUBSCRIBE_TRACKS:
-    return AccessLogEvent::UNSUBSCRIBE_TRACKS;
+    return subscriberSide ? AccessLogEvent::UNSUBSCRIBE_TRACKS
+                          : AccessLogEvent::SUBSCRIBE_TRACKS_DONE;
   case AccessLogEvent::FETCH:
     return AccessLogEvent::FETCH;
   default:
