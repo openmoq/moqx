@@ -860,6 +860,17 @@ TEST_P(MoQRelayTest, SubscribeOkLargestReachesCache) {
   driveIfMultiThread();
 }
 
+// The relay frees its cache after the registry entries whose writebacks update it.
+TEST_P(MoQRelayTest, RelayDestroyedWithACachedTrackStillRegistered) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10});
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+  auto publisherSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, makePublishHandle()), nullptr);
+  driveIfMultiThread();
+  // No removeSession: TearDown destroys the relay with the track still registered.
+}
+
 // A SUBSCRIBE_OK that arrives after a reconnect replaced its entry leaves the
 // cache's Largest alone, so a FETCH waits for the new publisher's answer.
 TEST_P(MoQRelayTest, ReplacedSubscribeOkLeavesCacheLargest) {
