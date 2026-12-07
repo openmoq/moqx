@@ -222,7 +222,20 @@ TEST_F(AccessLogRequestTest, EndBeforeReplyWaitsForStartLine) {
   pending->ended(Event::PUBLISH_DONE, Reason::PublishDone, false, 2);
   EXPECT_TRUE(log_->records.empty());
   pending->ok(std::nullopt);
-  EXPECT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::PUBLISH_DONE}));
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::PUBLISH_DONE}));
+  EXPECT_EQ(line(1).endReason, "track_ended");
+}
+
+// A PUBLISH_DONE SESSION_CLOSED that arrives while the session is open matches the end that
+// teardown writes.
+TEST_F(AccessLogRequestTest, PublishDoneEndReasonsAreLowerCase) {
+  using Code = moxygen::PublishDoneStatusCode;
+  for (auto [code, name] :
+       {std::pair{Code::GOING_AWAY, "going_away"},
+        std::pair{Code::MALFORMED_TRACK, "malformed_track"},
+        std::pair{Code::SESSION_CLOSED, "session_closed"}}) {
+    EXPECT_EQ(accessLogEndReasonName(Reason::PublishDone, folly::to_underlying(code)), name);
+  }
 }
 
 TEST_F(AccessLogRequestTest, ErrorWritesOneLine) {

@@ -59,25 +59,25 @@ std::string_view publishDoneName(uint64_t code) {
   using Code = moxygen::PublishDoneStatusCode;
   // Indexed by code. 0x7 is not assigned.
   constexpr std::array<std::string_view, 10> kNames = {
-      "INTERNAL_ERROR",
-      "UNAUTHORIZED",
-      "TRACK_ENDED",
-      "SUBSCRIPTION_ENDED",
-      "GOING_AWAY",
-      "TOO_FAR_BEHIND",
-      "EXPIRED",
+      "internal_error",
+      "unauthorized",
+      "track_ended",
+      "subscription_ended",
+      "going_away",
+      "too_far_behind",
+      "expired",
       "?",
-      "UPDATE_FAILED",
-      "EXCESSIVE_LOAD",
+      "update_failed",
+      "excessive_load",
   };
   if (code < kNames.size()) {
     return kNames[code];
   }
   if (code == folly::to_underlying(Code::MALFORMED_TRACK)) {
-    return "MALFORMED_TRACK";
+    return "malformed_track";
   }
   if (code == folly::to_underlying(Code::SESSION_CLOSED)) {
-    return "SESSION_CLOSED";
+    return "session_closed";
   }
   return "?";
 }
