@@ -3314,8 +3314,8 @@ MoqxRelay::matchTracks(const TrackNamespace& nsPrefix, const std::string* trackN
       return;
     }
     ++match.matched;
-    if (match.keys.size() < limit) {
-      match.keys.push_back(ftn);
+    if (match.tracks.size() < limit) {
+      match.tracks.push_back({ftn, cache_ ? cache_->cachedBytes(ftn) : 0});
     }
   });
   return match;

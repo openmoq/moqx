@@ -174,7 +174,11 @@ public:
   const stats::TrackStatsRegistry& trackStatsRegistry() const { return trackStats_; }
 
   struct TrackMatch {
-    std::vector<moxygen::FullTrackName> keys;
+    struct Track {
+      moxygen::FullTrackName ftn;
+      size_t cachedBytes{0}; // payload bytes held in the cache
+    };
+    std::vector<Track> tracks;
     // Total matches before the limit was applied.
     size_t matched{0};
   };

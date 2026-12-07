@@ -621,6 +621,8 @@ CO_TEST_F(MoqxCacheTest, TestFetchAllHit) {
 
   // Verify cache stat APIs: 10 objects × 100 bytes each in 1 group
   EXPECT_EQ(cache_.totalCachedBytes(), 1000u);
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 1000u);
+  EXPECT_EQ(cache_.cachedBytes(FullTrackName{kTestTrackName.trackNamespace, "other"}), 0u);
   auto stats = cache_.getTrackStats();
   EXPECT_EQ(stats.size(), 1u);
   if (!stats.empty()) {
@@ -4377,6 +4379,7 @@ TEST_F(MoqxCacheTest, TestMaxCacheDurationExpiration) {
 
   populateCacheRange({0, 0}, {0, 5});
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 500u);
 
   cache_.setTrackState(kTestTrackName, std::nullopt, makeCacheDurationExt(1000));
 
@@ -4385,6 +4388,39 @@ TEST_F(MoqxCacheTest, TestMaxCacheDurationExpiration) {
 
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 4}));
+  // The lookups dropped the two expired objects they found.
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 300u);
+  EXPECT_EQ(cache_.totalCachedBytes(), 300u);
+}
+
+// A track's cached bytes follow its writes, group evictions and purge, apart from other tracks'.
+TEST_F(MoqxCacheTest, TestCachedBytesPerTrack) {
+  const FullTrackName other{kTestTrackName.trackNamespace, "other"};
+  cache_.setMaxCachedGroupsPerTrack(3);
+  auto write = [&](const FullTrackName& ftn, uint64_t group, const std::string& payload) {
+    auto writeback = cache_.getSubscribeWriteback(ftn, trackConsumer_);
+    EXPECT_FALSE(writeback
+                     ->objectStream(
+                         ObjectHeader(group, 0, 0, 0, payload.size()),
+                         folly::IOBuf::copyBuffer(payload)
+                     )
+                     .hasError());
+  };
+  write(kTestTrackName, 0, "aaa");
+  write(kTestTrackName, 1, "bbbb");
+  write(other, 0, "cc");
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 7u);
+  EXPECT_EQ(cache_.cachedBytes(other), 2u);
+
+  // A one-group limit evicts the track's oldest group.
+  cache_.setMaxCachedGroupsPerTrack(1);
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 4u);
+  EXPECT_EQ(cache_.cachedBytes(other), 2u);
+
+  cache_.purge(kTestTrackName);
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 0u);
+  EXPECT_EQ(cache_.cachedBytes(other), 2u);
+  EXPECT_EQ(cache_.totalCachedBytes(), 2u);
 }
 
 TEST_F(MoqxCacheTest, TestMaxCacheDurationNotExpired) {
