@@ -111,9 +111,10 @@ void ReloadableCertManager::serveOn(std::vector<folly::EventBase*> evbs) {
 }
 
 folly::coro::Task<void> ReloadableCertManager::install(config::TlsMode tlsMode) {
-  current_ = loadCertificate(tlsMode);
-  *served_ = current_;
-  co_await publish(current_);
+  std::shared_ptr<const CertificateSnapshot> next = loadCertificate(tlsMode);
+  co_await publish(next);
+  *served_ = next;
+  current_ = std::move(next);
 }
 
 folly::coro::Task<void>
