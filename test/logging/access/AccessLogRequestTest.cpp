@@ -474,7 +474,7 @@ TEST_F(AccessLogRequestTest, NullBlockedHandleStillEndsTheRequest) {
   pending->ok(3);
   session_->close(moxygen::SessionCloseErrorCode::NO_ERROR);
   handle.reset();
-  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_TRACKS, Event::UNSUBSCRIBE_TRACKS}));
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_TRACKS, Event::SUBSCRIBE_TRACKS_DONE}));
   EXPECT_EQ(line(1).endReason, "session_closed");
 }
 
@@ -604,6 +604,49 @@ TEST_F(AccessLogRequestTest, ANamespaceCancelWithAnErrorCodeIsAnError) {
       }
     }
   }
+}
+
+TEST_F(AccessLogRequestTest, ThePublishersEndWritesADoneLine) {
+  using Code = moxygen::ResetStreamErrorCode;
+  struct Case {
+    std::optional<Code> code;
+    std::string_view endReason;
+    std::optional<uint64_t> loggedCode;
+  };
+  auto end =
+      [](Event start, const std::shared_ptr<AccessLogRequest>& pending, std::optional<Code> code) {
+        if (start == Event::SUBSCRIBE_NAMESPACE) {
+          logged(std::shared_ptr<moxygen::Publisher::NamespacePublishHandle>(), pending, true)
+              ->subscribeNamespaceDone(code);
+        } else {
+          logged(std::shared_ptr<moxygen::Publisher::TracksPublishHandle>(), pending, true)
+              ->subscribeTracksDone(code);
+        }
+      };
+  for (auto [start, done] :
+       {std::pair{Event::SUBSCRIBE_NAMESPACE, Event::SUBSCRIBE_NAMESPACE_DONE},
+        std::pair{Event::SUBSCRIBE_TRACKS, Event::SUBSCRIBE_TRACKS_DONE}}) {
+    for (auto [code, endReason, loggedCode] :
+         {Case{std::nullopt, "fin", std::nullopt},
+          Case{Code::CANCELLED, "reset", std::nullopt},
+          Case{Code::EXCESSIVE_LOAD, "reset", 0x9}}) {
+      log_->records.clear();
+      auto pending = request(start, AccessLogDir::Tx, std::nullopt);
+      pending->ok(3);
+      end(start, pending, code);
+      ASSERT_EQ(events(), (std::vector{start, done}));
+      EXPECT_EQ(line(1).endReason, endReason);
+      EXPECT_EQ(line(1).errorCode, loggedCode);
+    }
+  }
+  // When the session closes first, the handle receives SESSION_CLOSED.
+  log_->records.clear();
+  auto pending = request(Event::SUBSCRIBE_NAMESPACE, AccessLogDir::Tx, std::nullopt);
+  pending->ok(3);
+  session_->close(moxygen::SessionCloseErrorCode::NO_ERROR);
+  end(Event::SUBSCRIBE_NAMESPACE, pending, Code::SESSION_CLOSED);
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_NAMESPACE, Event::SUBSCRIBE_NAMESPACE_DONE}));
+  EXPECT_EQ(line(1).endReason, "session_closed");
 }
 
 TEST_F(AccessLogRequestTest, NamespaceMessagesExtendThePrefix) {

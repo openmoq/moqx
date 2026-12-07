@@ -44,6 +44,19 @@ void endedWithCode(
   }
 }
 
+// nullopt is a FIN. A code resets the request stream.
+void publisherEnded(
+    AccessLogRequest& request,
+    AccessLogEvent event,
+    std::optional<moxygen::ResetStreamErrorCode> error
+) {
+  if (error) {
+    endedWithCode(request, event, AccessLogEndReason::Reset, *error);
+  } else {
+    request.ended(event, AccessLogEndReason::Fin, false);
+  }
+}
+
 // Tells the request when the session releases the wrapper that it holds.
 class RequestRef {
 public:
@@ -363,6 +376,7 @@ public:
     }
   }
   void subscribeNamespaceDone(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    publisherEnded(*logRequest_, AccessLogEvent::SUBSCRIBE_NAMESPACE_DONE, error);
     if (inner_) {
       inner_->subscribeNamespaceDone(error);
     }
@@ -400,6 +414,7 @@ public:
     }
   }
   void subscribeTracksDone(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    publisherEnded(*logRequest_, AccessLogEvent::SUBSCRIBE_TRACKS_DONE, error);
     if (inner_) {
       inner_->subscribeTracksDone(error);
     }
