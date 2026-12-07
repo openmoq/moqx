@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <unordered_set>
 #include <utility>
 
 namespace openmoq::moqx {
@@ -86,6 +87,16 @@ PeerAdminResult::Error errorFor(const peering::PeerCommandResult& result) {
     return PeerAdminResult::Error::Duplicate;
   }
   return PeerAdminResult::Error::Invalid;
+}
+
+std::unordered_set<uint64_t> connectedSessions(const peering::MoqPeeringRuntime& runtime) {
+  std::unordered_set<uint64_t> sessions;
+  for (const auto& peer : runtime.status().peers) {
+    if (peer.status == "connected" && peer.sessionId != 0) {
+      sessions.insert(peer.sessionId);
+    }
+  }
+  return sessions;
 }
 
 PeerLink::State linkState(std::string_view status) {
@@ -296,9 +307,15 @@ void MoqPeeringCore::arm() {
     runtime->setEvents(this);
     // A session that connected before setEvents() raised no onPeerUp. With
     // peerSessions_ empty, every object is written as the start of a subgroup.
-    for (const auto& peer : runtime->status().peers) {
-      if (peer.status == "connected") {
-        onPeerUp(peer.sessionId);
+    const auto found = connectedSessions(*runtime);
+    for (const auto sessionId : found) {
+      onPeerUp(sessionId);
+    }
+    // One that closed before it was added has already raised its onPeerDown.
+    const auto open = connectedSessions(*runtime);
+    for (const auto sessionId : found) {
+      if (!open.contains(sessionId)) {
+        onPeerDown(sessionId);
       }
     }
   }
