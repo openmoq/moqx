@@ -2639,12 +2639,15 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     // PendingForwarderCallback::onEmpty). Drop the channel sub(s); the registry entry +
     // upstream sub remain, so a later subscribe takes the SubsequentSubscriber path.
     // An active track keeps its relay chain, so the cache keeps filling.
-    const bool dropRelayChain = attach.ownsRelayChain && !attach.active;
+    const bool dropRelayChain = attach.ownsRelayChain && (!attach.active || attach.error);
     teardownLocalForwarderOnFailure(
         attach.publisherRef,
         localReg->channelId(),
         dropRelayChain ? std::optional(relayChannelId_) : std::nullopt
     );
+    if (attach.active && attach.error) {
+      endReplacedTrack(attach.publisherRef);
+    }
     co_return folly::makeUnexpected(SubscribeError{
         subReq.requestID,
         SubscribeErrorCode::INTERNAL_ERROR,
@@ -2660,6 +2663,10 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
         localFwd,
         attach.error->error().reasonPhrase
     );
+    // An active track's forwarder outlives its subscribers, so a failed pull has to end it.
+    if (attach.active) {
+      endReplacedTrack(attach.publisherRef);
+    }
     co_return std::move(*attach.error);
   }
 
