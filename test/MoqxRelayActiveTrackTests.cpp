@@ -449,6 +449,90 @@ TEST_P(MoQRelayActiveTrackTest, ForwardingSubscriberLeavesAPulledTrackRunning) {
   driveIfMultiThread();
 }
 
+// A publisher that reconnects before its old session closes takes over a pulled track that no one
+// is subscribed to: the next SUBSCRIBE goes to the new session and gets its objects.
+TEST_P(MoQRelayActiveTrackTest, ReconnectedPublisherServesTheNextSubscriber) {
+  auto oldPublisher = createMockSession();
+  doPublishNamespace(oldPublisher, kTestNamespace);
+  Upstream oldUpstream;
+  expectOneUpstreamSubscribe(oldPublisher, oldUpstream);
+  auto first = createMockSession();
+  ASSERT_NE(subscribe(first, kTestTrackName, RequestID(0), true, createMockConsumer()), nullptr);
+  removeSession(first);
+  drive();
+  ASSERT_EQ(oldUpstream.unsubscribes.load(), 0);
+
+  auto newPublisher = createMockSession();
+  doPublishNamespace(newPublisher, kTestNamespace);
+  drive();
+  EXPECT_EQ(oldUpstream.unsubscribes.load(), 1);
+
+  Upstream newUpstream;
+  expectOneUpstreamSubscribe(newPublisher, newUpstream);
+  auto second = createMockSession();
+  auto consumer = createMockConsumer();
+  auto sg = createMockSubgroupConsumer();
+  std::atomic<bool> gotGroup{false};
+  EXPECT_CALL(*consumer, beginSubgroup(0, 0, _, _))
+      .WillOnce([&sg, &gotGroup](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotGroup.store(true);
+        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+      });
+  ASSERT_NE(subscribe(second, kTestTrackName, RequestID(0), true, consumer), nullptr);
+  ASSERT_NE(newUpstream.consumer, nullptr);
+
+  auto group = newUpstream.consumer->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(group.hasValue()) << group.error().describe();
+  EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
+  EXPECT_TRUE(driveUntil([&] { return gotGroup.load(); }));
+
+  newUpstream.consumer->publishDone(
+      {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}
+  );
+  drive();
+  removeSession(second);
+  removeSession(newPublisher);
+  removeSession(oldPublisher);
+  driveIfMultiThread();
+}
+
+// Replacing the publisher ends a pulled track for the subscribers it still has.
+TEST_P(MoQRelayActiveTrackTest, ReconnectedPublisherEndsThePulledTrackForItsSubscribers) {
+  auto oldPublisher = createMockSession();
+  doPublishNamespace(oldPublisher, kTestNamespace);
+  Upstream oldUpstream;
+  expectOneUpstreamSubscribe(oldPublisher, oldUpstream);
+  auto viewer = createMockSession();
+  auto consumer = createMockConsumer();
+  std::atomic<int> dones{0};
+  ON_CALL(*consumer, publishDone(_)).WillByDefault([&dones](const PublishDone&) {
+    dones.fetch_add(1);
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(0), true, consumer), nullptr);
+  drive();
+
+  auto newPublisher = createMockSession();
+  doPublishNamespace(newPublisher, kTestNamespace);
+  drive();
+  EXPECT_EQ(oldUpstream.unsubscribes.load(), 1);
+  EXPECT_EQ(dones.load(), 1);
+
+  Upstream newUpstream;
+  expectOneUpstreamSubscribe(newPublisher, newUpstream);
+  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(2), true, createMockConsumer()), nullptr);
+  ASSERT_NE(newUpstream.consumer, nullptr);
+
+  newUpstream.consumer->publishDone(
+      {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}
+  );
+  drive();
+  removeSession(viewer);
+  removeSession(newPublisher);
+  removeSession(oldPublisher);
+  driveIfMultiThread();
+}
+
 // A PUBLISH after PUBLISH_DONE is active again: answered unpaused, not paused when its subscriber
 // leaves, and cached with no subscriber.
 TEST_P(MoQRelayActiveTrackTest, RepublishAfterPublishDoneIsActiveAgain) {

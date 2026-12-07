@@ -445,14 +445,48 @@ std::vector<SessionId> MoqxRelay::findNamespacePublishers(const TrackNamespace& 
   return publishers;
 }
 
+namespace {
+// Ends a track whose publisher was replaced, for the subscribers it still has.
+void endReplacedTrack(const ForwarderRef& forwarder) {
+  PublishDone done{
+      RequestID(0),
+      PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+      0, // filled in by session
+      "upstream disconnect"
+  };
+  forwarder.post([done = std::move(done)](MoQForwarder& f) mutable {
+    f.publishDone(std::move(done));
+  });
+}
+} // namespace
+
 void MoqxRelay::dropSubscriptionsFrom(const TrackNamespace& ns, SessionId sessionId) {
+  auto servedBySession = [&](const SubscriptionRegistry::EntryView& e) {
+    return e.ftn.trackNamespace.startsWith(ns) && e.upstream && e.upstream->sessionId == sessionId;
+  };
+  // A pulled active track outlives its subscribers, so nothing else would end it. Ending it can
+  // call back into the registry, so that waits until the iteration is over.
+  std::vector<ForwarderRef> pulledActive;
+  registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
+    if (e.active && !e.isPublish && servedBySession(e)) {
+      pulledActive.push_back(e.forwarder);
+    }
+  });
+  for (const auto& forwarder : pulledActive) {
+    registry_.postToHandle(forwarder.track().ftn, [](const auto& handle) {
+      handle->unsubscribe();
+    });
+  }
   registry_.removeIf([&](const SubscriptionRegistry::EntryView& e) {
-    if (e.ftn.trackNamespace.startsWith(ns) && e.upstream && e.upstream->sessionId == sessionId) {
+    if (servedBySession(e)) {
       XLOG(DBG4) << "Erasing subscription to " << e.ftn;
       return true;
     }
     return false;
   });
+  for (const auto& forwarder : pulledActive) {
+    endReplacedTrack(forwarder);
+  }
 }
 
 Subscriber::PublishNamespaceHandle::RequestUpdateResult MoqxRelay::updatePublishNamespace(
@@ -853,15 +887,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     // Null handle => previous publisher already terminated and onPublishDone() tore it down; skip.
     if (evicted.handle) {
       evicted.handle.post([](const auto& handle) { handle->unsubscribe(); });
-      PublishDone done{
-          RequestID(0),
-          PublishDoneStatusCode::SUBSCRIPTION_ENDED,
-          0, // filled in by session
-          "upstream disconnect"
-      };
-      evicted.forwarder.post([done = std::move(done)](MoQForwarder& f) mutable {
-        f.publishDone(std::move(done));
-      });
+      endReplacedTrack(evicted.forwarder);
     }
   }
 
