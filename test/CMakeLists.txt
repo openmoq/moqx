@@ -20,7 +20,9 @@ function(moqx_add_gtest name)
   cmake_parse_arguments(ARG "" "" "SRCS;LIBS" ${ARGN})
   add_executable(${name} ${ARG_SRCS})
   target_link_libraries(${name} PRIVATE ${ARG_LIBS} moqx_warnings)
-  gtest_discover_tests(${name})
+  # ctest applies no timeout of its own, so one hung case would stall the whole run. Cases take
+  # seconds; the margin is for sanitizer builds and loaded runners.
+  gtest_discover_tests(${name} PROPERTIES TIMEOUT 120)
 endfunction()
 
 add_library(moqx_test_utils STATIC
@@ -228,6 +230,9 @@ function(moqx_add_dual_stack_test name)
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
   endif()
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT 120)
+  endif()
   foreach(version ${ARG_MOQT_VERSIONS})
     foreach(stack mvfst picoquic)
       set(test_name "${name}")
@@ -245,10 +250,8 @@ function(moqx_add_dual_stack_test name)
       set_tests_properties(${test_name} PROPERTIES
         ENVIRONMENT "${test_env}"
         RESOURCE_LOCK "${name}_ports"
+        TIMEOUT ${ARG_TIMEOUT}
       )
-      if(ARG_TIMEOUT)
-        set_tests_properties(${test_name} PROPERTIES TIMEOUT ${ARG_TIMEOUT})
-      endif()
     endforeach()
   endforeach()
 endfunction()
@@ -344,6 +347,7 @@ add_test(
   NAME validate_config
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
 )
+set_tests_properties(validate_config PROPERTIES TIMEOUT 120)
 
 moqx_add_dual_stack_test(admin_info_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_info.sh $<TARGET_FILE:moqx>
