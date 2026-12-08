@@ -172,6 +172,10 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
                       : (isNamespaceAction(action) ? namespaceActions : trackActions);
     group.push_back(static_cast<uint64_t>(action));
   }
+  // An update to one of those subscriptions names its namespace, so it needs the same reach.
+  if (!prefixActions.empty() && containsAction(options.actions, Action::RequestUpdate)) {
+    prefixActions.push_back(static_cast<uint64_t>(Action::RequestUpdate));
+  }
   const bool hasNamespace = !options.trackNamespace.trackNamespace.empty();
   if (!namespaceActions.empty()) {
     scopes.addScope(namespaceActions, namespaceMatch(hasNamespace));
@@ -188,6 +192,16 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
         trackActions,
         namespaceMatch(hasNamespace || options.trackName.has_value()),
         std::move(track)
+    );
+  }
+
+  // catapult encodes claims its decoder refuses (more than 32 namespace fields or 100
+  // audiences, say), and the relay rejects those tokens as malformed, so decode them first.
+  try {
+    catapult::decodeClaims(catapult::encodeClaims(claims));
+  } catch (const catapult::CatError& e) {
+    throw std::invalid_argument(
+        std::string("the relay would reject these C4M claims: ") + e.what()
     );
   }
 

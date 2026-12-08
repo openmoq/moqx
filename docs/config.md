@@ -470,7 +470,9 @@ rejected.
 `iss`/`sub`/`iat`/`cti` are informational and do not authenticate identities.
 Tokens must be strict, definite-length CBOR of at most 3,200 bytes, COSE
 envelope and signature included (catapult's CTA-5007-B limit). `exp` and `nbf`
-must fall before 11 April 2262.
+must fall before 11 April 2262. A token may carry at most 100 `moqt` scopes, 32
+actions per scope, 32 namespace fields per scope and 100 audiences. Unsupported
+encodings are rejected.
 
 HMAC keys are derived from configured secrets using the existing HKDF-SHA256
 scheme (`salt=moqx-catapult-v1`, `info=moqx-catapult-hmac-token-verify`, 32 output
@@ -628,7 +630,9 @@ actions are scoped by `--auth-namespace`, and track actions are scoped by
 segments are slash-separated on the CLI, for example `live/event/main`.
 `publish_namespace` and track actions are limited to exactly the supplied
 namespace; `subscribe_namespace` and `subscribe_tracks` cover it and every
-namespace under it. A track restriction without a supplied
+namespace under it, and so does `request_update` when it is requested with
+either of them. The issuer refuses claims the relay's decoder would reject. A
+track restriction without a supplied
 namespace is limited to the zero-field namespace. `SUBSCRIBE_TRACKS` requires
 its own grant; `subscribe_namespace` does not cover it. REQUEST_UPDATE requires
 an independent grant for the original request target. A

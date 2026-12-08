@@ -7,13 +7,18 @@
 #include "auth/Auth.h"
 #include "auth/AuthTokenIssuer.h"
 #include "auth/Keys.h"
+#include "config/Pkcs12TestUtils.h"
 
 #include <catapult/cwt.hpp>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 
 #include <array>
 #include <folly/String.h>
 #include <folly/portability/GTest.h>
 #include <future>
+#include <memory>
 
 using namespace openmoq::moqx;
 using namespace openmoq::moqx::auth;
@@ -1141,6 +1146,22 @@ TEST(AuthTest, Es256KeyFilesRejectTheWrongKindOfKeyAndOtherCurves) {
   EXPECT_THROW(loadEs256PrivateKey(dir + "/c4m_es256_public.pem"), std::invalid_argument);
   EXPECT_THROW(loadEs256PublicKey(dir + "/missing-public-key.pem"), std::runtime_error);
   EXPECT_THROW(loadEs256PublicKey(dir + "/test_cert.pem"), std::exception);
+  // catapult reads a P-384 key as ES384, and cannot read secp256k1 at all.
+  const auto publicKeyOn = [](const char* group) {
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_EC_gen(group), EVP_PKEY_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
+    if (!key || !output || PEM_write_bio_PUBKEY(output.get(), key.get()) != 1) {
+      throw std::runtime_error(std::string("cannot generate a key on ") + group);
+    }
+    char* data = nullptr;
+    const auto size = BIO_get_mem_data(output.get(), &data);
+    return std::make_unique<config::test::TempFile>(
+        std::string_view(data, static_cast<size_t>(size)),
+        ".pem"
+    );
+  };
+  EXPECT_THROW(loadEs256PublicKey(publicKeyOn("secp384r1")->path()), std::invalid_argument);
+  EXPECT_THROW(loadEs256PublicKey(publicKeyOn("secp256k1")->path()), std::runtime_error);
   EXPECT_NO_THROW(loadEs256PublicKey(dir + "/c4m_es256_public.pem"));
   EXPECT_NO_THROW(loadEs256PrivateKey(dir + "/c4m_es256_private.pem"));
 }
@@ -1220,6 +1241,17 @@ TEST(AuthTest, RejectsRestrictionsTheRelayDoesNotEnforce) {
     auto rejected = verifyRaw(makeRawCwt("a2" + std::string(kFarExp) + claim));
     ASSERT_TRUE(rejected.hasError());
     EXPECT_NE(rejected.error(), AuthError::Expired);
+  }
+  // Replay protection is reported as unsupported, not as the cti or exp it would also need.
+  for (const auto& claims : {
+           std::string("a1") + "19013401",                        // no exp, no cti
+           std::string("a2") + std::string(kFarExp) + "19013401", // no cti
+           std::string("a2") + "0743010203" + "19013402",         // cti, no exp
+       }) {
+    SCOPED_TRACE(claims);
+    auto rejected = verifyRaw(makeRawCwt(claims));
+    ASSERT_TRUE(rejected.hasError());
+    EXPECT_EQ(rejected.error(), AuthError::UnsupportedClaim);
   }
   // catreplay 0 permits reuse, the same as leaving it out.
   EXPECT_TRUE(verifyRaw(makeRawCwt("a2" + std::string(kFarExp) + "19013400")).hasValue());
