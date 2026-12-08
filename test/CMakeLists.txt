@@ -164,6 +164,7 @@ moqx_add_gtest(moqx_relay_unit_test
     moqx_issuer_lib
     moqx_test_utils
     moqx_test_main
+    OpenSSL::Crypto
     GTest::gmock
     moxygen::moqtest_utils
     Folly::folly_coro_gtest_helpers

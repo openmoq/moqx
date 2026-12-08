@@ -248,12 +248,18 @@ folly::Expected<Grants, AuthError> AuthTokenVerifier::verify(const AuthToken& to
   if (const auto nbf = cwt->claims.core.nbf; nbf && !asTimePoint(*nbf)) {
     return folly::makeUnexpected(AuthError::Malformed);
   }
+  const auto replay = cwt->claims.cat.catreplay;
   auto validated = claimValidator_.tryIntoValidated(std::move(cwt->claims));
   if (!validated) {
     // Expiry outranks every other claim error: it is the one a client fixes by fetching a new
     // token, and the only one with its own wire code.
     if (expiresAt && std::chrono::system_clock::now() >= *expiresAt) {
       return folly::makeUnexpected(AuthError::Expired);
+    }
+    // There is no usage store, so replay protection is never honored. catapult may report it
+    // first as a missing cti or exp, which would point the operator at issuer settings.
+    if (replay && *replay != catapult::CatReplayMode::None) {
+      return folly::makeUnexpected(AuthError::UnsupportedClaim);
     }
     return folly::makeUnexpected(toAuthError(validated.error()));
   }
