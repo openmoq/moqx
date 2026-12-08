@@ -157,7 +157,10 @@ public:
       timekeeper_ = std::make_unique<folly::EventBaseThreadTimekeeper>(*relayEvb_);
     }
     if (cache.maxCachedTracks > 0) {
-      cache_ = std::make_unique<MoqxCache>(cache.maxCachedTracks, cache.maxCachedGroupsPerTrack);
+      cache_ = {
+          new MoqxCache(cache.maxCachedTracks, cache.maxCachedGroupsPerTrack),
+          DeleteOnEvb{relayEvb_}
+      };
       cache_->setMaxCachedBytes(static_cast<size_t>(cache.maxCachedMb) * 1024 * 1024);
       cache_->setMinEvictionBytes(static_cast<size_t>(cache.minEvictionKb) * 1024);
       cache_->setDefaultMaxCacheDuration(cache.defaultMaxCacheDuration);
@@ -323,8 +326,21 @@ private:
 
   void onPublishDone(const moxygen::FullTrackName& ftn);
 
+  // Deletes on the relay EventBase, which outlives the relay. ~MoqxRelay first releases every
+  // relay chain on the calling thread, which queues their writeback deletes ahead of this one.
+  struct DeleteOnEvb {
+    folly::EventBase* evb;
+    void operator()(MoqxCache* cache) const {
+      if (evb) {
+        evb->add([cache] { delete cache; });
+      } else {
+        delete cache;
+      }
+    }
+  };
+
   // Before every member that can hold its writebacks, so it is destroyed after them.
-  std::unique_ptr<MoqxCache> cache_;
+  std::unique_ptr<MoqxCache, DeleteOnEvb> cache_;
 
   NamespaceTree namespaceTree_;
 
