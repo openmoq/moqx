@@ -113,6 +113,14 @@ for c in moqx logmon; do
   fi
 done
 
+# Follow the old relay's log through shutdown; it is printed after the new relay
+# answers, outside the outage.
+since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+stoplog=$(mktemp)
+if docker container inspect moqx >/dev/null 2>&1; then
+  docker logs --follow --since "$since" moqx > "$stoplog" 2>&1 &
+fi
+
 echo "==> Recreating relay on ${DOMAIN}:${RELAY_PORT}..."
 docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate moqx
 
@@ -127,6 +135,19 @@ for i in $(seq 1 30); do
   fi
 done
 echo "==> Relay running: $(curl -sf http://127.0.0.1:${ADMIN_PORT}/info)"
+
+# Old relay: time from SIGTERM to exit, exit code, and its log from the stop.
+wait
+read -r stop_ms rc < <(docker events --since "$since" --until "$(date +%s)" \
+  --filter container=moqx --filter event=kill --filter event=die \
+  --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "exitCode"}}' |
+  awk '$2 == "kill" && !t { t = $1 } $2 == "die" { printf "%d %s\n", ($1 - t) / 1e6, $3; exit }') || true
+if [ -n "${rc:-}" ]; then
+  echo "==> Old relay stopped in ${stop_ms} ms, exit code ${rc}. Its log from the stop:"
+  awk '/Received signal/ { on = 1 } on && n++ < 20' "$stoplog"
+  [ "$rc" != 137 ] || echo "::warning::Relay was killed at the end of stop_grace_period"
+fi
+rm -f "$stoplog"
 
 # ── other services ───────────────────────────────────────────────────────────
 # Recreated every deploy so edits to their mounted files apply; nginx must also
