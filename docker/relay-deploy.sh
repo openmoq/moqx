@@ -124,6 +124,14 @@ fi
 echo "==> Recreating relay on ${DOMAIN}:${RELAY_PORT}..."
 docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate moqx
 
+# Recreate the other services so edits to their mounted files apply; nginx must
+# restart after the relay, since it resolves moqx's address only at startup.
+recreate_others() {
+  mapfile -t OTHERS < <(docker compose ${PROFILE_ARGS} config --services | grep -vx moqx)
+  echo "==> Recreating ${OTHERS[*]}..."
+  docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate --remove-orphans "${OTHERS[@]}"
+}
+
 # ── health check ─────────────────────────────────────────────────────────────
 for i in $(seq 1 30); do
   curl -sf "http://127.0.0.1:${ADMIN_PORT}/info" >/dev/null 2>&1 && break
@@ -131,6 +139,7 @@ for i in $(seq 1 30); do
   if [ "$i" -eq 30 ]; then
     echo "::error::Admin endpoint did not respond within 30s"
     docker compose logs moqx
+    recreate_others || true
     exit 1
   fi
 done
@@ -150,11 +159,7 @@ fi
 rm -f "$stoplog"
 
 # ── other services ───────────────────────────────────────────────────────────
-# Recreated every deploy so edits to their mounted files apply; nginx must also
-# restart after the relay, since it resolves moqx's address only at startup.
-mapfile -t OTHERS < <(docker compose ${PROFILE_ARGS} config --services | grep -vx moqx)
-echo "==> Recreating ${OTHERS[*]}..."
-docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate --remove-orphans "${OTHERS[@]}"
+recreate_others
 
 # ── override check ───────────────────────────────────────────────────────────
 # Compare the relay's live config with the requested settings; fail on mismatch.
