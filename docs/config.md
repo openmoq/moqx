@@ -1147,15 +1147,14 @@ the relay restarts.
 ```yaml
 drain:
   timeout_ms: 5000
-  static_destination: "moqt://relay-b.example.com:4433"
 ```
 
 | Field | Default | Description |
 |---|---|---|
-| `drain.timeout_ms` | `5000` | How long open sessions may stay, at most `3600000` (1 h). `0` makes a signal stop the relay at once, without GOAWAY, and makes `timeout_ms` required in `POST /drain`. |
-| `drain.static_destination` | none | Where to send clients when the drain request does not say. It sends every client to the same relay, so use it for testing. |
+| `drain.timeout_ms` | `5000` | How long open sessions may stay, at most `86400000` (1 day). `0` makes a signal stop the relay at once, without GOAWAY, and makes `timeout_ms` required in `POST /drain`. |
 
-Both fields are static: a change requires a restart.
+The field is static: a change requires a restart. A signal drains without a destination; only
+[`POST /drain`](#drain-endpoint) can name one.
 
 ### What clients see
 
@@ -1178,30 +1177,19 @@ Both fields are static: a change requires a restart.
   redials the same URI after the session closes. The links that this relay dialed stay up while its
   clients drain.
 
-### Destinations
-
-A destination is a `moqt://` URI without userinfo or a fragment.
-
-- If it has no path or query, each client keeps its own, so one destination can serve several
-  services. On the `mvfst` stack the query of a WebTransport client is not kept. If clients pass a
-  token there, put the path and query in the destination.
-- From draft 18 a `moqt://` URI covers raw QUIC and WebTransport. On draft 16 it means raw QUIC only,
-  so a WebTransport client gets the same URI with `https://`.
-
 ### Drain endpoint
 
 ```sh
 curl -X POST http://localhost:8080/drain -d '{"service": "live", "timeout_ms": 30000, "destination": "moqt://relay-b.example.com:4433"}'
-curl -X POST http://localhost:8080/drain -d '{"all": true}'
+curl -X POST http://localhost:8080/drain
 curl http://localhost:8080/drain
 ```
 
 | Field | Description |
 |---|---|
-| `service` | The service to drain. Set either this or `all`. |
-| `all` | `true` drains every service. A [reload](#reloading) cannot add services after that. |
-| `timeout_ms` | Overrides `drain.timeout_ms`, from 1 to `3600000`. |
-| `destination` | Overrides `drain.static_destination`. |
+| `service` | The service to drain. Without it every service drains, and a [reload](#reloading) cannot add services after that. |
+| `timeout_ms` | Overrides `drain.timeout_ms`, from 1 to `86400000`. |
+| `destination` | Where to send clients: a `moqt://` URI without userinfo or a fragment, sent as it is. Clients add their own credentials. Without it, open sessions get a GOAWAY without a URI and new sessions are refused. |
 
 `POST` returns the status of the services it selected, once they accept no new sessions. `GET`
 returns the status of every service:
@@ -1217,9 +1205,9 @@ returns the status of every service:
 | `remaining_ms` | Time until the deadline. |
 | `forced` | Sessions closed by the deadline. |
 
-Repeating a request changes nothing and returns the current status. `SIGTERM` during a drain brings
-a later deadline forward to `drain.timeout_ms` from the signal. An invalid body gets `400`, and an
-unknown service `404`.
+Repeating a request changes nothing and returns the current status. After `SIGTERM` during a drain,
+the relay exits within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a
+later deadline. An invalid body gets `400`, and an unknown service `404`.
 
 ### Stop timeout
 

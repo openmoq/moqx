@@ -57,7 +57,7 @@ def run(h):
         )
 
     h.case("An invalid request drains nothing")
-    h.expect_drain("A", want=400)
+    h.expect_drain("A", want=400, service="default", timeout_ms=0)
     h.expect_drain("A", want=400, service="default", destination="https://relay-b.test")
     h.expect_drain("A", want=404, service="missing", timeout_ms=TIMEOUT_MS)
     h.wait_drain("A", "default", state="accepting")
@@ -75,13 +75,11 @@ def run(h):
     )
     sub.wait()
     h.expect_exited(sub)
-    # Before draft 18, moqt:// means raw QUIC only.
-    wt_scheme = "https" if h.client_version == "16" else "moqt"
-    wt_uri = rf"{wt_scheme}://relay-b\.test:4433/moq-relay$"
-    h.expect_actor_output(sub, rf"Goaway uri={wt_uri}")
+    uri = r"moqt://relay-b\.test:4433$"
+    h.expect_actor_output(sub, rf"Goaway uri={uri}")
     # Idle as soon as the subscriber leaves.
     if h.goaway_reaches_idle:
-        h.wait_actor_output(pub, rf"Processing goaway uri={wt_uri}")
+        h.wait_actor_output(pub, rf"Processing goaway uri={uri}")
     h.wait_drain("A", "default", state="drained", sessions=0, forced=0)
     pub.stop()
 
@@ -91,7 +89,7 @@ def run(h):
     h.expect_exited(late)
     h.expect_nothing_received(late)
     if h.goaway_reaches_idle:
-        h.expect_actor_output(late, rf"Goaway uri={wt_uri}")
+        h.expect_actor_output(late, rf"Goaway uri={uri}")
     # picoquic leaks a raw QUIC session that the relay closes.
     if h.quic_stack != "picoquic":
         late_quic = client(
@@ -100,9 +98,7 @@ def run(h):
         late_quic.run()
         h.expect_exited(late_quic)
         h.expect_nothing_received(late_quic)
-        h.expect_actor_output(
-            late_quic, r"Goaway uri=moqt://relay-b\.test:4433/moq-relay$"
-        )
+        h.expect_actor_output(late_quic, rf"Goaway uri={uri}")
 
     h.case("The other service is unaffected")
     other_pub = client("other-pub", "publisher", "other", OTHER_NAMESPACE)
@@ -116,7 +112,7 @@ def run(h):
     h.wait_drain("A", "other", state="accepting")
 
     h.case("The whole relay drains, and refuses new clients without a GOAWAY")
-    h.expect_drain("A", all=True, timeout_ms=TIMEOUT_MS)
+    h.expect_drain("A", timeout_ms=TIMEOUT_MS)
     h.wait_drain("A", "other", state="drained", sessions=0, forced=0)
     if h.goaway_reaches_idle:
         h.wait_actor_output(other_pub, r"Processing goaway uri=$")

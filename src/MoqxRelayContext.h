@@ -27,7 +27,6 @@
 #include <folly/container/F14Map.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
-#include <folly/futures/Future.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 
@@ -82,8 +81,6 @@ public:
     std::unique_ptr<folly::ScopedEventBaseThread> relayThread;
     std::shared_ptr<MoqxRelay> relay;
     std::shared_ptr<const auth::AuthTokenVerifier> verifier;
-    // Shared because its sessions and the tasks it posts to I/O threads can outlive the context.
-    std::shared_ptr<ServiceDrain> drain;
   };
 
   // Matches services bound to one listener.
@@ -165,19 +162,19 @@ public:
     ServiceDrain::Status status;
   };
 
+  // The drain calls run on the main EventBase, after installServiceViews().
+
   // Drains one service, or every service when serviceName is empty. Returns their status once each
-  // I/O thread has switched, or nullopt for an unknown service. A service that is already draining
-  // keeps its deadline and policy. Upstream links stay up. Any thread except an I/O thread, after
-  // installServiceViews().
+  // I/O thread has sent its GOAWAYs, or nullopt for an unknown service. A service that is already
+  // draining keeps its deadline and policy. Upstream links stay up.
   folly::coro::Task<std::optional<std::vector<DrainStatus>>>
   drain(std::string serviceName, DrainRequest request);
 
-  // Drains every service, and brings later deadlines forward to request.timeout from now. Does not
-  // wait for the I/O threads. The future completes when every service has drained, on any thread.
-  folly::SemiFuture<folly::Unit> drainForShutdown(const DrainRequest& request);
+  // Drains every service, and completes when they have all drained.
+  folly::coro::Task<void> drainForShutdown(DrainRequest request);
 
-  // Every service, sorted by name. Any thread.
-  std::vector<DrainStatus> drainStatus() const;
+  // Every service, sorted by name.
+  folly::coro::Task<std::vector<DrainStatus>> drainStatus() const;
 
   enum class PurgeError { ServiceRequired, UnknownService };
 
@@ -312,8 +309,8 @@ private:
   // The addresses stay valid because entries are never removed before the context is destroyed.
   std::vector<ServiceEntry*> entries() const;
 
-  // Starts draining every service there is, and any that a reload is still adding.
-  std::vector<ServiceEntry*> beginRelayDrain(const DrainRequest& request);
+  // Starts draining services and waits for each to send its GOAWAYs.
+  folly::coro::Task<void> beginDrain(std::vector<ServiceEntry*> services, DrainRequest request);
 
   // Builds one service view and swaps it in on each target thread. Targets are the I/O
   // EventBases; do not include the constructing thread's.
@@ -333,7 +330,7 @@ private:
 
   // Every access takes the lock: main writes under wlock(), everyone else reads under rlock().
   folly::Synchronized<ServiceTable> services_;
-  // Set once the whole relay drains. Guarded by services_'s lock.
+  // Set once the whole relay drains. On main only.
   std::optional<DrainRequest> relayDrain_;
   std::string relayID_;
   std::optional<config::ClusterConfig> cluster_;

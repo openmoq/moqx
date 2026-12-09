@@ -798,14 +798,9 @@ struct ParsedDrainConfig {
   rfl::Description<
       "How long open sessions may stay after GOAWAY before the relay closes them, in ms. "
       "SIGTERM and SIGINT use it, and POST /drain unless the request sets its own. "
-      "0 makes a signal stop the relay at once, without GOAWAY (default: 5000; at most 3600000)",
+      "0 makes a signal stop the relay at once, without GOAWAY (default: 5000; at most 86400000)",
       std::optional<uint64_t>>
       timeout_ms;
-  rfl::Description<
-      "moqt:// URI to send clients to when the drain request names none. The same for every "
-      "client, so meant for testing (default: none)",
-      std::optional<std::string>>
-      static_destination;
 };
 
 struct ParsedConfig {

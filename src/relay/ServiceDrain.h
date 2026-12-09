@@ -11,17 +11,18 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include <folly/Synchronized.h>
 #include <folly/ThreadLocal.h>
 #include <folly/Unit.h>
 #include <folly/container/F14Set.h>
 #include <folly/coro/Baton.h>
 #include <folly/coro/Task.h>
 #include <folly/futures/Future.h>
-#include <folly/futures/SharedPromise.h>
+#include <folly/futures/Promise.h>
 #include <folly/io/async/EventBase.h>
 
 namespace openmoq::moqx {
@@ -34,15 +35,14 @@ struct DrainRequest {
 };
 
 // Moves clients off one service. Open sessions get a GOAWAY, and are closed if they outlast the
-// deadline. New ones are refused, or redirected when there is a policy. A drain cannot be undone.
+// deadline. New ones are refused, or redirected when the policy has a destination for them. A
+// drain cannot be undone.
 //
 // Each I/O thread tracks the sessions that it accepted and switches to draining by itself, so a
-// session is either open when its thread switches, and counted, or new. Accepting a session
-// touches no shared state.
+// session is either open when its thread switches, and counted, or new. Calls from outside the I/O
+// threads run on the main EventBase.
 class ServiceDrain : public std::enable_shared_from_this<ServiceDrain> {
 public:
-  static constexpr std::chrono::milliseconds kPolicyTimeout{1000};
-
   enum class State { Accepting, Draining, Drained };
 
   // Every field but state is 0 while accepting.
@@ -55,22 +55,17 @@ public:
 
   explicit ServiceDrain(std::string service) : service_(std::move(service)) {}
 
-  // Any thread. Does nothing if a drain has started. Posts to ioEvbs without waiting, so a stuck
-  // I/O thread does not block the caller. ioEvbs must be every thread that accepts sessions.
-  void begin(const std::vector<folly::EventBase*>& ioEvbs, const DrainRequest& request);
+  // On main. Completes once every I/O thread refuses or redirects new sessions and has sent its
+  // GOAWAYs. A later call keeps the first call's deadline and policy. ioEvbs must be every thread
+  // that accepts sessions.
+  folly::coro::Task<void> begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request);
 
-  // Any thread, after begin(). Brings the deadline forward to timeout from now, if that is sooner.
-  void shorten(const std::vector<folly::EventBase*>& ioEvbs, std::chrono::milliseconds timeout);
+  // On main, once begin() has completed. Completes when the last session open at the start has
+  // ended. Call once.
+  folly::SemiFuture<folly::Unit> drained();
 
-  // Any thread.
-  Status status() const;
-
-  // Completes once every I/O thread refuses or redirects new sessions, and has sent its GOAWAYs or,
-  // with a policy, asked for their destinations. Await it after begin().
-  folly::coro::Task<void> started();
-
-  // Any thread. Completes when the last session open at the start has ended.
-  folly::SemiFuture<folly::Unit> drained() { return drained_.getSemiFuture(); }
+  // On main. Reads each I/O thread's counts on that thread.
+  folly::coro::Task<Status> status();
 
   enum class Admission { Serve, Redirect, Refuse };
 
@@ -83,40 +78,40 @@ public:
 
 private:
   using Clock = std::chrono::steady_clock;
+  static constexpr size_t kMaxGoawaysPerLoop = 64;
 
   struct ThreadState {
     folly::F14FastSet<MoqxRelaySession*> sessions; // from admit() to onSessionEnd()
     bool draining{false};
     std::shared_ptr<DrainPolicy> policy;
     Clock::time_point deadline;
-  };
-
-  struct Progress {
-    State state{State::Accepting};
-    size_t threadsLeft{0}; // I/O threads that have not switched
-    size_t sessions{0};
     size_t forced{0};
-    Clock::time_point deadline;
+    folly::Promise<folly::Unit> drained; // once sessions is empty after the switch
   };
 
-  void beginOnThread(
+  // Switches the calling I/O thread to draining and sends its GOAWAYs. The future completes when
+  // the thread's last session ends.
+  folly::coro::Task<folly::SemiFuture<folly::Unit>> beginOnThread(
       folly::EventBase* evb,
       std::shared_ptr<DrainPolicy> policy,
       Clock::time_point deadline
   );
+  // The calling I/O thread's open sessions and forced closes.
+  folly::coro::Task<std::pair<size_t, size_t>> countsOnThread() const;
   void scheduleDeadline(folly::EventBase* evb, Clock::time_point deadline);
   void closeRemaining();
-  void sendGoaway(const std::shared_ptr<MoqxRelaySession>& session, bool isNew);
+  std::optional<std::string>
+  destination(MoqxRelaySession& session, const ThreadState& local, bool isNew) const;
   std::vector<std::shared_ptr<MoqxRelaySession>> sessionsOnThread() const;
-  // Applies change to progress_, and ends the drain if nothing is left to wait for.
-  template <typename F> void advance(F change);
+  static void maybeDrained(ThreadState& local);
 
   const std::string service_;
   folly::ThreadLocal<ThreadState> threads_;
-  // Shared by the I/O threads and whoever starts or reads a drain. Unused until a drain starts.
-  folly::Synchronized<Progress> progress_;
+  // On main only.
+  std::optional<Clock::time_point> deadline_;
+  std::vector<folly::EventBase*> ioEvbs_;
+  std::vector<folly::SemiFuture<folly::Unit>> threadsDrained_;
   folly::coro::Baton started_;
-  folly::SharedPromise<folly::Unit> drained_;
 };
 
 } // namespace openmoq::moqx

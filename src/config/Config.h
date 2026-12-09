@@ -396,9 +396,8 @@ struct LoggingConfig {
 };
 
 struct DrainConfig {
-  static constexpr uint64_t kMaxTimeoutMs = 60 * 60 * 1000; // 1 h
+  static constexpr uint64_t kMaxTimeoutMs = 24 * 60 * 60 * 1000; // 1 day
   std::chrono::milliseconds timeout{5000}; // 0: a signal stops the relay without a drain
-  std::string staticDestination;           // a moqt:// URI, or empty for none
   bool operator==(const DrainConfig&) const = default;
 };
 

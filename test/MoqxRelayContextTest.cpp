@@ -11,6 +11,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
+#include <folly/executors/InlineExecutor.h>
 #include <folly/futures/Future.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
@@ -986,13 +987,22 @@ protected:
     io_.getEventBase()->runInEventBaseThreadAndWait([&] { ctx_.onSessionEnd(session); });
   }
 
+  // The test's thread is main.
   auto drain(std::string service, DrainRequest request = drainRequest()) {
     return folly::coro::blockingWait(ctx_.drain(std::move(service), std::move(request)));
   }
 
+  folly::SemiFuture<folly::Unit> drainForShutdown(DrainRequest request = drainRequest()) {
+    return folly::coro::co_withExecutor(
+               &folly::InlineExecutor::instance(),
+               ctx_.drainForShutdown(std::move(request))
+    )
+        .start();
+  }
+
   std::vector<ServiceDrain::State> states() {
     std::vector<ServiceDrain::State> out;
-    for (const auto& service : ctx_.drainStatus()) {
+    for (const auto& service : folly::coro::blockingWait(ctx_.drainStatus())) {
       out.push_back(service.status.state);
     }
     return out;
@@ -1057,7 +1067,7 @@ TEST_F(MoqxRelayContextDrainTest, RedirectedSessionGetsGoawayAndNoRelay) {
 TEST_F(MoqxRelayContextDrainTest, ShutdownDrainCompletesWithTheLastSession) {
   auto a = open("a.example.com");
   auto b = open("b.example.com");
-  auto done = ctx_.drainForShutdown(drainRequest());
+  auto done = drainForShutdown();
   end(a);
   EXPECT_FALSE(done.isReady());
   end(b);
@@ -1065,14 +1075,12 @@ TEST_F(MoqxRelayContextDrainTest, ShutdownDrainCompletesWithTheLastSession) {
   EXPECT_THAT(states(), ElementsAre(State::Drained, State::Drained));
 }
 
-TEST_F(MoqxRelayContextDrainTest, ShutdownBringsALaterDeadlineForward) {
+TEST_F(MoqxRelayContextDrainTest, ShutdownWaitsForAnEarlierDrain) {
   auto a = open("a.example.com");
   ASSERT_TRUE(drain("a").has_value());
-  auto request = drainRequest();
-  request.timeout = std::chrono::seconds(5);
-  auto done = ctx_.drainForShutdown(request);
-  EXPECT_LE(ctx_.drainStatus()[0].status.remaining, request.timeout);
+  auto done = drainForShutdown();
   EXPECT_EQ(a->goaways.size(), 1u);
+  EXPECT_FALSE(done.isReady());
   end(a);
   std::move(done).get(std::chrono::seconds(5));
 }

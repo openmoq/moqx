@@ -35,11 +35,9 @@
 #include <utility>
 
 #include <folly/executors/IOThreadPoolExecutor.h>
-#include <folly/executors/InlineExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/init/Init.h>
 #include <folly/io/async/AsyncSignalHandler.h>
-#include <folly/io/async/AsyncTimeout.h>
 #include <folly/logging/Init.h>
 #include <folly/logging/xlog.h>
 
@@ -296,11 +294,8 @@ int main(int argc, char* argv[]) {
   admin::registerMetricsRoute(adminServer, statsRegistry);
   admin::registerCachePurgeRoute(adminServer, context);
   admin::registerStateRoute(adminServer, context);
-  DrainRequest drainDefaults{.timeout = config.drain.timeout, .policy = nullptr};
-  if (!config.drain.staticDestination.empty()) {
-    drainDefaults.policy = std::make_shared<StaticDrainPolicy>(config.drain.staticDestination);
-  }
-  admin::registerDrainRoutes(adminServer, context, drainDefaults);
+  const DrainRequest drainDefaults{.timeout = config.drain.timeout, .policy = nullptr};
+  admin::registerDrainRoutes(adminServer, context, &evb, drainDefaults);
   admin::TrackMetricsLimits trackLimits;
   if (config.admin) {
     trackLimits = {
@@ -354,19 +349,20 @@ int main(int argc, char* argv[]) {
   }
 
   // === 8a. Drain on the first signal ===
-  // The loop ends once every service has drained. The timer ends it if an I/O thread is stuck and
-  // cannot close its sessions at the deadline.
-  auto stuckDrainTimer = folly::AsyncTimeout::make(evb, [&evb]() noexcept {
-    XLOG(WARNING) << "Drain did not finish by its deadline, shutting down";
-    evb.terminateLoopSoon();
-  });
   if (drainDefaults.timeout.count() > 0) {
     signalHandler.setDrainCallback([&] {
-      stuckDrainTimer->scheduleTimeout(drainDefaults.timeout + std::chrono::seconds(1));
-      context->drainForShutdown(drainDefaults)
-          .via(&folly::InlineExecutor::instance())
-          .thenValue([&evb](folly::Unit) {
-            XLOG(INFO) << "Drain complete";
+      folly::coro::co_withExecutor(&evb, context->drainForShutdown(drainDefaults))
+          .start()
+          // Ends the loop even if an I/O thread cannot finish its part, or an earlier drain has a
+          // later deadline.
+          .within(drainDefaults.timeout + std::chrono::seconds(1))
+          .via(&evb)
+          .thenTry([&evb](folly::Try<folly::Unit> drained) {
+            if (drained.hasException()) {
+              XLOG(WARNING) << "Drain did not finish by its deadline, shutting down";
+            } else {
+              XLOG(INFO) << "Drain complete";
+            }
             evb.terminateLoopSoon();
           });
     });
@@ -375,7 +371,6 @@ int main(int argc, char* argv[]) {
   if (exitCode == 0) {
     evb.loopForever();
   }
-  stuckDrainTimer.reset();
 
   // Hard shutdown watchdog: if teardown hangs, force-exit after 10 seconds.
   std::thread([relayID = config.relayID] {

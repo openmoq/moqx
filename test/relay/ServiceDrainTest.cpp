@@ -9,7 +9,7 @@
 #include "MoqxRelaySession.h"
 
 #include <folly/coro/BlockingWait.h>
-#include <folly/coro/Sleep.h>
+#include <folly/executors/InlineExecutor.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
@@ -18,7 +18,7 @@
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <chrono>
-#include <stdexcept>
+#include <functional>
 
 using namespace moxygen;
 using namespace openmoq::moqx;
@@ -30,24 +30,34 @@ namespace {
 using State = ServiceDrain::State;
 using Admission = ServiceDrain::Admission;
 
-TEST(NewSessionUriTest, KeepsTheSessionsPathUnlessTheDestinationHasOne) {
-  EXPECT_EQ(newSessionUri("moqt://b:4433", "/live?t=1", false, 18), "moqt://b:4433/live?t=1");
-  EXPECT_EQ(newSessionUri("moqt://b:4433", "", false, 18), "moqt://b:4433");
-  EXPECT_EQ(newSessionUri("moqt://b:4433/", "/live", false, 18), "moqt://b:4433/");
-  EXPECT_EQ(newSessionUri("moqt://b/x", "/live", false, 18), "moqt://b/x");
-  EXPECT_EQ(newSessionUri("moqt://b?x=1", "/live", false, 18), "moqt://b?x=1");
-  EXPECT_EQ(newSessionUri("moqt://[::1]:4433", "/live", false, 18), "moqt://[::1]:4433/live");
+TEST(DrainDestinationTest, AcceptsMoqtUris) {
+  for (const auto* uri :
+       {"moqt://b", "moqt://[::1]:4433", "moqt://b:4433/live?x=1", "moqt://b/a%20b?u=x@y"}) {
+    EXPECT_EQ(drainDestinationError(uri), std::nullopt) << uri;
+  }
 }
 
-TEST(NewSessionUriTest, UsesHttpsOnlyForWebTransportBeforeDraft18) {
-  EXPECT_EQ(newSessionUri("moqt://b", "/live", true, 16), "https://b/live");
-  EXPECT_EQ(newSessionUri("moqt://b", "/live", false, 16), "moqt://b/live");
-  EXPECT_EQ(newSessionUri("moqt://b", "/live", true, 18), "moqt://b/live");
-}
-
-TEST(NewSessionUriTest, RejectsWhatGoawayCannotCarry) {
-  EXPECT_EQ(newSessionUri("b:4433", "/live", false, 18), std::nullopt);
-  EXPECT_EQ(newSessionUri("moqt://b", "/" + std::string(8192, 'x'), false, 18), std::nullopt);
+TEST(DrainDestinationTest, RejectsWhatGoawayShouldNotCarry) {
+  for (const auto* uri :
+       {"",
+        "relay-b:4433",
+        "https://b",
+        "moqt://",
+        "moqt:///live",
+        "moqt://b:99999",
+        "moqt://b c",
+        "moqt://b/\n",
+        "moqt://user@b",
+        "moqt://@b",
+        "moqt://:@b/live",
+        "moqt://b|bad",
+        "moqt://[zz]",
+        "moqt://b/%ZZ",
+        "moqt://b/x?y=%4",
+        "moqt://b/live#x"}) {
+    EXPECT_NE(drainDestinationError(uri), std::nullopt) << uri;
+  }
+  EXPECT_NE(drainDestinationError("moqt://b/" + std::string(8192, 'x')), std::nullopt);
 }
 
 // Records GOAWAYs instead of sending them.
@@ -66,17 +76,17 @@ public:
 
 class FakePolicy : public DrainPolicy {
 public:
-  using Fn = std::function<folly::coro::Task<std::optional<std::string>>(DrainSession)>;
+  using Fn = std::function<std::optional<std::string>(const DrainSession&)>;
   explicit FakePolicy(Fn fn) : fn_(std::move(fn)) {}
-  folly::coro::Task<std::optional<std::string>> destinationFor(DrainSession session) override {
-    return fn_(std::move(session));
+  std::optional<std::string> destinationFor(const DrainSession& session) override {
+    return fn_(session);
   }
 
 private:
   Fn fn_;
 };
 
-// Every thread here is an I/O thread except the test's own.
+// Every thread here is an I/O thread, and the test's own thread is main.
 class ServiceDrainTest : public Test {
 protected:
   struct IoThread {
@@ -104,10 +114,16 @@ protected:
   }
 
   void begin(std::chrono::milliseconds timeout = 60s, std::shared_ptr<DrainPolicy> policy = {}) {
-    drain_->begin({io1_.evb, io2_.evb}, {.timeout = timeout, .policy = std::move(policy)});
-    folly::coro::blockingWait(drain_->started());
-    run(io1_, [] {});
-    run(io2_, [] {});
+    folly::coro::blockingWait(
+        drain_->begin({io1_.evb, io2_.evb}, {.timeout = timeout, .policy = std::move(policy)})
+    );
+  }
+
+  ServiceDrain::Status status() { return folly::coro::blockingWait(drain_->status()); }
+
+  // Inline, so that isReady() follows the drain.
+  folly::Future<folly::Unit> drained() {
+    return drain_->drained().via(&folly::InlineExecutor::instance());
   }
 
   bool waitForClose(IoThread& io, const std::shared_ptr<FakeSession>& session) {
@@ -130,19 +146,19 @@ TEST_F(ServiceDrainTest, AcceptsUntilItBegins) {
   EXPECT_EQ(admission, Admission::Serve);
   EXPECT_FALSE(MoqxRelaySession::refusesNewRequests(*session));
   end(io1_, session);
-  EXPECT_EQ(drain_->status().state, State::Accepting);
+  EXPECT_EQ(status().state, State::Accepting);
 }
 
 TEST_F(ServiceDrainTest, NoSessionsDrainsAtOnce) {
   begin();
-  EXPECT_EQ(drain_->status().state, State::Drained);
-  EXPECT_TRUE(drain_->drained().isReady());
+  EXPECT_EQ(status().state, State::Drained);
+  EXPECT_TRUE(drained().isReady());
 }
 
 TEST_F(ServiceDrainTest, NoIoThreadsDrainsAtOnce) {
-  drain_->begin({}, {.timeout = 60s, .policy = nullptr});
-  folly::coro::blockingWait(drain_->started());
-  EXPECT_EQ(drain_->status().state, State::Drained);
+  folly::coro::blockingWait(drain_->begin({}, {.timeout = 60s, .policy = nullptr}));
+  EXPECT_EQ(status().state, State::Drained);
+  EXPECT_TRUE(drained().isReady());
 }
 
 TEST_F(ServiceDrainTest, CountsOpenSessionsOnEveryThread) {
@@ -152,10 +168,11 @@ TEST_F(ServiceDrainTest, CountsOpenSessionsOnEveryThread) {
   end(io2_, gone);
 
   begin();
-  auto status = drain_->status();
-  EXPECT_EQ(status.state, State::Draining);
-  EXPECT_EQ(status.sessions, 2u);
-  EXPECT_GT(status.remaining, 0ms);
+  auto done = drained();
+  auto current = status();
+  EXPECT_EQ(current.state, State::Draining);
+  EXPECT_EQ(current.sessions, 2u);
+  EXPECT_GT(current.remaining, 0ms);
   for (const auto& session : {s1, s2}) {
     ASSERT_EQ(session->goaways.size(), 1u);
     EXPECT_EQ(session->goaways[0].newSessionUri, "");
@@ -165,13 +182,15 @@ TEST_F(ServiceDrainTest, CountsOpenSessionsOnEveryThread) {
   }
 
   end(io1_, s1);
-  EXPECT_EQ(drain_->status().state, State::Draining);
+  EXPECT_EQ(status().state, State::Draining);
+  EXPECT_FALSE(done.isReady());
   end(io2_, s2);
-  status = drain_->status();
-  EXPECT_EQ(status.state, State::Drained);
-  EXPECT_EQ(status.sessions, 0u);
-  EXPECT_EQ(status.forced, 0u);
-  EXPECT_EQ(status.remaining, 0ms);
+  current = status();
+  EXPECT_EQ(current.state, State::Drained);
+  EXPECT_EQ(current.sessions, 0u);
+  EXPECT_EQ(current.forced, 0u);
+  EXPECT_EQ(current.remaining, 0ms);
+  EXPECT_TRUE(done.isReady());
 }
 
 TEST_F(ServiceDrainTest, RefusesNewSessionsWithoutAPolicy) {
@@ -181,29 +200,35 @@ TEST_F(ServiceDrainTest, RefusesNewSessionsWithoutAPolicy) {
   EXPECT_EQ(admission, Admission::Refuse);
   EXPECT_TRUE(late->goaways.empty());
   end(io1_, late);
-  EXPECT_EQ(drain_->status().sessions, 1u);
+  EXPECT_EQ(status().sessions, 1u);
   end(io1_, open);
-  EXPECT_EQ(drain_->status().state, State::Drained);
+  EXPECT_EQ(status().state, State::Drained);
 }
 
-// A session is served until its own thread switches, and is then counted.
+// begin() completes only once every thread has switched and sent its GOAWAYs.
 TEST_F(ServiceDrainTest, WaitsForAStuckThread) {
+  auto open = arrive(io2_).first;
   folly::Baton<> release;
   io2_.evb->runInEventBaseThread([&] { release.wait(); });
-  drain_->begin({io1_.evb, io2_.evb}, {.timeout = 60s, .policy = nullptr});
+  auto begun = folly::coro::co_withExecutor(
+                   &folly::InlineExecutor::instance(),
+                   drain_->begin({io1_.evb, io2_.evb}, {.timeout = 60s, .policy = nullptr})
+  )
+                   .start();
   run(io1_, [] {});
   EXPECT_EQ(arrive(io1_).second, Admission::Refuse);
-  EXPECT_EQ(drain_->status().state, State::Draining);
+  EXPECT_FALSE(begun.isReady());
   release.post();
-  folly::coro::blockingWait(drain_->started());
-  EXPECT_EQ(drain_->status().state, State::Drained);
+  std::move(begun).get(10s);
+  EXPECT_EQ(open->goaways.size(), 1u);
+  end(io2_, open);
 }
 
 TEST_F(ServiceDrainTest, RepeatedBeginChangesNothing) {
   auto session = arrive(io1_).first;
   begin(60s);
   begin(1ms, std::make_shared<StaticDrainPolicy>("moqt://b"));
-  EXPECT_GT(drain_->status().remaining, 30s);
+  EXPECT_GT(status().remaining, 30s);
   EXPECT_EQ(session->goaways.size(), 1u);
   EXPECT_EQ(arrive(io1_).second, Admission::Refuse);
   end(io1_, session);
@@ -218,37 +243,24 @@ TEST_F(ServiceDrainTest, ClosesSessionsAtTheDeadline) {
   EXPECT_EQ(stays->getCloseResult()->error, SessionCloseErrorCode::GOAWAY_TIMEOUT);
   EXPECT_FALSE(leaves->isClosed());
   end(io1_, stays);
-  EXPECT_EQ(drain_->status().state, State::Drained);
-  EXPECT_EQ(drain_->status().forced, 1u);
-}
-
-TEST_F(ServiceDrainTest, ShortenOnlyMovesTheDeadlineForward) {
-  auto session = arrive(io1_).first;
-  begin(60s);
-  drain_->shorten({io1_.evb, io2_.evb}, 3600s);
-  EXPECT_LE(drain_->status().remaining, 60s);
-  drain_->shorten({io1_.evb, io2_.evb}, 50ms);
-  ASSERT_TRUE(waitForClose(io1_, session));
-  end(io1_, session);
-  EXPECT_EQ(drain_->status().forced, 1u);
+  EXPECT_EQ(status().state, State::Drained);
+  EXPECT_EQ(status().forced, 1u);
 }
 
 TEST_F(ServiceDrainTest, PolicyChoosesPerSession) {
   auto open = arrive(io1_).first;
   std::vector<DrainSession> asked; // written on io1_ only
-  begin(60s, std::make_shared<FakePolicy>([&](DrainSession session) {
+  begin(60s, std::make_shared<FakePolicy>([&](const DrainSession& session) {
           asked.push_back(session);
-          return folly::coro::makeTask<std::optional<std::string>>(
-              session.isNew ? "moqt://new:4433" : "moqt://open:4433"
-          );
+          return session.isNew ? "moqt://new:4433" : "moqt://open:4433";
         }));
   auto [late, admission] = arrive(io1_);
 
   EXPECT_EQ(admission, Admission::Redirect);
   ASSERT_EQ(open->goaways.size(), 1u);
-  EXPECT_EQ(open->goaways[0].newSessionUri, "moqt://open:4433/live");
+  EXPECT_EQ(open->goaways[0].newSessionUri, "moqt://open:4433");
   ASSERT_EQ(late->goaways.size(), 1u);
-  EXPECT_EQ(late->goaways[0].newSessionUri, "moqt://new:4433/live");
+  EXPECT_EQ(late->goaways[0].newSessionUri, "moqt://new:4433");
   EXPECT_TRUE(MoqxRelaySession::refusesNewRequests(*late));
   ASSERT_EQ(asked.size(), 2u);
   EXPECT_EQ(asked[0].service, "live");
@@ -259,22 +271,18 @@ TEST_F(ServiceDrainTest, PolicyChoosesPerSession) {
 
   // A redirected session does not hold the drain open.
   end(io1_, open);
-  EXPECT_EQ(drain_->status().state, State::Drained);
+  EXPECT_EQ(status().state, State::Drained);
   // It still has time to receive its GOAWAY after the drain has ended.
   auto later = arrive(io1_).first;
   ASSERT_EQ(later->goaways.size(), 1u);
   EXPECT_GE(later->goaways[0].timeout, 1000u);
 }
 
-// An open session is told to reconnect where it was; a new one is closed.
+// An open session is told to reconnect where it was; a new one is refused.
 TEST_F(ServiceDrainTest, NoUsableDestination) {
   const std::vector<FakePolicy::Fn> policies{
-      [](DrainSession) { return folly::coro::makeTask<std::optional<std::string>>(std::nullopt); },
-      [](DrainSession) { return folly::coro::makeTask<std::optional<std::string>>("not a URI"); },
-      [](DrainSession) -> folly::coro::Task<std::optional<std::string>> {
-        throw std::runtime_error("no control plane");
-        co_return std::nullopt;
-      },
+      [](const DrainSession&) { return std::nullopt; },
+      [](const DrainSession&) { return "not a URI"; },
   };
   for (const auto& policy : policies) {
     drain_ = std::make_shared<ServiceDrain>("live");
@@ -283,32 +291,11 @@ TEST_F(ServiceDrainTest, NoUsableDestination) {
     ASSERT_EQ(open->goaways.size(), 1u);
     EXPECT_EQ(open->goaways[0].newSessionUri, "");
 
-    auto late = arrive(io1_).first;
+    auto [late, admission] = arrive(io1_);
+    EXPECT_EQ(admission, Admission::Refuse);
     EXPECT_TRUE(late->goaways.empty());
-    ASSERT_TRUE(late->isClosed());
-    EXPECT_EQ(late->getCloseResult()->error, SessionCloseErrorCode::NO_ERROR);
     end(io1_, open);
   }
-}
-
-TEST_F(ServiceDrainTest, SlowPolicyIsCancelled) {
-  auto open = arrive(io1_).first;
-  begin(
-      60s,
-      std::make_shared<FakePolicy>(
-          [](DrainSession) -> folly::coro::Task<std::optional<std::string>> {
-            co_await folly::coro::sleep(60s);
-            co_return "moqt://b";
-          }
-      )
-  );
-  auto late = arrive(io1_).first;
-  EXPECT_TRUE(open->goaways.empty());
-  EXPECT_TRUE(waitForClose(io1_, late));
-  size_t goaways = 0;
-  run(io1_, [&] { goaways = open->goaways.size(); });
-  EXPECT_EQ(goaways, 1u);
-  end(io1_, open);
 }
 
 } // namespace

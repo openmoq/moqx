@@ -18,7 +18,6 @@
 namespace openmoq::moqx {
 
 class MoqxRelay;
-class ServiceDrain;
 
 namespace logging {
 class AccessLogSessionContext;
@@ -54,10 +53,6 @@ public:
 
   const folly::SocketAddress& localAddress() const { return localAddress_; }
 
-  // Set when the session arrives. False for raw QUIC and QMux.
-  bool isWebTransport() const { return webTransport_; }
-  void setWebTransport(bool webTransport) { webTransport_ = webTransport; }
-
   // Null for a session that was not accepted by a listener (an upstream connection), and
   // when the access log is off.
   static std::shared_ptr<logging::AccessLogSessionContext>
@@ -90,11 +85,6 @@ public:
     return accepted ? std::move(accepted->relay_) : nullptr;
   }
 
-  // Records the drain that tracks this session, next to bindRelay(). Call on the session's
-  // executor.
-  void bindDrain(std::shared_ptr<ServiceDrain> drain) { drain_ = std::move(drain); }
-  std::shared_ptr<ServiceDrain> takeDrain() { return std::move(drain_); }
-
   // Every later request from the peer gets an error; requests already accepted are unaffected.
   // Call on the session's executor.
   void refuseNewRequests() { refusesNewRequests_ = true; }
@@ -108,8 +98,6 @@ private:
   std::shared_ptr<logging::AccessLogSessionContext> accessLogContext_;
   folly::SocketAddress localAddress_;
   std::shared_ptr<MoqxRelay> relay_;
-  std::shared_ptr<ServiceDrain> drain_;
-  bool webTransport_{false};
   bool refusesNewRequests_{false};
 };
 

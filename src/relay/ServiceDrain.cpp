@@ -13,10 +13,9 @@
 #include <algorithm>
 #include <utility>
 
-#include <folly/coro/Timeout.h>
-#include <folly/io/async/Request.h>
+#include <folly/coro/Collect.h>
+#include <folly/coro/CurrentExecutor.h>
 #include <folly/logging/xlog.h>
-#include <moxygen/MoQVersions.h>
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 
 namespace openmoq::moqx {
@@ -46,146 +45,101 @@ void goaway(MoqxRelaySession& session, std::string uri, std::chrono::millisecond
   session.goaway(std::move(msg));
 }
 
-// Asks policy where to send the session, then sends GOAWAY. Runs on the session's executor, after
-// SETUP.
-folly::coro::Task<void> goawayToDestination(
-    std::string service,
-    std::shared_ptr<DrainPolicy> policy,
-    std::shared_ptr<MoqxRelaySession> session,
-    Clock::time_point deadline,
-    bool isNew
-) {
-  DrainSession info;
-  info.service = service;
-  info.authority = session->getAuthority();
-  info.path = session->getPath();
-  info.peer = session->getPeerAddress();
-  info.isRelayPeer = moxygen::MoQClusterExtension::isNegotiated(*session);
-  info.isNew = isNew;
-  auto task =
-      folly::coro::timeout(policy->destinationFor(std::move(info)), ServiceDrain::kPolicyTimeout);
-  auto destination = co_await folly::coro::co_awaitTry(std::move(task));
-  if (session->isClosed()) {
-    co_return;
-  }
-
-  std::optional<std::string> uri;
-  if (destination.hasException()) {
-    XLOG_EVERY_MS(ERR, 1000) << "Drain policy failed for service '" << service
-                             << "': " << destination.exception().what();
-  } else if (destination->has_value()) {
-    uri = newSessionUri(
-        **destination,
-        session->getPath(),
-        session->isWebTransport(),
-        moxygen::getDraftMajorVersion(session->getNegotiatedVersion())
-    );
-    if (!uri) {
-      XLOG_EVERY_MS(ERR, 1000) << "Drain destination for service '" << service
-                               << "' is not usable: " << **destination;
-    }
-  }
-  if (!isNew) {
-    goaway(*session, std::move(uri).value_or(""), timeLeft(deadline));
-  } else if (uri) {
-    // Only the GOAWAY is left to deliver, and the drain's deadline may have passed.
-    goaway(*session, std::move(*uri), session->getMoqSettings().drainFlushTimeout);
-  } else {
-    session->close(moxygen::SessionCloseErrorCode::NO_ERROR);
-  }
-}
-
 } // namespace
 
-template <typename F> void ServiceDrain::advance(F change) {
-  size_t forced = 0;
-  {
-    auto progress = progress_.wlock();
-    change(*progress);
-    if (progress->state != State::Draining || progress->threadsLeft > 0 || progress->sessions > 0) {
-      return;
-    }
-    progress->state = State::Drained;
-    forced = progress->forced;
+folly::coro::Task<void>
+ServiceDrain::begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request) {
+  auto self = shared_from_this();
+  if (deadline_) {
+    co_await started_;
+    co_return;
   }
-  XLOG(INFO) << "Service '" << service_ << "' drained, " << forced
-             << " session(s) closed by the deadline";
-  drained_.setValue();
-}
-
-void ServiceDrain::begin(
-    const std::vector<folly::EventBase*>& ioEvbs,
-    const DrainRequest& request
-) {
-  const auto deadline = Clock::now() + request.timeout;
-  {
-    auto progress = progress_.wlock();
-    if (progress->state != State::Accepting) {
-      return;
-    }
-    progress->state = State::Draining;
-    progress->threadsLeft = ioEvbs.size();
-    progress->deadline = deadline;
-  }
+  deadline_ = Clock::now() + request.timeout;
+  ioEvbs_ = std::move(ioEvbs);
   XLOG(INFO) << "Draining service '" << service_ << "' for up to " << request.timeout.count()
              << "ms";
-  for (auto* evb : ioEvbs) {
-    evb->runInEventBaseThread([self = shared_from_this(), evb, policy = request.policy, deadline] {
-      self->beginOnThread(evb, policy, deadline);
-    });
+  std::vector<folly::coro::TaskWithExecutor<folly::SemiFuture<folly::Unit>>> switches;
+  switches.reserve(ioEvbs_.size());
+  for (auto* evb : ioEvbs_) {
+    switches.push_back(
+        folly::coro::co_withExecutor(evb, beginOnThread(evb, request.policy, *deadline_))
+    );
   }
-  if (ioEvbs.empty()) {
-    started_.post();
-    advance([](Progress&) {});
-  }
+  auto switched = folly::coro::collectAllRange(std::move(switches));
+  threadsDrained_ = co_await std::move(switched);
+  started_.post();
 }
 
-void ServiceDrain::beginOnThread(
+folly::coro::Task<folly::SemiFuture<folly::Unit>> ServiceDrain::beginOnThread(
     folly::EventBase* evb,
     std::shared_ptr<DrainPolicy> policy,
     Clock::time_point deadline
 ) {
+  auto self = shared_from_this();
   auto& local = *threads_;
+  // First, so that a session arriving during a yield below is new.
   local.draining = true;
   local.policy = std::move(policy);
   local.deadline = deadline;
-  const auto sessions = sessionsOnThread();
+  auto drained = local.drained.getSemiFuture();
 
-  // Counted before any GOAWAY, which can end a session.
-  bool allStarted = false;
-  advance([&](Progress& progress) {
-    progress.sessions += sessions.size();
-    allStarted = --progress.threadsLeft == 0;
-  });
+  const auto sessions = sessionsOnThread();
   if (!sessions.empty()) {
     scheduleDeadline(evb, deadline);
   }
+  size_t sent = 0;
   for (const auto& session : sessions) {
-    sendGoaway(session, /*isNew=*/false);
+    if (session->isClosed()) {
+      continue;
+    }
+    session->refuseNewRequests();
+    goaway(
+        *session,
+        destination(*session, local, /*isNew=*/false).value_or(""),
+        timeLeft(deadline)
+    );
+    if (++sent % kMaxGoawaysPerLoop == 0) {
+      co_await folly::coro::co_reschedule_on_current_executor;
+    }
   }
-  if (allStarted) {
-    started_.post();
-  }
+  // The last session may have ended during a yield, or there were none.
+  maybeDrained(local);
+  co_return drained;
 }
 
-void ServiceDrain::shorten(
-    const std::vector<folly::EventBase*>& ioEvbs,
-    std::chrono::milliseconds timeout
-) {
-  const auto deadline = Clock::now() + timeout;
-  {
-    auto progress = progress_.wlock();
-    if (progress->state != State::Draining || progress->deadline <= deadline) {
-      return;
-    }
-    progress->deadline = deadline;
+folly::SemiFuture<folly::Unit> ServiceDrain::drained() {
+  return folly::collectAll(std::exchange(threadsDrained_, {})).unit();
+}
+
+folly::coro::Task<ServiceDrain::Status> ServiceDrain::status() {
+  auto self = shared_from_this();
+  Status status;
+  if (!deadline_) {
+    co_return status;
   }
-  for (auto* evb : ioEvbs) {
-    evb->runInEventBaseThread([self = shared_from_this(), evb, deadline] {
-      self->threads_->deadline = deadline;
-      self->scheduleDeadline(evb, deadline);
-    });
+  std::vector<folly::coro::TaskWithExecutor<std::pair<size_t, size_t>>> reads;
+  reads.reserve(ioEvbs_.size());
+  for (auto* evb : ioEvbs_) {
+    reads.push_back(folly::coro::co_withExecutor(evb, countsOnThread()));
   }
+  auto collected = folly::coro::collectAllRange(std::move(reads));
+  const auto counts = co_await std::move(collected);
+  for (const auto& [sessions, forced] : counts) {
+    status.sessions += sessions;
+    status.forced += forced;
+  }
+  if (status.sessions > 0 || !started_.ready()) {
+    status.state = State::Draining;
+    status.remaining = timeLeft(*deadline_);
+  } else {
+    status.state = State::Drained;
+  }
+  co_return status;
+}
+
+folly::coro::Task<std::pair<size_t, size_t>> ServiceDrain::countsOnThread() const {
+  const auto& local = *threads_;
+  co_return std::pair{local.sessions.size(), local.forced};
 }
 
 void ServiceDrain::scheduleDeadline(folly::EventBase* evb, Clock::time_point deadline) {
@@ -224,20 +178,33 @@ std::vector<std::shared_ptr<MoqxRelaySession>> ServiceDrain::sessionsOnThread() 
   return sessions;
 }
 
-void ServiceDrain::sendGoaway(const std::shared_ptr<MoqxRelaySession>& session, bool isNew) {
-  const auto& local = *threads_;
-  session->refuseNewRequests();
+std::optional<std::string>
+ServiceDrain::destination(MoqxRelaySession& session, const ThreadState& local, bool isNew) const {
   if (!local.policy) {
-    goaway(*session, "", timeLeft(local.deadline));
-    return;
+    return std::nullopt;
   }
-  // The task outlives this call, so it starts without the caller's request context.
-  folly::RequestContextScopeGuard guard;
-  folly::coro::co_withExecutor(
-      folly::getKeepAliveToken(session->getExecutor()),
-      goawayToDestination(service_, local.policy, session, local.deadline, isNew)
-  )
-      .start();
+  DrainSession info;
+  info.service = service_;
+  info.authority = session.getAuthority();
+  info.path = session.getPath();
+  info.peer = session.getPeerAddress();
+  info.isRelayPeer = moxygen::MoQClusterExtension::isNegotiated(session);
+  info.isNew = isNew;
+  auto uri = local.policy->destinationFor(info);
+  if (uri) {
+    if (auto error = drainDestinationError(*uri)) {
+      XLOG_EVERY_MS(ERR, 1000) << "Drain destination for service '" << service_ << "' " << *error
+                               << ": " << *uri;
+      return std::nullopt;
+    }
+  }
+  return uri;
+}
+
+void ServiceDrain::maybeDrained(ThreadState& local) {
+  if (local.sessions.empty() && !local.drained.isFulfilled()) {
+    local.drained.setValue();
+  }
 }
 
 ServiceDrain::Admission ServiceDrain::admit(const std::shared_ptr<MoqxRelaySession>& session) {
@@ -247,11 +214,18 @@ ServiceDrain::Admission ServiceDrain::admit(const std::shared_ptr<MoqxRelaySessi
     local.sessions.insert(session.get());
     return Admission::Serve;
   }
-  if (!local.policy) {
+  auto uri = destination(*session, local, /*isNew=*/true);
+  if (!uri) {
     return Admission::Refuse;
   }
-  // The task runs once SETUP is complete, as GOAWAY requires.
-  sendGoaway(session, /*isNew=*/true);
+  session->refuseNewRequests();
+  // GOAWAY must follow SETUP, which completes after this returns. Only the GOAWAY is left to
+  // deliver, and the drain's deadline may have passed.
+  session->getExecutor()->add([session, uri = std::move(*uri)]() mutable {
+    if (!session->isClosed()) {
+      goaway(*session, std::move(uri), session->getMoqSettings().drainFlushTimeout);
+    }
+  });
   return Admission::Redirect;
 }
 
@@ -262,28 +236,10 @@ void ServiceDrain::onSessionEnd(MoqxRelaySession& session) {
     return;
   }
   const auto& result = session.getCloseResult();
-  const bool forced = result && result->error == moxygen::SessionCloseErrorCode::GOAWAY_TIMEOUT;
-  advance([forced](Progress& progress) {
-    --progress.sessions;
-    progress.forced += forced ? 1 : 0;
-  });
-}
-
-ServiceDrain::Status ServiceDrain::status() const {
-  auto progress = progress_.rlock();
-  Status status;
-  status.state = progress->state;
-  status.sessions = progress->sessions;
-  status.forced = progress->forced;
-  if (progress->state == State::Draining) {
-    status.remaining = timeLeft(progress->deadline);
+  if (result && result->error == moxygen::SessionCloseErrorCode::GOAWAY_TIMEOUT) {
+    ++local.forced;
   }
-  return status;
-}
-
-folly::coro::Task<void> ServiceDrain::started() {
-  auto self = shared_from_this();
-  co_await started_;
+  maybeDrained(local);
 }
 
 } // namespace openmoq::moqx

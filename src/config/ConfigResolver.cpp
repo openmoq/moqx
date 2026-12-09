@@ -28,7 +28,6 @@
 #include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
-#include "config/DrainDestination.h"
 #include "config/Pkcs12.h"
 #include "logging/access/AccessLogTemplate.h"
 #include "logging/access/TemplateEncoder.h"
@@ -1911,13 +1910,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         );
       } else {
         drainConfig.timeout = std::chrono::milliseconds(*ms);
-      }
-    }
-    if (const auto& destination = parsedDrain->static_destination.value()) {
-      if (auto error = drainDestinationError(*destination)) {
-        errors.push_back("drain.static_destination " + *error);
-      } else {
-        drainConfig.staticDestination = *destination;
       }
     }
   }

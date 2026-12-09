@@ -6,7 +6,6 @@
 
 #include "admin/DrainHandler.h"
 
-#include <folly/coro/BlockingWait.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
 
@@ -21,7 +20,7 @@ const DrainRequest kDefaults{.timeout = 5s, .policy = nullptr};
 
 std::optional<std::string> destinationOf(const DrainCommand& command) {
   auto& policy = command.request.policy;
-  return policy ? folly::coro::blockingWait(policy->destinationFor({})) : std::nullopt;
+  return policy ? policy->destinationFor({}) : std::nullopt;
 }
 
 TEST(ParseDrainCommandTest, TakesDefaults) {
@@ -30,48 +29,39 @@ TEST(ParseDrainCommandTest, TakesDefaults) {
   EXPECT_EQ(one->service, "live");
   EXPECT_EQ(one->request.timeout, 5s);
   EXPECT_EQ(destinationOf(*one), std::nullopt);
+}
 
-  const DrainRequest configured{
-      .timeout = 5s,
-      .policy = std::make_shared<StaticDrainPolicy>("moqt://configured")
-  };
-  auto all = parseDrainCommand(R"({"all": true})", configured);
-  ASSERT_TRUE(all.hasValue()) << all.error();
-  EXPECT_EQ(all->service, "");
-  EXPECT_EQ(destinationOf(*all), "moqt://configured");
+TEST(ParseDrainCommandTest, NoServiceDrainsEveryOne) {
+  for (const auto* body : {"", "{}", R"({"timeout_ms": 1000})"}) {
+    auto all = parseDrainCommand(body, kDefaults);
+    ASSERT_TRUE(all.hasValue()) << body << ": " << all.error();
+    EXPECT_EQ(all->service, "") << body;
+  }
 }
 
 TEST(ParseDrainCommandTest, RequestOverridesDefaults) {
-  const DrainRequest configured{
-      .timeout = 0s,
-      .policy = std::make_shared<StaticDrainPolicy>("moqt://configured")
-  };
   auto command = parseDrainCommand(
-      R"({"service": "live", "timeout_ms": 30000, "destination": "moqt://b:4433"})",
-      configured
+      R"({"service": "live", "timeout_ms": 86400000, "destination": "moqt://b:4433"})",
+      kDefaults
   );
   ASSERT_TRUE(command.hasValue()) << command.error();
-  EXPECT_EQ(command->request.timeout, 30s);
+  EXPECT_EQ(command->request.timeout, 24h);
   EXPECT_EQ(destinationOf(*command), "moqt://b:4433");
 }
 
 TEST(ParseDrainCommandTest, RejectsInvalidBodies) {
   for (const auto* body :
-       {"",
-        "not json",
+       {"not json",
         "[]",
         "null",
         R"("live")",
-        "{}",
-        R"({"all": false})",
-        R"({"all": 1})",
+        R"({"all": true})",
         R"({"service": ""})",
         R"({"service": 42})",
-        R"({"service": "live", "all": true})",
         R"({"service": "live", "timeout": 1})",
         R"({"service": "live", "timeout_ms": 0})",
         R"({"service": "live", "timeout_ms": -1})",
-        R"({"service": "live", "timeout_ms": 3600001})",
+        R"({"service": "live", "timeout_ms": 86400001})",
         R"({"service": "live", "timeout_ms": 1.5})",
         R"({"service": "live", "timeout_ms": "1000"})",
         R"({"service": "live", "destination": null})",
@@ -82,7 +72,7 @@ TEST(ParseDrainCommandTest, RejectsInvalidBodies) {
 
 TEST(ParseDrainCommandTest, NeedsATimeoutWhenTheConfigHasNone) {
   const DrainRequest noTimeout{.timeout = 0s, .policy = nullptr};
-  auto command = parseDrainCommand(R"({"all": true})", noTimeout);
+  auto command = parseDrainCommand("{}", noTimeout);
   ASSERT_TRUE(command.hasError());
   EXPECT_THAT(command.error(), HasSubstr("timeout_ms is required"));
 }

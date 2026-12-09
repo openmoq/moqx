@@ -6,16 +6,24 @@
 
 #pragma once
 
-#include <cstdint>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include <folly/SocketAddress.h>
-#include <folly/coro/Task.h>
 
 namespace openmoq::moqx {
+
+inline constexpr std::string_view kDrainDestinationScheme = "moqt://";
+
+// GOAWAY's limit on the New Session URI, in bytes.
+inline constexpr size_t kMaxNewSessionUriLength = 8192;
+
+// Why uri cannot be a drain destination, or nullopt when it can. A destination is a moqt:// URI
+// with a host, and without userinfo or a fragment.
+std::optional<std::string> drainDestinationError(std::string_view uri);
 
 // A session on a draining service.
 struct DrainSession {
@@ -32,35 +40,24 @@ class DrainPolicy {
 public:
   virtual ~DrainPolicy() = default;
 
-  // Returns a moqt:// URI, or nullopt when there is nowhere to send the session. Called once per
-  // session, on the session's executor, so concurrently for sessions on different threads.
-  // ServiceDrain cancels it after kPolicyTimeout. An error or a timeout counts as nullopt.
-  virtual folly::coro::Task<std::optional<std::string>> destinationFor(DrainSession session) = 0;
+  // A destination for the session, or nullopt when there is nowhere to send it. Called once per
+  // session, on the session's executor, so concurrently for sessions on different threads. Must
+  // not block.
+  virtual std::optional<std::string> destinationFor(const DrainSession& session) = 0;
 };
 
-// Sends every session to the same URI.
+// Sends every session to the same destination.
 class StaticDrainPolicy : public DrainPolicy {
 public:
-  // destination must pass config::drainDestinationError().
+  // destination must pass drainDestinationError().
   explicit StaticDrainPolicy(std::string destination) : destination_(std::move(destination)) {}
 
-  folly::coro::Task<std::optional<std::string>> destinationFor(DrainSession /*session*/) override {
-    co_return destination_;
+  std::optional<std::string> destinationFor(const DrainSession& /*session*/) override {
+    return destination_;
   }
 
 private:
   const std::string destination_;
 };
-
-// The New Session URI that sends a session to destination. A destination without a path and
-// query takes the session's. Before draft 18 moqt:// means raw QUIC only, so a WebTransport
-// session gets https://. Returns nullopt for a destination that is invalid, or too long for
-// GOAWAY once the path is added.
-std::optional<std::string> newSessionUri(
-    std::string_view destination,
-    std::string_view sessionPath,
-    bool webTransport,
-    uint64_t draftMajorVersion
-);
 
 } // namespace openmoq::moqx

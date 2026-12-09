@@ -6,32 +6,42 @@
 
 #include "relay/DrainPolicy.h"
 
-#include "config/DrainDestination.h"
+#include <algorithm>
+#include <stdexcept>
+
+#include <folly/String.h>
+#include <proxygen/lib/utils/ParseURL.h>
 
 namespace openmoq::moqx {
 
-std::optional<std::string> newSessionUri(
-    std::string_view destination,
-    std::string_view sessionPath,
-    bool webTransport,
-    uint64_t draftMajorVersion
-) {
-  if (config::drainDestinationError(destination)) {
-    return std::nullopt;
+std::optional<std::string> drainDestinationError(std::string_view uri) {
+  if (!uri.starts_with(kDrainDestinationScheme)) {
+    return "must start with moqt://";
   }
-  const auto rest = destination.substr(config::kDrainDestinationScheme.size());
-  std::string uri(
-      webTransport && draftMajorVersion < 18 ? "https://" : config::kDrainDestinationScheme
-  );
-  uri.append(rest);
-  const bool hasPath = rest.find_first_of("/?") != std::string_view::npos;
-  if (!hasPath && (sessionPath.starts_with('/') || sessionPath.starts_with('?'))) {
-    uri.append(sessionPath);
+  if (uri.size() > kMaxNewSessionUriLength) {
+    return "must be at most " + std::to_string(kMaxNewSessionUriLength) + " bytes";
   }
-  if (uri.size() > config::kMaxNewSessionUriLength) {
-    return std::nullopt;
+  // The URL parser accepts tabs and bytes above 0x7f outside the host.
+  const bool printable = std::ranges::all_of(uri, [](char c) { return c > 0x20 && c < 0x7f; });
+  const auto parsed = proxygen::ParseURL::parseURL(uri);
+  bool validEscapes = true;
+  try {
+    folly::uriUnescape<std::string>(uri);
+  } catch (const std::invalid_argument&) {
+    validEscapes = false;
   }
-  return uri;
+  if (!printable || !parsed || !parsed->hasHost() || !validEscapes) {
+    return "is not a valid URI";
+  }
+  if (uri.find('#') != std::string_view::npos) {
+    return "must not have a fragment";
+  }
+  // The parser does not report userinfo, so look at the text.
+  const auto rest = uri.substr(kDrainDestinationScheme.size());
+  if (rest.substr(0, rest.find_first_of("/?")).find('@') != std::string_view::npos) {
+    return "must not have userinfo";
+  }
+  return std::nullopt;
 }
 
 } // namespace openmoq::moqx

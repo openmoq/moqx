@@ -3276,11 +3276,10 @@ TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
   EXPECT_THAT(result.error(), HasSubstr("does not exist"));
 }
 
-ParsedConfig withDrain(std::optional<uint64_t> timeoutMs, std::optional<std::string> destination) {
+ParsedConfig withDrainTimeout(std::optional<uint64_t> timeoutMs) {
   auto cfg = makeMinimalInsecureConfig();
   ParsedDrainConfig drain;
   drain.timeout_ms = timeoutMs;
-  drain.static_destination = std::move(destination);
   cfg.drain = std::optional<ParsedDrainConfig>{std::move(drain)};
   return cfg;
 }
@@ -3289,51 +3288,21 @@ TEST(ResolveConfig, DrainDefaults) {
   auto result = resolveConfig(makeMinimalInsecureConfig());
   ASSERT_TRUE(result.hasValue());
   EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(5000));
-  EXPECT_EQ(result.value().config.drain.staticDestination, "");
 }
 
 TEST(ResolveConfig, DrainExplicit) {
-  auto result = resolveConfig(withDrain(0, "moqt://relay-b.example.com:4433"));
+  auto result = resolveConfig(withDrainTimeout(0));
   ASSERT_TRUE(result.hasValue());
   EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(0));
-  EXPECT_EQ(result.value().config.drain.staticDestination, "moqt://relay-b.example.com:4433");
 }
 
 TEST(ResolveConfig, DrainTimeoutBound) {
-  EXPECT_TRUE(resolveConfig(withDrain(DrainConfig::kMaxTimeoutMs, {})).hasValue());
+  EXPECT_TRUE(resolveConfig(withDrainTimeout(DrainConfig::kMaxTimeoutMs)).hasValue());
   // The second value is how the YAML reader delivers -1.
   for (uint64_t ms : {DrainConfig::kMaxTimeoutMs + 1, static_cast<uint64_t>(-1)}) {
-    auto result = resolveConfig(withDrain(ms, {}));
+    auto result = resolveConfig(withDrainTimeout(ms));
     ASSERT_TRUE(result.hasError()) << ms;
     EXPECT_THAT(result.error(), HasSubstr("drain.timeout_ms"));
-  }
-}
-
-TEST(ResolveConfig, DrainDestinationMustBeAMoqtUri) {
-  for (const auto* uri :
-       {"moqt://b", "moqt://[::1]:4433", "moqt://b:4433/live?x=1", "moqt://b/a%20b?u=x@y"}) {
-    EXPECT_TRUE(resolveConfig(withDrain({}, uri)).hasValue()) << uri;
-  }
-  for (const auto* uri :
-       {"",
-        "relay-b:4433",
-        "https://b",
-        "moqt://",
-        "moqt:///live",
-        "moqt://b:99999",
-        "moqt://b c",
-        "moqt://b/\n",
-        "moqt://user@b",
-        "moqt://@b",
-        "moqt://:@b/live",
-        "moqt://b|bad",
-        "moqt://[zz]",
-        "moqt://b/%ZZ",
-        "moqt://b/x?y=%4",
-        "moqt://b/live#x"}) {
-    auto result = resolveConfig(withDrain({}, uri));
-    ASSERT_TRUE(result.hasError()) << uri;
-    EXPECT_THAT(result.error(), HasSubstr("drain.static_destination")) << uri;
   }
 }
 

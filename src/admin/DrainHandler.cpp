@@ -23,7 +23,6 @@
 #include "MoqxRelayContext.h"
 #include "admin/AdminServer.h"
 #include "admin/JsonWriter.h"
-#include "config/DrainDestination.h"
 
 namespace openmoq::moqx::admin {
 
@@ -89,14 +88,17 @@ void respondStatus(
 
 folly::coro::Task<void> runDrain(
     std::shared_ptr<MoqxRelayContext> context,
+    folly::EventBase* mainEvb,
     DrainCommand command,
     proxygen::ResponseHandler* downstream,
     folly::CancellationToken cancelToken
 ) {
   // The client's token is not passed on: a client that goes away does not cancel the drain.
-  auto services = co_await folly::coro::co_awaitTry(
+  auto task = folly::coro::co_withExecutor(
+      mainEvb,
       context->drain(std::move(command.service), std::move(command.request))
   );
+  auto services = co_await folly::coro::co_awaitTry(std::move(task));
   if (cancelToken.isCancellationRequested()) {
     co_return;
   }
@@ -110,13 +112,34 @@ folly::coro::Task<void> runDrain(
   }
 }
 
+folly::coro::Task<void> runStatus(
+    std::shared_ptr<MoqxRelayContext> context,
+    folly::EventBase* mainEvb,
+    proxygen::ResponseHandler* downstream,
+    folly::CancellationToken cancelToken
+) {
+  auto task = folly::coro::co_withExecutor(mainEvb, context->drainStatus());
+  auto services = co_await folly::coro::co_awaitTry(std::move(task));
+  if (cancelToken.isCancellationRequested()) {
+    co_return;
+  }
+  if (services.hasException()) {
+    XLOG(ERR) << "Drain status failed: " << services.exception().what();
+    respondError(downstream, 500, "internal error");
+  } else {
+    respondStatus(downstream, *services);
+  }
+}
+
 } // namespace
 
 folly::Expected<DrainCommand, std::string>
 parseDrainCommand(std::string_view body, const DrainRequest& defaults) {
-  folly::dynamic json;
+  folly::dynamic json = folly::dynamic::object;
   try {
-    json = folly::parseJson(body);
+    if (!body.empty()) {
+      json = folly::parseJson(body);
+    }
   } catch (const std::exception&) {
     return folly::makeUnexpected("invalid JSON body");
   }
@@ -125,18 +148,12 @@ parseDrainCommand(std::string_view body, const DrainRequest& defaults) {
   }
 
   DrainCommand command{.service = {}, .request = defaults};
-  bool all = false;
   for (const auto& [key, value] : json.items()) {
     if (key == "service") {
       if (!value.isString() || value.getString().empty()) {
         return folly::makeUnexpected("service must be a non-empty string");
       }
       command.service = value.getString();
-    } else if (key == "all") {
-      if (!value.isBool()) {
-        return folly::makeUnexpected("all must be a boolean");
-      }
-      all = value.getBool();
     } else if (key == "timeout_ms") {
       constexpr auto kMax = static_cast<int64_t>(config::DrainConfig::kMaxTimeoutMs);
       if (!value.isInt() || value.getInt() < 1 || value.getInt() > kMax) {
@@ -149,16 +166,13 @@ parseDrainCommand(std::string_view body, const DrainRequest& defaults) {
       if (!value.isString()) {
         return folly::makeUnexpected("destination must be a string");
       }
-      if (auto error = config::drainDestinationError(value.getString())) {
+      if (auto error = drainDestinationError(value.getString())) {
         return folly::makeUnexpected("destination " + *error);
       }
       command.request.policy = std::make_shared<StaticDrainPolicy>(value.getString());
     } else {
       return folly::makeUnexpected("unknown field " + key.asString());
     }
-  }
-  if (all == !command.service.empty()) {
-    return folly::makeUnexpected(R"(set either "service" or "all": true)");
   }
   if (command.request.timeout.count() == 0) {
     return folly::makeUnexpected("timeout_ms is required, because drain.timeout_ms is 0");
@@ -169,23 +183,34 @@ parseDrainCommand(std::string_view body, const DrainRequest& defaults) {
 void registerDrainRoutes(
     AdminServer& adminServer,
     std::shared_ptr<MoqxRelayContext> context,
+    folly::EventBase* mainEvb,
     DrainRequest defaults
 ) {
   adminServer.addRoute(
       "GET",
       "/drain",
-      [context](
+      [context, mainEvb](
           auto /*req*/,
           auto /*body*/,
           proxygen::ResponseHandler* downstream,
-          auto /*cancelToken*/,
+          folly::CancellationToken cancelToken,
           const auto& /*egress*/
-      ) { respondStatus(downstream, context->drainStatus()); }
+      ) {
+        if (!context->ready()) {
+          respondError(downstream, 503, "relay not ready");
+          return;
+        }
+        folly::coro::co_withExecutor(
+            folly::EventBaseManager::get()->getEventBase(),
+            runStatus(context, mainEvb, downstream, std::move(cancelToken))
+        )
+            .start();
+      }
   );
   adminServer.addRoute(
       "POST",
       "/drain",
-      [context, defaults = std::move(defaults)](
+      [context, mainEvb, defaults = std::move(defaults)](
           auto /*req*/,
           std::unique_ptr<folly::IOBuf> body,
           proxygen::ResponseHandler* downstream,
@@ -204,7 +229,7 @@ void registerDrainRoutes(
         }
         folly::coro::co_withExecutor(
             folly::EventBaseManager::get()->getEventBase(),
-            runDrain(context, std::move(*command), downstream, std::move(cancelToken))
+            runDrain(context, mainEvb, std::move(*command), downstream, std::move(cancelToken))
         )
             .start();
       }
