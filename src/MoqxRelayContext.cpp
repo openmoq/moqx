@@ -163,7 +163,7 @@ MoqxRelayContext::stageService(const std::string& name, const config::ServiceCon
 }
 
 std::unique_ptr<MoqxRelayContext::ServiceEntry>
-MoqxRelayContext::prepareService(const std::string& name, const config::ServiceConfig& svc) const {
+MoqxRelayContext::prepareService(const std::string& name, const config::ServiceConfig& svc) {
   // The relay's own thread, or none in single-thread mode. Local forwarders need a relay
   // EventBase; without one they stay off.
   auto relayThread =
@@ -180,6 +180,12 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
       MoqxRelay::kDefaultIdleTimeout,
       MoqxRelay::kDefaultActivityThreshold
   );
+  // A service added after startup already has an I/O thread. Initial services
+  // are bound later, from installServiceViews, once that thread exists.
+  if (!evb && ioEvbs_.size() == 1) {
+    auto sessionExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(ioEvbs_[0]);
+    relay->bindSessionExecutor(sessionExec.get(), sessionExec, false);
+  }
   auto peering = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
   relay->setPeering(peering.get());
   relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
@@ -770,6 +776,16 @@ void MoqxRelayContext::installServiceViews(
   XCHECK(ioEvbs_.empty()) << "installServiceViews must run only once";
   for (const auto& ka : evbs) {
     ioEvbs_.push_back(ka.get());
+  }
+  // Single-thread mode has one I/O thread and no relay executor. Publish that
+  // thread's executor before sessions are accepted, and move peering work that
+  // arrived during startup onto it.
+  if (!useRelayThread_) {
+    XCHECK_EQ(evbs.size(), 1u);
+    auto sessionExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(evbs[0].get());
+    for (auto* entry : entries()) {
+      entry->relay->bindSessionExecutor(sessionExec.get(), sessionExec, false);
+    }
   }
   folly::coro::blockingWait(installServiceViewsAsync(evbs));
 }

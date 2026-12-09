@@ -184,6 +184,10 @@ public:
   std::optional<Participant>
   findPublisher(const moxygen::TrackNamespace& ns, const RouteExclusion& exclusion = {});
 
+  // Deepest non-peering route that covers ns, walking toward the root when a
+  // more specific node only has peering routes.
+  std::optional<Participant> findLocalPublisher(const moxygen::TrackNamespace& ns) const;
+
   std::shared_ptr<NamespaceNode> findNode(
       const moxygen::TrackNamespace& ns,
       bool createMissingNodes = false,
@@ -237,6 +241,16 @@ public:
   // Records ftn.trackName→publisher.
   std::shared_ptr<NamespaceNode>
   addPublish(const moxygen::FullTrackName& ftn, Participant publisher);
+
+  // Drops every route, publish, and subscriber. Child parent pointers stay valid.
+  void clear() {
+    root_.subscribers_.clear();
+    root_.publishes_.clear();
+    root_.routes_.clear();
+    root_.advertisements_.clear();
+    root_.children_.clear();
+    root_.activeChildCount_ = 0;
+  }
 
   std::shared_ptr<NamespaceNode> addNamespaceSubscriber(
       const moxygen::TrackNamespace& ns,

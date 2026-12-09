@@ -110,6 +110,11 @@ void MoQRelayTest::resetRelay(
   );
   relay_->setPeering(peering_.get());
   relay_->setReciprocalPeerHandler(peering_->reciprocalMoqtPeerHandler());
+  // The test thread is the single-thread session thread. Peering work from
+  // this thread stays inline; work from any other thread is queued here.
+  if (!relayEvb_) {
+    relay_->bindSessionExecutor(sessionExec(), nullptr, true);
+  }
   if (relayEvb_) {
     if (relayMode() == RelayMode::LocalForwarderMT) {
       publisherInterface_ = relay_->createPublisherFilter();

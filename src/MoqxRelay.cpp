@@ -28,6 +28,7 @@
 #include <moxygen/MoQTrackProperties.h>
 
 #include "relay/SessionConfined.h"
+#include <thread>
 
 namespace {
 constexpr uint8_t kDefaultUpstreamPriority = 128;
@@ -751,6 +752,73 @@ void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
       XLOG(DBG1) << "Publisher terminated with no subscribers, cleaning up " << ftn;
     }
   }
+}
+
+void MoqxRelay::bindSessionExecutor(
+    folly::Executor* exec,
+    std::shared_ptr<folly::Executor> keep,
+    bool inlineOnCaller
+) {
+  if (!exec || relayExec_) {
+    return;
+  }
+  std::vector<folly::Function<void()>> pending;
+  {
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    if (sessionExec_) {
+      return;
+    }
+    ownedSessionExec_ = std::move(keep);
+    sessionExec_ = exec;
+    if (inlineOnCaller) {
+      sessionThread_ = std::this_thread::get_id();
+    }
+    pending = std::move(pendingOnRelay_);
+  }
+  for (auto& queued : pending) {
+    if (inlineOnCaller) {
+      queued();
+    } else {
+      exec->add(std::move(queued));
+    }
+  }
+}
+
+bool MoqxRelay::runsRelayWorkInline() const {
+  if (relayExec_) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(sessionExecMu_);
+  if (!sessionExec_) {
+    return true;
+  }
+  return sessionThread_ && *sessionThread_ == std::this_thread::get_id();
+}
+
+void MoqxRelay::deferOnRelay(folly::Function<void()> fn) {
+  // Peering callbacks arrive on a peering thread. runInLoop() is only valid on
+  // the EventBase thread, so a foreign caller has to use the thread-safe hop.
+  if (relayExec_) {
+    relayExec_->add(std::move(fn));
+    return;
+  }
+  folly::Executor* exec = nullptr;
+  bool inlineHere = false;
+  {
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    if (!sessionExec_) {
+      // No session thread yet. Queue instead of touching relay state here.
+      pendingOnRelay_.push_back(std::move(fn));
+      return;
+    }
+    exec = sessionExec_;
+    inlineHere = sessionThread_ && *sessionThread_ == std::this_thread::get_id();
+  }
+  if (inlineHere) {
+    fn();
+    return;
+  }
+  exec->add(std::move(fn));
 }
 
 // Validates a publish namespace against allowedNamespacePrefix_ (UNINTERESTED)
@@ -2546,8 +2614,7 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
       [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
       [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
-        upstream =
-            namespaceTree_.findPublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
+        upstream = resolvePublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
         if (!upstream) {
           return std::nullopt;
         }
@@ -2849,8 +2916,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
       [this, &ftn](std::shared_ptr<MoQForwarder> f) { return buildFilterChain(ftn, std::move(f)); },
       [this, &ftn, &upstream, &exclusion](const std::shared_ptr<MoQForwarder>& f
       ) -> std::optional<ForwarderRef> {
-        upstream =
-            namespaceTree_.findPublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
+        upstream = resolvePublisher(ftn.trackNamespace, exclusion.value_or(RouteExclusion{}));
         if (!upstream) {
           return std::nullopt;
         }
@@ -3595,6 +3661,20 @@ void MoqxRelay::dumpState(RelayStateVisitor& visitor) const {
   }
 }
 
+std::optional<Participant>
+MoqxRelay::resolvePublisher(const TrackNamespace& ns, const RouteExclusion& exclusion) {
+  if (auto publisher = namespaceTree_.findPublisher(ns, exclusion)) {
+    return publisher;
+  }
+  if (!peeringFallback_) {
+    return std::nullopt;
+  }
+  if (exclusion.session && *exclusion.session == peeringFallback_->info->sessionId) {
+    return std::nullopt;
+  }
+  return peeringFallback_;
+}
+
 // Parks (at most once) until a publisher resolves for ftn or `timeout` elapses. A wake
 // is only a hint: if the publisher is gone again by the time we resume, the caller's
 // ordinary no-publisher path reports it.
@@ -3604,7 +3684,11 @@ folly::coro::Task<std::optional<SubscribeError>> MoqxRelay::rendezvousWithPublis
 ) {
   const auto& ftn = subReq.fullTrackName;
 
-  if (registry_.exists(ftn) || namespaceTree_.findPublisher(ftn.trackNamespace)) {
+  // A peering fallback can accept the subscribe now and pull the track. Waiting
+  // here would drop that interest if the publisher starts on another relay
+  // only after this timeout.
+  if (registry_.exists(ftn) || namespaceTree_.findPublisher(ftn.trackNamespace) ||
+      peeringFallback_) {
     co_return std::nullopt;
   }
 

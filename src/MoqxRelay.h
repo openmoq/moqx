@@ -35,10 +35,15 @@
 #include <folly/ThreadLocal.h>
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+#include <folly/executors/InlineExecutor.h>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace openmoq::moqx {
@@ -178,6 +183,20 @@ public:
   }
 
   folly::Executor* getRelayExec() const { return relayExec_; }
+
+  // Single-thread mode has no relay executor. Peering callbacks queue until this
+  // publishes the session executor. inlineOnCaller drains the queue on this
+  // thread, which must be the session thread. Otherwise the queue is posted to
+  // exec. keep owns exec when the caller does not.
+  void bindSessionExecutor(
+      folly::Executor* exec,
+      std::shared_ptr<folly::Executor> keep = nullptr,
+      bool inlineOnCaller = false
+  );
+  // True when deferOnRelay runs on this thread. False when it posts elsewhere.
+  bool runsRelayWorkInline() const;
+  // Local-forwarder mode fans object delivery out on the publisher's executor.
+  bool usesLocalForwarders() const { return mode() == Mode::LocalForwarder; }
   const std::string& getRelayID() const { return relayID_; }
 
   // execs must cover every thread the data plane runs on (io threads plus
@@ -216,6 +235,12 @@ public:
 
   // Set before the relay serves requests.
   void setPeering(PeeringBackend* peering) { peering_ = peering; }
+
+  // Serves a SUBSCRIBE that arrives before any publisher has announced the track.
+  // The peering participant pulls the track so a publisher that starts later is
+  // already being asked to forward. Relay executor only.
+  void setPeeringFallback(Participant participant) { peeringFallback_ = std::move(participant); }
+  void clearPeeringFallback() { peeringFallback_.reset(); }
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.
@@ -276,6 +301,22 @@ public:
   }
   std::vector<moxygen::SessionId> findNamespacePublishers(const moxygen::TrackNamespace& ns);
 
+  // Client that sent PUBLISH_NAMESPACE for a prefix of ns. Peering routes are skipped.
+  // Runs on the relay executor.
+  std::optional<Participant> localNamespacePublisher(const moxygen::TrackNamespace& ns) const {
+    return namespaceTree_.findLocalPublisher(ns);
+  }
+  void forEachSubscribedTrack(folly::FunctionRef<void(const moxygen::FullTrackName&)> fn) const {
+    registry_.forEachName(fn);
+  }
+  std::optional<moxygen::SessionId> subscribedUpstream(const moxygen::FullTrackName& ftn) const {
+    return registry_.upstreamSessionId(ftn);
+  }
+  // MoQT version of the client that published ftn. Runs on the relay executor.
+  std::optional<uint64_t> publisherVersion(const moxygen::FullTrackName& ftn) const {
+    return registry_.publisherVersion(ftn);
+  }
+
   // Sync cores of publishNamespace/publishNamespaceDone. Called by the
   // Subscriber coroutine interface and by MoqxRelayNamespaceHandle, which
   // passes the publisher explicitly.
@@ -308,6 +349,10 @@ public:
   // Must run on the executor that owns relay state: getRelayExec(), or the
   // single io thread when there is none.
   void dumpState(RelayStateVisitor& visitor) const;
+
+  // Runs fn on the executor that owns relay state. A caller already on that
+  // executor runs inline. Peering callbacks use this to leave the peering thread.
+  void deferOnRelay(folly::Function<void()> fn);
 
   // Test accessor: check if a publish exists and return node/publish state
   struct PublishState {
@@ -520,6 +565,7 @@ private:
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
   PeeringBackend* peering_{nullptr};
+  std::optional<Participant> peeringFallback_;
   // Part of *peering_, or null.
   ReciprocalMoqtPeerHandler* reciprocal_{nullptr};
 
@@ -684,17 +730,37 @@ private:
   folly::EventBase* relayEvb_{nullptr}; // relayExec_'s EventBase
   // Key for the relay chain's channel on each publisher forwarder.
   const moxygen::SessionId relayChannelId_{makeSessionId()};
-  // Only set in single-threaded mode (relayExec_ == null); used as the
-  // coroutine start executor for fire-and-forget tasks like doSubscribeUpdate.
+  // Single-thread mode. Published once, under sessionExecMu_, before peering
+  // callbacks can touch relay state. sessionThread_ is set when that publish
+  // happens on the session thread, so later callbacks there can run inline.
+  mutable std::mutex sessionExecMu_;
+  std::shared_ptr<folly::Executor> ownedSessionExec_;
   folly::Executor* sessionExec_{nullptr};
+  std::optional<std::thread::id> sessionThread_;
+  std::vector<folly::Function<void()>> pendingOnRelay_;
 
   void maybeSetSessionExec(const ParticipantInfo& requester) {
-    if (!relayExec_ && !sessionExec_) {
-      sessionExec_ = requester.executor;
+    if (!relayExec_ && requester.executor) {
+      bindSessionExecutor(requester.executor, nullptr, true);
     }
   }
 
-  folly::Executor* relayExec() const { return relayExec_ ? relayExec_ : sessionExec_; }
+  folly::Executor* relayExec() const {
+    if (relayExec_) {
+      return relayExec_;
+    }
+    std::lock_guard<std::mutex> lock(sessionExecMu_);
+    return sessionExec_;
+  }
+
+  // Single-thread mode has no relay loop until a session arrives. Peering still
+  // needs an executor so publish handles can be released.
+  folly::Executor* peeringExecutor() const {
+    if (auto* exec = relayExec()) {
+      return exec;
+    }
+    return &folly::InlineExecutor::instance();
+  }
 
   // The relay's execution mode, derived from relayExec_/useLocalForwarders_:
   //   SingleThread   - relayExec_ == nullptr: everything inline on the I/O thread.
@@ -732,6 +798,11 @@ private:
     co_return !namespaceTree_.findPublisher(ftn.trackNamespace, exclusion) &&
         namespaceTree_.findPublisher(ftn.trackNamespace);
   }
+
+  // A published namespace wins. Otherwise the peering fallback, unless this
+  // requester is that participant.
+  std::optional<Participant>
+  resolvePublisher(const moxygen::TrackNamespace& ns, const RouteExclusion& exclusion);
 
   std::shared_ptr<moxygen::Publisher> findUpstreamPublisher(
       const moxygen::TrackNamespace& ns,
