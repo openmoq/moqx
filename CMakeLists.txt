@@ -461,12 +461,14 @@ add_library(moqx_core STATIC
   src/admin/ConfigHandler.cpp
   src/admin/ConnectionLogsHandler.cpp
   src/admin/MetricsHandler.cpp
+  src/admin/FabricHandler.cpp
   src/admin/QLogCaptureHandler.cpp
   src/admin/ReopenLogsHandler.cpp
   src/admin/TrackMetricsHandler.cpp
   src/admin/StateHandler.cpp
   src/admin/StateResponse.cpp
   src/admin/ReloadHandler.cpp
+  src/fabric/FabricJson.cpp
   src/fabric/FabricBackend.cpp
   src/fabric/FabricParticipant.cpp
   src/fabric/FabricObject.cpp

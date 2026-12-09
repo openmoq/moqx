@@ -70,6 +70,25 @@ MoqxRelayContext::~MoqxRelayContext() {
   }
 }
 
+std::optional<fabric::FabricStatus> MoqxRelayContext::fabricStatus() const {
+  if (!fabric_) {
+    return std::nullopt;
+  }
+  return fabric_->status();
+}
+
+folly::coro::Task<PeerAdminResult> MoqxRelayContext::executePeerAdminOp(PeerAdminOp op) {
+  if (!fabric_) {
+    co_return PeerAdminResult{
+        .error = PeerAdminResult::Error::Unsupported,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "peering method is cluster"
+    };
+  }
+  co_return fabric_->execute(std::move(op));
+}
+
 std::vector<std::shared_ptr<MoQExtension>> MoqxRelayContext::makeServerExtensions() const {
   std::vector<std::shared_ptr<MoQExtension>> extensions{
       std::make_shared<TopTracksExtension>(MoqxRelay::kMaxTopTracks)
@@ -721,6 +740,12 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
     activeSessions = (co_await statsRegistry_->aggregateAsync()).moqActiveSessions;
   }
   visitor.onRelayBegin(relayID_, activeSessions);
+  if (fabric_) {
+    visitor.onFabric(fabricStatus());
+  } else {
+    visitor.onClusterPeering(cluster_.has_value(), getRelayHopID());
+  }
+  visitor.onServicesBegin();
 
   // Copied before the first hop below; the lock is not held across it.
   auto services = snapshotServices();
