@@ -193,6 +193,35 @@ TEST(PlanReload, GlobalChangeIsIgnored) {
   EXPECT_THAT(paths(planReload(makeCandidate(baseConfig()), candidate)), ElementsAre("threads"));
 }
 
+TEST(PlanReload, PeeringChangeRequiresRestart) {
+  auto candidate = makeCandidate(baseConfig());
+  candidate.config.peeringMethod = PeeringMethod::MoqPeering;
+  candidate.config.moqPeering = MoqPeeringConfig{};
+
+  EXPECT_THAT(
+      paths(planReload(makeCandidate(baseConfig()), candidate)),
+      ElementsAre("peering.method", "fabric")
+  );
+}
+
+TEST(PlanReload, GeneratedFabricNodeIdIsNotReported) {
+  auto current = makeCandidate(baseConfig());
+  current.relayIdGenerated = true;
+  current.config.peeringMethod = PeeringMethod::MoqPeering;
+  MoqPeeringConfig peering{};
+  peering.nodeId = current.config.relayID;
+  current.config.moqPeering = peering;
+
+  auto candidate = makeCandidate(baseConfig());
+  candidate.relayIdGenerated = true;
+  candidate.config.relayID = "other-generated";
+  candidate.config.peeringMethod = PeeringMethod::MoqPeering;
+  peering.nodeId = candidate.config.relayID;
+  candidate.config.moqPeering = peering;
+
+  EXPECT_THAT(planReload(current, candidate).ignored, IsEmpty());
+}
+
 // --- Existing services ---
 
 TEST(PlanReload, RemovedServicesAreReportedInNameOrder) {
