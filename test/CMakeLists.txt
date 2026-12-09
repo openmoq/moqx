@@ -13,6 +13,10 @@ find_package(Python3 3.9 COMPONENTS Interpreter REQUIRED)
 # intermittently failing macOS builds with "JSON failed parsing".
 set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 
+# Hard limit in seconds for every test. The slowest, relay_pyramid, takes about 14s under ASAN in
+# CI. Without a limit a hung test holds its ctest slot and stalls the run.
+set(MOQX_TEST_TIMEOUT 30)
+
 # moqx_add_gtest(<name> SRCS <sources...> LIBS <link targets...>)
 # Per-test extras (compile definitions, include dirs) go on <name> after the call.
 # moqx_warnings comes with it: test code is first-party code.
@@ -20,7 +24,7 @@ function(moqx_add_gtest name)
   cmake_parse_arguments(ARG "" "" "SRCS;LIBS" ${ARGN})
   add_executable(${name} ${ARG_SRCS})
   target_link_libraries(${name} PRIVATE ${ARG_LIBS} moqx_warnings)
-  gtest_discover_tests(${name})
+  gtest_discover_tests(${name} PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 endfunction()
 
 add_library(moqx_test_utils STATIC
@@ -95,6 +99,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelayTracksTests.cpp
     MoqxRelayTrackStatsTests.cpp
     MoqxRelayStateTests.cpp
+    MoqxRelayActiveTrackTests.cpp
     MoqxRelayRendezvousTests.cpp
     MoqxRelayTestModes.cpp
     MoqxTrackFilterTest.cpp
@@ -108,6 +113,7 @@ moqx_add_gtest(moqx_relay_test
 moqx_add_gtest(moqx_relay_integration_test
   SRCS
     MoqxRelayServerTest.cpp
+    RelayActiveTrackWireTest.cpp
     RelaySessionCloseTest.cpp
     UpstreamProviderTest.cpp
     tls/FizzContextBuilderTest.cpp
@@ -226,7 +232,7 @@ moqx_add_gtest(moqx_logging_test
 # the same ports from test/test_ports.sh, so a RESOURCE_LOCK keeps ctest from
 # running them at the same time.
 function(moqx_add_dual_stack_test name)
-  cmake_parse_arguments(ARG "" "TIMEOUT" "COMMAND;ENVIRONMENT;MOQT_VERSIONS" ${ARGN})
+  cmake_parse_arguments(ARG "" "" "COMMAND;ENVIRONMENT;MOQT_VERSIONS" ${ARGN})
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
   endif()
@@ -247,71 +253,60 @@ function(moqx_add_dual_stack_test name)
       set_tests_properties(${test_name} PROPERTIES
         ENVIRONMENT "${test_env}"
         RESOURCE_LOCK "${name}_ports"
+        TIMEOUT ${MOQX_TEST_TIMEOUT}
       )
-      if(ARG_TIMEOUT)
-        set_tests_properties(${test_name} PROPERTIES TIMEOUT ${ARG_TIMEOUT})
-      endif()
     endforeach()
   endforeach()
 endfunction()
 
 moqx_add_dual_stack_test(relay_chain
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_chain.py $<TARGET_FILE:moqx>
-  TIMEOUT 120
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_hops_cycle
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_hops_cycle.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_pyramid
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_pyramid.py $<TARGET_FILE:moqx>
-  TIMEOUT 120
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_cluster_diamond
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_cluster_diamond.py $<TARGET_FILE:moqx>
-  TIMEOUT 120
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_upstreams
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_upstreams.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_sighup
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_sighup.py $<TARGET_FILE:moqx>
-  TIMEOUT 60
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_reopen_logs
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_reopen_logs.py $<TARGET_FILE:moqx>
-  TIMEOUT 60
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(listener_services
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_listener_services.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(service_routing
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_service_routing.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -326,7 +321,7 @@ foreach(version 16 18 22)
     COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_qmux_relay.sh $<TARGET_FILE:moqx>
   )
   set_tests_properties(${test_name} PROPERTIES
-    TIMEOUT 60
+    TIMEOUT ${MOQX_TEST_TIMEOUT}
     SKIP_RETURN_CODE 77
     ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR};MOQ_HARNESS_MOQT_VERSION=${version}"
     RESOURCE_LOCK qmux_relay_ports
@@ -340,12 +335,13 @@ add_test(
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_issue_es256.py
     $<TARGET_FILE:moqx-issuer> ${OPENSSL_PROGRAM}
 )
-set_tests_properties(issue_es256 PROPERTIES TIMEOUT 30)
+set_tests_properties(issue_es256 PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 add_test(
   NAME validate_config
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
 )
+set_tests_properties(validate_config PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 moqx_add_dual_stack_test(admin_info_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_info.sh $<TARGET_FILE:moqx>

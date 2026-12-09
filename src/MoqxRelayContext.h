@@ -171,6 +171,8 @@ public:
     std::string service;
     moxygen::FullTrackName ftn;
     stats::TrackCounters counters;
+    size_t cachedBytes{0};
+    bool active{false}; // matches the service's active_tracks
   };
 
   struct TrackMetricsResult {

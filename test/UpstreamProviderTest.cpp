@@ -1066,7 +1066,7 @@ protected:
         );
     MoQIntegrationTestFixture::SetUp();
 
-    relay_ = std::make_shared<MoqxRelay>(config::CacheConfig{.maxCachedTracks = 0});
+    relay_ = std::make_shared<MoqxRelay>(MoqxRelay::Config{.cache = {.maxCachedTracks = 0}});
     relay_->setAllowedNamespacePrefix(TrackNamespace{}); // allow all namespaces
     peering_ = std::make_unique<MoqtRelayBackend>(
         relay_,
@@ -1452,7 +1452,7 @@ TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstream) {
           {.caCertFile = "/nonexistent/ca.pem"}
       ),
   };
-  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  auto relay = std::make_shared<MoqxRelay>(MoqxRelay::Config{});
   try {
     MoqtRelayBackend backend(relay, service, /*hopID=*/std::nullopt);
     FAIL() << "expected the constructor to throw";
@@ -1464,7 +1464,7 @@ TEST(MoqtRelayBackendTest, ConstructorReportsABadCAAndNamesTheUpstream) {
 }
 
 TEST(MoqtRelayBackendTest, ConstructorAcceptsTheLegacySingleUpstreamAndNone) {
-  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  auto relay = std::make_shared<MoqxRelay>(MoqxRelay::Config{});
   config::ServiceConfig service;
   EXPECT_NO_THROW(MoqtRelayBackend(relay, service, /*hopID=*/std::nullopt));
 

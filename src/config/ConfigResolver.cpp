@@ -669,17 +669,16 @@ void validateAuth(
   }
 }
 
-AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::AnonymousScope& scope) {
+// Fills the namespace and track fields shared by AnonymousScope and ActiveTrackRule.
+template <typename Out>
+void resolveTrackScope(
+    const std::optional<ParsedAuthConfig::AnonymousScope::NamespaceMatch>& nsMatch,
+    const std::optional<ParsedAuthConfig::AnonymousScope::TrackMatch>& trackMatch,
+    Out& out
+) {
   using Parsed = ParsedAuthConfig::AnonymousScope;
   using MatchMode = auth::MatchRuleType;
 
-  AuthConfig::AnonymousScope out;
-  // Resolution runs only on validated input; every name canonicalizes.
-  for (const auto& name : scope.actions.value()) {
-    out.actions.push_back(*auth::canonicalAction(name));
-  }
-
-  const auto& nsMatch = scope.namespace_match.value();
   if (nsMatch.has_value()) {
     nsMatch->visit([&](const auto& alt) {
       using N = std::decay_t<decltype(alt)>;
@@ -699,7 +698,6 @@ AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::Anonymo
     });
   }
 
-  const auto& trackMatch = scope.track_match.value();
   if (trackMatch.has_value()) {
     trackMatch->visit([&](const auto& alt) {
       using T = std::decay_t<decltype(alt)>;
@@ -718,8 +716,30 @@ AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::Anonymo
       }
     });
   }
+}
 
+AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::AnonymousScope& scope) {
+  AuthConfig::AnonymousScope out;
+  // Resolution runs only on validated input; every name canonicalizes.
+  for (const auto& name : scope.actions.value()) {
+    out.actions.push_back(*auth::canonicalAction(name));
+  }
+  resolveTrackScope(scope.namespace_match.value(), scope.track_match.value(), out);
   return out;
+}
+
+std::vector<ActiveTrackRule> resolveActiveTracks(const ParsedServiceConfig& svc) {
+  std::vector<ActiveTrackRule> rules;
+  if (const auto& parsed = svc.active_tracks.value()) {
+    for (const auto& entry : *parsed) {
+      resolveTrackScope(
+          entry.namespace_match.value(),
+          entry.track_match.value(),
+          rules.emplace_back()
+      );
+    }
+  }
+  return rules;
 }
 
 AuthConfig resolveAuth(const std::optional<ParsedAuthConfig>& parsed) {
@@ -1658,6 +1678,7 @@ ServiceConfig resolveService(
       .upstreams = std::move(upstreams),
       .maxSubscriptionBufferKb = maxSubscriptionBufferKb,
       .accessLog = std::move(accessLog),
+      .activeTracks = resolveActiveTracks(svc),
   };
 }
 

@@ -18,9 +18,12 @@ namespace openmoq::moqx::test {
 TEST_P(MoQRelayTest, AllowedNamespacePrefix) {
   // This just verifies the relay can be constructed with a namespace prefix
   // More detailed testing requires full session setup
-  auto relay2 = std::make_shared<MoqxRelay>(config::CacheConfig{
-      .maxCachedTracks = openmoq::moqx::kDefaultMaxCachedTracks,
-      .maxCachedGroupsPerTrack = openmoq::moqx::kDefaultMaxCachedGroupsPerTrack,
+  auto relay2 = std::make_shared<MoqxRelay>(MoqxRelay::Config{
+      .cache =
+          {
+              .maxCachedTracks = openmoq::moqx::kDefaultMaxCachedTracks,
+              .maxCachedGroupsPerTrack = openmoq::moqx::kDefaultMaxCachedGroupsPerTrack,
+          },
   });
   relay2->setAllowedNamespacePrefix(kTestNamespace);
   EXPECT_NE(relay2, nullptr);
@@ -855,6 +858,17 @@ TEST_P(MoQRelayTest, SubscribeOkLargestReachesCache) {
   removeSession(fetchSession);
   removeSession(publisherSession);
   driveIfMultiThread();
+}
+
+// The relay frees its cache after the registry entries whose writebacks update it.
+TEST_P(MoQRelayTest, RelayDestroyedWithACachedTrackStillRegistered) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10});
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+  auto publisherSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, makePublishHandle()), nullptr);
+  driveIfMultiThread();
+  // No removeSession: TearDown destroys the relay with the track still registered.
 }
 
 // A SUBSCRIBE_OK that arrives after a reconnect replaced its entry leaves the

@@ -172,7 +172,7 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
           : nullptr;
   auto* evb = relayThread ? relayThread->getEventBase() : nullptr;
   auto relay = std::make_shared<MoqxRelay>(
-      svc.cache,
+      MoqxRelay::Config{.cache = svc.cache, .activeTracks = svc.activeTracks},
       relayID_,
       evb ? std::make_shared<moxygen::MoQFollyExecutorImpl>(evb) : nullptr,
       useLocalForwarders_ && evb != nullptr,
@@ -591,23 +591,39 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
   }
 
   // A service with no matches would cost one executor hop per thread for an
-  // empty result, so it contributes no task and no name.
-  std::vector<std::string> counted;
+  // empty result, so it contributes no task.
+  std::vector<size_t> counted; // indices into services
   std::vector<folly::coro::Task<stats::TrackCountersMap>> countTasks;
   counted.reserve(services.size());
   countTasks.reserve(services.size());
   for (size_t i = 0; i < services.size(); ++i) {
-    if (matches[i].keys.empty()) {
+    if (matches[i].tracks.empty()) {
       continue;
     }
-    counted.push_back(services[i].name);
-    countTasks.push_back(services[i].relay->trackStatsRegistry().aggregateAsync(matches[i].keys));
+    std::vector<FullTrackName> keys;
+    keys.reserve(matches[i].tracks.size());
+    for (const auto& track : matches[i].tracks) {
+      keys.push_back(track.ftn);
+    }
+    counted.push_back(i);
+    countTasks.push_back(services[i].relay->trackStatsRegistry().aggregateAsync(std::move(keys)));
   }
 
+  // Only tracks with counters are reported.
   auto counters = co_await folly::coro::collectAllRange(std::move(countTasks));
   for (size_t i = 0; i < counted.size(); ++i) {
-    for (auto& [ftn, trackCounters] : counters[i]) {
-      result.tracks.push_back({counted[i], ftn, trackCounters});
+    for (const auto& track : matches[counted[i]].tracks) {
+      auto trackCounters = counters[i].find(track.ftn);
+      if (trackCounters == counters[i].end()) {
+        continue;
+      }
+      result.tracks.push_back(
+          {services[counted[i]].name,
+           track.ftn,
+           trackCounters->second,
+           track.cachedBytes,
+           track.active}
+      );
     }
   }
   co_return result;

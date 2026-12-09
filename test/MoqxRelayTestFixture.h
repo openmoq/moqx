@@ -336,6 +336,11 @@ protected:
   // Use this instead of constructing relay_ directly in tests that need a custom relay.
   void
   resetRelay(config::CacheConfig cache, const std::string& relayID = "", uint64_t relayHopID = 0);
+  void resetRelay(
+      MoqxRelay::Config relayConfig,
+      const std::string& relayID = "",
+      uint64_t relayHopID = 0
+  );
 
   // An extra OS thread plus the MoQExecutor wrapping it, for a session off exec_.
   struct AuxExec {

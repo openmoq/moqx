@@ -1,0 +1,1 @@
+- The relay could crash at shutdown if a cached track was still registered. ([#1122](https://github.com/openmoq/moqx/pull/1122))

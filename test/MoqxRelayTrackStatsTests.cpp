@@ -215,16 +215,16 @@ TEST_P(MoQRelayTrackStatsTest, MatchTracksFiltersAndReportsTruncation) {
   verifyOnRelayExec([&] {
     auto all = relay_->matchTracks(kTestNamespace, nullptr, 10);
     EXPECT_EQ(all.matched, 2);
-    EXPECT_EQ(all.keys.size(), 2);
+    EXPECT_EQ(all.tracks.size(), 2);
 
     auto exact = relay_->matchTracks(kTestNamespace, &kTestTrackName.trackName, 10);
     EXPECT_EQ(exact.matched, 1);
-    ASSERT_EQ(exact.keys.size(), 1);
-    EXPECT_EQ(exact.keys[0], kTestTrackName);
+    ASSERT_EQ(exact.tracks.size(), 1);
+    EXPECT_EQ(exact.tracks[0].ftn, kTestTrackName);
 
     auto limited = relay_->matchTracks(kTestNamespace, nullptr, 1);
     EXPECT_EQ(limited.matched, 2);
-    EXPECT_EQ(limited.keys.size(), 1);
+    EXPECT_EQ(limited.tracks.size(), 1);
 
     const TrackNamespace unrelated{{"test", "other"}};
     EXPECT_EQ(relay_->matchTracks(unrelated, nullptr, 10).matched, 0);
