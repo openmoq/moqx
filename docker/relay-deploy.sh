@@ -114,15 +114,32 @@ for c in moqx logmon; do
 done
 
 # Follow the old relay's log through shutdown, by ID so a late follower cannot
-# attach to the new relay; it is printed after the new relay answers.
+# attach to the new relay; it is reported once the new relay answers or fails.
 since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
 stoplog=$(mktemp)
+follower=
+trap 'rm -f "$stoplog"; [ -z "$follower" ] || kill "$follower" 2>/dev/null || true' EXIT
 if old_id=$(docker container inspect -f '{{.Id}}' moqx 2>/dev/null); then
   docker logs --follow --since "$since" "$old_id" > "$stoplog" 2>&1 &
+  follower=$!
 fi
 
 echo "==> Recreating relay on ${DOMAIN}:${RELAY_PORT}..."
 docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate moqx
+
+# Old relay: time from SIGTERM to exit, exit code, and its log from the stop.
+report_old_relay() {
+  [ -z "$follower" ] || wait "$follower" || true
+  read -r stop_ms rc < <(docker events --since "$since" --until "$(date +%s.%N)" \
+    --filter container=moqx --filter event=kill --filter event=die \
+    --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "exitCode"}}' |
+    awk '$2 == "kill" && !t { t = $1 } $2 == "die" { printf "%s %s\n", (t ? int(($1 - t) / 1e6) : "?"), $3; exit }') || true
+  if [ -n "${rc:-}" ]; then
+    echo "==> Old relay stopped in ${stop_ms} ms, exit code ${rc}. Its log from the stop:"
+    awk '/Received signal/ { on = 1 } on && n++ < 20' "$stoplog"
+    [ "$rc" != 137 ] || echo "::warning::Relay was killed at the end of stop_grace_period"
+  fi
+}
 
 # Recreate the other services so edits to their mounted files apply; nginx must
 # restart after the relay, since it resolves moqx's address only at startup.
@@ -139,24 +156,13 @@ for i in $(seq 1 30); do
   if [ "$i" -eq 30 ]; then
     echo "::error::Admin endpoint did not respond within 30s"
     docker compose logs moqx
+    report_old_relay || true
     recreate_others || true
     exit 1
   fi
 done
 echo "==> Relay running: $(curl -sf http://127.0.0.1:${ADMIN_PORT}/info)"
-
-# Old relay: time from SIGTERM to exit, exit code, and its log from the stop.
-wait
-read -r stop_ms rc < <(docker events --since "$since" --until "$(date +%s.%N)" \
-  --filter container=moqx --filter event=kill --filter event=die \
-  --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "exitCode"}}' |
-  awk '$2 == "kill" && !t { t = $1 } $2 == "die" { printf "%s %s\n", (t ? int(($1 - t) / 1e6) : "?"), $3; exit }') || true
-if [ -n "${rc:-}" ]; then
-  echo "==> Old relay stopped in ${stop_ms} ms, exit code ${rc}. Its log from the stop:"
-  awk '/Received signal/ { on = 1 } on && n++ < 20' "$stoplog"
-  [ "$rc" != 137 ] || echo "::warning::Relay was killed at the end of stop_grace_period"
-fi
-rm -f "$stoplog"
+report_old_relay
 
 # ── other services ───────────────────────────────────────────────────────────
 recreate_others
