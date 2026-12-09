@@ -99,6 +99,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelayTracksTests.cpp
     MoqxRelayTrackStatsTests.cpp
     MoqxRelayStateTests.cpp
+    MoqxRelayActiveTrackTests.cpp
     MoqxRelayRendezvousTests.cpp
     MoqxRelayTestModes.cpp
     MoqxTrackFilterTest.cpp
@@ -112,6 +113,7 @@ moqx_add_gtest(moqx_relay_test
 moqx_add_gtest(moqx_relay_integration_test
   SRCS
     MoqxRelayServerTest.cpp
+    RelayActiveTrackWireTest.cpp
     RelaySessionCloseTest.cpp
     UpstreamProviderTest.cpp
     tls/FizzContextBuilderTest.cpp

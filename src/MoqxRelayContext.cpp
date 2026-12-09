@@ -172,7 +172,7 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
           : nullptr;
   auto* evb = relayThread ? relayThread->getEventBase() : nullptr;
   auto relay = std::make_shared<MoqxRelay>(
-      svc.cache,
+      MoqxRelay::Config{.cache = svc.cache, .activeTracks = svc.activeTracks},
       relayID_,
       evb ? std::make_shared<moxygen::MoQFollyExecutorImpl>(evb) : nullptr,
       useLocalForwarders_ && evb != nullptr,
@@ -618,7 +618,11 @@ folly::coro::Task<MoqxRelayContext::TrackMetricsResult> MoqxRelayContext::aggreg
         continue;
       }
       result.tracks.push_back(
-          {services[counted[i]].name, track.ftn, trackCounters->second, track.cachedBytes}
+          {services[counted[i]].name,
+           track.ftn,
+           trackCounters->second,
+           track.cachedBytes,
+           track.active}
       );
     }
   }

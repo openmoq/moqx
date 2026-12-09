@@ -76,6 +76,21 @@ TEST(TrackMetricsFormatTest, EmitsCachedBytes) {
   );
 }
 
+TEST(TrackMetricsFormatTest, EmitsActive) {
+  auto result = makeResult({}, "svc");
+  EXPECT_NE(
+      format(result).find("moqx_track_active{service=\"svc\",namespace=\"ns\",track=\"track\"} 0\n"
+      ),
+      std::string::npos
+  );
+  result.tracks[0].active = true;
+  EXPECT_NE(
+      format(result).find("moqx_track_active{service=\"svc\",namespace=\"ns\",track=\"track\"} 1\n"
+      ),
+      std::string::npos
+  );
+}
+
 // Prometheus expresses time in seconds, so millisecond resolution has to be a
 // fraction rather than a different unit or a renamed metric.
 TEST(TrackMetricsFormatTest, TimestampsCarryMillisecondFraction) {

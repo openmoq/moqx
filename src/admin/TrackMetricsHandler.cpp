@@ -167,6 +167,9 @@ formatTrackMetrics(const MoqxRelayContext::TrackMetricsResult& result, bool omit
   gauge("moqx_track_subscribers", "Current downstream subscribers", [](const Entry& t) {
     return t.counters.subscribers;
   });
+  gauge("moqx_track_active", "1 if the track matches active_tracks, else 0", [](const Entry& t) {
+    return t.active ? 1 : 0;
+  });
   gauge("moqx_track_cached_bytes", "Object payload bytes held in the cache", [](const Entry& t) {
     return t.cachedBytes;
   });

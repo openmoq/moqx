@@ -253,6 +253,7 @@ say — are rejected with 400 rather than silently matching something else.
 | `moqx_track_datagrams_sent_total` | counter | Objects delivered as datagrams, summed over subscribers |
 | `moqx_track_bytes_sent_total` | counter | Object payload bytes delivered, summed over subscribers |
 | `moqx_track_subscribers` | gauge | Current downstream subscribers |
+| `moqx_track_active` | gauge | 1 if the track matches [`active_tracks`](config.md#active-tracks), else 0 |
 | `moqx_track_cached_bytes` | gauge | Object payload bytes held in the cache |
 | `moqx_track_publish_start_timestamp_seconds` | gauge | Unix time the relay first saw the track |
 | `moqx_track_last_object_timestamp_seconds` | gauge | Unix time of the most recent ingested object |
