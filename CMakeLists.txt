@@ -350,6 +350,24 @@ add_library(moqx_warnings INTERFACE)
 target_compile_options(moqx_warnings INTERFACE
   -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 
+# --- moq-fabric ---
+# moq-fabric fetches its own picoquic unless a picoquic-core target exists, and
+# builds spdlog on an external fmt when fmt::fmt exists. Both come from the
+# moxygen install, so the binary carries one picoquic and one fmt.
+find_package(fmt CONFIG REQUIRED)
+find_package(picoquic CONFIG REQUIRED)
+add_library(picoquic-core ALIAS picoquic::picoquic-core)
+message(STATUS "moq-fabric: fmt ${fmt_VERSION} from ${fmt_DIR}, picoquic from ${picoquic_DIR}")
+CPMAddPackage(
+  NAME moq-fabric
+  GITHUB_REPOSITORY ${MOQ_FABRIC_REPOSITORY}
+  GIT_TAG ${MOQ_FABRIC_REV}
+  EXCLUDE_FROM_ALL YES
+  OPTIONS
+    "MOQ_FABRIC_BUILD_TESTS OFF"
+    "MOQ_FABRIC_BUILD_EXAMPLES OFF"
+)
+
 # --- Cache library (forked from moxygen) ---
 
 add_library(moqx_cache STATIC
@@ -498,6 +516,7 @@ target_link_libraries(moqx_core PUBLIC
   moqx_access_log_format
   moqx_cache
   moqx_hmac_key
+  moq::fabric
   moqx_config
   moxygen::moxygen_relay_moq_forwarder
   moxygen::moxygen_moq_relay_session
