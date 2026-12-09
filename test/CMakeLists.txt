@@ -206,11 +206,15 @@ moqx_add_gtest(moqx_config_test
     config/ConfigResolverTest.cpp
     config/ConfigSerializerTest.cpp
     config/LoaderTest.cpp
+    config/PeerEndpointTest.cpp
     config/Pkcs12Test.cpp
   LIBS moqx_config_loader OpenSSL::Crypto moqx_test_main GTest::gmock
 )
 set_source_files_properties(config/LoaderTest.cpp PROPERTIES COMPILE_DEFINITIONS
   "CONFIG_EXAMPLE_PATH=\"${PROJECT_SOURCE_DIR}/config.example.yaml\";CONFIG_SCHEMA_PATH=\"${PROJECT_SOURCE_DIR}/config.schema.json\""
+)
+set_source_files_properties(config/ConfigResolverTest.cpp PROPERTIES COMPILE_DEFINITIONS
+  "FABRIC_TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/config/fabric\""
 )
 
 moqx_add_gtest(moqx_logging_test

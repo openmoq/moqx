@@ -44,11 +44,9 @@ void diffGlobals(
   const Config& candidateConfig = candidate.config;
   // A new Config field fails to compile here: decide whether reload can apply it, then compare
   // it below. Services are diffed separately.
-  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, peeringMethod, fabric] =
+  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric] =
       currentResolved.config;
   (void)services;
-  // Derived from which of cluster and fabric is set, so the comparisons below report it.
-  (void)peeringMethod;
 
   if (!sameElements(listeners, candidateConfig.listeners)) {
     ignored.push_back({"listeners", "requires restart"});

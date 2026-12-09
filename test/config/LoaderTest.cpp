@@ -805,29 +805,6 @@ fabric:
   EXPECT_EQ(cfg.fabric.value()->node_type.value()->str(), "via");
 }
 
-TEST(ConfigLoader, PeeringMethodKeyRejected) {
-  TempYamlFile yaml(R"(
-listeners:
-  - name: main
-    udp:
-      socket:
-        address: "::"
-        port: 9668
-    tls:
-      insecure: true
-    endpoint: "/moq-relay"
-services:
-  default:
-    match:
-      - authority: {any: true}
-        path: {prefix: "/"}
-peering:
-  method: fabric
-)");
-
-  EXPECT_THROW(loadConfig(yaml.path(), /*strict=*/true), std::runtime_error);
-}
-
 #ifdef CONFIG_SCHEMA_PATH
 TEST(ConfigSchema, CommittedSchemaIsCurrent) {
   std::ifstream file(CONFIG_SCHEMA_PATH);

@@ -535,6 +535,7 @@ target_link_libraries(moqx_core PUBLIC moqx_version)
 
 add_library(moqx_config STATIC
   src/config/ConfigDiff.cpp
+  src/config/PeerEndpoint.cpp
 )
 
 target_include_directories(moqx_config
@@ -545,6 +546,8 @@ target_include_directories(moqx_config
 target_link_libraries(moqx_config PUBLIC
   Folly::folly_network_address
   Folly::folly_container_detail_f14_hash_detail
+  Folly::folly_conv
+  Folly::folly_string
 )
 
 target_link_libraries(moqx_config PRIVATE moqx_warnings)
@@ -575,11 +578,13 @@ target_link_libraries(moqx_config_loader PUBLIC
 
 # PKCS#12 transcode (Pkcs12.cpp) + OPENSSL_cleanse in ConfigResolver.cpp;
 # folly cert utils supplies OpenSSLCertUtils::pemEncode.
+# fizz loads the fabric certificate and key the way listeners do.
 # proxygen's URL parser checks OTLP endpoints.
 target_link_libraries(moqx_config_loader PRIVATE
   moqx_access_log_format
   OpenSSL::Crypto
   Folly::folly_ssl_openssl_cert_utils
+  fizz::fizz
   proxygen::proxygen_utils_parse_url
 )
 

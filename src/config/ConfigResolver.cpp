@@ -13,22 +13,20 @@
 #include <iomanip>
 #include <map>
 #include <random>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
+#include <fizz/backend/openssl/certificate/CertUtils.h>
 #include <folly/FileUtil.h>
 #include <folly/ScopeGuard.h>
 #include <folly/SocketAddress.h>
 #include <folly/String.h>
 
-#include <openssl/bio.h>
 #include <openssl/crypto.h>
-#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
-#include <openssl/pem.h>
-#include <openssl/x509.h>
 #include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
@@ -1687,143 +1685,50 @@ ServiceConfig resolveService(
   };
 }
 
-struct BioDelete {
-  void operator()(BIO* bio) const { BIO_free(bio); }
-};
-struct X509Delete {
-  void operator()(X509* cert) const { X509_free(cert); }
-};
-struct PKeyDelete {
-  void operator()(EVP_PKEY* key) const { EVP_PKEY_free(key); }
-};
-
-std::string opensslError() {
-  char buf[256];
-  unsigned long err = ERR_get_error();
-  ERR_clear_error();
-  if (err == 0) {
-    return "unreadable PEM";
-  }
-  ERR_error_string_n(err, buf, sizeof(buf));
-  return buf;
-}
-
-// A null PEM password callback prompts on the terminal. Returning -1 rejects an
-// encrypted key without asking for a password. An unencrypted key never calls it.
-int rejectEncryptedPemKey(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {
-  return -1;
-}
-
-// Reads the certificate and key only to check them, then frees both. The key
-// bytes are not copied into a std::string and are not logged.
-void validateFabricMaterial(
-    const std::string& certPath,
-    const std::string& keyPath,
+// Loads the certificate and key the way listeners do (tls/ReloadableCertManager.cpp), so a
+// fabric identity that loads here also loads in a TLS stack.
+void validateFabricTls(
+    const ParsedFabricTlsConfig& tls,
     std::vector<std::string>& errors,
     std::vector<std::string>& warnings
 ) {
-  auto rejectPath = [](const std::string& path) -> std::optional<std::string> {
-    if (path.empty() || path.size() > 4096 || path.find('\n') != std::string::npos ||
-        path.find('\r') != std::string::npos) {
-      return std::string("path is empty or contains a newline");
-    }
-    return std::nullopt;
-  };
-  if (auto problem = rejectPath(certPath)) {
-    errors.push_back("fabric.tls.cert_file: " + *problem);
-    return;
-  }
-  if (auto problem = rejectPath(keyPath)) {
-    errors.push_back("fabric.tls.key_file: " + *problem);
-    return;
-  }
-
-  auto checkRegular = [&](const std::string& path, const char* field) -> bool {
-    std::error_code ec;
-    const auto st = std::filesystem::status(path, ec);
-    if (ec || !std::filesystem::exists(st)) {
-      errors.push_back(std::string(field) + ": file does not exist");
+  constexpr size_t kMaxPemFileBytes = 1024 * 1024;
+  const auto& certPath = tls.cert_file.value();
+  const auto& keyPath = tls.key_file.value();
+  std::string certPem;
+  std::string keyPem;
+  auto read = [&](const std::string& path, std::string& out, std::string_view field) {
+    // One byte past the cap tells a file that fits from a longer one.
+    if (!folly::readFile(path.c_str(), out, kMaxPemFileBytes + 1)) {
+      errors.push_back(std::string(field) + ": failed to read '" + path + "'");
       return false;
     }
-    if (!std::filesystem::is_regular_file(st)) {
-      errors.push_back(std::string(field) + ": not a regular file");
-      return false;
-    }
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec || size == 0 || size > 1024 * 1024) {
-      errors.push_back(std::string(field) + ": file must be between 1 byte and 1MB");
+    if (out.empty() || out.size() > kMaxPemFileBytes) {
+      errors.push_back(std::string(field) + ": '" + path + "' must be between 1 byte and 1MB");
       return false;
     }
     return true;
   };
-  if (!checkRegular(certPath, "fabric.tls.cert_file") ||
-      !checkRegular(keyPath, "fabric.tls.key_file")) {
+  if (!read(certPath, certPem, "fabric.tls.cert_file") ||
+      !read(keyPath, keyPem, "fabric.tls.key_file")) {
     return;
   }
 
-  std::unique_ptr<BIO, BioDelete> certBio(BIO_new_file(certPath.c_str(), "r"));
-  std::unique_ptr<X509, X509Delete> cert(
-      certBio ? PEM_read_bio_X509(certBio.get(), nullptr, nullptr, nullptr) : nullptr
-  );
-  if (!cert) {
-    errors.push_back("fabric.tls.cert_file: not a PEM certificate (" + opensslError() + ")");
-    return;
-  }
-  ERR_clear_error();
-
-  const ASN1_TIME* notBefore = X509_get0_notBefore(cert.get());
-  const ASN1_TIME* notAfter = X509_get0_notAfter(cert.get());
-  if (!notBefore || X509_cmp_current_time(notBefore) > 0) {
-    errors.push_back("fabric.tls.cert_file: certificate is not yet valid");
-  }
-  if (!notAfter || X509_cmp_current_time(notAfter) < 0) {
-    errors.push_back("fabric.tls.cert_file: certificate is expired");
-  }
-
-  // The signature NID does not name the digest for every algorithm. ECDSA with SHA-1 is
-  // NID_ecdsa_with_SHA1, which is neither NID_sha1 nor NID_sha1WithRSAEncryption.
-  int digest = NID_undef;
-  const bool haveDigest =
-      X509_get_signature_info(cert.get(), &digest, nullptr, nullptr, nullptr) == 1;
-  const int signature = X509_get_signature_nid(cert.get());
-  const bool weakDigest = haveDigest && (digest == NID_sha1 || digest == NID_md5);
-  const bool weakAlgorithm = signature == NID_md5WithRSAEncryption ||
-                             signature == NID_sha1WithRSAEncryption || signature == NID_md5 ||
-                             signature == NID_sha1 || signature == NID_ecdsa_with_SHA1;
-  if (weakDigest || weakAlgorithm) {
-    errors.push_back("fabric.tls.cert_file: certificate signature uses MD5 or SHA-1");
-  }
-
-  std::unique_ptr<EVP_PKEY, PKeyDelete> publicKey(X509_get_pubkey(cert.get()));
-  if (!publicKey) {
-    errors.push_back("fabric.tls.cert_file: certificate has no public key");
-  } else {
-    const int baseId = EVP_PKEY_get_base_id(publicKey.get());
-    const int bits = EVP_PKEY_get_bits(publicKey.get());
-    if (baseId == EVP_PKEY_RSA && bits < 2048) {
-      errors.push_back("fabric.tls.cert_file: RSA key is shorter than 2048 bits");
-    } else if (baseId == EVP_PKEY_EC && bits < 256) {
-      errors.push_back("fabric.tls.cert_file: EC key is shorter than 256 bits");
-    } else if (baseId != EVP_PKEY_RSA && baseId != EVP_PKEY_EC) {
-      errors.push_back("fabric.tls.cert_file: public key must be RSA or EC");
-    }
-  }
-
-  std::unique_ptr<BIO, BioDelete> keyBio(BIO_new_file(keyPath.c_str(), "r"));
-  std::unique_ptr<EVP_PKEY, PKeyDelete> privateKey(
-      keyBio ? PEM_read_bio_PrivateKey(keyBio.get(), nullptr, rejectEncryptedPemKey, nullptr)
-             : nullptr
-  );
-  if (!privateKey) {
+  std::unique_ptr<fizz::SelfCert> cert;
+  fizz::Error err;
+  // An explicit empty password: with none, OpenSSL prompts on a terminal for an encrypted key.
+  if (fizz::openssl::CertUtils::makeSelfCert(
+          cert,
+          err,
+          std::move(certPem),
+          std::move(keyPem),
+          std::string()
+      ) == fizz::Status::Fail) {
     errors.push_back(
-        "fabric.tls.key_file: key is encrypted or not a PEM private key (" + opensslError() + ")"
+        "fabric.tls: invalid certificate or private key; the key must be unencrypted PEM and "
+        "match the certificate"
     );
     return;
-  }
-  ERR_clear_error();
-  if (X509_check_private_key(cert.get(), privateKey.get()) != 1) {
-    errors.push_back("fabric.tls.key_file: private key does not match the certificate");
-    ERR_clear_error();
   }
 
   std::error_code ec;
@@ -1840,14 +1745,6 @@ void validateFabricMaterial(
   }
 }
 
-bool nodeIdOk(const std::string& id, std::vector<std::string>& errors) {
-  if (auto problem = validateNodeId(id)) {
-    errors.push_back("fabric.node_id: " + *problem);
-    return false;
-  }
-  return true;
-}
-
 void validateFabric(
     const ParsedConfig& config,
     const ParsedFabricConfig& parsed,
@@ -1855,14 +1752,16 @@ void validateFabric(
     std::vector<std::string>& warnings
 ) {
   if (const auto& nodeId = parsed.node_id.value()) {
-    nodeIdOk(*nodeId, errors);
+    if (auto problem = validateNodeId(*nodeId)) {
+      errors.push_back("fabric.node_id: " + *problem);
+    }
   } else if (const auto& relayId = config.relay_id.value()) {
     if (auto problem = validateNodeId(*relayId)) {
       errors.push_back("relay_id is used as the moq-fabric node_id: " + *problem);
     }
   }
 
-  const uint16_t listenPort = parsed.listen_port.value().value_or(33434);
+  const uint16_t listenPort = parsed.listen_port.value().value_or(kFabricDefaultListenPort);
   if (listenPort == 0) {
     errors.push_back("fabric.listen_port must be from 1 to 65535");
   } else {
@@ -1877,8 +1776,10 @@ void validateFabric(
   }
 
   if (const auto& interval = parsed.check_interval_ms.value()) {
-    if (*interval < 2000) {
-      errors.push_back("fabric.check_interval_ms must be at least 2000");
+    if (*interval < kFabricMinCheckIntervalMs) {
+      errors.push_back(
+          "fabric.check_interval_ms must be at least " + std::to_string(kFabricMinCheckIntervalMs)
+      );
     }
   }
   if (const auto& queue = parsed.init_queue_size.value()) {
@@ -1887,41 +1788,38 @@ void validateFabric(
     }
   }
 
-  std::unordered_set<std::string> seen;
-  const auto& peers = parsed.peers.value();
-  if (peers && peers->size() > 128) {
-    errors.push_back("fabric.peers is limited to 128 entries");
-  }
-  if (peers) {
+  if (const auto& peers = parsed.peers.value()) {
+    if (peers->size() > kFabricMaxPeers) {
+      errors.push_back(
+          "fabric.peers is limited to " + std::to_string(kFabricMaxPeers) + " entries"
+      );
+    }
+    std::set<PeerEndpoint> seen;
     for (size_t i = 0; i < peers->size(); ++i) {
       const auto& peer = (*peers)[i];
       const std::string label = "fabric.peers[" + std::to_string(i) + "]";
-      std::string host;
-      if (auto problem = normalizePeerHost(peer.host.value(), host)) {
-        errors.push_back(label + ": " + *problem);
+      auto host = normalizePeerHost(peer.host.value());
+      if (!host) {
+        errors.push_back(label + ": " + host.error());
         continue;
       }
-      const auto port = peer.port.value();
-      if (auto problem = validatePeerPort(port)) {
-        errors.push_back(label + ": " + *problem);
+      const PeerEndpoint endpoint{.host = std::move(*host), .port = peer.port.value()};
+      if (endpoint.port == 0) {
+        errors.push_back(label + ": peer port must be from 1 to 65535");
         continue;
       }
-      if ((host == "127.0.0.1" || host == "::1" || host == "localhost") && port == listenPort) {
+      if (isLoopbackHost(endpoint.host) && endpoint.port == listenPort) {
         errors.push_back(label + " dials this node's own listen port");
       }
-      const std::string key = host + "\n" + std::to_string(port);
-      if (!seen.insert(key).second) {
-        errors.push_back(label + " duplicates " + host + ":" + std::to_string(port));
+      if (!seen.insert(endpoint).second) {
+        errors.push_back(
+            label + " duplicates " + endpoint.host + ":" + std::to_string(endpoint.port)
+        );
       }
     }
   }
 
-  validateFabricMaterial(
-      parsed.tls.value().cert_file.value(),
-      parsed.tls.value().key_file.value(),
-      errors,
-      warnings
-  );
+  validateFabricTls(parsed.tls.value(), errors, warnings);
 
   std::vector<std::string> upstreamServices;
   for (const auto& [name, svc] : config.services.value()) {
@@ -1930,15 +1828,11 @@ void validateFabric(
     }
   }
   if (!upstreamServices.empty()) {
-    warnings.push_back(
-        "fabric is set, so service upstreams are not dialed (" +
-        folly::join(", ", upstreamServices) + ")"
+    errors.push_back(
+        "fabric cannot be combined with service upstreams; remove upstream from " +
+        folly::join(", ", upstreamServices) + " or remove the fabric block"
     );
   }
-}
-
-PeeringMethod peeringMethodOf(const ParsedConfig& config) {
-  return config.fabric.value() ? PeeringMethod::Fabric : PeeringMethod::Cluster;
 }
 
 void validatePeeringSelection(
@@ -1950,8 +1844,7 @@ void validatePeeringSelection(
     return;
   }
   if (config.cluster.value()) {
-    errors.push_back("cluster and fabric are both set. Only one peering method is used: remove "
-                     "one of the two blocks");
+    errors.push_back("cluster and fabric are both set; remove one of the two blocks");
   }
   validateFabric(config, *config.fabric.value(), errors, warnings);
 }
@@ -1970,29 +1863,28 @@ FabricNodeType resolveNodeType(const ParsedFabricConfig& parsed) {
   return FabricNodeType::Edge;
 }
 
+// Runs after validateFabric has accepted every peer host.
 FabricConfig resolveFabric(const ParsedFabricConfig& parsed, const std::string& relayID) {
   FabricConfig resolved;
   resolved.nodeId = parsed.node_id.value().value_or(relayID);
   resolved.nodeType = resolveNodeType(parsed);
-  resolved.nodeMetric = parsed.node_metric.value().value_or(100);
-  resolved.listenPort = parsed.listen_port.value().value_or(33434);
-  resolved.objectTtlMs = parsed.object_ttl_ms.value().value_or(5000);
-  resolved.checkIntervalMs = parsed.check_interval_ms.value().value_or(5000);
-  resolved.initQueueSize = parsed.init_queue_size.value().value_or(5000);
+  resolved.nodeMetric = parsed.node_metric.value().value_or(kFabricDefaultNodeMetric);
+  resolved.listenPort = parsed.listen_port.value().value_or(kFabricDefaultListenPort);
+  resolved.objectTtlMs = parsed.object_ttl_ms.value().value_or(kFabricDefaultObjectTtlMs);
+  resolved.checkIntervalMs =
+      parsed.check_interval_ms.value().value_or(kFabricDefaultCheckIntervalMs);
+  resolved.initQueueSize = parsed.init_queue_size.value().value_or(kFabricDefaultInitQueueSize);
   resolved.debug = parsed.debug.value().value_or(false);
   resolved.tls.certFile = parsed.tls.value().cert_file.value();
   resolved.tls.keyFile = parsed.tls.value().key_file.value();
   if (const auto& peers = parsed.peers.value()) {
     resolved.peers.reserve(peers->size());
     for (const auto& peer : *peers) {
-      FabricPeer out;
-      std::string host;
-      // Validation already accepted this host. Normalize again so brackets are stored off.
-      (void)normalizePeerHost(peer.host.value(), host);
-      out.host = std::move(host);
-      out.port = peer.port.value();
-      out.metric = peer.metric.value();
-      resolved.peers.push_back(std::move(out));
+      resolved.peers.push_back(FabricPeer{
+          .host = normalizePeerHost(peer.host.value()).value(),
+          .port = peer.port.value(),
+          .metric = peer.metric.value(),
+      });
     }
   }
   return resolved;
@@ -2304,13 +2196,12 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   const bool relayIdGenerated = !configuredRelayID.has_value();
   std::string relayID = configuredRelayID.value_or(generateRelayID());
 
-  const auto peeringMethod = peeringMethodOf(config);
   std::optional<FabricConfig> fabric;
   std::optional<ClusterConfig> cluster;
   bool hopIdGenerated = false;
-  if (peeringMethod == PeeringMethod::Fabric) {
+  if (const auto& parsedFabric = config.fabric.value()) {
     // MoQ Cluster stays off, although an absent cluster block normally enables it.
-    fabric = resolveFabric(*config.fabric.value(), relayID);
+    fabric = resolveFabric(*parsedFabric, relayID);
   } else {
     const auto& parsedCluster = config.cluster.value();
     if (!parsedCluster) {
@@ -2399,7 +2290,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .mvfstBpfSteering = mvfstBpfSteering,
               .logging = std::move(loggingConfig),
               .cluster = cluster,
-              .peeringMethod = peeringMethod,
               .fabric = std::move(fabric),
           },
       .warnings = std::move(warnings),

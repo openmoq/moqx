@@ -438,7 +438,7 @@ struct ParsedClusterConfig {
 using ParsedFabricNodeType = rfl::Literal<"edge", "via", "stub">;
 
 struct ParsedFabricTlsConfig {
-  rfl::Description<"PEM certificate this node presents", std::string> cert_file;
+  rfl::Description<"PEM certificate chain this node presents", std::string> cert_file;
   rfl::Description<"Matching unencrypted PEM private key", std::string> key_file;
 };
 
@@ -885,13 +885,13 @@ struct ParsedConfig {
       mvfst_bpf_steering;
   rfl::Description<"Logging configuration", std::optional<ParsedLoggingConfig>> logging;
   rfl::Description<
-      "MoQ Cluster settings. MoQ Cluster is the peering method unless fabric is set. "
-      "Cannot be combined with fabric.",
+      "MoQ Cluster settings. MoQ Cluster is on unless fabric is set. Cannot be combined with "
+      "fabric.",
       std::optional<ParsedClusterConfig>>
       cluster;
   rfl::Description<
-      "moq-fabric settings. Setting this block selects moq-fabric as the peering method "
-      "instead of MoQ Cluster. Cannot be combined with cluster.",
+      "moq-fabric settings. Setting this block uses moq-fabric instead of MoQ Cluster. Cannot "
+      "be combined with cluster or with service upstreams.",
       std::optional<ParsedFabricConfig>>
       fabric;
 };
