@@ -3813,9 +3813,10 @@ CO_TEST_F(MoqxCacheTest, TestGroupLimitIsExact) {
     writeback.reset();
     EXPECT_EQ(cachedGroups().back(), 15);
 
-    expectUpstreamFetch({0, 0}, {5, 1}, false, AbsoluteLocation{5, 1});
+    auto upstreamFetch = expectUpstreamFetch({0, 0}, {5, 1}, false, AbsoluteLocation{5, 1});
     auto res = co_await cache_.fetch(getFetch({0, 0}, {5, 1}), downstream, upstream_);
     EXPECT_TRUE(res.hasValue());
+    co_await std::move(upstreamFetch);
     for (uint64_t g = 0; g < 6; ++g) {
       upstreamFetchConsumer_->object(g, 0, 0, makeBuf(100));
       EXPECT_LE(cachedGroups().size(), limit);
