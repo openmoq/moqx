@@ -47,6 +47,8 @@ void diffGlobals(
   const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, peeringMethod, fabric] =
       currentResolved.config;
   (void)services;
+  // Derived from which of cluster and fabric is set, so the comparisons below report it.
+  (void)peeringMethod;
 
   if (!sameElements(listeners, candidateConfig.listeners)) {
     ignored.push_back({"listeners", "requires restart"});
@@ -78,7 +80,6 @@ void diffGlobals(
 
   // Peering starts with the process. A generated node id follows relay_id, so it is not a
   // separate change when both sides generated that id.
-  compareGlobal(ignored, "peering.method", peeringMethod, candidateConfig.peeringMethod);
   auto candidateFabric = candidateConfig.fabric;
   if (candidateFabric && fabric && currentResolved.relayIdGenerated && candidate.relayIdGenerated &&
       candidateFabric->nodeId == candidateConfig.relayID && fabric->nodeId == relayID) {

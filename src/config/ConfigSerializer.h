@@ -380,16 +380,6 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
   s.endObject();
 }
 
-inline std::string_view peeringMethodName(PeeringMethod method) {
-  switch (method) {
-  case PeeringMethod::Cluster:
-    return "cluster";
-  case PeeringMethod::Fabric:
-    return "fabric";
-  }
-  return "cluster";
-}
-
 inline std::string_view fabricNodeTypeName(FabricNodeType type) {
   switch (type) {
   case FabricNodeType::Via:
@@ -472,9 +462,6 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
   } else {
     s.nullField("fabric");
   }
-  s.beginObject("peering");
-  s.stringField("method", peeringMethodName(cfg.peeringMethod));
-  s.endObject();
 
   if (cfg.admin) {
     s.beginObject("admin");

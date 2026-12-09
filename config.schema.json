@@ -1144,7 +1144,7 @@
                     ]
                 },
                 "cluster": {
-                    "description": "MoQ Cluster settings",
+                    "description": "MoQ Cluster settings. MoQ Cluster is the peering method unless fabric is set. Cannot be combined with fabric.",
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedClusterConfig"
@@ -1155,21 +1155,10 @@
                     ]
                 },
                 "fabric": {
-                    "description": "moq-fabric settings. Required when peering.method is fabric, and rejected when the method is cluster.",
+                    "description": "moq-fabric settings. Setting this block selects moq-fabric as the peering method instead of MoQ Cluster. Cannot be combined with cluster.",
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricConfig"
-                        },
-                        {
-                            "type": "null"
-                        }
-                    ]
-                },
-                "peering": {
-                    "description": "Which peering method this process starts. cluster is MoQ Cluster. fabric dials relays with the moq-fabric library. Only one method is used.",
-                    "anyOf": [
-                        {
-                            "$ref": "#/$defs/openmoq__moqx__config__ParsedPeeringConfig"
                         },
                         {
                             "type": "null"
@@ -2129,27 +2118,6 @@
                     "anyOf": [
                         {
                             "type": "number"
-                        },
-                        {
-                            "type": "null"
-                        }
-                    ]
-                }
-            },
-            "required": []
-        },
-        "openmoq__moqx__config__ParsedPeeringConfig": {
-            "type": "object",
-            "properties": {
-                "method": {
-                    "description": "Peering method started with the process: cluster or fabric (default: cluster). Only the selected method is used.",
-                    "anyOf": [
-                        {
-                            "type": "string",
-                            "enum": [
-                                "cluster",
-                                "fabric"
-                            ]
                         },
                         {
                             "type": "null"

@@ -213,7 +213,8 @@ struct ClusterConfig {
   bool operator==(const ClusterConfig&) const = default;
 };
 
-// One method is selected at process start. The other is not started.
+// Selected at process start: Fabric when the fabric block is set, otherwise Cluster.
+// The other method is not started.
 enum class PeeringMethod { Cluster, Fabric };
 
 struct UpstreamConfig {

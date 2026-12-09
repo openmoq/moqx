@@ -195,12 +195,13 @@ TEST(PlanReload, GlobalChangeIsIgnored) {
 
 TEST(PlanReload, PeeringChangeRequiresRestart) {
   auto candidate = makeCandidate(baseConfig());
+  candidate.config.cluster.reset();
   candidate.config.peeringMethod = PeeringMethod::Fabric;
   candidate.config.fabric = FabricConfig{};
 
   EXPECT_THAT(
       paths(planReload(makeCandidate(baseConfig()), candidate)),
-      ElementsAre("peering.method", "fabric")
+      ElementsAre("cluster", "fabric")
   );
 }
 

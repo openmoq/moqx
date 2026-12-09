@@ -241,7 +241,7 @@ TEST(ConfigSerializerTest, VisitsAllSections) {
   EXPECT_EQ(sink.scalars["threads"], "4");
   EXPECT_EQ(sink.scalars["cluster.enabled"], "true");
   EXPECT_EQ(sink.scalars["cluster.hop_id"], "1001");
-  EXPECT_EQ(sink.scalars["peering.method"], "cluster");
+  EXPECT_EQ(sink.scalars.count("peering.method"), 0u);
   EXPECT_EQ(sink.scalars["fabric"], "null");
   EXPECT_EQ(sink.scalars["admin.address"], "[::1]:9999");
   EXPECT_EQ(sink.scalars["admin.tls.cert_file"], "/etc/admin.crt");
@@ -308,7 +308,6 @@ TEST(ConfigSerializerTest, FabricOmitsClusterHopID) {
 
   RecordingSink sink;
   serializeConfig(cfg, sink);
-  EXPECT_EQ(sink.scalars["peering.method"], "fabric");
   EXPECT_EQ(sink.scalars["fabric.node_id"], "edge-sea-1");
   EXPECT_EQ(sink.scalars["fabric.node_type"], "via");
   EXPECT_EQ(sink.scalars["fabric.tls.cert_file"], "/etc/moqx/cert.pem");
