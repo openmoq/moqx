@@ -23,11 +23,20 @@
 namespace {
 using namespace openmoq::moqx::config;
 
-static_assert(rfl::num_fields<Config> == 10, "Config changed — update serializeConfig()");
+static_assert(rfl::num_fields<Config> == 12, "Config changed — update serializeConfig()");
 static_assert(
     rfl::num_fields<ClusterConfig> == 1,
     "ClusterConfig changed — update serializeConfig()"
 );
+static_assert(
+    rfl::num_fields<FabricConfig> == 10,
+    "FabricConfig changed — update serializeConfig()"
+);
+static_assert(
+    rfl::num_fields<FabricTlsConfig> == 2,
+    "FabricTlsConfig changed — update serializeConfig()"
+);
+static_assert(rfl::num_fields<FabricPeer> == 3, "FabricPeer changed — update serializeConfig()");
 static_assert(
     rfl::num_fields<ListenerConfig> == 7,
     "ListenerConfig changed — update serializeConfig()"
@@ -232,6 +241,8 @@ TEST(ConfigSerializerTest, VisitsAllSections) {
   EXPECT_EQ(sink.scalars["threads"], "4");
   EXPECT_EQ(sink.scalars["cluster.enabled"], "true");
   EXPECT_EQ(sink.scalars["cluster.hop_id"], "1001");
+  EXPECT_EQ(sink.scalars["peering.method"], "cluster");
+  EXPECT_EQ(sink.scalars["fabric"], "null");
   EXPECT_EQ(sink.scalars["admin.address"], "[::1]:9999");
   EXPECT_EQ(sink.scalars["admin.tls.cert_file"], "/etc/admin.crt");
 
@@ -275,6 +286,35 @@ TEST(ConfigSerializerTest, DisabledClusterOmitsHopID) {
   cfg.cluster.reset();
   RecordingSink sink;
   serializeConfig(cfg, sink);
+  EXPECT_EQ(sink.scalars["cluster.enabled"], "false");
+  EXPECT_EQ(sink.scalars.count("cluster.hop_id"), 0u);
+}
+
+TEST(ConfigSerializerTest, FabricOmitsClusterHopID) {
+  Config cfg = makeFullConfig();
+  cfg.cluster.reset();
+  cfg.peeringMethod = PeeringMethod::Fabric;
+  cfg.fabric = FabricConfig{};
+  cfg.fabric->nodeId = "edge-sea-1";
+  cfg.fabric->nodeType = FabricNodeType::Via;
+  cfg.fabric->nodeMetric = 100;
+  cfg.fabric->listenPort = 33434;
+  cfg.fabric->tls = FabricTlsConfig{"/etc/moqx/cert.pem", "/etc/moqx/key.pem"};
+  cfg.fabric->peers.push_back(FabricPeer{"192.0.2.10", 33440, 150});
+  cfg.fabric->objectTtlMs = 5000;
+  cfg.fabric->checkIntervalMs = 5000;
+  cfg.fabric->initQueueSize = 5000;
+  cfg.fabric->debug = false;
+
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+  EXPECT_EQ(sink.scalars["peering.method"], "fabric");
+  EXPECT_EQ(sink.scalars["fabric.node_id"], "edge-sea-1");
+  EXPECT_EQ(sink.scalars["fabric.node_type"], "via");
+  EXPECT_EQ(sink.scalars["fabric.tls.cert_file"], "/etc/moqx/cert.pem");
+  EXPECT_EQ(sink.scalars["fabric.tls.key_file"], "/etc/moqx/key.pem");
+  EXPECT_EQ(sink.scalars["fabric.peers.*.host"], "192.0.2.10");
+  EXPECT_EQ(sink.scalars["fabric.peers.*.metric"], "150");
   EXPECT_EQ(sink.scalars["cluster.enabled"], "false");
   EXPECT_EQ(sink.scalars.count("cluster.hop_id"), 0u);
 }

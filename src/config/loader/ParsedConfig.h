@@ -435,6 +435,70 @@ struct ParsedClusterConfig {
       hop_id;
 };
 
+using ParsedPeeringMethod = rfl::Literal<"cluster", "fabric">;
+using ParsedFabricNodeType = rfl::Literal<"edge", "via", "stub">;
+
+struct ParsedFabricTlsConfig {
+  rfl::Description<"PEM certificate this node presents", std::string> cert_file;
+  rfl::Description<"Matching unencrypted PEM private key", std::string> key_file;
+};
+
+struct ParsedFabricPeerConfig {
+  rfl::
+      Description<"Peer hostname or IP. Brackets around an IPv6 address are optional.", std::string>
+          host;
+  rfl::Description<"Peer UDP port, 1-65535", uint16_t> port;
+  rfl::Description<
+      "Session metric used when it is greater than node_metric. Omit to use node_metric.",
+      std::optional<uint64_t>>
+      metric;
+};
+
+struct ParsedFabricConfig {
+  rfl::Description<
+      "Contact label. The numeric node id is the hash of this string. Defaults to relay_id.",
+      std::optional<std::string>>
+      node_id;
+  rfl::Description<
+      "Relay role: edge, via, or stub (default: edge)",
+      std::optional<ParsedFabricNodeType>>
+      node_type;
+  rfl::Description<
+      "Cost advertised for this node. Lower path sums are preferred (default: 100).",
+      std::optional<uint64_t>>
+      node_metric;
+  rfl::Description<"UDP port for inbound peering (default: 33434)", std::optional<uint16_t>>
+      listen_port;
+  rfl::Description<
+      "Peers dialed when the process starts",
+      std::optional<std::vector<ParsedFabricPeerConfig>>>
+      peers;
+  rfl::Description<"Certificate and key this node presents", ParsedFabricTlsConfig> tls;
+  rfl::Description<
+      "TTL in milliseconds attached when a subgroup stream finishes (default: 5000)",
+      std::optional<uint32_t>>
+      object_ttl_ms;
+  rfl::Description<
+      "How often a disconnected outbound peer is dialed again. Values below 2000 are rejected "
+      "(default: 5000).",
+      std::optional<uint64_t>>
+      check_interval_ms;
+  rfl::Description<
+      "Accepted by moq-fabric and not read by the current library (default: 5000)",
+      std::optional<uint32_t>>
+      init_queue_size;
+  rfl::Description<"Log extra subscriber-node-set detail (default: false)", std::optional<bool>>
+      debug;
+};
+
+struct ParsedPeeringConfig {
+  rfl::Description<
+      "Peering method started with the process: cluster or fabric (default: cluster). "
+      "Only the selected method is used.",
+      std::optional<ParsedPeeringMethod>>
+      method;
+};
+
 struct ParsedUpstreamConfig {
   rfl::Description<"Upstream MoQ server URL (moqt://host:port/path)", std::string> url;
   rfl::Description<"TLS configuration for upstream connection", ParsedUpstreamTlsConfig> tls;
@@ -830,6 +894,16 @@ struct ParsedConfig {
       mvfst_bpf_steering;
   rfl::Description<"Logging configuration", std::optional<ParsedLoggingConfig>> logging;
   rfl::Description<"MoQ Cluster settings", std::optional<ParsedClusterConfig>> cluster;
+  rfl::Description<
+      "moq-fabric settings. Required when peering.method is fabric, and rejected "
+      "when the method is cluster.",
+      std::optional<ParsedFabricConfig>>
+      fabric;
+  rfl::Description<
+      "Which peering method this process starts. cluster is MoQ Cluster. fabric dials "
+      "relays with the moq-fabric library. Only one method is used.",
+      std::optional<ParsedPeeringConfig>>
+      peering;
 };
 
 } // namespace openmoq::moqx::config
