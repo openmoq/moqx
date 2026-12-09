@@ -162,7 +162,9 @@ yet just reconnects with backoff. `upstreams` takes a list of such names.
 `relay_id` defaults to `<name>-test` and is the operational identity reported
 by `/state`. `drain` is the config's `drain` section; every relay gets
 `timeout_ms: 1000` unless it sets its own, so the `SIGTERM` at teardown
-does not sit out the relay's 5 s default drain.
+does not sit out the relay's 5 s default drain. On picoquic the default is
+`0`, the immediate stop, because picoquic leaks a raw QUIC session that the
+relay closes, as a drain does to its relay links.
 
 `listeners` names the relay's listeners; the default is one, named after the
 relay. Actors that name no listener connect to the first. `service_listeners`

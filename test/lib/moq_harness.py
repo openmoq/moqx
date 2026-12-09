@@ -71,9 +71,6 @@ STARTUP_TIMEOUT = 5.0
 # a hang it already diagnosed. The watchdog starts only after the drain, so a
 # relay's own wait is this plus its drain timeout (see _term_timeout).
 RELAY_TERM_TIMEOUT = 15.0
-# drain.timeout_ms for relays that set none: short, so the SIGTERM at
-# every test's teardown does not sit out the relay's 5s default.
-DEFAULT_DRAIN_TIMEOUT_MS = 1000
 # The block each test claims in test_ports.sh.
 PORTS_PER_TEST = 10
 
@@ -272,6 +269,11 @@ $match_lines
 # (openmoq/moxygen#176), so this also switches the listener to a real,
 # harness-generated cert.
 _QUIC_STACK = os.environ.get("MOQ_HARNESS_QUIC_STACK", "mvfst")
+# drain.timeout_ms for relays that set none: short, so the SIGTERM at
+# every test's teardown does not sit out the relay's 5s default. 0 on
+# picoquic, which leaks a raw QUIC session that the relay closes, as a drain
+# does to its relay links.
+DEFAULT_DRAIN_TIMEOUT_MS = 1000 if _QUIC_STACK != "picoquic" else 0
 
 
 _DEFAULT_MATCH = '      - authority: {any: true}\n        path: {prefix: "/"}\n'
