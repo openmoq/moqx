@@ -442,6 +442,7 @@ add_library(moqx_core STATIC
   src/admin/CachePurgeHandler.cpp
   src/admin/ConfigHandler.cpp
   src/admin/ConnectionLogsHandler.cpp
+  src/admin/DrainHandler.cpp
   src/admin/MetricsHandler.cpp
   src/admin/QLogCaptureHandler.cpp
   src/admin/ReopenLogsHandler.cpp
@@ -460,7 +461,9 @@ add_library(moqx_core STATIC
   src/relay/MoqClusterRouteCodec.cpp
   src/relay/AuthFilters.cpp
   src/relay/DependentRequestTracker.cpp
+  src/relay/DrainPolicy.cpp
   src/relay/Participant.cpp
+  src/relay/ServiceDrain.cpp
   src/relay/SessionParticipant.cpp
   src/relay/TopNFilter.cpp
   src/relay/TrackStatsFilter.cpp
@@ -531,10 +534,11 @@ target_link_libraries(moqx_core PUBLIC moqx_version)
 
 # --- Config types and planReload (no rfl/yaml-cpp dependency) ---
 # Library consumers that only need the Config API, or to diff two resolved configs, link this.
-# The Config structs are header-only; only ConfigDiff.cpp is compiled here.
+# The Config structs are header-only.
 
 add_library(moqx_config STATIC
   src/config/ConfigDiff.cpp
+  src/config/DrainDestination.cpp
 )
 
 target_include_directories(moqx_config
@@ -547,7 +551,7 @@ target_link_libraries(moqx_config PUBLIC
   Folly::folly_container_detail_f14_hash_detail
 )
 
-target_link_libraries(moqx_config PRIVATE moqx_warnings)
+target_link_libraries(moqx_config PRIVATE Folly::folly_uri moqx_warnings)
 
 # --- Config loader (YAML parsing + validation + resolution + init) ---
 # Pulls in rfl/yaml-cpp. Consumers that only need the resolved Config types can

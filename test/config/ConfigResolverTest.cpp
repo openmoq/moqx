@@ -3276,39 +3276,58 @@ TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
   EXPECT_THAT(result.error(), HasSubstr("does not exist"));
 }
 
-TEST(ResolveConfig, ShutdownDefaults) {
+ParsedConfig withDrain(std::optional<uint64_t> timeoutMs, std::optional<std::string> destination) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedDrainConfig drain;
+  drain.timeout_ms = timeoutMs;
+  drain.static_destination = std::move(destination);
+  cfg.drain = std::optional<ParsedDrainConfig>{std::move(drain)};
+  return cfg;
+}
+
+TEST(ResolveConfig, DrainDefaults) {
   auto result = resolveConfig(makeMinimalInsecureConfig());
   ASSERT_TRUE(result.hasValue());
-  EXPECT_EQ(result.value().config.shutdown.drainTimeout, std::chrono::milliseconds(5000));
+  EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(5000));
+  EXPECT_EQ(result.value().config.drain.staticDestination, "");
 }
 
-TEST(ResolveConfig, ShutdownExplicit) {
-  auto cfg = makeMinimalInsecureConfig();
-  ParsedShutdownConfig shutdown;
-  shutdown.drain_timeout_ms = std::optional<uint64_t>{0};
-  cfg.shutdown = std::optional<ParsedShutdownConfig>{shutdown};
-  auto result = resolveConfig(cfg);
+TEST(ResolveConfig, DrainExplicit) {
+  auto result = resolveConfig(withDrain(0, "moqt://relay-b.example.com:4433"));
   ASSERT_TRUE(result.hasValue());
-  EXPECT_EQ(result.value().config.shutdown.drainTimeout, std::chrono::milliseconds(0));
+  EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(0));
+  EXPECT_EQ(result.value().config.drain.staticDestination, "moqt://relay-b.example.com:4433");
 }
 
-TEST(ResolveConfig, ShutdownDrainTimeoutBound) {
-  auto cfg = makeMinimalInsecureConfig();
-  ParsedShutdownConfig shutdown;
-  shutdown.drain_timeout_ms = std::optional<uint64_t>{ShutdownConfig::kMaxDrainTimeoutMs};
-  cfg.shutdown = std::optional<ParsedShutdownConfig>{shutdown};
-  ASSERT_TRUE(resolveConfig(cfg).hasValue());
+TEST(ResolveConfig, DrainTimeoutBound) {
+  EXPECT_TRUE(resolveConfig(withDrain(DrainConfig::kMaxTimeoutMs, {})).hasValue());
+  // The second value is how the YAML reader delivers -1.
+  for (uint64_t ms : {DrainConfig::kMaxTimeoutMs + 1, static_cast<uint64_t>(-1)}) {
+    auto result = resolveConfig(withDrain(ms, {}));
+    ASSERT_TRUE(result.hasError()) << ms;
+    EXPECT_THAT(result.error(), HasSubstr("drain.timeout_ms"));
+  }
+}
 
-  shutdown.drain_timeout_ms = std::optional<uint64_t>{ShutdownConfig::kMaxDrainTimeoutMs + 1};
-  cfg.shutdown = std::optional<ParsedShutdownConfig>{shutdown};
-  auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("shutdown.drain_timeout_ms"));
-
-  // How the YAML reader delivers -1.
-  shutdown.drain_timeout_ms = std::optional<uint64_t>{static_cast<uint64_t>(-1)};
-  cfg.shutdown = std::optional<ParsedShutdownConfig>{shutdown};
-  EXPECT_TRUE(resolveConfig(cfg).hasError());
+TEST(ResolveConfig, DrainDestinationMustBeAMoqtUri) {
+  for (const auto* uri : {"moqt://b", "moqt://[::1]:4433", "moqt://b:4433/live?x=1"}) {
+    EXPECT_TRUE(resolveConfig(withDrain({}, uri)).hasValue()) << uri;
+  }
+  for (const auto* uri :
+       {"",
+        "relay-b:4433",
+        "https://b",
+        "moqt://",
+        "moqt:///live",
+        "moqt://b:99999",
+        "moqt://b c",
+        "moqt://b/\n",
+        "moqt://user@b",
+        "moqt://b/live#x"}) {
+    auto result = resolveConfig(withDrain({}, uri));
+    ASSERT_TRUE(result.hasError()) << uri;
+    EXPECT_THAT(result.error(), HasSubstr("drain.static_destination")) << uri;
+  }
 }
 
 } // namespace

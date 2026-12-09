@@ -395,11 +395,11 @@ struct LoggingConfig {
   bool operator==(const LoggingConfig&) const = default;
 };
 
-struct ShutdownConfig {
-  static constexpr uint64_t kMaxDrainTimeoutMs = 60 * 60 * 1000; // 1 h
-  // 0 = no drain: no GOAWAY, shut down immediately.
-  std::chrono::milliseconds drainTimeout{5000};
-  bool operator==(const ShutdownConfig&) const = default;
+struct DrainConfig {
+  static constexpr uint64_t kMaxTimeoutMs = 60 * 60 * 1000; // 1 h
+  std::chrono::milliseconds timeout{5000}; // 0: a signal stops the relay without a drain
+  std::string staticDestination;           // a moqt:// URI, or empty for none
+  bool operator==(const DrainConfig&) const = default;
 };
 
 struct Config {
@@ -413,7 +413,7 @@ struct Config {
   bool mvfstBpfSteering{true};
   std::optional<LoggingConfig> logging;
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
-  ShutdownConfig shutdown;
+  DrainConfig drain;
 };
 
 } // namespace openmoq::moqx::config

@@ -11,6 +11,7 @@
 #include "admin/CachePurgeHandler.h"
 #include "admin/ConfigHandler.h"
 #include "admin/ConnectionLogsHandler.h"
+#include "admin/DrainHandler.h"
 #include "admin/MetricsHandler.h"
 #include "admin/QLogCaptureHandler.h"
 #include "admin/ReloadHandler.h"
@@ -34,6 +35,7 @@
 #include <utility>
 
 #include <folly/executors/IOThreadPoolExecutor.h>
+#include <folly/executors/InlineExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/init/Init.h>
 #include <folly/io/async/AsyncSignalHandler.h>
@@ -85,8 +87,7 @@ public:
     registerSignalHandler(SIGUSR1);
   }
 
-  // Run on the first SIGTERM/SIGINT instead of stopping the loop, to drain
-  // gracefully. A second signal stops the loop at once.
+  // Runs on the first SIGTERM or SIGINT, in place of stopping the loop. The second one stops it.
   void setDrainCallback(std::function<void()> drain) { drain_ = std::move(drain); }
 
   void signalReceived(int signum) noexcept override {
@@ -295,6 +296,11 @@ int main(int argc, char* argv[]) {
   admin::registerMetricsRoute(adminServer, statsRegistry);
   admin::registerCachePurgeRoute(adminServer, context);
   admin::registerStateRoute(adminServer, context);
+  DrainRequest drainDefaults{.timeout = config.drain.timeout, .policy = nullptr};
+  if (!config.drain.staticDestination.empty()) {
+    drainDefaults.policy = std::make_shared<StaticDrainPolicy>(config.drain.staticDestination);
+  }
+  admin::registerDrainRoutes(adminServer, context, drainDefaults);
   admin::TrackMetricsLimits trackLimits;
   if (config.admin) {
     trackLimits = {
@@ -347,34 +353,29 @@ int main(int argc, char* argv[]) {
     XLOG(INFO) << "Admin server listening on " << config.admin->address.describe();
   }
 
-  // === 8a. Graceful shutdown ===
-  // First signal: GOAWAY to every session (new sessions are refused from then
-  // on), then stop the loop once all sessions close or the drain timeout
-  // passes. Sessions still open then are force-closed by server->stop() below.
-  // Nothing here waits on an io thread, so a wedged one cannot stall the timer.
-  const auto drainTimeout = config.shutdown.drainTimeout;
-  std::unique_ptr<folly::AsyncTimeout> drainTimer;
-  if (drainTimeout.count() > 0) {
+  // === 8a. Drain on the first signal ===
+  // The loop ends once every service has drained. The timer ends it if an I/O thread is stuck and
+  // cannot close its sessions at the deadline.
+  auto stuckDrainTimer = folly::AsyncTimeout::make(evb, [&evb]() noexcept {
+    XLOG(WARNING) << "Drain did not finish by its deadline, shutting down";
+    evb.terminateLoopSoon();
+  });
+  if (drainDefaults.timeout.count() > 0) {
     signalHandler.setDrainCallback([&] {
-      XLOG(INFO) << "Sending GOAWAY, draining for up to " << drainTimeout.count() << "ms";
-      drainTimer = folly::AsyncTimeout::make(evb, [&]() noexcept {
-        XLOG(WARNING) << "Drain timeout (" << drainTimeout.count() << "ms) reached with "
-                      << context->openSessions() << " session(s) open, closing them";
-        evb.terminateLoopSoon();
-      });
-      drainTimer->scheduleTimeout(drainTimeout);
-      // drainDone runs on whichever io thread closes the last session.
-      context->startDrain(ioExecutor->getAllEventBases(), drainTimeout, [&evb] {
-        XLOG(INFO) << "Drain complete: all sessions closed";
-        evb.terminateLoopSoon();
-      });
+      stuckDrainTimer->scheduleTimeout(drainDefaults.timeout + std::chrono::seconds(1));
+      context->drainForShutdown(drainDefaults)
+          .via(&folly::InlineExecutor::instance())
+          .thenValue([&evb](folly::Unit) {
+            XLOG(INFO) << "Drain complete";
+            evb.terminateLoopSoon();
+          });
     });
   }
 
   if (exitCode == 0) {
     evb.loopForever();
   }
-  drainTimer.reset();
+  stuckDrainTimer.reset();
 
   // Hard shutdown watchdog: if teardown hangs, force-exit after 10 seconds.
   std::thread([relayID = config.relayID] {

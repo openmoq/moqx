@@ -158,8 +158,9 @@ logging:                    # Logging configuration (optional)
   #         timeout_ms: 5000   # Time limit for one POST
   #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
 
-# shutdown:                   # Graceful shutdown on SIGTERM/SIGINT (optional)
-#   drain_timeout_ms: 5000    # GOAWAY all sessions, wait up to this long (max 3600000), then force-close (0 = no drain)
+# drain:                      # Moving clients elsewhere on SIGTERM, SIGINT or POST /drain (optional)
+#   timeout_ms: 5000          # How long open sessions may stay after GOAWAY (max 3600000; 0 = a signal stops the relay at once)
+#   static_destination: "moqt://relay-b.example.com:4433"  # Where to send clients, for testing (default: none)
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 

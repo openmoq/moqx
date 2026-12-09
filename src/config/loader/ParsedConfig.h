@@ -794,13 +794,18 @@ struct ParsedLoggingConfig {
   rfl::Description<"Operator-facing access log", std::optional<ParsedAccessLogConfig>> access_log;
 };
 
-struct ParsedShutdownConfig {
+struct ParsedDrainConfig {
   rfl::Description<
-      "On SIGTERM/SIGINT, send GOAWAY to every client session, refuse new sessions, and "
-      "wait up to this many ms for sessions to close before force-closing the rest and exiting. "
-      "0 skips draining: no GOAWAY, immediate shutdown (default: 5000; at most 3600000)",
+      "How long open sessions may stay after GOAWAY before the relay closes them, in ms. "
+      "SIGTERM and SIGINT use it, and POST /drain unless the request sets its own. "
+      "0 makes a signal stop the relay at once, without GOAWAY (default: 5000; at most 3600000)",
       std::optional<uint64_t>>
-      drain_timeout_ms;
+      timeout_ms;
+  rfl::Description<
+      "moqt:// URI to send clients to when the drain request names none. The same for every "
+      "client, so meant for testing (default: none)",
+      std::optional<std::string>>
+      static_destination;
 };
 
 struct ParsedConfig {
@@ -840,9 +845,9 @@ struct ParsedConfig {
   rfl::Description<"Logging configuration", std::optional<ParsedLoggingConfig>> logging;
   rfl::Description<"MoQ Cluster settings", std::optional<ParsedClusterConfig>> cluster;
   rfl::Description<
-      "Graceful shutdown (GOAWAY + drain) settings",
-      std::optional<ParsedShutdownConfig>>
-      shutdown;
+      "How the relay moves its clients elsewhere before it stops",
+      std::optional<ParsedDrainConfig>>
+      drain;
 };
 
 } // namespace openmoq::moqx::config

@@ -15,6 +15,7 @@
 #include "relay/SubscriberCrossExecFilter.h"
 
 #include <folly/logging/xlog.h>
+#include <moxygen/MoQVersions.h>
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 
 #include <utility>
@@ -283,8 +284,27 @@ void SessionParticipant::attachToRequest() {
   attachParticipant(*participant_);
 }
 
+std::optional<moxygen::RequestError> SessionParticipant::drainRefusal(moxygen::RequestID requestID
+) {
+  auto session = getSession();
+  if (!session || !MoqxRelaySession::refusesNewRequests(*session)) {
+    return std::nullopt;
+  }
+  // Draft 16 has no GOING_AWAY request error.
+  const bool hasGoingAway = moxygen::getDraftMajorVersion(session->getNegotiatedVersion()) >= 18;
+  return moxygen::RequestError{
+      requestID,
+      hasGoingAway ? moxygen::RequestErrorCode::GOING_AWAY
+                   : moxygen::RequestErrorCode::INTERNAL_ERROR,
+      "Service is draining"
+  };
+}
+
 folly::coro::Task<moxygen::Publisher::TrackStatusResult>
 SessionParticipant::trackStatus(moxygen::TrackStatus req) {
+  if (auto refusal = drainRefusal(req.requestID)) {
+    return folly::coro::makeTask<TrackStatusResult>(folly::makeUnexpected(std::move(*refusal)));
+  }
   attachToRequest();
   return publisher_->trackStatus(std::move(req));
 }
@@ -293,6 +313,9 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> SessionParticipant::subsc
     moxygen::SubscribeRequest sub,
     std::shared_ptr<moxygen::TrackConsumer> consumer
 ) {
+  if (auto refusal = drainRefusal(sub.requestID)) {
+    co_return folly::makeUnexpected(std::move(*refusal));
+  }
   attachToRequest();
   // A copy: a SUBSCRIBE parked on a rendezvous can outlive this adapter.
   auto participant = *participant_;
@@ -306,6 +329,9 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> SessionParticipant::subsc
 
 folly::coro::Task<moxygen::Publisher::FetchResult>
 SessionParticipant::fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) {
+  if (auto refusal = drainRefusal(fetch.requestID)) {
+    return folly::coro::makeTask<FetchResult>(folly::makeUnexpected(std::move(*refusal)));
+  }
   attachToRequest();
   return publisher_->fetch(std::move(fetch), std::move(consumer));
 }
@@ -315,6 +341,10 @@ SessionParticipant::subscribeNamespace(
     moxygen::SubscribeNamespace subNs,
     std::shared_ptr<NamespacePublishHandle> handle
 ) {
+  if (auto refusal = drainRefusal(subNs.requestID)) {
+    return folly::coro::makeTask<SubscribeNamespaceResult>(folly::makeUnexpected(std::move(*refusal)
+    ));
+  }
   attachToRequest();
   return publisher_->subscribeNamespace(std::move(subNs), std::move(handle));
 }
@@ -323,6 +353,9 @@ folly::coro::Task<moxygen::Publisher::SubscribeTracksResult> SessionParticipant:
     moxygen::SubscribeTracks subTracks,
     std::shared_ptr<TracksPublishHandle> tracksPublishHandle
 ) {
+  if (auto refusal = drainRefusal(subTracks.requestID)) {
+    return folly::coro::makeTask<SubscribeTracksResult>(folly::makeUnexpected(std::move(*refusal)));
+  }
   attachToRequest();
   return publisher_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
 }
@@ -331,6 +364,10 @@ folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult> SessionParticipan
     moxygen::PublishNamespace pubNs,
     std::shared_ptr<PublishNamespaceCallback> callback
 ) {
+  if (auto refusal = drainRefusal(pubNs.requestID)) {
+    return folly::coro::makeTask<PublishNamespaceResult>(folly::makeUnexpected(std::move(*refusal))
+    );
+  }
   attachToRequest();
   return subscriber_->publishNamespace(std::move(pubNs), std::move(callback));
 }
@@ -339,6 +376,9 @@ moxygen::Subscriber::PublishResult SessionParticipant::publish(
     moxygen::PublishRequest pub,
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle
 ) {
+  if (auto refusal = drainRefusal(pub.requestID)) {
+    return folly::makeUnexpected(std::move(*refusal));
+  }
   attachToRequest();
   return subscriber_->publish(std::move(pub), std::move(handle));
 }

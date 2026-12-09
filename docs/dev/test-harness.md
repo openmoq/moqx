@@ -14,7 +14,8 @@ The existing tests are the best worked examples:
 | [`test/test_relay_pyramid.py`](/test/test_relay_pyramid.py) | tree | Multi-hop fan-out, killing a relay, containment |
 | [`test/test_relay_hops_cycle.py`](/test/test_relay_hops_cycle.py) | A → B → C → A | A cycle, and asserting on stability rather than an event |
 | [`test/test_listener_services.py`](/test/test_listener_services.py) | A ← B, four listeners on A | Services bound to some of a relay's listeners, identical rules on disjoint listeners |
-| [`test/test_relay_goaway.py`](/test/test_relay_goaway.py) | lone relays | `shutdown`, `relay_stop(within=)`, asserting on client output after SIGTERM |
+| [`test/test_relay_goaway.py`](/test/test_relay_goaway.py) | lone relays | `drain`, `relay_stop(within=)`, asserting on client output after SIGTERM |
+| [`test/test_admin_drain.py`](/test/test_admin_drain.py) | lone relay, two listeners | `expect_drain()`, `wait_drain()`, one service drained while another runs |
 
 ## The shape of a test
 
@@ -81,7 +82,7 @@ missing variable if you forget.
 Ten ports are reserved per test. `h.relay()` hands out one port per listener
 plus one for admin, counting up from the base, so five one-listener relays fill
 the block. A topology that needs more raises a `HarnessError`. The block from
-`19800` is reserved for harness tests through `19899`. Do not write literal
+`19800` is reserved for harness tests through `19909`. Do not write literal
 port numbers in comments in that file — the duplicate check greps every number
 in it.
 
@@ -149,7 +150,7 @@ h.relay(
     service_listeners=None,
     extra_services=None,
     service_matches=None,
-    shutdown=None,
+    drain=None,
 )
 ```
 
@@ -159,8 +160,8 @@ declared *later*, so cycles work: `start()` brings every relay up before
 waiting for any of them to peer, and a relay whose upstream is not listening
 yet just reconnects with backoff. `upstreams` takes a list of such names.
 `relay_id` defaults to `<name>-test` and is the operational identity reported
-by `/state`. `shutdown` is the config's `shutdown` section; every relay gets
-`drain_timeout_ms: 1000` unless it sets its own, so the `SIGTERM` at teardown
+by `/state`. `drain` is the config's `drain` section; every relay gets
+`timeout_ms: 1000` unless it sets its own, so the `SIGTERM` at teardown
 does not sit out the relay's 5 s default drain.
 
 `listeners` names the relay's listeners; the default is one, named after the
@@ -245,6 +246,7 @@ A test should use these waits rather than `time.sleep`:
 | `h.wait_namespace_route(name, ns, via)` | That relay's best route for `ns` runs through relay `via` |
 | `h.wait_routes(name, ns, want)` | That relay holds exactly `want` routes for `ns` |
 | `h.wait_subscription(name, ns, track)` | That relay's `subscriptions` include `ns`/`track` |
+| `h.wait_drain(name, service, **want)` | `GET /drain` reports every field in `want` for `service` |
 | `h.wait_peer_count(name, want)` | That relay lists exactly `want` `downstream_peers` (`start()` already does this) |
 
 Each raises `HarnessError` on timeout after dumping the relay log, aborting the
@@ -299,6 +301,7 @@ tail, the actor's output, the publishers on that namespace.
 | `expect_received(actor)` | The actor's output has a data line |
 | `expect_nothing_received(actor)` | The actor's output has no data line |
 | `expect_actor_output(actor, pattern)` | A line of the actor's output matches the regex |
+| `expect_no_actor_output(actor, pattern)` | No line of the actor's output matches the regex |
 | `expect_exited(actor)` | The actor ended on its own: neither `wait()` nor `stop()` terminated it |
 | `expect_no_errors(actor)` | No `SubscribeError` / failed fetch in its output |
 | `expect_relay_log(name, pattern, since=0)` | A line of the relay's log after `since` matches the regex; reliable for `WARN` and above, which the relay writes synchronously. Take `since` from `h.relay_log_mark(name)` before the action under test |
@@ -309,6 +312,7 @@ tail, the actor's output, the publishers on that namespace.
 | `expect_upstream_state(name, want)` | `/state` `upstream.state`, e.g. `"connected"` |
 | `expect_relay_id(name, want)` | `/state` `relay_id` |
 | `expect_metric(name, metric, op, want)` | A `moqx_*` Prometheus metric |
+| `expect_drain(name, want=200, **body)` | `POST /drain` with `body` returns HTTP status `want` |
 | `expect_relay_alive(name)` | The relay process is still running |
 | `relay_stop(name, within=None)` | Doubles as an assertion: the relay exited 0 on `SIGTERM`, within `within` seconds if given |
 | `expect_settled(settle, *names)` | Every named relay's whole `namespace_tree` is unchanged over a `settle`-second window; defaults to all relays still up |
@@ -352,7 +356,7 @@ path, or a sanitizer leak report), and separately a process that never exits at
 all, reported as "hung in drain or teardown" rather than as the `-9` the
 follow-up `SIGKILL` produces. `within=` also fails a relay that exits cleanly
 but too late. The relay first sends GOAWAY to its sessions and drains (see
-[docs/config.md](/docs/config.md#shutdown)), then closes what remains, so the
+[docs/config.md](/docs/config.md#draining)), then closes what remains, so the
 peer reacts immediately — this is
 what makes `expect_peer_count("A", "eq", 0)` a real assertion a second later.
 

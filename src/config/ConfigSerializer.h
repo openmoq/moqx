@@ -499,8 +499,9 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.nullField("logging");
   }
 
-  s.beginObject("shutdown");
-  s.intField("drain_timeout_ms", cfg.shutdown.drainTimeout.count());
+  s.beginObject("drain");
+  s.intField("timeout_ms", cfg.drain.timeout.count());
+  s.stringField("static_destination", cfg.drain.staticDestination);
   s.endObject();
 
   s.endObject();

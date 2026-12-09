@@ -161,6 +161,7 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/DependentRequestTrackerTest.cpp
     relay/ExecBoundTest.cpp
     relay/RouteCodecTest.cpp
+    relay/ServiceDrainTest.cpp
     relay/SessionParticipantTest.cpp
   LIBS
     moqx_core
@@ -183,6 +184,7 @@ moqx_add_gtest(moqx_admin_stats_test
     CborReaderTest.cpp
     QLogCaptureTest.cpp
     admin/AdminRequestLogTest.cpp
+    admin/DrainHandlerTest.cpp
     admin/StateResponseTest.cpp
     admin/StateStreamTest.cpp
     admin/TrackMetricsFormatTest.cpp
@@ -371,6 +373,11 @@ moqx_add_dual_stack_test(admin_config_endpoint
 )
 moqx_add_dual_stack_test(admin_config_reload_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_config_reload.sh $<TARGET_FILE:moqx>
+)
+moqx_add_dual_stack_test(admin_drain_endpoint
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_admin_drain.py $<TARGET_FILE:moqx>
+  MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 moqx_add_dual_stack_test(admin_state_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_state.sh $<TARGET_FILE:moqx>

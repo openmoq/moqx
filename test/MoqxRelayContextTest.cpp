@@ -15,7 +15,6 @@
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
-#include <folly/synchronization/Baton.h>
 #include <moxygen/MoQTypes.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
@@ -925,149 +924,172 @@ TEST_F(MoqxRelayContextTest, AddServices_AppliesWithTrackStatsEnabled) {
   EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(RoutesTo("new")));
 }
 
-// --- shutdown drain ---
+// --- drain ---
 
-// Records the GOAWAYs the drain sends.
-class GoawaySession : public NiceMock<test::MockMoQSession> {
+// Records GOAWAYs instead of sending them, and ends the session only when the test does.
+class GoawaySession : public MoqxRelaySession {
 public:
-  using NiceMock<test::MockMoQSession>::NiceMock;
+  explicit GoawaySession(std::shared_ptr<MoQExecutor> exec)
+      : MoqxRelaySession(
+            std::string(kListener),
+            folly::MaybeManagedPtr<proxygen::WebTransport>(nullptr),
+            uint64_t{0},
+            std::move(exec)
+        ) {}
   void goaway(Goaway goaway) override { goaways.push_back(std::move(goaway)); }
   std::vector<Goaway> goaways;
 };
 
-std::shared_ptr<GoawaySession> makeGoawaySession(std::shared_ptr<MoQExecutor> exec) {
-  auto session = std::make_shared<GoawaySession>(std::move(exec));
-  session->setAuthority("live.example.com");
-  return session;
+DrainRequest drainRequest(std::string destination = "") {
+  return {
+      .timeout = std::chrono::seconds(60),
+      .policy = destination.empty() ? nullptr
+                                    : std::make_shared<StaticDrainPolicy>(std::move(destination)),
+  };
 }
 
-// The drain tests run without a relay thread: onSessionEnd() would post to it, and
-// the post could outlive the context the test destroys right after.
-// Starts a drain whose only io thread is the test's own, and lets it visit.
-void drainOnTestThread(MoqxRelayContext& ctx, folly::EventBase& evb, int& done) {
-  ctx.startDrain({folly::getKeepAliveToken(&evb)}, std::chrono::seconds(5), [&done] { ++done; });
-  evb.loopOnce(EVLOOP_NONBLOCK);
-}
+// One I/O thread, and services "a" and "b" on one listener.
+class MoqxRelayContextDrainTest : public Test {
+protected:
+  MoqxRelayContextDrainTest() {
+    ctx_.initUpstreams(worker_.getEventBase());
+    ctx_.installServiceViews({folly::getKeepAliveToken(io_.getEventBase())});
+  }
 
-TEST_F(MoqxRelayContextTest, Drain_NoSessionsFinishesAtOnce) {
-  MoqxRelayContext ctx(
-      {{"svc", makeService("live.example.com")}},
-      "test-relay",
-      /*useRelayThread=*/false
-  );
-  int done = 0;
-  drainOnTestThread(ctx, evb_, done);
-  EXPECT_EQ(done, 1);
-}
+  ~MoqxRelayContextDrainTest() override {
+    ctx_.stop();
+    ctx_.drainExecs({folly::getKeepAliveToken(io_.getEventBase())});
+    ctx_.join();
+  }
 
-TEST_F(MoqxRelayContextTest, Drain_FinishesWhenLastSessionEnds) {
-  MoqxRelayContext ctx(
-      {{"svc", makeService("live.example.com")}},
-      "test-relay",
-      /*useRelayThread=*/false
-  );
-  auto listener = ctx.listenerMatcher(kListener);
-  auto s1 = makeSession(exec_, "live.example.com");
-  auto s2 = makeSession(exec_, "live.example.com");
-  ctx.onNewSession(listener, s1);
-  ctx.onNewSession(listener, s2);
+  folly::Expected<folly::Unit, SessionCloseErrorCode>
+  setup(const std::shared_ptr<GoawaySession>& session, std::string authority) {
+    folly::Expected<folly::Unit, SessionCloseErrorCode> result;
+    io_.getEventBase()->runInEventBaseThreadAndWait([&] {
+      session->setAuthority(std::move(authority));
+      auto listener = ctx_.listenerMatcher(kListener);
+      ctx_.onNewSession(listener, session);
+      result = ctx_.validateAuthority(listener, ClientSetup{}, 0, session);
+    });
+    // Runs the GOAWAY that a redirect posts.
+    io_.getEventBase()->runInEventBaseThreadAndWait([] {});
+    return result;
+  }
 
-  int done = 0;
-  drainOnTestThread(ctx, evb_, done);
-  EXPECT_EQ(done, 0);
-  ctx.onSessionEnd(s1);
-  EXPECT_EQ(done, 0);
-  EXPECT_EQ(ctx.openSessions(), 1);
-  ctx.onSessionEnd(s2);
-  EXPECT_EQ(done, 1);
-}
+  std::shared_ptr<GoawaySession> open(std::string authority) {
+    auto session = std::make_shared<GoawaySession>(exec_);
+    EXPECT_TRUE(setup(session, std::move(authority)).hasValue());
+    return session;
+  }
 
-TEST_F(MoqxRelayContextTest, Drain_RefusesAndDoesNotWaitForNewSessions) {
-  MoqxRelayContext ctx(
-      {{"svc", makeService("live.example.com")}},
-      "test-relay",
-      /*useRelayThread=*/false
-  );
-  auto listener = ctx.listenerMatcher(kListener);
-  auto open = makeSession(exec_, "live.example.com");
-  ctx.onNewSession(listener, open);
-  int done = 0;
-  drainOnTestThread(ctx, evb_, done);
+  void end(const std::shared_ptr<GoawaySession>& session) {
+    io_.getEventBase()->runInEventBaseThreadAndWait([&] { ctx_.onSessionEnd(session); });
+  }
 
-  auto late = makeSession(exec_, "live.example.com");
-  ctx.onNewSession(listener, late);
-  EXPECT_EQ(ctx.openSessions(), 1);
-  auto result = ctx.validateAuthority(listener, emptySetup_, anyVersion_, late);
-  ASSERT_TRUE(result.hasError());
-  EXPECT_EQ(result.error(), SessionCloseErrorCode::NO_ERROR);
+  auto drain(std::string service, DrainRequest request = drainRequest()) {
+    return folly::coro::blockingWait(ctx_.drain(std::move(service), std::move(request)));
+  }
 
-  // The late session ending neither underflows the count nor finishes the drain.
-  ctx.onSessionEnd(late);
-  EXPECT_EQ(ctx.openSessions(), 1);
-  EXPECT_EQ(done, 0);
-  ctx.onSessionEnd(open);
-  EXPECT_EQ(done, 1);
-}
-
-// A thread the drain has not reached yet holds the drain open, sessions or not.
-TEST_F(MoqxRelayContextTest, Drain_WaitsForEveryIoThread) {
-  MoqxRelayContext ctx(
-      {{"svc", makeService("live.example.com")}},
-      "test-relay",
-      /*useRelayThread=*/false
-  );
-  folly::ScopedEventBaseThread other;
-  folly::Baton<> release;
-  other.getEventBase()->runInEventBaseThread([&] { release.wait(); });
-
-  int done = 0;
-  ctx.startDrain(
-      {folly::getKeepAliveToken(&evb_), folly::getKeepAliveToken(other.getEventBase())},
-      std::chrono::seconds(5),
-      [&] { ++done; }
-  );
-  evb_.loopOnce(EVLOOP_NONBLOCK);
-  EXPECT_EQ(done, 0);
-  release.post();
-  other.getEventBase()->runInEventBaseThreadAndWait([] {});
-  EXPECT_EQ(done, 1);
-}
-
-TEST_F(MoqxRelayContextTest, Drain_GoawayOnlyToSetUpSessions) {
-  MoqxRelayContext ctx(
-      {{"svc", makeService("live.example.com")}},
-      "test-relay",
-      /*useRelayThread=*/false
-  );
-  auto listener = ctx.listenerMatcher(kListener);
-  folly::ScopedEventBaseThread io;
-  auto* ioEvb = io.getEventBase();
-  auto ioExec = std::make_shared<MoQFollyExecutorImpl>(ioEvb);
-
-  // The registry is per io thread, so register on the one the drain will visit.
-  auto setUp = makeGoawaySession(ioExec);
-  auto inSetup = makeGoawaySession(ioExec);
-  ioEvb->runInEventBaseThreadAndWait([&] {
-    ctx.onNewSession(listener, setUp);
-    ctx.onNewSession(listener, inSetup);
-    ASSERT_TRUE(ctx.validateAuthority(listener, emptySetup_, anyVersion_, setUp).hasValue());
-  });
-
-  ctx.startDrain({folly::getKeepAliveToken(ioEvb)}, std::chrono::milliseconds(3000), [] {});
-  ioEvb->runInEventBaseThreadAndWait([] {});
-
-  ASSERT_EQ(setUp->goaways.size(), 1u);
-  // No New Session URI: the client reconnects to the one it used.
-  EXPECT_TRUE(setUp->goaways[0].newSessionUri.empty());
-  EXPECT_EQ(setUp->goaways[0].timeout, 3000u);
-  // Still in setup: closed rather than sent a GOAWAY ahead of SERVER_SETUP.
-  EXPECT_TRUE(inSetup->goaways.empty());
-
-  ioEvb->runInEventBaseThreadAndWait([&] {
-    for (auto& s : {setUp, inSetup}) {
-      ctx.onSessionEnd(s);
+  std::vector<ServiceDrain::State> states() {
+    std::vector<ServiceDrain::State> out;
+    for (const auto& service : ctx_.drainStatus()) {
+      out.push_back(service.status.state);
     }
-  });
+    return out;
+  }
+
+  using State = ServiceDrain::State;
+
+  folly::ScopedEventBaseThread io_;
+  folly::ScopedEventBaseThread worker_;
+  std::shared_ptr<MoQExecutor> exec_ = std::make_shared<MoQFollyExecutorImpl>(io_.getEventBase());
+  MoqxRelayContext ctx_{
+      {{"a", makeService("a.example.com")}, {"b", makeService("b.example.com")}},
+      "test-relay"
+  };
+};
+
+TEST_F(MoqxRelayContextDrainTest, OneServiceLeavesTheOtherAccepting) {
+  auto a = open("a.example.com");
+  auto b = open("b.example.com");
+
+  auto drained = drain("a");
+  ASSERT_TRUE(drained.has_value());
+  ASSERT_EQ(drained->size(), 1u);
+  EXPECT_EQ(drained->front().service, "a");
+  EXPECT_EQ(drained->front().status.sessions, 1u);
+  EXPECT_THAT(states(), ElementsAre(State::Draining, State::Accepting));
+  EXPECT_EQ(a->goaways.size(), 1u);
+  EXPECT_TRUE(b->goaways.empty());
+
+  auto late = std::make_shared<GoawaySession>(exec_);
+  auto refused = setup(late, "a.example.com");
+  ASSERT_TRUE(refused.hasError());
+  EXPECT_EQ(refused.error(), SessionCloseErrorCode::NO_ERROR);
+  EXPECT_TRUE(late->goaways.empty());
+  end(late);
+
+  auto otherB = open("b.example.com");
+  end(a);
+  EXPECT_THAT(states(), ElementsAre(State::Drained, State::Accepting));
+  end(b);
+  end(otherB);
+  EXPECT_THAT(states(), ElementsAre(State::Drained, State::Accepting));
+}
+
+TEST_F(MoqxRelayContextDrainTest, UnknownServiceDrainsNothing) {
+  EXPECT_FALSE(drain("missing").has_value());
+  EXPECT_THAT(states(), ElementsAre(State::Accepting, State::Accepting));
+}
+
+TEST_F(MoqxRelayContextDrainTest, RedirectedSessionGetsGoawayAndNoRelay) {
+  ASSERT_TRUE(drain("a", drainRequest("moqt://relay-b:4433")).has_value());
+
+  auto session = open("a.example.com");
+  ASSERT_EQ(session->goaways.size(), 1u);
+  EXPECT_EQ(session->goaways[0].newSessionUri, "moqt://relay-b:4433");
+  EXPECT_EQ(MoqxRelaySession::relayOf(*session), nullptr);
+  EXPECT_TRUE(MoqxRelaySession::refusesNewRequests(*session));
+  EXPECT_THAT(states(), ElementsAre(State::Drained, State::Accepting));
+  end(session);
+}
+
+TEST_F(MoqxRelayContextDrainTest, ShutdownDrainCompletesWithTheLastSession) {
+  auto a = open("a.example.com");
+  auto b = open("b.example.com");
+  auto done = ctx_.drainForShutdown(drainRequest());
+  end(a);
+  EXPECT_FALSE(done.isReady());
+  end(b);
+  std::move(done).get(std::chrono::seconds(5));
+  EXPECT_THAT(states(), ElementsAre(State::Drained, State::Drained));
+}
+
+TEST_F(MoqxRelayContextDrainTest, ShutdownBringsALaterDeadlineForward) {
+  auto a = open("a.example.com");
+  ASSERT_TRUE(drain("a").has_value());
+  auto request = drainRequest();
+  request.timeout = std::chrono::seconds(5);
+  auto done = ctx_.drainForShutdown(request);
+  EXPECT_LE(ctx_.drainStatus()[0].status.remaining, request.timeout);
+  EXPECT_EQ(a->goaways.size(), 1u);
+  end(a);
+  std::move(done).get(std::chrono::seconds(5));
+}
+
+TEST_F(MoqxRelayContextDrainTest, NoServiceIsAddedWhileTheRelayDrains) {
+  ASSERT_TRUE(drain("a").has_value());
+  auto added =
+      folly::coro::blockingWait(ctx_.addServicesAsync({{"c", makeService("c.example.com")}}));
+  EXPECT_THAT(added.applied, ElementsAre("c"));
+
+  ASSERT_TRUE(drain("").has_value());
+  auto refused =
+      folly::coro::blockingWait(ctx_.addServicesAsync({{"d", makeService("d.example.com")}}));
+  EXPECT_THAT(refused.applied, IsEmpty());
+  ASSERT_EQ(refused.errors.size(), 1u);
+  EXPECT_EQ(refused.errors[0].service, "d");
+  EXPECT_THAT(states(), ElementsAre(State::Drained, State::Drained, State::Drained));
 }
 
 } // namespace

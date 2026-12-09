@@ -6,10 +6,7 @@
 
 #pragma once
 
-#include <atomic>
-#include <chrono>
 #include <memory>
-#include <string>
 #include <string_view>
 
 #include "MoqxRelay.h"
@@ -17,6 +14,7 @@
 #include "UpstreamProvider.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
+#include "relay/ServiceDrain.h"
 #include "stats/MoQStatsCollector.h"
 #include "stats/StatsRegistry.h"
 #include <moxygen/MoQExtension.h>
@@ -24,12 +22,12 @@
 #include <moxygen/MoQSession.h>
 
 #include <folly/Expected.h>
-#include <folly/Function.h>
 #include <folly/Synchronized.h>
 #include <folly/ThreadLocal.h>
 #include <folly/container/F14Map.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
+#include <folly/futures/Future.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 
@@ -84,6 +82,8 @@ public:
     std::unique_ptr<folly::ScopedEventBaseThread> relayThread;
     std::shared_ptr<MoqxRelay> relay;
     std::shared_ptr<const auth::AuthTokenVerifier> verifier;
+    // Shared because its sessions and the tasks it posts to I/O threads can outlive the context.
+    std::shared_ptr<ServiceDrain> drain;
   };
 
   // Matches services bound to one listener.
@@ -160,22 +160,24 @@ public:
   // Stops the peering backends' own threads. Call after drainExecs().
   void join();
 
-  // Graceful shutdown. Marks the relay draining: sessions that arrive from now on
-  // are not tracked and are refused at CLIENT_SETUP. Then posts, without waiting,
-  // one task per io thread that sends GOAWAY (no New Session URI) to each
-  // session set up there and closes those still in setup; moxygen's
-  // MoQSession::goaway() closes a session once its last request ends. drainDone
-  // runs once, on any thread, when the last tracked session ends, or at once if
-  // none is open. Call once, from outside the io threads.
-  void startDrain(
-      const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& ioEvbs,
-      std::chrono::milliseconds timeout,
-      folly::Function<void()> drainDone
-  );
+  struct DrainStatus {
+    std::string service;
+    ServiceDrain::Status status;
+  };
 
-  // Client sessions the drain still waits for, plus one per io thread it has not
-  // reached yet. Meaningful only while draining. Any thread.
-  int64_t openSessions() const { return openSessions_.load(std::memory_order_relaxed); }
+  // Drains one service, or every service when serviceName is empty. Returns their status once each
+  // I/O thread has switched, or nullopt for an unknown service. A service that is already draining
+  // keeps its deadline and policy. Upstream links stay up. Any thread except an I/O thread, after
+  // installServiceViews().
+  folly::coro::Task<std::optional<std::vector<DrainStatus>>>
+  drain(std::string serviceName, DrainRequest request);
+
+  // Drains every service, and brings later deadlines forward to request.timeout from now. Does not
+  // wait for the I/O threads. The future completes when every service has drained, on any thread.
+  folly::SemiFuture<folly::Unit> drainForShutdown(const DrainRequest& request);
+
+  // Every service, sorted by name. Any thread.
+  std::vector<DrainStatus> drainStatus() const;
 
   enum class PurgeError { ServiceRequired, UnknownService };
 
@@ -258,7 +260,8 @@ public:
   };
 
   // Adds services to a running context. Each service is either applied or dropped; failures are
-  // reported in `errors`. Call from the main EventBase only, one call at a time.
+  // reported in `errors`. Fails for every service once the whole relay is draining. Call from the
+  // main EventBase only, one call at a time.
   folly::coro::Task<AddResult>
   addServicesAsync(folly::F14FastMap<std::string, config::ServiceConfig> newServices);
 
@@ -309,6 +312,9 @@ private:
   // The addresses stay valid because entries are never removed before the context is destroyed.
   std::vector<ServiceEntry*> entries() const;
 
+  // Starts draining every service there is, and any that a reload is still adding.
+  std::vector<ServiceEntry*> beginRelayDrain(const DrainRequest& request);
+
   // Builds one service view and swaps it in on each target thread. Targets are the I/O
   // EventBases; do not include the constructing thread's.
   folly::coro::Task<void>
@@ -327,6 +333,8 @@ private:
 
   // Every access takes the lock: main writes under wlock(), everyone else reads under rlock().
   folly::Synchronized<ServiceTable> services_;
+  // Set once the whole relay drains. Guarded by services_'s lock.
+  std::optional<DrainRequest> relayDrain_;
   std::string relayID_;
   std::optional<config::ClusterConfig> cluster_;
   // One dedicated thread per service, each with its own executor, isolating relay state from
@@ -338,26 +346,9 @@ private:
   std::vector<std::shared_ptr<stats::MoQStatsCollector>> statsCollectors_;
   folly::ThreadLocal<std::shared_ptr<stats::MoQStatsCollector>> tlStatsCollector_;
   folly::ThreadLocal<std::shared_ptr<const ThreadServiceView>> tlServiceView_;
-  // Client sessions accepted on each io thread, touched only from that thread.
-  // A session is added in onNewSession and removed in onSessionEnd, which
-  // MoQServerBase::handleClientSession pairs on the session's own thread.
-  struct ThreadSessions {
-    // Value: the session has passed validateAuthority.
-    folly::F14FastMap<moxygen::MoQSession*, bool> sessions;
-    bool counted{false}; // the drain has added sessions to openSessions_
-  };
-  folly::ThreadLocal<ThreadSessions> tlSessions_;
-  // Shutdown drain state, untouched until the drain starts so the session path
-  // writes no shared state. Atomics because io threads and the main thread meet here.
-  std::atomic<bool> draining_{false};
-  std::atomic<int64_t> openSessions_{0};
-  std::atomic<bool> drainDoneFired_{false};
-  // Set before draining_ (release), read after it (acquire).
-  folly::Function<void()> drainDone_;
-  void maybeFinishDrain();
   folly::EventBase* workerEvb_{nullptr};
-  // Set at startup (installServiceViews, initThreadStatsCollectors) and read only by main when
-  // adding services. Raw pointers: holding keep-alives would pin the I/O pool past
+  // Set at startup (installServiceViews, initThreadStatsCollectors), before admin starts, and only
+  // read after that. Raw pointers: holding keep-alives would pin the I/O pool past
   // ioExecutor.reset().
   std::vector<folly::EventBase*> ioEvbs_;
   bool trackStats_{false};

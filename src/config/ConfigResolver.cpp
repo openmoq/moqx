@@ -28,6 +28,7 @@
 #include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
+#include "config/DrainDestination.h"
 #include "config/Pkcs12.h"
 #include "logging/access/AccessLogTemplate.h"
 #include "logging/access/TemplateEncoder.h"
@@ -1898,18 +1899,25 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     }
   }
 
-  // === Validate shutdown ===
-  ShutdownConfig shutdownConfig;
-  if (const auto& parsedShutdown = config.shutdown.value()) {
-    if (auto ms = parsedShutdown->drain_timeout_ms.value()) {
+  // === Validate drain ===
+  DrainConfig drainConfig;
+  if (const auto& parsedDrain = config.drain.value()) {
+    if (auto ms = parsedDrain->timeout_ms.value()) {
       // The YAML reader wraps a negative into a huge uint64_t; the bound rejects it.
-      if (*ms > ShutdownConfig::kMaxDrainTimeoutMs) {
+      if (*ms > DrainConfig::kMaxTimeoutMs) {
         errors.push_back(
-            "shutdown.drain_timeout_ms must be <= " +
-            std::to_string(ShutdownConfig::kMaxDrainTimeoutMs) + " (0 = no drain)"
+            "drain.timeout_ms must be <= " + std::to_string(DrainConfig::kMaxTimeoutMs) +
+            " (0 = no drain on a signal)"
         );
       } else {
-        shutdownConfig.drainTimeout = std::chrono::milliseconds(*ms);
+        drainConfig.timeout = std::chrono::milliseconds(*ms);
+      }
+    }
+    if (const auto& destination = parsedDrain->static_destination.value()) {
+      if (auto error = drainDestinationError(*destination)) {
+        errors.push_back("drain.static_destination " + *error);
+      } else {
+        drainConfig.staticDestination = *destination;
       }
     }
   }
@@ -2090,7 +2098,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .mvfstBpfSteering = mvfstBpfSteering,
               .logging = std::move(loggingConfig),
               .cluster = cluster,
-              .shutdown = std::move(shutdownConfig),
+              .drain = std::move(drainConfig),
           },
       .warnings = std::move(warnings),
       .relayIdGenerated = relayIdGenerated,

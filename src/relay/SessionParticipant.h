@@ -90,6 +90,8 @@ public:
 
 private:
   void attachToRequest();
+  // The error for a new request while the session's service drains; nullopt otherwise.
+  std::optional<moxygen::RequestError> drainRefusal(moxygen::RequestID requestID);
 
   std::shared_ptr<moxygen::Publisher> publisher_;
   std::shared_ptr<moxygen::Subscriber> subscriber_;

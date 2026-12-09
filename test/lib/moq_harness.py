@@ -71,7 +71,7 @@ STARTUP_TIMEOUT = 5.0
 # a hang it already diagnosed. The watchdog starts only after the drain, so a
 # relay's own wait is this plus its drain timeout (see _term_timeout).
 RELAY_TERM_TIMEOUT = 15.0
-# shutdown.drain_timeout_ms for relays that set none: short, so the SIGTERM at
+# drain.timeout_ms for relays that set none: short, so the SIGTERM at
 # every test's teardown does not sit out the relay's 5s default.
 DEFAULT_DRAIN_TIMEOUT_MS = 1000
 # The block each test claims in test_ports.sh.
@@ -382,8 +382,8 @@ class Relay:
     extra_services: dict[str, list[str] | None] = field(default_factory=dict)
     # Service name -> its (authority, path) match rules; absent = the default rule.
     service_matches: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
-    # The config's shutdown section; drain_timeout_ms defaults to DEFAULT_DRAIN_TIMEOUT_MS.
-    shutdown: dict = field(default_factory=dict)
+    # The config's drain section; timeout_ms defaults to DEFAULT_DRAIN_TIMEOUT_MS.
+    drain: dict = field(default_factory=dict)
     proc: subprocess.Popen | None = None
     config_path: Path | None = None
     log_path: Path | None = None
@@ -532,6 +532,9 @@ class Harness:
                 "MOQT_CLIENT_VERSION is not declared in test/test_versions.sh"
             )
         self.quic_stack = _QUIC_STACK
+        # picoquic does not report acks, so a relay closes a session with no open
+        # requests without waiting for the client to receive its GOAWAY.
+        self.goaway_reaches_idle = self.quic_stack != "picoquic"
         self.relays: dict[str, Relay] = {}
         self.actors: dict[str, Actor] = {}
         self.failures = 0
@@ -584,7 +587,7 @@ class Harness:
         service_listeners=None,
         extra_services=None,
         service_matches=None,
-        shutdown=None,
+        drain=None,
     ):
         """Declare a relay.
 
@@ -600,8 +603,8 @@ class Harness:
         - service_matches: service name -> (authority, path) YAML flow
           mappings, such as ('{exact: "127.0.0.1:{port}"}', '{prefix: "/"}').
           "{port}" becomes the relay's first listener port.
-        - shutdown: the config's shutdown section. drain_timeout_ms defaults
-          to DEFAULT_DRAIN_TIMEOUT_MS.
+        - drain: the config's drain section. timeout_ms defaults to
+          DEFAULT_DRAIN_TIMEOUT_MS.
         """
         if self.started:
             raise HarnessError(f"relay {name}: declared after start()")
@@ -668,7 +671,7 @@ class Harness:
             service_listeners=bound if service_listeners is not None else None,
             extra_services=extra,
             service_matches=matches,
-            shutdown={"drain_timeout_ms": DEFAULT_DRAIN_TIMEOUT_MS, **(shutdown or {})},
+            drain={"timeout_ms": DEFAULT_DRAIN_TIMEOUT_MS, **(drain or {})},
         )
         self.relays[name] = entry
         return entry
@@ -778,8 +781,8 @@ class Harness:
                 path=self.access_log_path(relay.name), pop=relay.name
             )
         )
-        parts.append("shutdown:\n")
-        for key, value in relay.shutdown.items():
+        parts.append("drain:\n")
+        for key, value in relay.drain.items():
             parts.append(f"  {key}: {json.dumps(value)}\n")
         path = self.tmpdir / f"{relay.name}.yaml"
         path.write_text("".join(parts), encoding="utf-8")
@@ -1116,13 +1119,13 @@ class Harness:
     @staticmethod
     def _term_timeout(relay):
         """How long a SIGTERMed relay may take: its drain, then the teardown watchdog."""
-        return relay.shutdown["drain_timeout_ms"] / 1000 + RELAY_TERM_TIMEOUT
+        return relay.drain["timeout_ms"] / 1000 + RELAY_TERM_TIMEOUT
 
     def relay_stop(self, name, within=None):
         """SIGTERM a relay, wait for it, and assert it exited cleanly.
 
         The graceful counterpart to relay_kill: the relay sends GOAWAY, drains
-        for up to its drain_timeout_ms, then closes the remaining sessions, so
+        for up to its drain.timeout_ms, then closes the remaining sessions, so
         peers notice at once rather than waiting out idle_timeout_ms. The exit
         status is the assertion — a clean shutdown path is the thing being
         tested. `within`: seconds the relay must exit in, also asserted.
@@ -1197,6 +1200,36 @@ class Harness:
         else:
             self._fail(f"[{name}] POST /{path} returned {got}, want {want}")
 
+    def expect_drain(self, name, want=200, **body):
+        """POST <body> to /drain and expect HTTP status <want>."""
+        relay = self.relay_of("expect_drain", name)
+        request = urllib.request.Request(
+            f"http://localhost:{relay.admin}/drain",
+            data=json.dumps(body).encode(),
+            method="POST",
+        )
+        try:
+            with _OPENER.open(request, timeout=ADMIN_TIMEOUT) as response:
+                got = response.status
+        except urllib.error.HTTPError as error:
+            got = error.code
+        if got == want:
+            self._pass(f"[{name}] POST /drain {body} returned {got}")
+        else:
+            self._fail(f"[{name}] POST /drain {body} returned {got}, want {want}")
+
+    def wait_drain(self, name, service, **want):
+        """Wait until GET /drain reports every field in <want> for <service>."""
+        status = None
+        for _ in _until(READY_TIMEOUT):
+            status = _dig(
+                json.loads(self._admin(name, "drain") or "{}"), "services", service
+            )
+            if status and want.items() <= status.items():
+                return
+        self._dump_relay_log(name)
+        raise HarnessError(f"relay {name}: {service} drain is {status}, want {want}")
+
     def access_log_path(self, name):
         relay = self.relay_of("access_log_path", name)
         return self.tmpdir / f"{relay.name}-access.log"
@@ -1251,6 +1284,14 @@ class Harness:
         else:
             self._fail(f"[{actor.name}] output does not match /{pattern}/")
             print("\n".join(_tail(actor.out_path, 20)), file=sys.stderr)
+
+    def expect_no_actor_output(self, actor, pattern):
+        regex = re.compile(pattern)
+        bad = [line for line in _lines(actor.out_path) if regex.search(line)]
+        if bad:
+            self._fail(f"[{actor.name}] output matches /{pattern}/: {bad[0]}")
+        else:
+            self._pass(f"[{actor.name}] output does not match /{pattern}/")
 
     def relay_log_mark(self, name):
         """A position in the relay's log, for expect_relay_log(since=...)."""
