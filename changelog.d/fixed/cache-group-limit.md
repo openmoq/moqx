@@ -1,0 +1,1 @@
+- [`cache.max_groups_per_track`](/docs/config.md#cache) kept one group more than configured on each track. Raise it by one to keep as many groups as before.

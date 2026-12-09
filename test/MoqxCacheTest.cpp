@@ -2949,7 +2949,7 @@ CO_TEST_F(MoqxCacheTest, TestFetchInProgressKeyAdvancesOnGroupBoundary) {
         .via(exec)
         .thenTry([this, exec](const auto&) {
           // Deliver groups 0-4 synchronously. Group 0 is evicted when
-          // group 4 is created (4 > limit 3). The second fetch's waiter
+          // group 3 is created (limit 3). The second fetch's waiter
           // can't run until thenTry completes (single thread).
           serveCacheRangeFromUpstream({0, 0}, {5, 0}, 10, 1, 1, true, /*endOfFetch=*/false);
           // Capture first consumer before second upstream overwrites it
@@ -3218,18 +3218,16 @@ CO_TEST_F(MoqxCacheTest, TestSkipUncachedAfterGroupEviction) {
   // skipGaps() would not advance).
   cache_.setMaxCachedGroupsPerTrack(2);
 
-  // Cache 3 groups under one writeback — no eviction triggered yet because
-  // evictOldestGroupsIfNeeded runs *before* the new group is emplaced.
+  // Fill the cache to its limit under one writeback.
   auto wb = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
   wb->datagram(ObjectHeader(10, 0, 0, 0, 100), makeBuf(100));
   wb->datagram(ObjectHeader(20, 0, 0, 0, 100), makeBuf(100));
-  wb->datagram(ObjectHeader(30, 0, 0, 0, 100), makeBuf(100));
   wb.reset();
 
   // A new group in a second writeback triggers eviction of group 10
   // (oldest in LRU).
   wb = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
-  wb->datagram(ObjectHeader(40, 0, 0, 0, 100), makeBuf(100));
+  wb->datagram(ObjectHeader(30, 0, 0, 0, 100), makeBuf(100));
   wb.reset();
 
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {10, 0}));
@@ -3759,32 +3757,79 @@ CO_TEST_F(MoqxCacheTest, TestGroupEviction) {
   // Set cache to max 100 tracks and 2 groups per track
   cache_.setMaxCachedGroupsPerTrack(2);
 
-  // Populate cache with 3 groups
+  // Populate cache with 2 groups
   auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
 
   writeback->datagram(ObjectHeader(0, 0, 0, 0, 100), makeBuf(100));
   writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
-  writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
 
   // End subscription to make track evictable
   writeback.reset();
 
-  // Verify 3 groups are cached
+  // Verify 2 groups are cached
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {1, 0}));
-  EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {2, 0}));
 
-  // Subscribe again and add a 4th group - should evict group 0 (oldest)
+  // Subscribe again and add a 3rd group - should evict group 0 (oldest)
   writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
-  writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
+  writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
   writeback.reset();
 
-  // Verify group 0 evicted, groups 1, 2, 3 remain
+  // Verify group 0 evicted, groups 1, 2 remain
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {1, 0}));
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {2, 0}));
-  EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {3, 0}));
   co_return;
+}
+
+// A track holds at most the configured number of groups, whether subgroups or an upstream FETCH
+// write them.
+CO_TEST_F(MoqxCacheTest, TestGroupLimitIsExact) {
+  auto cachedGroups = [&] {
+    std::vector<uint64_t> ids;
+    for (const auto& track : cache_.getTrackStats()) {
+      for (const auto& group : track.groups) {
+        ids.push_back(group.groupId);
+      }
+    }
+    return ids;
+  };
+  auto downstream = std::make_shared<NiceMock<moxygen::MockFetchConsumer>>();
+  ON_CALL(*downstream, object(_, _, _, _, _, _, _)).WillByDefault(Return(folly::unit));
+  ON_CALL(*downstream, endOfGroup(_, _, _, _)).WillByDefault(Return(folly::unit));
+  ON_CALL(*downstream, endOfFetch()).WillByDefault(Return(folly::unit));
+
+  for (size_t limit = 1; limit <= 3; ++limit) {
+    SCOPED_TRACE(limit);
+    cache_.clear();
+    cache_.setMaxCachedGroupsPerTrack(limit);
+    auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+    for (uint64_t g = 10; g < 16; ++g) {
+      auto subgroup = writeback->beginSubgroup(g, 0, 0).value();
+      EXPECT_TRUE(subgroup->object(0, makeBuf(100), noExtensions(), true).hasValue());
+      subgroup.reset();
+      EXPECT_EQ(cachedGroups().size(), std::min<size_t>(g - 9, limit));
+    }
+    writeback.reset();
+    EXPECT_EQ(cachedGroups().back(), 15);
+
+    auto upstreamFetch = expectUpstreamFetch({0, 0}, {5, 1}, false, AbsoluteLocation{5, 1});
+    auto res = co_await cache_.fetch(getFetch({0, 0}, {5, 1}), downstream, upstream_);
+    EXPECT_TRUE(res.hasValue());
+    co_await std::move(upstreamFetch);
+    for (uint64_t g = 0; g < 6; ++g) {
+      upstreamFetchConsumer_->object(g, 0, 0, makeBuf(100));
+      EXPECT_LE(cachedGroups().size(), limit);
+      if (g < 5) {
+        upstreamFetchConsumer_->endOfGroup(g, 0, 1);
+        EXPECT_LE(cachedGroups().size(), limit);
+      }
+    }
+    upstreamFetchConsumer_->endOfFetch();
+    co_await folly::coro::co_reschedule_on_current_executor;
+    EXPECT_EQ(cachedGroups().size(), limit);
+    EXPECT_EQ(cachedGroups().back(), 5);
+  }
 }
 
 // The cache serves a FETCH of a stale gap locally, so an upstream FETCH shows
@@ -3907,9 +3952,9 @@ CO_TEST_F(MoqxCacheTest, TestGroupNotEvictedDuringActiveWrite) {
   auto res = sub0.value()->beginObject(0, 200, makeBuf(100), {});
   EXPECT_TRUE(res.hasValue());
 
-  // Write groups 1, 2, 3 via datagrams. With limit=2, creating group 3
-  // triggers eviction. Without the fix, group 0 is in the LRU and gets
-  // evicted while sub0 still holds a reference to it.
+  // Write groups 1, 2, 3 via datagrams. With limit=2, creating groups 2
+  // and 3 triggers eviction. Without the fix, group 0 is in the LRU and
+  // gets evicted while sub0 still holds a reference to it.
   writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
   writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
   writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
@@ -3944,9 +3989,9 @@ CO_TEST_F(MoqxCacheTest, TestGroupNotEvictedDuringActiveFetch) {
   expectUpstreamFetch({0, 1}, {0, 2}, false, AbsoluteLocation{0, 2})
       .via(exec)
       .thenTry([this, &writeback, &fetchDone](const auto&) {
-        // Add groups 1, 2, 3. With limit=2, creating group 3 triggers
-        // eviction. Without the fix, group 0 is in the LRU and gets
-        // evicted while the fetch is actively writing into it.
+        // Add groups 1, 2, 3. With limit=2, creating groups 2 and 3
+        // triggers eviction. Without the fix, group 0 is in the LRU and
+        // gets evicted while the fetch is actively writing into it.
         writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
@@ -3993,7 +4038,7 @@ CO_TEST_F(MoqxCacheTest, TestFreshlyCreatedGroupNotEvictedDuringFetch) {
         upstreamFetchConsumer_->object(0, 0, 0, makeBuf(100));
 
         // Concurrent writeback adds groups 1, 2, 3. With limit=2, the
-        // third insert (group 3) triggers eviction. Group 0 is the
+        // second insert (group 2) triggers eviction. Group 0 is the
         // oldest LRU entry; without pinning it gets evicted while the
         // fetch is still actively writing into it.
         writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
@@ -4039,12 +4084,9 @@ CO_TEST_F(MoqxCacheTest, TestGroupNotEvictedAfterCrossingGroupBoundary) {
         upstreamFetchConsumer_->endOfGroup(0, 0, 1);
         upstreamFetchConsumer_->object(1, 0, 0, makeBuf(100));
 
-        // Concurrent writeback adds groups 2, 3, 4. With limit=2, the
-        // third insert (group 4) triggers eviction. groupLRU at this
-        // point contains [3, 2, 1, 0] (front=newest); evicting back
-        // removes group 0, then if size still > limit, group 1 — which
-        // is being actively written by the fetch — also gets evicted
-        // unless pinned.
+        // Concurrent writeback adds groups 2, 3, 4. With limit=2, group 2
+        // evicts group 0, the oldest. Group 3 would then evict group 1,
+        // which the fetch is actively writing, unless it is pinned.
         writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(4, 0, 0, 0, 100), makeBuf(100));
