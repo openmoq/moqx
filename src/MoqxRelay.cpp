@@ -39,9 +39,99 @@ void launchUpdate(folly::Executor* exec, folly::coro::Task<void> task) {
   folly::coro::co_withExecutor(folly::getKeepAliveToken(exec), std::move(task)).start();
 }
 
+// Runs the function on the calling thread. A coroutine that does not hop
+// finishes before start() returns, so a subscriber can be paused before it is
+// removed.
+class CallingThreadExecutor final : public folly::Executor {
+public:
+  void add(folly::Func func) override { func(); }
+};
+
+CallingThreadExecutor& callingThreadExecutor() {
+  static CallingThreadExecutor exec;
+  return exec;
+}
+
+// The last subscriber leaving while a subgroup is open does not fire
+// forwardChanged: removal waits for onEmpty, and onEmpty waits for the
+// subgroup. Clear forward first so the publisher is paused while the stream
+// is still open. With no subgroup, removal fires onEmpty immediately, and
+// that path unsubscribes or sends the forward update itself.
+void dropForward(const std::shared_ptr<moxygen::MoQForwarder::Subscriber>& subscriber) {
+  if (!subscriber || subscriber->passive || !subscriber->shouldForward || !subscriber->forwarder) {
+    return;
+  }
+  // A subscriber with no subgroup of its own can still be the last reader of a
+  // publisher subgroup that is keeping onEmpty waiting. Pause that publisher.
+  // Someone else still forwarding does not need a pause from this removal.
+  const bool lastForwarding = subscriber->forwarder->numForwardingSubscribers() == 1;
+  if (subscriber->subgroups.empty() && !lastForwarding) {
+    return;
+  }
+  moxygen::RequestUpdate update;
+  update.forward = false;
+  folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(callingThreadExecutor()),
+      subscriber->requestUpdate(std::move(update))
+  )
+      .start();
+}
+
+class ClearForwardOnUnsubscribe : public moxygen::SubscriptionHandle {
+public:
+  explicit ClearForwardOnUnsubscribe(std::shared_ptr<moxygen::MoQForwarder::Subscriber> inner)
+      : inner_(std::move(inner)) {
+    if (inner_ && inner_->hasSubscribeOk()) {
+      setSubscribeOk(inner_->subscribeOk());
+    }
+  }
+
+  void unsubscribe(moxygen::ResetStreamErrorCode code) override {
+    if (!inner_) {
+      return;
+    }
+    auto inner = std::move(inner_);
+    dropForward(inner);
+    inner->unsubscribe(code);
+  }
+
+  void cancelFill(moxygen::RequestID id, moxygen::ResetStreamErrorCode code) override {
+    if (inner_) {
+      inner_->cancelFill(id, code);
+    }
+  }
+
+  folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
+    if (!inner_) {
+      co_return folly::makeUnexpected(moxygen::RequestError{
+          update.requestID,
+          moxygen::RequestErrorCode::INTERNAL_ERROR,
+          "unsubscribed"
+      });
+    }
+    co_return co_await inner_->requestUpdate(std::move(update));
+  }
+
+private:
+  std::shared_ptr<moxygen::MoQForwarder::Subscriber> inner_;
+};
+
+std::shared_ptr<moxygen::SubscriptionHandle>
+pauseOnUnsubscribe(std::shared_ptr<moxygen::SubscriptionHandle> handle) {
+  auto subscriber = std::dynamic_pointer_cast<moxygen::MoQForwarder::Subscriber>(handle);
+  if (!subscriber) {
+    return handle;
+  }
+  return std::make_shared<ClearForwardOnUnsubscribe>(std::move(subscriber));
+}
+
 // Free coroutines, not inline lambdas — captures would dangle past suspension.
 folly::coro::Task<void>
 doSubscribeUpdate(std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle, bool forward) {
+  // PUBLISH handles carry no SUBSCRIBE_OK. requestUpdate cannot name one.
+  if (!handle || !handle->hasSubscribeOk()) {
+    co_return;
+  }
   auto res = co_await handle->requestUpdate(moxygen::RequestUpdate{
       .requestID = moxygen::RequestID(0),
       .existingRequestID = handle->subscribeOk().requestID,
@@ -56,6 +146,9 @@ folly::coro::Task<void> doNewGroupRequestUpdate(
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
     uint64_t group
 ) {
+  if (!handle || !handle->hasSubscribeOk()) {
+    co_return;
+  }
   XLOG(DBG4) << "Sending NEW_GROUP_REQUEST update: " << group;
   moxygen::RequestUpdate update;
   update.requestID = moxygen::RequestID(0);
@@ -1524,13 +1617,15 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
   // Only a PUBLISH or BOTH subscription made a tracks entry to remove.
@@ -1568,21 +1663,22 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeTracks(trackNamespacePrefix_, session_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeTracks(trackNamespacePrefix_, session_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
 };
 
 namespace {
 
-// Records ingested objects for one subgroup; the group ID is fixed at
-// beginSubgroup, so only the object ID varies per call.
+// Records ingested objects for one subgroup. The group id is fixed at beginSubgroup.
 class RelayIngestSubgroupFilter : public moxygen::SubgroupConsumerFilter {
 public:
   RelayIngestSubgroupFilter(
@@ -2086,6 +2182,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
   for (auto& match : trackMatches) {
     if (!addSubscriberAndPublish(requester, match.forwarder, subTracks.forward, /*pinned=*/true)) {
       XLOG(ERR) << "addSubscriberAndPublish failed for " << match.ftn;
+      continue;
     }
   }
 
@@ -2586,7 +2683,14 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     if (auto err = checkRangeNotInPast(readyFwd, subReq, subscriber.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(readyFwd, subscriber.sessionId, subReq, std::move(consumer));
+
+    // The forwarder is still here because a subgroup stayed open after the previous
+    // subscriber left. Clear forward before removal on this handle too.
+    auto attached = attachSubscriber(readyFwd, subscriber.sessionId, subReq, std::move(consumer));
+    if (attached.hasError()) {
+      co_return folly::makeUnexpected(std::move(attached.error()));
+    }
+    co_return pauseOnUnsubscribe(std::move(attached.value()));
   }
 
   // This thread owns setup. The claim stays open until the tail, so same-thread attachers
@@ -2687,7 +2791,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
   if (subReq.fill) {
     sub->requestFill(subReq.requestID, *subReq.fill, attach.fillLargest);
   }
-  co_return sub;
+  co_return pauseOnUnsubscribe(std::move(sub));
 }
 
 // === End multi-iothread subscribe helpers ===
@@ -2819,7 +2923,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     if (fill) {
       subscriber->requestFill(clientRequestID, *fill, ok.largest);
     }
-    co_return subscriber;
+    co_return pauseOnUnsubscribe(std::move(subscriber));
 
   } else {
     auto sub = co_await std::get<folly::coro::Task<SubscriptionRegistry::SubsequentSubscriber>>(
@@ -2839,7 +2943,11 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     if (auto err = checkRangeNotInPast(*forwarder, subReq, requester.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(*forwarder, requester.sessionId, subReq, std::move(consumer));
+    auto attached = attachSubscriber(*forwarder, requester.sessionId, subReq, std::move(consumer));
+    if (attached.hasError()) {
+      co_return folly::makeUnexpected(std::move(attached.error()));
+    }
+    co_return pauseOnUnsubscribe(std::move(attached.value()));
   }
 }
 
@@ -3134,12 +3242,23 @@ void MoqxRelay::forwardChangedImpl(
   if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
-  if (!upstreamView->isReady) {
-    // Ignore: it's the first subscriber, forward update not needed
+  // A subscribe still in flight already carries this forward value. A PUBLISH
+  // may already have been answered with forward=false, and that publisher stays
+  // paused until REQUEST_UPDATE turns forwarding on.
+  if (!upstreamView->isReady && !upstreamView->isPublish) {
     return;
   }
   if (!upstreamView->upstreamLive) {
     XLOG(DBG4) << "Ignoring forward change for " << ftn << " - publisher terminated";
+    return;
+  }
+  // A subscribe upstream is removed from onEmpty once nobody is left, so
+  // forward=false would be a second request on the same handle. It also pauses
+  // a publisher that keeps writing into the open subgroup: the next object
+  // cancels that subgroup, and a subscriber that joins afterward is answered
+  // but receives no objects. Publish upstreams still pause below; onEmpty
+  // unsubscribes a subscribe.
+  if (!forward && !upstreamView->isPublish) {
     return;
   }
   // An active track is never paused, but a FORWARD=0 publisher is still resumed.
