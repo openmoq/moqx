@@ -14,6 +14,7 @@
 #include "UpstreamProvider.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
+#include "fabric/FabricStatus.h"
 #include "stats/MoQStatsCollector.h"
 #include "stats/StatsRegistry.h"
 #include <moxygen/MoQExtension.h>
@@ -39,6 +40,8 @@ namespace logging {
 class AccessLog;
 class AccessLogSessionContext;
 } // namespace logging
+
+class FabricCore;
 
 // Visitor interface for the top-level relay context state dump.
 // onServiceBegin returns the RelayStateVisitor to use for that service's relay.
@@ -103,13 +106,17 @@ public:
     const MoqxRelayContext* ctx_;
   };
 
+  // fabric is set when the process selected moq-fabric. Each service then uses
+  // that backend instead of MoqtRelayBackend. Null selects MoQT relay peering.
   MoqxRelayContext(
       const folly::F14FastMap<std::string, config::ServiceConfig>& services,
       const std::string& relayID,
       bool useRelayThread = true,
       bool useLocalForwarders = false,
-      std::optional<config::ClusterConfig> cluster = config::ClusterConfig{}
+      std::optional<config::ClusterConfig> cluster = config::ClusterConfig{},
+      std::shared_ptr<FabricCore> fabric = nullptr
   );
+  ~MoqxRelayContext();
 
   // If listenerName is unknown or no service is bound to it,
   // the matcher does not match any service.
@@ -318,6 +325,9 @@ private:
   folly::ThreadLocal<std::shared_ptr<stats::MoQStatsCollector>> tlStatsCollector_;
   folly::ThreadLocal<std::shared_ptr<const ThreadServiceView>> tlServiceView_;
   folly::EventBase* workerEvb_{nullptr};
+  // Process-wide moq-fabric state. Null when the method is cluster.
+  // The destructor disarms it while the relays in services_ are still alive.
+  std::shared_ptr<FabricCore> fabric_;
   // Set at startup (installServiceViews, initThreadStatsCollectors) and read only by main when
   // adding services. Raw pointers: holding keep-alives would pin the I/O pool past
   // ioExecutor.reset().
