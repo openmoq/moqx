@@ -514,7 +514,8 @@ private:
   // Eviction methods
   bool evictOldestTrackIfNeeded();
   size_t evictTrack(const moxygen::FullTrackName& ftn);
-  void evictOldestGroupsIfNeeded(CacheTrack& track);
+  // Leaves room for `incoming` new groups within the limit.
+  void evictOldestGroupsIfNeeded(CacheTrack& track, size_t incoming = 0);
   void evictGroup(CacheTrack& track, uint64_t groupID);
   bool evictForByteLimitIfNeeded();
 
