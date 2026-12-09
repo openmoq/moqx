@@ -69,8 +69,8 @@ if [ "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)" -lt 16777216 ]; 
 fi
 
 # ── crash watcher ────────────────────────────────────────────────────────────
-# A host service, not a compose service: it keeps running through the compose
-# down below, so a crash during shutdown is caught too.
+# A host service, not a compose service: it keeps running while the relay is
+# recreated below, so a crash during shutdown is caught too.
 install_if_changed() {  # src dst mode; succeeds only if dst was replaced
   if sudo cmp -s "$1" "$2"; then return 1; fi
   sudo install -D -m "$3" "$1" "$2" || exit 1
@@ -103,10 +103,18 @@ else
   docker compose pull
 fi
 
-echo "==> (Re)creating relay${PROFILE_ARGS:+ + stats stack} on ${DOMAIN}:${RELAY_PORT}..."
-docker compose ${PROFILE_ARGS} down --remove-orphans 2>/dev/null || true
-docker rm -f moqx logmon 2>/dev/null || true
-docker compose ${PROFILE_ARGS} up -d
+# Recreate the relay alone (SIGTERM, up to stop_grace_period) so clients wait only
+# for its restart; the other services follow once it answers.
+# Same-named containers from outside the compose project would block it.
+for c in moqx logmon; do
+  if docker container inspect "$c" >/dev/null 2>&1 &&
+     [ "$(docker container inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$c")" != moqx ]; then
+    docker stop "$c" >/dev/null && docker rm "$c"
+  fi
+done
+
+echo "==> Recreating relay on ${DOMAIN}:${RELAY_PORT}..."
+docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate moqx
 
 # ── health check ─────────────────────────────────────────────────────────────
 for i in $(seq 1 30); do
@@ -119,6 +127,13 @@ for i in $(seq 1 30); do
   fi
 done
 echo "==> Relay running: $(curl -sf http://127.0.0.1:${ADMIN_PORT}/info)"
+
+# ── other services ───────────────────────────────────────────────────────────
+# Recreated every deploy so edits to their mounted files apply; nginx must also
+# restart after the relay, since it resolves moqx's address only at startup.
+mapfile -t OTHERS < <(docker compose ${PROFILE_ARGS} config --services | grep -vx moqx)
+echo "==> Recreating ${OTHERS[*]}..."
+docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate --remove-orphans "${OTHERS[@]}"
 
 # ── override check ───────────────────────────────────────────────────────────
 # Compare the relay's live config with the requested settings; fail on mismatch.
