@@ -1,0 +1,1 @@
+- When a track's last subscriber left while a subgroup was still open, a PUBLISH publisher was not paused, and an upstream SUBSCRIBE was told to stop forwarding before it was unsubscribed, so a subscriber that joined in between could be answered but receive no objects.

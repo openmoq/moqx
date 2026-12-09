@@ -247,6 +247,123 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
   driveIfMultiThread();
 }
 
+// Known gap (#1149): the relay cannot tell this pause from the last subscriber leaving, so it
+// does not pause an upstream SUBSCRIBE for it. Update this test when that is fixed.
+TEST_P(MoQRelayTest, ASolePausedSubscriberDoesNotPauseAnUpstreamSubscribe) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+  ON_CALL(*upstreamHandle, requestUpdateResult())
+      .WillByDefault(Return(folly::makeExpected<RequestError>(RequestOk{})));
+  std::atomic<int> stops{0};
+  ON_CALL(*upstreamHandle, requestUpdateCalled(_))
+      .WillByDefault([&stops](const RequestUpdate& update) {
+        if (update.forward.has_value() && !*update.forward) {
+          stops.fetch_add(1);
+        }
+      });
+  EXPECT_CALL(*publisherSession, subscribe(_, _)).WillOnce([&](const SubscribeRequest&, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(upstreamHandle)
+    );
+  });
+  auto handle = subscribeToTrack(subSession, kTestTrackName, createMockConsumer());
+  ASSERT_NE(handle, nullptr);
+
+  RequestUpdate update;
+  update.requestID = RequestID(0);
+  update.forward = false;
+  auto res = folly::coro::blockingWait(handle->requestUpdate(std::move(update)), exec_.get());
+  EXPECT_TRUE(res.hasValue());
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(stops.load(), 0);
+
+  removeSession(publisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
+// An upstream SUBSCRIBE is unsubscribed once nobody is left, and is never told to stop
+// forwarding: a publisher paused mid-subgroup cancels it, so a later subscriber gets no objects.
+TEST_P(MoQRelayTest, LastSubscriberLeavingWithAnOpenSubgroupUnsubscribesUpstream) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+  ON_CALL(*upstreamHandle, requestUpdateResult())
+      .WillByDefault(Return(folly::makeExpected<RequestError>(RequestOk{})));
+  std::atomic<int> stops{0};
+  ON_CALL(*upstreamHandle, requestUpdateCalled(_))
+      .WillByDefault([&stops](const RequestUpdate& update) {
+        if (update.forward.has_value() && !*update.forward) {
+          stops.fetch_add(1);
+        }
+      });
+  std::atomic<int> unsubscribes{0};
+  ON_CALL(*upstreamHandle, unsubscribe(_)).WillByDefault([&unsubscribes](ResetStreamErrorCode) {
+    unsubscribes.fetch_add(1);
+  });
+  std::shared_ptr<TrackConsumer> upstreamConsumer;
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce([&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+        upstreamConsumer = std::move(consumer);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(upstreamHandle)
+        );
+      });
+
+  auto consumer = createMockConsumer();
+  auto sg = createMockSubgroupConsumer();
+  std::atomic<bool> gotSubgroup{false};
+  ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+      .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotSubgroup.store(true);
+        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+      });
+  auto handle =
+      subscribeToTrack(subSession, kTestTrackName, consumer, RequestID(0), /*addToState=*/false);
+  ASSERT_NE(handle, nullptr);
+  ASSERT_NE(upstreamConsumer, nullptr) << "relay should have issued an upstream subscribe";
+
+  auto sgRes = upstreamConsumer->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(sgRes.hasValue());
+  auto upstreamSg = *sgRes;
+  ASSERT_TRUE(driveUntil([&] { return gotSubgroup.load(); }));
+
+  handle->unsubscribe();
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(stops.load(), 0) << "the upstream SUBSCRIBE was told to stop forwarding";
+
+  EXPECT_TRUE(upstreamSg->endOfSubgroup().hasValue());
+  upstreamSg.reset();
+  EXPECT_TRUE(driveUntil([&] { return unsubscribes.load() > 0; }))
+      << "the upstream SUBSCRIBE outlived its last subscriber";
+  EXPECT_EQ(stops.load(), 0);
+
+  removeSession(publisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
 // A downstream's SUBGROUP_DELIVERY_TIMEOUT is not sent in the upstream SUBSCRIBE.
 TEST_P(MoQRelayTest, UpstreamSubscribeOmitsSubgroupDeliveryTimeout) {
   auto publisherSession = createMockSession(kVersionDraft18);

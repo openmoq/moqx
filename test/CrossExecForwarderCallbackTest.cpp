@@ -166,4 +166,20 @@ TEST_F(CrossExecForwarderCallbackTest, DeliveryIsDeferredToTheTargetExecutor) {
   EXPECT_EQ(downstream_->newGroupSource, forwarder.get());
 }
 
+// A channel subscriber that was never attached has no publisher executor to post to.
+TEST_F(CrossExecForwarderCallbackTest, NoTargetExecutorDropsEvents) {
+  CrossExecForwarderCallback cb(nullptr, downstream_);
+  auto forwarder = std::make_shared<MoQForwarder>(kFtn);
+  cb.onEmpty(forwarder.get());
+  cb.onPublishDone(forwarder.get());
+  cb.forwardChanged(forwarder.get(), true);
+  cb.newGroupRequested(forwarder.get(), 7);
+
+  EXPECT_EQ(target_.run(), 0);
+  EXPECT_FALSE(downstream_->onEmptyFtn.has_value());
+  EXPECT_FALSE(downstream_->publishDoneFtn.has_value());
+  EXPECT_FALSE(downstream_->forwardChangedFtn.has_value());
+  EXPECT_FALSE(downstream_->newGroupFtn.has_value());
+}
+
 } // namespace

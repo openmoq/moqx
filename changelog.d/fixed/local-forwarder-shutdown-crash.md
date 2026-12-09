@@ -1,0 +1,1 @@
+- With [`use_local_forwarders`](/docs/config.md#threading) on, the relay could crash at shutdown when a subgroup was still open on another thread.

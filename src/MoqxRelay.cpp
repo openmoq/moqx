@@ -2182,7 +2182,6 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
   for (auto& match : trackMatches) {
     if (!addSubscriberAndPublish(requester, match.forwarder, subTracks.forward, /*pinned=*/true)) {
       XLOG(ERR) << "addSubscriberAndPublish failed for " << match.ftn;
-      continue;
     }
   }
 
@@ -3257,7 +3256,9 @@ void MoqxRelay::forwardChangedImpl(
   // a publisher that keeps writing into the open subgroup: the next object
   // cancels that subgroup, and a subscriber that joins afterward is answered
   // but receives no objects. Publish upstreams still pause below; onEmpty
-  // unsubscribes a subscribe.
+  // unsubscribes a subscribe. This also skips a pause from a subscriber that
+  // stays subscribed, so an upstream SUBSCRIBE keeps forwarding while its only
+  // subscriber is paused (#1149).
   if (!forward && !upstreamView->isPublish) {
     return;
   }
