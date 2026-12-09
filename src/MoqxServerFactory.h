@@ -21,10 +21,16 @@
 
 namespace openmoq::moqx {
 
+struct RelayServer {
+  std::shared_ptr<moxygen::MoQServerBase> server;
+  // Null for picoquic and insecure listeners.
+  std::shared_ptr<tls::ReloadableCertManager> certificateManager;
+};
+
 // Creates the appropriate relay server for the given listener config and wires
 // stats. Both stack paths accept the same ioExecutor for a uniform call site.
 // Optionally wires an mlog factory for per-session logging.
-inline std::shared_ptr<moxygen::MoQServerBase> makeRelayServer(
+inline RelayServer makeRelayServer(
     const config::ListenerConfig& listenerCfg,
     std::shared_ptr<MoqxRelayContext> context,
     folly::IOThreadPoolExecutor* ioExecutor,
@@ -40,13 +46,14 @@ inline std::shared_ptr<moxygen::MoQServerBase> makeRelayServer(
     if (mlogFactory) {
       server->setMLoggerFactory(std::move(mlogFactory));
     }
-    return server;
+    return {std::move(server), nullptr};
   }
   if (listenerCfg.quicStack == config::QuicStack::ProxygenQmux) {
     auto server =
         std::make_shared<MoqxQmuxRelayServer>(listenerCfg, std::move(context), ioExecutor);
     server->setStatsRegistry(std::move(statsRegistry));
-    return server;
+    auto manager = server->getCertificateManager();
+    return {std::move(server), std::move(manager)};
   }
   auto server = std::make_shared<MoqxRelayServer>(listenerCfg, std::move(context), ioExecutor);
   server->setStatsRegistry(std::move(statsRegistry));
@@ -57,7 +64,8 @@ inline std::shared_ptr<moxygen::MoQServerBase> makeRelayServer(
     server->setQLogConfig(*qlogConfig);
     server->setQLogCapture(std::move(qlogCapture));
   }
-  return server;
+  auto manager = server->getCertificateManager();
+  return {std::move(server), std::move(manager)};
 }
 
 } // namespace openmoq::moqx

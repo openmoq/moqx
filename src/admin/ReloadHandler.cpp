@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include <folly/Executor.h>
 #include <folly/coro/Task.h>
@@ -48,6 +50,34 @@ ReloadHttpResponse errorResponse(uint16_t status, std::string_view message) {
             w.strVal(message);
             w.endObject();
           })};
+}
+
+void writeOptional(JsonWriter& w, const std::string* value) {
+  if (value) {
+    w.strVal(*value);
+  } else {
+    w.nullVal();
+  }
+}
+
+void writeCertificates(JsonWriter& w, const std::vector<reload::ListenerCertificateResult>& rows) {
+  w.key("certificates");
+  w.beginArray();
+  for (const auto& c : rows) {
+    w.beginObject();
+    w.key("listener");
+    w.strVal(c.listener);
+    w.key("status");
+    w.strVal(reload::certificateStatusName(c.status));
+    w.key("fingerprint_sha256");
+    writeOptional(w, c.serving ? &c.serving->fingerprintSha256 : nullptr);
+    w.key("expires_at");
+    writeOptional(w, c.serving ? &c.serving->expiresAt : nullptr);
+    w.key("error");
+    writeOptional(w, c.error.empty() ? nullptr : &c.error);
+    w.endObject();
+  }
+  w.endArray();
 }
 
 ReloadHttpResponse resultResponse(uint16_t status, const reload::ReloadResult& r) {
@@ -93,6 +123,9 @@ ReloadHttpResponse resultResponse(uint16_t status, const reload::ReloadResult& r
               w.strVal(warning);
             }
             w.endArray();
+            if (!r.certificates.empty()) {
+              writeCertificates(w, r.certificates);
+            }
             w.endObject();
           })};
 }

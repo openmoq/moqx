@@ -17,7 +17,30 @@ namespace openmoq::moqx::reload {
 
 namespace {
 
+void logCertificates(const ReloadResult& r) {
+  for (const auto& c : r.certificates) {
+    auto line = "TLS certificate for listener " + c.listener + ": ";
+    line += certificateStatusName(c.status);
+    if (c.serving) {
+      line += ", serving fingerprint_sha256=" + c.serving->fingerprintSha256 +
+              " expires_at=" + c.serving->expiresAt;
+    }
+    if (c.status == CertificateStatus::Applied) {
+      XLOG(INFO) << line;
+    } else {
+      XLOG(WARNING) << line << " (" << c.error << ")";
+    }
+  }
+}
+
+bool certificateApplied(const ReloadResult& r) {
+  return std::ranges::any_of(r.certificates, [](const auto& c) {
+    return c.status == CertificateStatus::Applied;
+  });
+}
+
 void logResult(const ReloadResult& r) {
+  logCertificates(r);
   switch (r.outcome) {
   case Outcome::LoadFailed:
     for (const auto& e : r.errors) {
@@ -34,6 +57,9 @@ void logResult(const ReloadResult& r) {
     if (!r.applied.empty()) {
       XLOG(INFO) << "Config reload applied: generation " << r.generation << ", added "
                  << folly::join(", ", r.applied);
+    } else if (certificateApplied(r)) {
+      XLOG(INFO) << "Config reload: certificates applied, no services added (generation "
+                 << r.generation << ")";
     } else if (r.ignored.empty() && r.errors.empty()) {
       XLOG(INFO) << "Config reload: no changes (generation " << r.generation << ")";
     } else {
@@ -97,7 +123,15 @@ folly::coro::Task<ReloadResult> ConfigReloader::runOnce() {
     auto candidate = std::move(*loaded);
     out.warnings = std::move(candidate.warnings);
 
-    // Only new services are applied. Every other difference is reported in `ignored`.
+    if (deps_.certificates) {
+      out.certificates = co_await deps_.certificates->reload(candidate.config);
+      // Before planning, so an applied certificate source is not reported as ignored.
+      auto locked = state_.wlock();
+      deps_.certificates->applyConfig(locked->running.config, candidate.config, out.certificates);
+    }
+
+    // Only new services and certificates are applied. Every other difference is reported in
+    // `ignored`.
     auto plan = config::planReload(state_.rlock()->running, candidate);
     out.ignored = std::move(plan.ignored);
     if (plan.addedServices.empty()) {

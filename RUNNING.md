@@ -114,8 +114,9 @@ curl http://localhost:8000/info
 
 ## Reloading Config
 
-`kill -HUP <pid>` or `curl -X POST http://localhost:8000/config/reload` re-reads `--config` and
-adds new services without a restart. Every other change is ignored until a restart.
+`kill -HUP <pid>` or `curl -X POST http://localhost:8000/config/reload` re-reads `--config`,
+adds new services and reloads mvfst and QMUX listener certificates without a restart. Every
+other change is ignored until a restart.
 Check the replacement file first with `moqx validate-config --config <replacement-file>`. See
 [docs/config.md](/docs/config.md#reloading).
 

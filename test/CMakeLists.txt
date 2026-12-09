@@ -117,6 +117,8 @@ moqx_add_gtest(moqx_relay_integration_test
     RelaySessionCloseTest.cpp
     UpstreamProviderTest.cpp
     tls/FizzContextBuilderTest.cpp
+    tls/CertificateReloadTest.cpp
+    reload/CertificateReloaderTest.cpp
   LIBS
     moqx_core
     moqx_config_loader

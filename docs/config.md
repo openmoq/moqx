@@ -1120,7 +1120,7 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
 | `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
 | `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
-| `POST` | `/config/reload` | Re-reads the `--config` file and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored or a new service failed to start (check `errors` and `ignored`). `400` with the same body when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
+| `POST` | `/config/reload` | Re-reads the `--config` file, reloads listener certificates and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored, a new service failed to start or a certificate was rejected (check `errors`, `ignored` and `certificates`). The `200` body also has `certificates` when a listener started with TLS; see [Certificate reload](#certificate-reload). `400` with the same body, without `certificates`, when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
 
 The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever
 file is at the configured path, so bind the admin listener to loopback or a management network
@@ -1130,16 +1130,17 @@ only.
 
 ## Reloading
 
-Send `SIGHUP` to re-read the file given by `--config`. The relay adds every service the file
-contains that is not already running, and new sessions can use it at once. Existing sessions,
-listeners and services are not touched, and the process keeps its PID.
+Send `SIGHUP` to re-read the file given by `--config`. The relay reloads certificates on
+supported listeners and adds every service the file contains that is not already running.
+New sessions can use these changes at once. Existing sessions and services continue, and the
+process keeps its PID.
 
 Everything else a reload finds is reported and ignored, never applied: a changed or removed
-service, a changed or added listener, and every global setting. A new service is ignored too if its
-route rules collide with a running service on a shared listener, as a renamed service's do, or if
-it names an access log sink that is not running, or if its access log settings differ from the
-running `service_defaults`. Each ignored change is logged
-as a warning naming its path and the reason. The running value, for example `threads`, stays in
+service, a changed or added listener apart from its certificate, and every global setting. A new
+service is ignored too if its route rules collide with a running service on a shared listener, as a
+renamed service's do, or if it names an access log sink that is not running, or if its access log
+settings differ from the running `service_defaults`. Each ignored change is logged as a warning
+naming its path and the reason. The running value, for example `threads`, stays in
 effect until the relay restarts. The file is compared with what is *running*, not with the
 previous file, so an ignored change is reported again on every reload until a restart. A new
 service that fails to start, for example
@@ -1165,5 +1166,29 @@ handles the signal.
 `POST /config/reload` on the admin server does the same and returns the result as JSON; see
 [Endpoints](#endpoints). It answers `409` while a reload is already running instead of queueing
 another.
+
+### Certificate reload
+
+A reload re-reads the certificate and key of each secure `mvfst` and `proxygen_qmux` listener:
+its PEM files, even at unchanged paths, or its PKCS#12 bundle. Write complete, matching files
+before triggering it. New handshakes get the new certificate and established sessions continue.
+Tickets issued before the reload still resume while the certificate's subject name is unchanged.
+A PEM certificate that does not load, or a key that does not match it, leaves that listener on its
+current certificate, and the other listeners still reload. A PKCS#12 bundle is opened while the
+config file loads, so one that cannot be opened fails the whole reload: no listener gets a new
+certificate, and `POST` answers `400`. Picoquic listeners keep their startup certificate. Turning
+TLS on or off for a listener needs a restart.
+
+When the file loads, the response lists each listener that started with TLS under `certificates`:
+
+| Field | Meaning |
+|---|---|
+| `listener` | Listener name. |
+| `status` | `applied`; `rejected`, when the listener keeps its current certificate; or `unsupported` for picoquic. |
+| `fingerprint_sha256`, `expires_at` | The certificate the listener now serves: lowercase SHA-256 of the leaf DER, and its expiry in UTC. `null` when `unsupported`. |
+| `error` | Why the certificate was not applied, or `null`. It names no file path or key material. |
+
+HTTP 200 means the file was processed, so check each listener's `status`. `GET /config` shows the
+new certificate source of each applied listener.
 
 `SIGUSR1` reopens the access log files, as [Rotation](#rotation) describes.
