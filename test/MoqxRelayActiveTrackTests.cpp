@@ -40,20 +40,28 @@ class MoQRelayActiveTrackTest : public MoQRelayTest {
 protected:
   void SetUp() override {
     MoQRelayTest::SetUp();
-    resetActiveTracks({{
+    resetActiveTracks({testTrackRule()});
+  }
+
+  static config::ActiveTrackRule testTrackRule() {
+    return {
         .namespaceSegments = kTestNamespace.trackNamespace,
         .namespaceMatchMode = auth::MatchRuleType::Exact,
         .trackName = kTestTrackName.trackName,
         .trackMatchMode = auth::MatchRuleType::Exact,
-    }});
+    };
   }
 
   // A cached relay with these active tracks.
-  void resetActiveTracks(std::vector<config::ActiveTrackRule> rules) {
-    resetRelay(MoqxRelay::Config{
-        .cache = {.maxCachedTracks = 10},
-        .activeTracks = std::move(rules),
-    });
+  void resetActiveTracks(std::vector<config::ActiveTrackRule> rules, uint64_t relayHopID = 0) {
+    resetRelay(
+        MoqxRelay::Config{
+            .cache = {.maxCachedTracks = 10},
+            .activeTracks = std::move(rules),
+        },
+        "",
+        relayHopID
+    );
     relay_->setAllowedNamespacePrefix(kAllowedPrefix);
   }
 
@@ -210,6 +218,118 @@ protected:
     removeSession(publisher);
     removeSession(viewer);
     driveIfMultiThread();
+  }
+
+  // LocalForwarderMT only. With firstLeaves, the subscriber that starts the pull leaves before
+  // the pull completes.
+  void expectPublishDuringAPullServesTheNextSubscriber(bool firstLeaves) {
+    auto& oldAux = makeAuxExec("old-publisher");
+    auto& newAux = makeAuxExec("new-publisher");
+    auto oldPublisher = createMockSessionOn(oldAux.exec);
+    auto newPublisher = createMockSessionOn(newAux.exec);
+    auto first = createMockSession();
+    auto second = createMockSessionOn(oldAux.exec);
+    doPublishNamespace(oldPublisher, kTestNamespace);
+
+    SubscribeOk ok;
+    ok.requestID = RequestID(1);
+    ok.trackAlias = TrackAlias(1);
+    ok.expires = std::chrono::milliseconds(0);
+    ok.groupOrder = GroupOrder::OldestFirst;
+    folly::coro::Baton gate;
+    std::atomic<bool> pulled{false};
+    std::shared_ptr<TrackConsumer> oldConsumer;
+    EXPECT_CALL(*oldPublisher, subscribe(_, _))
+        .WillOnce([&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+          oldConsumer = std::move(consumer);
+          pulled.store(true);
+          return folly::coro::co_invoke(
+              [&gate, ok]() -> folly::coro::Task<Publisher::SubscribeResult> {
+                co_await gate;
+                auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+                co_return folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(
+                    handle
+                );
+              }
+          );
+        });
+    auto releaseGate = folly::makeGuard([&]() noexcept { gate.post(); });
+    // A failed write removes the first subscriber, as when its session goes away.
+    auto firstConsumer = createMockConsumer();
+    std::atomic<bool> firstWritten{false};
+    if (firstLeaves) {
+      ON_CALL(*firstConsumer, beginSubgroup(_, _, _, _))
+          .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+            firstWritten.store(true);
+            return folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError>(
+                folly::makeUnexpected(MoQPublishError(MoQPublishError::CANCELLED, "gone"))
+            );
+          });
+    }
+    auto sub =
+        startSubscribe(sessionExec(), first, makeSubscribeRequest(RequestID(0)), firstConsumer);
+    ASSERT_TRUE(driveUntil([&] { return pulled.load(); }));
+    if (firstLeaves) {
+      oldAux.evb->runInEventBaseThreadAndWait([&] {
+        auto group = oldConsumer->beginSubgroup(0, 0, 0);
+        ASSERT_TRUE(group.hasValue()) << group.error().describe();
+      });
+      ASSERT_TRUE(driveUntil([&] { return firstWritten.load(); }));
+    }
+
+    std::shared_ptr<TrackConsumer> published;
+    newAux.evb->runInEventBaseThreadAndWait([&] {
+      withSessionContext(newPublisher, [&] {
+        PublishRequest pub;
+        pub.fullTrackName = kTestTrackName;
+        auto res = subscriberInterface()->publish(std::move(pub), makePublishHandle());
+        ASSERT_TRUE(res.hasValue());
+        published = res->consumer;
+        co_withExecutor(folly::getKeepAliveToken(newAux.evb), std::move(res->reply)).start();
+      });
+    });
+    ASSERT_NE(published, nullptr);
+    drainExecs(10);
+
+    releaseGate.dismiss();
+    gate.post();
+    ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
+    ASSERT_TRUE(sub.result->hasValue());
+    EXPECT_TRUE(sub.result->value().hasError());
+    drainExecs(10);
+
+    auto consumer = createMockConsumer();
+    auto sg = createMockSubgroupConsumer();
+    std::atomic<bool> gotGroup{false};
+    ON_CALL(*consumer, beginSubgroup(0, 0, _, _))
+        .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+          gotGroup.store(true);
+          return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+        });
+    auto late = launchSubscribeOn(oldAux.evb, second, makeSubscribeRequest(RequestID(0)), consumer);
+    ASSERT_TRUE(driveUntil([&] { return late.ready(); }));
+    ASSERT_NE(late.handle(), nullptr);
+    newAux.evb->runInEventBaseThreadAndWait([&] {
+      auto group = published->beginSubgroup(0, 0, 0);
+      ASSERT_TRUE(group.hasValue()) << group.error().describe();
+      EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
+    });
+    EXPECT_TRUE(driveUntil([&] { return gotGroup.load(); }));
+
+    oldAux.evb->runInEventBaseThreadAndWait([&] {
+      late.handle()->unsubscribe();
+      oldConsumer.reset();
+    });
+    newAux.evb->runInEventBaseThreadAndWait([&] {
+      published->publishDone({RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"});
+      published.reset();
+    });
+    drainExecs(10);
+    removeSession(second);
+    removeSession(first);
+    removeSession(newPublisher);
+    removeSession(oldPublisher);
+    drainExecs(10);
   }
 };
 
@@ -534,103 +654,69 @@ TEST_P(MoQRelayActiveTrackTest, ReconnectedPublisherEndsThePulledTrackForItsSubs
   driveIfMultiThread();
 }
 
+// A cluster route that moves to a new origin ends a pulled track it served, for the subscribers it
+// still has. The next SUBSCRIBE pulls the track again.
+TEST_P(MoQRelayActiveTrackTest, NewOriginEndsThePulledTrack) {
+  constexpr uint64_t kRelayHop = 900;
+  resetActiveTracks({testTrackRule()}, kRelayHop);
+  auto publisher = createMockSession();
+  negotiateCluster(*publisher);
+  auto route = doPublishNamespaceMsg(publisher, clusterAdvert({100}, 5));
+  ASSERT_NE(route, nullptr);
+  Upstream oldUpstream;
+  expectOneUpstreamSubscribe(publisher, oldUpstream);
+  auto viewer = createMockSession();
+  auto consumer = createMockConsumer();
+  std::atomic<int> dones{0};
+  ON_CALL(*consumer, publishDone(_)).WillByDefault([&dones](const PublishDone&) {
+    dones.fetch_add(1);
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(0), true, consumer), nullptr);
+  drive();
+
+  RequestUpdate update;
+  update.requestID = RequestID(7);
+  update.params.insertParam(Parameter(
+      MoQClusterExtension::kHopPathParam,
+      encodeRelayHopPath({300}, kVersionDraft18).value()
+  ));
+  auto updated = folly::coro::blockingWait(route->requestUpdate(std::move(update)), exec_.get());
+  ASSERT_TRUE(updated.hasValue());
+  drive();
+  EXPECT_EQ(oldUpstream.unsubscribes.load(), 1);
+  EXPECT_EQ(dones.load(), 1);
+
+  Upstream newUpstream;
+  expectOneUpstreamSubscribe(publisher, newUpstream);
+  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(2), true, createMockConsumer()), nullptr);
+  ASSERT_NE(newUpstream.consumer, nullptr);
+  EXPECT_TRUE(newUpstream.forward.load());
+
+  newUpstream.consumer->publishDone(
+      {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}
+  );
+  drive();
+  removeSession(viewer);
+  removeSession(publisher);
+  driveIfMultiThread();
+}
+
 // A PUBLISH from another session that replaces an active track while it is being pulled leaves
 // nothing of the pull behind: a subscriber on the old publisher's thread gets the PUBLISH.
 TEST_P(MoQRelayActiveTrackTest, PublishDuringAPullServesTheNextSubscriber) {
   if (relayMode() != RelayMode::LocalForwarderMT) {
     GTEST_SKIP() << "only LF keeps a forwarder per thread";
   }
-  auto& oldAux = makeAuxExec("old-publisher");
-  auto& newAux = makeAuxExec("new-publisher");
-  auto oldPublisher = createMockSessionOn(oldAux.exec);
-  auto newPublisher = createMockSessionOn(newAux.exec);
-  auto first = createMockSession();
-  auto second = createMockSessionOn(oldAux.exec);
-  doPublishNamespace(oldPublisher, kTestNamespace);
+  expectPublishDuringAPullServesTheNextSubscriber(/*firstLeaves=*/false);
+}
 
-  SubscribeOk ok;
-  ok.requestID = RequestID(1);
-  ok.trackAlias = TrackAlias(1);
-  ok.expires = std::chrono::milliseconds(0);
-  ok.groupOrder = GroupOrder::OldestFirst;
-  folly::coro::Baton gate;
-  std::atomic<bool> pulled{false};
-  std::shared_ptr<TrackConsumer> oldConsumer;
-  EXPECT_CALL(*oldPublisher, subscribe(_, _))
-      .WillOnce([&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
-        oldConsumer = std::move(consumer);
-        pulled.store(true);
-        return folly::coro::co_invoke(
-            [&gate, ok]() -> folly::coro::Task<Publisher::SubscribeResult> {
-              co_await gate;
-              auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
-              co_return folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle
-              );
-            }
-        );
-      });
-  auto releaseGate = folly::makeGuard([&]() noexcept { gate.post(); });
-  auto sub = startSubscribe(
-      sessionExec(),
-      first,
-      makeSubscribeRequest(RequestID(0)),
-      createMockConsumer()
-  );
-  ASSERT_TRUE(driveUntil([&] { return pulled.load(); }));
-
-  std::shared_ptr<TrackConsumer> published;
-  newAux.evb->runInEventBaseThreadAndWait([&] {
-    withSessionContext(newPublisher, [&] {
-      PublishRequest pub;
-      pub.fullTrackName = kTestTrackName;
-      auto res = subscriberInterface()->publish(std::move(pub), makePublishHandle());
-      ASSERT_TRUE(res.hasValue());
-      published = res->consumer;
-      co_withExecutor(folly::getKeepAliveToken(newAux.evb), std::move(res->reply)).start();
-    });
-  });
-  ASSERT_NE(published, nullptr);
-  drainExecs(10);
-
-  releaseGate.dismiss();
-  gate.post();
-  ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
-  ASSERT_TRUE(sub.result->hasValue());
-  EXPECT_TRUE(sub.result->value().hasError());
-  drainExecs(10);
-
-  auto consumer = createMockConsumer();
-  auto sg = createMockSubgroupConsumer();
-  std::atomic<bool> gotGroup{false};
-  ON_CALL(*consumer, beginSubgroup(0, 0, _, _))
-      .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
-        gotGroup.store(true);
-        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
-      });
-  auto late = launchSubscribeOn(oldAux.evb, second, makeSubscribeRequest(RequestID(0)), consumer);
-  ASSERT_TRUE(driveUntil([&] { return late.ready(); }));
-  ASSERT_NE(late.handle(), nullptr);
-  newAux.evb->runInEventBaseThreadAndWait([&] {
-    auto group = published->beginSubgroup(0, 0, 0);
-    ASSERT_TRUE(group.hasValue()) << group.error().describe();
-    EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
-  });
-  EXPECT_TRUE(driveUntil([&] { return gotGroup.load(); }));
-
-  oldAux.evb->runInEventBaseThreadAndWait([&] {
-    late.handle()->unsubscribe();
-    oldConsumer.reset();
-  });
-  newAux.evb->runInEventBaseThreadAndWait([&] {
-    published->publishDone({RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"});
-    published.reset();
-  });
-  drainExecs(10);
-  removeSession(second);
-  removeSession(first);
-  removeSession(newPublisher);
-  removeSession(oldPublisher);
-  drainExecs(10);
+// The same when the subscriber that started the pull leaves before it completes.
+TEST_P(MoQRelayActiveTrackTest, PublishDuringAPullServesTheNextSubscriberAfterTheFirstLeaves) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF keeps a forwarder per thread";
+  }
+  expectPublishDuringAPullServesTheNextSubscriber(/*firstLeaves=*/true);
 }
 
 // A PUBLISH after PUBLISH_DONE is active again: answered unpaused, not paused when its subscriber
