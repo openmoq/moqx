@@ -1215,10 +1215,22 @@ class Harness:
                 got = response.status
         except urllib.error.HTTPError as error:
             got = error.code
+        except (OSError, http.client.HTTPException) as error:
+            self._fail(f"[{name}] POST /drain failed: {type(error).__name__}: {error}")
+            return
         if got == want:
             self._pass(f"[{name}] POST /drain {body} returned {got}")
         else:
             self._fail(f"[{name}] POST /drain {body} returned {got}, want {want}")
+
+    def wait_actor_output(self, actor, pattern):
+        """Wait until a line of the actor's output matches the regex."""
+        regex = re.compile(pattern)
+        for _ in _until(READY_TIMEOUT):
+            if any(regex.search(line) for line in _lines(actor.out_path)):
+                return
+        print("\n".join(_tail(actor.out_path, 20)), file=sys.stderr)
+        raise HarnessError(f"[{actor.name}] no output line matches /{pattern}/")
 
     def wait_drain(self, name, service, **want):
         """Wait until GET /drain reports every field in <want> for <service>."""

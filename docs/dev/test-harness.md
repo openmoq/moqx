@@ -248,6 +248,7 @@ A test should use these waits rather than `time.sleep`:
 | `h.wait_namespace_route(name, ns, via)` | That relay's best route for `ns` runs through relay `via` |
 | `h.wait_routes(name, ns, want)` | That relay holds exactly `want` routes for `ns` |
 | `h.wait_subscription(name, ns, track)` | That relay's `subscriptions` include `ns`/`track` |
+| `h.wait_actor_output(actor, pattern)` | A line of that actor's output matches the regex |
 | `h.wait_drain(name, service, **want)` | `GET /drain` reports every field in `want` for `service` |
 | `h.wait_peer_count(name, want)` | That relay lists exactly `want` `downstream_peers` (`start()` already does this) |
 

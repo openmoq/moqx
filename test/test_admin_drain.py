@@ -81,7 +81,7 @@ def run(h):
     h.expect_actor_output(sub, rf"Goaway uri={wt_uri}")
     # Idle as soon as the subscriber leaves.
     if h.goaway_reaches_idle:
-        h.expect_actor_output(pub, rf"Processing goaway uri={wt_uri}")
+        h.wait_actor_output(pub, rf"Processing goaway uri={wt_uri}")
     h.wait_drain("A", "default", state="drained", sessions=0, forced=0)
     pub.stop()
 
@@ -119,7 +119,7 @@ def run(h):
     h.expect_drain("A", all=True, timeout_ms=TIMEOUT_MS)
     h.wait_drain("A", "other", state="drained", sessions=0, forced=0)
     if h.goaway_reaches_idle:
-        h.expect_actor_output(other_pub, r"Processing goaway uri=$")
+        h.wait_actor_output(other_pub, r"Processing goaway uri=$")
     other_pub.stop()
     # Raw QUIC is left out on picoquic, which leaks a session refused at SETUP.
     for flags in [""] if h.quic_stack == "picoquic" else ["", "--quic_transport"]:

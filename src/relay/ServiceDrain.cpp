@@ -157,15 +157,14 @@ void ServiceDrain::beginOnThread(
     progress.sessions += sessions.size();
     allStarted = --progress.threadsLeft == 0;
   });
-  if (allStarted) {
-    started_.post();
+  if (!sessions.empty()) {
+    scheduleDeadline(evb, deadline);
   }
-  if (sessions.empty()) {
-    return;
-  }
-  scheduleDeadline(evb, deadline);
   for (const auto& session : sessions) {
     sendGoaway(session, /*isNew=*/false);
+  }
+  if (allStarted) {
+    started_.post();
   }
 }
 

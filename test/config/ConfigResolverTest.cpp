@@ -3310,7 +3310,8 @@ TEST(ResolveConfig, DrainTimeoutBound) {
 }
 
 TEST(ResolveConfig, DrainDestinationMustBeAMoqtUri) {
-  for (const auto* uri : {"moqt://b", "moqt://[::1]:4433", "moqt://b:4433/live?x=1"}) {
+  for (const auto* uri :
+       {"moqt://b", "moqt://[::1]:4433", "moqt://b:4433/live?x=1", "moqt://b/a%20b?u=x@y"}) {
     EXPECT_TRUE(resolveConfig(withDrain({}, uri)).hasValue()) << uri;
   }
   for (const auto* uri :
@@ -3323,6 +3324,12 @@ TEST(ResolveConfig, DrainDestinationMustBeAMoqtUri) {
         "moqt://b c",
         "moqt://b/\n",
         "moqt://user@b",
+        "moqt://@b",
+        "moqt://:@b/live",
+        "moqt://b|bad",
+        "moqt://[zz]",
+        "moqt://b/%ZZ",
+        "moqt://b/x?y=%4",
         "moqt://b/live#x"}) {
     auto result = resolveConfig(withDrain({}, uri));
     ASSERT_TRUE(result.hasError()) << uri;

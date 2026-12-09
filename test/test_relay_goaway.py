@@ -47,7 +47,7 @@ def run(h):
 
     stop_and_check(h, "A")
     if h.goaway_reaches_idle:
-        h.expect_actor_output(idle_pub, r"Processing goaway uri=$")
+        h.wait_actor_output(idle_pub, r"Processing goaway uri=$")
     idle_pub.stop()
 
     h.case("A subscriber receives GOAWAY and leaves")
@@ -66,7 +66,7 @@ def run(h):
     h.expect_exited(sub)
     # Idle as soon as the subscriber leaves.
     if h.goaway_reaches_idle:
-        h.expect_actor_output(pub, r"Processing goaway uri=$")
+        h.wait_actor_output(pub, r"Processing goaway uri=$")
     pub.stop()
 
 

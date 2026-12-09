@@ -65,7 +65,8 @@ public:
   // Any thread.
   Status status() const;
 
-  // Completes once every I/O thread refuses or redirects new sessions. Await it after begin().
+  // Completes once every I/O thread refuses or redirects new sessions, and has sent its GOAWAYs or,
+  // with a policy, asked for their destinations. Await it after begin().
   folly::coro::Task<void> started();
 
   // Any thread. Completes when the last session open at the start has ended.
