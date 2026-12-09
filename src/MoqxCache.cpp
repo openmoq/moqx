@@ -512,7 +512,7 @@ MoqxCache::CacheGroup& MoqxCache::CacheTrack::getOrCreateGroupWithEviction(
 ) {
   auto it = groups.find(groupID);
   if (it == groups.end()) {
-    cache.evictOldestGroupsIfNeeded(*this);
+    cache.evictOldestGroupsIfNeeded(*this, /*incoming=*/1);
     it = groups.emplace(groupID, std::make_shared<CacheGroup>()).first;
     // New group starts in LRU (evictable)
     cache.addGroupToLRU(ftn, groupID, *it->second, *this);
@@ -1334,7 +1334,7 @@ private:
     auto& groupMap = fetchRangeIt_.track->groups;
     auto groupIt = groupMap.find(loc.group);
     if (groupIt == groupMap.end()) {
-      cache_.evictOldestGroupsIfNeeded(*fetchRangeIt_.track);
+      cache_.evictOldestGroupsIfNeeded(*fetchRangeIt_.track, /*incoming=*/1);
       groupIt = groupMap.emplace(loc.group, std::make_shared<CacheGroup>()).first;
     }
     pinnedGroup_ = groupIt->second;
@@ -2543,12 +2543,13 @@ size_t MoqxCache::purge() {
   return all.size();
 }
 
-void MoqxCache::evictOldestGroupsIfNeeded(CacheTrack& track) {
+void MoqxCache::evictOldestGroupsIfNeeded(CacheTrack& track, size_t incoming) {
   if (maxCachedGroupsPerTrack_ == 0) {
     return; // Unlimited groups
   }
 
-  while (track.groups.size() > maxCachedGroupsPerTrack_ && !track.groupLRU.empty()) {
+  auto overLimit = [&] { return track.groups.size() + incoming > maxCachedGroupsPerTrack_; };
+  while (overLimit() && !track.groupLRU.empty()) {
     uint64_t oldestGroupID = track.groupLRU.back();
     if (!track.groups.contains(oldestGroupID)) {
       XLOG(DFATAL) << "groupLRU has stale entry for evicted group: " << oldestGroupID;
@@ -2560,7 +2561,7 @@ void MoqxCache::evictOldestGroupsIfNeeded(CacheTrack& track) {
     evictGroup(track, oldestGroupID);
   }
 
-  if (track.groups.size() > maxCachedGroupsPerTrack_ && track.groupLRU.empty()) {
+  if (overLimit()) {
     XLOG(DBG1) << "Cannot evict groups, all have active fetches. "
                << "Track has " << track.groups.size()
                << " groups, limit: " << maxCachedGroupsPerTrack_;
