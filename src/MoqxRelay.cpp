@@ -2169,25 +2169,39 @@ SubscribeError makeAddSubscriberError(RequestID requestID) {
 
 // Adds a subscriber to fwd, fires any pending NEW_GROUP_REQUEST, and maps a null
 // result (forwarder draining) to INTERNAL_ERROR. Shared by the subscribe paths
-// that attach to an already-live forwarder.
-Publisher::SubscribeResult attachSubscriber(
-    MoQForwarder& fwd,
+// that attach to an already-live forwarder. While a resume is in flight, the
+// SUBSCRIBE_OK waits for the source's Largest, as a resuming REQUEST_UPDATE_OK does.
+folly::coro::Task<Publisher::SubscribeResult> attachSubscriber(
+    std::shared_ptr<MoQForwarder> fwd,
     SessionId subscriberId,
-    const SubscribeRequest& subReq,
+    uint64_t subscriberVersion,
+    SubscribeRequest subReq,
     std::shared_ptr<TrackConsumer> consumer
 ) {
-  auto subscriber = fwd.addSubscriber(subscriberId, subReq, std::move(consumer));
+  auto subscriber = fwd->addSubscriber(subscriberId, subReq, std::move(consumer));
   if (!subscriber) {
-    XLOG(ERR) << "addSubscriber returned null (draining?) for " << fwd.fullTrackName()
+    XLOG(ERR) << "addSubscriber returned null (draining?) for " << fwd->fullTrackName()
               << " reqID=" << subReq.requestID;
-    return folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
+    co_return folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
   }
-  XLOG(DBG4) << "added subscriber for ftn=" << fwd.fullTrackName();
-  fwd.tryProcessNewGroupRequest(subReq.params);
+  XLOG(DBG4) << "added subscriber for ftn=" << fwd->fullTrackName();
+  fwd->tryProcessNewGroupRequest(subReq.params);
+  if (auto ready = fwd->largestReady()) {
+    co_await std::move(*ready);
+    // The source's Largest can pass the end of a range checked before the wait.
+    if (auto err = checkRangeNotInPast(*fwd, subReq, subscriberVersion)) {
+      subscriber->unsubscribe();
+      co_return folly::makeUnexpected(std::move(*err));
+    }
+    if (auto largest = fwd->largest()) {
+      subscriber->updateLargest(*largest);
+    }
+  }
+  // After the wait, so a fill resolves against the source's Largest.
   if (subReq.fill) {
     subscriber->requestFill(subReq.requestID, *subReq.fill, subscriber->subscribeOk().largest);
   }
-  return subscriber;
+  co_return subscriber;
 }
 
 } // namespace
@@ -2395,6 +2409,11 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
         }
         publisherClaim.markReady(initial);
       }
+    }
+    // The new subscriber can resume the publisher, whose Largest then arrives with the
+    // publisher's reply.
+    if (auto ready = publisherFwd->largestReady()) {
+      co_await std::move(*ready);
     }
     // Capture largest/extensions on publisherExec to set the initial state for the
     // subscriber.  Captured but ignored when the firstSetup returned an error.
@@ -2615,7 +2634,13 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     if (auto err = checkRangeNotInPast(readyFwd, subReq, subscriber.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(readyFwd, subscriber.sessionId, subReq, std::move(consumer));
+    co_return co_await attachSubscriber(
+        ready->forwarder,
+        subscriber.sessionId,
+        subscriber.version,
+        subReq,
+        std::move(consumer)
+    );
   }
 
   // This thread owns setup. The claim stays open until the tail, so same-thread attachers
@@ -2710,6 +2735,12 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
   // Also on the subscriber, so a post-SUBSCRIBE_OK joining fetch resolves.
   attach.initial.applyTo(*sub);
   if (auto* fwd = sub->forwarder) {
+    // The publisher's Largest can pass the end of the requested range.
+    if (auto err = checkRangeNotInPast(*fwd, subReq, subscriber.version)) {
+      claim.markReady();
+      sub->unsubscribe();
+      co_return folly::makeUnexpected(std::move(*err));
+    }
     fwd->tryProcessNewGroupRequest(subReq.params);
   }
   claim.markReady();
@@ -2868,7 +2899,13 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     if (auto err = checkRangeNotInPast(*forwarder, subReq, requester.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(*forwarder, requester.sessionId, subReq, std::move(consumer));
+    co_return co_await attachSubscriber(
+        std::move(forwarder),
+        requester.sessionId,
+        requester.version,
+        subReq,
+        std::move(consumer)
+    );
   }
 }
 
