@@ -19,6 +19,7 @@
 #include <folly/Executor.h>
 #include <folly/Function.h>
 #include <folly/Try.h>
+#include <folly/container/F14Map.h>
 
 #include <moxygen/MoQConsumers.h>
 #include <moxygen/MoQTypes.h>
@@ -178,14 +179,24 @@ private:
   std::shared_ptr<const ParticipantInfo> info_;
   bool crossExec_{false};
   bool ready_{false};
-  bool attached_{false};
   bool released_{false};
-  uint64_t nextRequest_{1};
+  // Request ids, injection attempts, and egress generations.
+  uint64_t nextId_{1};
 
   std::shared_ptr<SubscribeNamespaceHandle> namespaceSub_;
   std::shared_ptr<SubscribeTracksHandle> tracksSub_;
 
   std::map<moxygen::TrackNamespace, PeerNamespace> peerNamespaces_;
+  struct IngressStream {
+    moxygen::FullTrackName ftn;
+    uint64_t group{0};
+    uint64_t subgroup{0};
+    uint8_t priority{0};
+    moxygen::BeginSubgroupOptions options{};
+    bool sawObject{false};
+    // Null while the relay is not taking the subgroup.
+    std::shared_ptr<moxygen::SubgroupConsumer> consumer;
+  };
   struct TrackState {
     // Peer announces still in force. The injected publish ends only at zero.
     uint32_t peerSources{0};
@@ -218,32 +229,14 @@ private:
              !announced && egressGeneration == 0;
     }
   };
-  std::map<moxygen::FullTrackName, TrackState> tracks_;
-  uint64_t nextInjectAttempt_{1};
-  uint64_t nextEgress_{1};
+  // Node maps: pointers into them are held across relay calls that can re-enter and insert.
+  folly::F14NodeMap<moxygen::FullTrackName, TrackState, moxygen::FullTrackName::hash> tracks_;
+  // By (peering session, QUIC stream id) alone: looked up per object, and a stream carries one
+  // track.
+  folly::F14NodeMap<std::pair<uint64_t, uint64_t>, IngressStream> ingressStreams_;
   TrackState* findTrack(const moxygen::FullTrackName& ftn);
   void eraseIfIdle(const moxygen::FullTrackName& ftn);
-  // QUIC stream ids are reused across peering sessions, so the session is part of the key.
-  struct IngressStreamKey {
-    uint64_t sessionId{0};
-    moxygen::FullTrackName name;
-    uint64_t streamId{0};
-    bool operator<(const IngressStreamKey& other) const {
-      return std::tie(sessionId, name, streamId) <
-             std::tie(other.sessionId, other.name, other.streamId);
-    }
-  };
-  struct IngressStream {
-    uint64_t group{0};
-    uint64_t subgroup{0};
-    uint8_t priority{0};
-    moxygen::BeginSubgroupOptions options{};
-    bool sawObject{false};
-    // Null while the relay is not taking the subgroup.
-    std::shared_ptr<moxygen::SubgroupConsumer> consumer;
-  };
-  std::map<IngressStreamKey, IngressStream> ingressStreams_;
-  void openIngressSubgroup(const moxygen::FullTrackName& ftn, IngressStream& stream);
+  void openIngressSubgroup(IngressStream& stream);
   // Peer announces still in force, per namespace.
   std::map<moxygen::TrackNamespace, uint32_t> namespaceSources_;
   struct AnnouncedNamespace {

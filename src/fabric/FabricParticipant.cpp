@@ -472,10 +472,9 @@ void FabricParticipant::post(folly::Function<void()> fn) {
 }
 
 void FabricParticipant::attach() {
-  if (attached_) {
+  if (info_) {
     return;
   }
-  attached_ = true;
   auto relay = relay_.lock();
   auto announcer = this->announcer();
   if (!relay || !announcer) {
@@ -527,7 +526,7 @@ folly::coro::Task<void> FabricParticipant::attachToRelay() {
   }
   ParticipantScope scope(asParticipant());
   moxygen::SubscribeNamespace subNs;
-  subNs.requestID = moxygen::RequestID(nextRequest_++);
+  subNs.requestID = moxygen::RequestID(nextId_++);
   subNs.forward = false;
   subNs.options = moxygen::SubscribeNamespaceOptions::NAMESPACE;
   auto ns = co_await relayPub->subscribeNamespace(std::move(subNs), shared_from_this());
@@ -538,7 +537,7 @@ folly::coro::Task<void> FabricParticipant::attachToRelay() {
   }
 
   moxygen::SubscribeTracks subTracks;
-  subTracks.requestID = moxygen::RequestID(nextRequest_++);
+  subTracks.requestID = moxygen::RequestID(nextId_++);
   subTracks.forward = false;
   auto tracks = co_await relayPub->subscribeTracks(std::move(subTracks), nullptr);
   if (tracks.hasError()) {
@@ -565,17 +564,17 @@ void FabricParticipant::releaseState() {
   }
   released_ = true;
   ready_ = false;
+  auto tracks = std::move(tracks_);
+  tracks_.clear();
+  auto streams = std::move(ingressStreams_);
+  ingressStreams_.clear();
   // An open subgroup consumer holds itself until it is closed, and through the
   // relay's forwarder it holds the relay. Dropping the reference leaks both.
-  auto open = std::move(ingressStreams_);
-  ingressStreams_.clear();
-  for (auto& [_, stream] : open) {
+  for (auto& [_, stream] : streams) {
     if (stream.consumer) {
       stream.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
     }
   }
-  auto tracks = std::move(tracks_);
-  tracks_.clear();
   if (auto relay = relay_.lock()) {
     relay->deferOnRelay([weak = relay_] {
       if (auto relay = weak.lock()) {
@@ -683,7 +682,7 @@ folly::coro::Task<void> FabricParticipant::publishPeerNamespace(moxygen::TrackNa
   }
   ParticipantScope scope(asParticipant());
   moxygen::PublishNamespace pub;
-  pub.requestID = moxygen::RequestID(nextRequest_++);
+  pub.requestID = moxygen::RequestID(nextId_++);
   pub.trackNamespace = ns;
   auto result = co_await relaySub->publishNamespace(std::move(pub), nullptr);
   auto it = peerNamespaces_.find(ns);
@@ -709,7 +708,7 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
   if (auto* track = findTrack(ftn); !track || track->peerSources == 0 || track->injectAttempt) {
     co_return;
   }
-  const uint64_t attempt = nextInjectAttempt_++;
+  const uint64_t attempt = nextId_++;
   tracks_[ftn].injectAttempt = attempt;
   // The entry can be erased while this task waits.
   auto currentAttempt = [&]() -> uint64_t {
@@ -735,7 +734,7 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
   }
   ParticipantScope scope(asParticipant());
   moxygen::PublishRequest pub;
-  pub.requestID = moxygen::RequestID(nextRequest_++);
+  pub.requestID = moxygen::RequestID(nextId_++);
   pub.fullTrackName = ftn;
   pub.trackAlias = moxygen::TrackAlias(pub.requestID.value);
   pub.forward = true;
@@ -824,15 +823,19 @@ void FabricParticipant::withdrawPeerNamespace(const moxygen::TrackNamespace& ns)
 }
 
 void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
+  std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> open;
   for (auto it = ingressStreams_.begin(); it != ingressStreams_.end();) {
-    if (it->first.name != ftn) {
+    if (it->second.ftn != ftn) {
       ++it;
       continue;
     }
     if (it->second.consumer) {
-      it->second.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+      open.push_back(std::move(it->second.consumer));
     }
     it = ingressStreams_.erase(it);
+  }
+  for (const auto& subgroup : open) {
+    subgroup->reset(moxygen::ResetStreamErrorCode::CANCELLED);
   }
 }
 
@@ -901,7 +904,7 @@ void FabricParticipant::subscribeThroughRelay(const moxygen::FullTrackName& ftn)
     return;
   }
   track->egressFromPublish = false;
-  track->egressGeneration = nextEgress_++;
+  track->egressGeneration = nextId_++;
   XLOG(INFO) << "moq-fabric subscribe local publisher ftn=" << safeName(ftn);
   spawn(runRelaySubscribe(ftn, track->egressGeneration));
 }
@@ -916,7 +919,7 @@ FabricParticipant::runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t genera
   ParticipantScope scope(asParticipant());
   moxygen::SubscribeRequest req;
   req.fullTrackName = ftn;
-  req.requestID = moxygen::RequestID(nextRequest_++);
+  req.requestID = moxygen::RequestID(nextId_++);
   req.forward = true;
   req.priority = moxygen::kDefaultPriority;
   req.filter = moxygen::LocationFilter::nextObject();
@@ -1202,7 +1205,7 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
     });
   }
   cancelRelaySubscribe(ftn);
-  const uint64_t generation = nextEgress_++;
+  const uint64_t generation = nextId_++;
   auto encoding = requesterEncoding();
   if (!encoding) {
     encoding = announcedEncoding(ftn.trackNamespace);
@@ -1281,7 +1284,7 @@ void FabricParticipant::acceptEvent(
     uint64_t streamId,
     const FabricStreamReader::Event& event
 ) {
-  const IngressStreamKey key{sessionId, ftn, streamId};
+  const std::pair key{sessionId, streamId};
   if (event.kind == FabricStreamReader::Event::Kind::End) {
     finishIngress(ftn, sessionId, streamId, false);
     return;
@@ -1290,6 +1293,7 @@ void FabricParticipant::acceptEvent(
     // A new header on a stream id still open replaces that subgroup.
     finishIngress(ftn, sessionId, streamId, true);
     IngressStream stream;
+    stream.ftn = ftn;
     stream.group = event.object.group;
     stream.subgroup = event.object.subgroup;
     stream.priority = event.object.priority;
@@ -1297,7 +1301,7 @@ void FabricParticipant::acceptEvent(
     stream.options.subgroupIDFormat = event.options.subgroupIDFormat;
     stream.options.containsLastInGroup = event.options.hasEndOfGroup;
     stream.options.beginsWithFirstObject = event.options.beginsWithFirstObject;
-    openIngressSubgroup(ftn, stream);
+    openIngressSubgroup(stream);
     ingressStreams_[key] = std::move(stream);
     return;
   }
@@ -1333,15 +1337,12 @@ void FabricParticipant::acceptEvent(
     }
   }
   if (last) {
-    ingressStreams_.erase(stream);
+    ingressStreams_.erase(key);
   }
 }
 
-void FabricParticipant::openIngressSubgroup(
-    const moxygen::FullTrackName& ftn,
-    IngressStream& stream
-) {
-  auto consumer = ingressConsumer(ftn);
+void FabricParticipant::openIngressSubgroup(IngressStream& stream) {
+  auto consumer = ingressConsumer(stream.ftn);
   if (!consumer) {
     return;
   }
@@ -1358,18 +1359,17 @@ void FabricParticipant::openIngressSubgroup(
 }
 
 void FabricParticipant::pauseIngress(const moxygen::FullTrackName& ftn) {
-  for (auto& [key, stream] : ingressStreams_) {
-    if (key.name == ftn && stream.consumer) {
-      stream.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
-      stream.consumer = nullptr;
+  for (auto& [_, stream] : ingressStreams_) {
+    if (stream.ftn == ftn && stream.consumer) {
+      std::exchange(stream.consumer, nullptr)->reset(moxygen::ResetStreamErrorCode::CANCELLED);
     }
   }
 }
 
 void FabricParticipant::reopenIngress(const moxygen::FullTrackName& ftn) {
-  for (auto& [key, stream] : ingressStreams_) {
-    if (key.name == ftn && !stream.consumer) {
-      openIngressSubgroup(ftn, stream);
+  for (auto& [_, stream] : ingressStreams_) {
+    if (stream.ftn == ftn && !stream.consumer) {
+      openIngressSubgroup(stream);
     }
   }
 }
@@ -1380,7 +1380,7 @@ void FabricParticipant::finishIngress(
     uint64_t streamId,
     bool reset
 ) {
-  auto it = ingressStreams_.find(IngressStreamKey{sessionId, ftn, streamId});
+  auto it = ingressStreams_.find({sessionId, streamId});
   if (it == ingressStreams_.end()) {
     return;
   }
