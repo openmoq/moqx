@@ -9,6 +9,7 @@
 #include "fabric/FabricObject.h"
 #include "fabric/FabricParticipant.h"
 
+#include <folly/coro/BlockingWait.h>
 #include <folly/io/IOBuf.h>
 #include <gmock/gmock.h>
 
@@ -101,6 +102,23 @@ std::shared_ptr<FabricParticipant> makeFabricParticipant(
       std::make_shared<FabricParticipant>(std::move(announcer), relay, sessionWorker(exec));
   participant->attach();
   return participant;
+}
+
+// One object on a new subgroup stream from a peer, as moq-fabric delivers it.
+void deliverPeerObject(
+    FabricParticipant& participant,
+    const FullTrackName& ftn,
+    uint64_t streamId,
+    FabricObject object
+) {
+  FabricSubgroupWriter writer(1, moxygen::kVersionDraft18);
+  auto encoded = writer.write(object, true);
+  ASSERT_TRUE(encoded.has_value());
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), true));
+  for (const auto& event : reader.take()) {
+    participant.acceptEvent(ftn, 1, streamId, event);
+  }
 }
 
 TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
@@ -364,6 +382,19 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforeTrackInjectPulls) {
 
   auto subscriber = createMockSession();
   auto mock = createMockConsumer();
+  auto mockSg = createMockSubgroupConsumer();
+  std::atomic<bool> got{false};
+  EXPECT_CALL(*mock, beginSubgroup(3, 1, 4, testing::_))
+      .WillOnce(testing::Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(mockSg))
+      ));
+  EXPECT_CALL(*mockSg, object(8, testing::_, testing::_, testing::_))
+      .WillOnce(testing::Invoke([&](uint64_t, Payload, Extensions, bool) {
+        got = true;
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      }));
+  ON_CALL(*mockSg, endOfSubgroup())
+      .WillByDefault(testing::Return(folly::makeExpected<MoQPublishError>(folly::unit)));
   ASSERT_NE(subscribeToTrack(subscriber, kTestTrackName, mock, RequestID(1)), nullptr);
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(announcer->mu);
@@ -378,8 +409,141 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforeTrackInjectPulls) {
     EXPECT_TRUE(announcer->unsubscribed.empty());
     EXPECT_EQ(announcer->subscribed.size(), 1u);
   }
+  // The injected publish does not take the routed subscriber's consumer.
+  FabricObject object;
+  object.group = 3;
+  object.subgroup = 1;
+  object.objectId = 8;
+  object.priority = 4;
+  object.payload = {'p'};
+  deliverPeerObject(*peering, kTestTrackName, 11, std::move(object));
+  EXPECT_TRUE(driveUntil([&] { return got.load(); }));
   removeSession(subscriber);
   exec_->drive();
+}
+
+// A pull that PUBLISH_OK started ends when the last local subscriber leaves.
+TEST_P(MoQRelayTest, FabricInjectedPullEndsWhenSubscribersLeave) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto subscriber = createMockSession();
+  setupPublishSucceeds(subscriber);
+  doSubscribeNamespaceWithForward(subscriber, kTestNamespace, /*forward=*/true);
+  peering->onTrack(kTestTrackName, false);
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->subscribed.size() == 1u;
+  }));
+
+  peerUnsubscribe(subscriber);
+  EXPECT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->unsubscribed.size() == 1u;
+  }));
+  removeSession(subscriber);
+}
+
+// A replaced subscription's late unsubscribe leaves its replacement pulling.
+TEST_P(MoQRelayTest, FabricReplacedSubscribeUnsubscribeKeepsReplacement) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto first = createMockConsumer();
+  auto second = createMockConsumer();
+  auto request = makeSubscribeRequest(RequestID(1));
+  auto firstHandle = folly::coro::blockingWait(peering->subscribe(request, first));
+  ASSERT_TRUE(firstHandle.hasValue());
+  request.requestID = RequestID(2);
+  auto secondHandle = folly::coro::blockingWait(peering->subscribe(request, second));
+  ASSERT_TRUE(secondHandle.hasValue());
+
+  firstHandle.value()->unsubscribe(ResetStreamErrorCode::CANCELLED);
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_EQ(announcer->subscribed.size(), 1u);
+    EXPECT_TRUE(announcer->unsubscribed.empty());
+  }
+  secondHandle.value()->unsubscribe(ResetStreamErrorCode::CANCELLED);
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->unsubscribed.size(), 1u);
+}
+
+// Detaching ends the participant's pulls, so peers stop sending those tracks here.
+TEST_P(MoQRelayTest, FabricDetachUnpulls) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto request = makeSubscribeRequest(RequestID(1));
+  auto handle = folly::coro::blockingWait(peering->subscribe(request, createMockConsumer()));
+  ASSERT_TRUE(handle.hasValue());
+
+  peering->detach();
+  exec_->drive();
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  ASSERT_EQ(announcer->unsubscribed.size(), 1u);
+  EXPECT_EQ(announcer->unsubscribed[0], kTestTrackName);
+}
+
+// A shorter local namespace ending leaves a subscribe that a longer one still serves.
+TEST_P(MoQRelayTest, FabricNamespaceDoneKeepsSubscribeUnderLongerNamespace) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  TrackNamespace inner = kTestNamespace;
+  inner.trackNamespace.push_back("inner");
+  const FullTrackName ftn{inner, "track"};
+
+  auto outerSession = createMockSession();
+  auto innerSession = createMockSession();
+  // The relay can unsubscribe during teardown, after this body returns.
+  auto subscribed = std::make_shared<std::atomic<bool>>(false);
+  auto unsubscribed = std::make_shared<std::atomic<bool>>(false);
+  EXPECT_CALL(*innerSession, subscribe(_, _))
+      .WillOnce([subscribed, unsubscribed](SubscribeRequest sub, std::shared_ptr<TrackConsumer>) {
+        SubscribeOk ok;
+        ok.requestID = sub.requestID;
+        ok.trackAlias = TrackAlias(0);
+        ok.expires = std::chrono::milliseconds(0);
+        ok.groupOrder = GroupOrder::OldestFirst;
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
+        ON_CALL(*handle, unsubscribe(_)).WillByDefault([unsubscribed](auto) {
+          *unsubscribed = true;
+        });
+        *subscribed = true;
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            std::static_pointer_cast<Publisher::SubscriptionHandle>(handle)
+        );
+      });
+  auto outerHandle = doPublishNamespace(outerSession, kTestNamespace);
+  doPublishNamespace(innerSession, inner);
+  peering->onSubscribe(ftn);
+  ASSERT_TRUE(driveUntil([&] { return subscribed->load(); }));
+
+  outerHandle->publishNamespaceDone();
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  EXPECT_FALSE(unsubscribed->load());
+  removeSession(outerSession);
+  removeSession(innerSession);
+}
+
+// Names published before the participant attaches are announced when the relay
+// replays them.
+TEST_P(MoQRelayTest, FabricAnnouncesNamesPublishedBeforeAttach) {
+  auto session = createMockSession();
+  doPublishNamespace(session, kTestNamespace);
+  auto consumer = doPublish(session, kTestTrackName);
+  driveIfMultiThread();
+
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->namespaces.size() == 1u && announcer->tracks.size() == 1u;
+  }));
+  removeSession(session);
 }
 
 // The subscriber connects before any publisher has announced. The subscribe has
