@@ -62,9 +62,6 @@ moxygen::ObjectHeader headerFrom(const FabricObject& object) {
 
 } // namespace
 
-// Returned when a local subscribe is already serving a track we are injecting.
-constexpr std::string_view kTrackAlreadyServed = "moq-fabric track already served";
-
 // The relay's handle on a track this participant serves: an injected publish,
 // or a local subscribe routed here. pull() runs while forward is on.
 class FabricPullHandle : public moxygen::SubscriptionHandle {
@@ -593,6 +590,18 @@ void FabricParticipant::releaseState() {
     }
   }
   if (auto relay = relay_.lock()) {
+    // A detach from a running relay ends each injected track, as a peer withdraw does.
+    // During ~MoqxRelay the lock fails, and the relay's teardown drops them instead.
+    for (auto& [_, track] : tracks) {
+      if (track.injectedPublish && track.ingress) {
+        track.ingress->publishDone(moxygen::PublishDone{
+            moxygen::RequestID(0),
+            moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+            0,
+            "moq-fabric participant detached"
+        });
+      }
+    }
     relay->deferOnRelay([weak = relay_] {
       if (auto relay = weak.lock()) {
         relay->clearPeeringFallback();
@@ -745,6 +754,12 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     }
     co_return;
   }
+  // A local subscribe routed here already pulls the track. In LocalForwarder mode the relay
+  // refuses an injection only after the publish has replaced that subscribe's forwarder.
+  if (auto* track = findTrack(ftn); track->ingress && !track->injectedPublish) {
+    releaseAttempt();
+    co_return;
+  }
   ParticipantScope scope(asParticipant());
   moxygen::PublishRequest pub;
   pub.requestID = moxygen::RequestID(nextId_++);
@@ -755,16 +770,12 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
   auto handle = std::make_shared<FabricPullHandle>(weak_from_this(), ftn, pub.requestID, false);
   auto published = relaySub->publish(std::move(pub), handle);
   if (published.hasError()) {
-    // Already served: a local subscribe pulled this track first and keeps it.
-    if (published.error().reasonPhrase != kTrackAlreadyServed) {
-      XLOG(WARNING) << "moq-fabric track rejected ftn=" << safeName(ftn)
-                    << " reason=" << published.error().reasonPhrase;
-    }
+    XLOG(INFO) << "moq-fabric track not injected ftn=" << safeName(ftn)
+               << " reason=" << published.error().reasonPhrase;
     releaseAttempt();
     co_return;
   }
-  // A local subscribe routed here first keeps its consumer. The relay answers this
-  // PUBLISH as already served.
+  // A subscribe that the relay routed here during the publish keeps its consumer.
   if (auto& injected = tracks_[ftn]; !injected.ingress) {
     injected.ingress = published->consumer;
     injected.injectedPublish = true;
@@ -784,13 +795,6 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     co_return;
   }
   if (reply.hasError()) {
-    if (reply.error().reasonPhrase == kTrackAlreadyServed) {
-      if (auto* track = findTrack(ftn); track && track->injectedPublish) {
-        track->clearIngress();
-      }
-      releaseAttempt();
-      co_return;
-    }
     endInjectedPublish(ftn, "moq-fabric track registration failed");
     releaseAttempt();
     XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
@@ -1281,6 +1285,7 @@ void FabricParticipant::acceptEvent(
     // A new header on a stream id still open replaces that subgroup.
     finishIngress(ftn, sessionId, streamId, true);
     IngressStream stream;
+    stream.seq = nextId_++;
     stream.ftn = ftn;
     stream.group = event.object.group;
     stream.subgroup = event.object.subgroup;
@@ -1355,8 +1360,18 @@ void FabricParticipant::pauseIngress(const moxygen::FullTrackName& ftn) {
 }
 
 void FabricParticipant::reopenIngress(const moxygen::FullTrackName& ftn) {
+  // Two streams can carry the same subgroup, the second after a restart. The relay keeps one
+  // consumer per subgroup, so only the newer stream opens again.
+  folly::F14FastMap<std::pair<uint64_t, uint64_t>, uint64_t> newest;
+  for (const auto& [_, stream] : ingressStreams_) {
+    if (stream.ftn == ftn) {
+      auto& seq = newest[{stream.group, stream.subgroup}];
+      seq = std::max(seq, stream.seq);
+    }
+  }
   for (auto& [_, stream] : ingressStreams_) {
-    if (stream.ftn == ftn && !stream.consumer) {
+    if (stream.ftn == ftn && !stream.consumer &&
+        newest[{stream.group, stream.subgroup}] == stream.seq) {
       openIngressSubgroup(stream);
     }
   }
