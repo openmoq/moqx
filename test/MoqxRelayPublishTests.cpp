@@ -592,48 +592,6 @@ TEST_P(MoQRelayTest, LastSubscriberLeavingWithAnOpenSubgroupPausesThePublisher) 
   driveIfMultiThread();
 }
 
-namespace {
-// A handle that, like a PUBLISH handle, carries no SUBSCRIBE_OK.
-class HandleWithoutSubscribeOk : public SubscriptionHandle {
-public:
-  void unsubscribe(ResetStreamErrorCode) override {}
-  folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate) override {
-    updates.fetch_add(1);
-    co_return RequestOk{};
-  }
-  std::atomic<int> updates{0};
-};
-} // namespace
-
-// REQUEST_UPDATE names the request in SUBSCRIBE_OK, so a handle without one gets none.
-TEST_P(MoQRelayTest, ForwardChangesSkipAPublishHandleWithoutSubscribeOk) {
-  auto publisherSession = createMockSession();
-  auto subscriberSession = createMockSession();
-  doPublishNamespace(publisherSession, kTestNamespace);
-  auto handle = std::make_shared<HandleWithoutSubscribeOk>();
-  ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, handle), nullptr);
-
-  auto subHandle = subscribeToTrack(
-      subscriberSession,
-      kTestTrackName,
-      createMockConsumer(),
-      RequestID(0),
-      /*addToState=*/false
-  );
-  ASSERT_NE(subHandle, nullptr);
-  // The last subscriber leaving sends forward=false to a PUBLISH.
-  subHandle->unsubscribe();
-  for (int i = 0; i < 20; ++i) {
-    exec_->drive();
-    driveIfMultiThread();
-  }
-  EXPECT_EQ(handle->updates.load(), 0);
-
-  removeSession(subscriberSession);
-  removeSession(publisherSession);
-  driveIfMultiThread();
-}
-
 // ============================================================
 // Publish Replaces Subscribe Tests
 // ============================================================

@@ -16,7 +16,6 @@
 #include <folly/futures/SharedPromise.h>
 #include <folly/logging/xlog.h>
 
-#include <memory>
 #include <variant>
 #include <vector>
 
@@ -139,7 +138,6 @@ public:
   LocalForwarderRegistry() = default;
 
   ~LocalForwarderRegistry() {
-    lifetime_.reset();
     for (const auto& [ftn, entry] : forwarders_) {
       XCHECK(!entry.ready) << "pending entry outlived its registry: " << ftn;
     }
@@ -153,10 +151,6 @@ public:
 
   // Key for this thread's channel on each publisher forwarder. Readable from any thread.
   moxygen::SessionId channelId() const { return channelId_; }
-
-  // Expires when destruction starts. A subgroup on another executor can keep a
-  // forwarder, and the callback that points here, alive past this registry.
-  std::weak_ptr<void> lifetime() const { return lifetime_; }
 
   // Names the occupant a replaceAndPark() call evicted, and is the only way to
   // reach it again. Move-only, and the destructor aborts on an unredeemed ticket,
@@ -386,7 +380,6 @@ private:
     return it;
   }
 
-  std::shared_ptr<void> lifetime_{std::make_shared<char>(0)};
   Map forwarders_;
   // Occupants evicted by replaceAndPark(), awaiting takeDisplaced(). One vector per ftn:
   // a track can be displaced again before the previous displacement is claimed.
