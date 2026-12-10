@@ -71,9 +71,9 @@ public:
   PeerAdminResult execute(PeerAdminOp op);
   std::vector<PeerLink> links() const;
 
-  void announceNamespace(const moxygen::TrackNamespace& ns, uint8_t encoding) override;
+  void announceNamespace(const moxygen::TrackNamespace& ns) override;
   void withdrawNamespace(const moxygen::TrackNamespace& ns) override;
-  void announceTrack(const moxygen::FullTrackName& ftn, uint8_t encoding) override;
+  void announceTrack(const moxygen::FullTrackName& ftn) override;
   void withdrawTrack(const moxygen::FullTrackName& ftn) override;
   void sendObject(const moxygen::FullTrackName& ftn, FabricObject object) override;
   void endSubgroup(const moxygen::FullTrackName& ftn, uint64_t group, uint64_t subgroup, bool reset)
@@ -178,13 +178,6 @@ private:
   std::shared_ptr<FabricParticipant> makeParticipant(const std::shared_ptr<MoqxRelay>& relay);
   // One onNamespace/onTrack per source still announced.
   PeerReplay peerReplay() const;
-  // The longest matching namespace is used when the track has none.
-  // encoding is the publisher draft: 16, 18, or 22. moqt-23 is not supported yet.
-  std::optional<uint8_t> encodingFor(
-      const moxygen::FullTrackName& ftn,
-      const std::map<moxygen::FullTrackName, uint8_t>& tracks,
-      const std::map<moxygen::TrackNamespace, uint8_t>& namespaces
-  ) const;
   // One draft is returned. Several remaining drafts cannot be
   // chosen: peer data does not carry the source.
   std::optional<uint8_t> encodingForPeer(const moxygen::FullTrackName& ftn) const;
@@ -222,12 +215,9 @@ private:
     uint32_t holders{0};
   };
   std::map<uint64_t, TrackPull> pulls_;
-  // First encoding for a local publish. SendData uses it. A later announce does not replace it.
-  std::map<moxygen::FullTrackName, uint8_t> localTracks_;
   // Local publications that have announced this track and not yet withdrawn it.
   // One service ending must not withdraw the track while another still publishes it.
   std::map<moxygen::FullTrackName, uint32_t> localTrackPublications_;
-  std::map<moxygen::TrackNamespace, uint8_t> localNamespaces_;
   std::map<moxygen::TrackNamespace, uint32_t> localNamespacePublications_;
   // Drafts of peer sources that are still announced. A withdraw drops only that
   // source's draft. The name stays while another source remains.

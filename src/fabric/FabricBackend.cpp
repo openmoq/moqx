@@ -706,25 +706,6 @@ std::vector<PeerLink> FabricCore::links() const {
   return out;
 }
 
-std::optional<uint8_t> FabricCore::encodingFor(
-    const moxygen::FullTrackName& ftn,
-    const std::map<moxygen::FullTrackName, uint8_t>& tracks,
-    const std::map<moxygen::TrackNamespace, uint8_t>& namespaces
-) const {
-  if (auto it = tracks.find(ftn); it != tracks.end()) {
-    return it->second;
-  }
-  std::optional<uint8_t> found;
-  size_t best = 0;
-  for (const auto& [ns, encoding] : namespaces) {
-    if (ftn.trackNamespace.startsWith(ns) && ns.trackNamespace.size() >= best) {
-      best = ns.trackNamespace.size();
-      found = encoding;
-    }
-  }
-  return found;
-}
-
 std::optional<uint8_t> FabricCore::encodingForPeer(const moxygen::FullTrackName& ftn) const {
   if (auto it = peerTrackEncodings_.find(ftn); it != peerTrackEncodings_.end()) {
     if (it->second.counts.size() == 1) {
@@ -747,24 +728,16 @@ std::optional<uint8_t> FabricCore::encodingForPeer(const moxygen::FullTrackName&
   return found;
 }
 
-void FabricCore::announceNamespace(const moxygen::TrackNamespace& ns, uint8_t encoding) {
-  if (!knownEncoding(encoding)) {
-    XLOG(WARNING) << "moq-fabric dropped a namespace announce with an unknown encoding";
+void FabricCore::announceNamespace(const moxygen::TrackNamespace& ns) {
+  if (localNamespacePublications_[ns]++ > 0) {
     return;
   }
-  auto& publications = localNamespacePublications_[ns];
-  const bool first = publications == 0;
-  ++publications;
-  if (!first) {
-    return;
-  }
-  localNamespaces_.emplace(ns, encoding);
   if (auto name = fabricName(ns.trackNamespace, "")) {
-    post([name = std::move(*name), encoding](moq::fabric::PeerManager& manager) {
+    post([name = std::move(*name)](moq::fabric::PeerManager& manager) {
       manager.Announce(
           name,
           moq::fabric::Announcement::kNamespace,
-          static_cast<moq::fabric::Encoding>(encoding)
+          static_cast<moq::fabric::Encoding>(kFabricEncoding)
       );
     });
   }
@@ -779,7 +752,6 @@ void FabricCore::withdrawNamespace(const moxygen::TrackNamespace& ns) {
     return;
   }
   localNamespacePublications_.erase(it);
-  localNamespaces_.erase(ns);
   if (auto name = fabricName(ns.trackNamespace, "")) {
     post([name = std::move(*name)](moq::fabric::PeerManager& manager) {
       manager.Withdraw(name, moq::fabric::Announcement::kNamespace);
@@ -787,26 +759,17 @@ void FabricCore::withdrawNamespace(const moxygen::TrackNamespace& ns) {
   }
 }
 
-void FabricCore::announceTrack(const moxygen::FullTrackName& ftn, uint8_t encoding) {
-  if (!knownEncoding(encoding)) {
-    XLOG(WARNING) << "moq-fabric dropped a track announce with an unknown encoding";
+void FabricCore::announceTrack(const moxygen::FullTrackName& ftn) {
+  // A second service publishing the same name keeps the announcement already sent.
+  if (localTrackPublications_[ftn]++ > 0) {
     return;
   }
-  auto& publications = localTrackPublications_[ftn];
-  const bool first = publications == 0;
-  ++publications;
-  if (first) {
-    localTracks_.emplace(ftn, encoding);
-  }
-  // A second service publishing the same name keeps the announcement already sent.
-  // The command is queued before the lock is released, so a withdraw cannot pass it.
-  auto name = first ? fabricName(ftn) : std::nullopt;
-  if (name) {
-    post([name = std::move(*name), encoding](moq::fabric::PeerManager& manager) {
+  if (auto name = fabricName(ftn)) {
+    post([name = std::move(*name)](moq::fabric::PeerManager& manager) {
       manager.Announce(
           name,
           moq::fabric::Announcement::kTrack,
-          static_cast<moq::fabric::Encoding>(encoding)
+          static_cast<moq::fabric::Encoding>(kFabricEncoding)
       );
     });
   }
@@ -823,10 +786,8 @@ void FabricCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
     return;
   }
   localTrackPublications_.erase(it);
-  localTracks_.erase(ftn);
   // The replacement publish can reuse this group before the old subgroup
   // closes. Drop the writer so the next object is a new stream, then withdraw.
-  // Both commands are queued before the lock is released.
   auto name = fabricName(ftn);
   if (!name) {
     return;
@@ -858,14 +819,8 @@ void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject obje
     if (!armed_) {
       return;
     }
-    const auto encoding = encodingFor(ftn, localTracks_, localNamespaces_);
-    const auto version = encoding ? moqtVersion(*encoding) : std::nullopt;
-    if (!version) {
-      XLOG(WARNING) << "moq-fabric dropped an object with no publish encoding";
-      return;
-    }
     if (object.datagram) {
-      encoded = encodeFabricDatagram(moqtTrackAlias(*hash, *version), object, *version);
+      encoded = encodeFabricDatagram(moqtTrackAlias(*hash, kFabricVersion), object, kFabricVersion);
     } else {
       StreamKey key{*hash, object.group, object.subgroup};
       // No live session owns the previous stream. Keep encoding this subgroup
@@ -880,8 +835,8 @@ void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject obje
                  .emplace(
                      key,
                      std::make_unique<FabricSubgroupWriter>(
-                         moqtTrackAlias(*hash, *version),
-                         *version
+                         moqtTrackAlias(*hash, kFabricVersion),
+                         kFabricVersion
                      )
                  )
                  .first;
