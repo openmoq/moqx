@@ -1,0 +1,1 @@
+- `docker/setup-host.sh --deploy-tools` also installs the AWS CLI, certbot and certbot's Route53 plugin, which the `deploy relay` workflow uses for the relay's DNS record and certificate.

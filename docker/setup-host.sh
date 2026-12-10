@@ -10,8 +10,19 @@
 # Assumes ufw is already active with SSH (22) allowed — this script only ADDS
 # rules, it never enables ufw or changes its default policy (no lockout risk).
 #
-#   usage:  sudo bash docker/setup-host.sh
+#   usage:  sudo bash docker/setup-host.sh [--deploy-tools]
+#
+# --deploy-tools also installs what the `deploy relay` workflow runs on the host:
+# the AWS CLI (DNS) and certbot with its Route53 plugin (relay certificate).
 set -euo pipefail
+
+DEPLOY_TOOLS=false
+for arg in "$@"; do
+  case "$arg" in
+    --deploy-tools) DEPLOY_TOOLS=true ;;
+    *) echo "usage: sudo bash docker/setup-host.sh [--deploy-tools]" >&2; exit 2 ;;
+  esac
+done
 
 echo "==> moqx host provisioning"
 
@@ -54,5 +65,18 @@ ufw delete allow 4433:4533/tcp >/dev/null 2>&1 || true
 # default policy). The relay is bridge-networked, so its admin needs no such rule.
 ufw allow from 172.16.0.0/12 to any port 9100 proto tcp >/dev/null   # node-exporter
 echo "    firewall rules applied (4433:4434/udp public; docker-subnet -> :8000/:9100)"
+
+# ── deploy tools ──────────────────────────────────────────────────────────────
+if $DEPLOY_TOOLS; then
+  missing=()
+  command -v aws >/dev/null || missing+=(awscli)
+  command -v certbot >/dev/null || missing+=(certbot)
+  python3 -c 'import certbot_dns_route53' 2>/dev/null || missing+=(python3-certbot-dns-route53)
+  if [ ${#missing[@]} -gt 0 ]; then
+    apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}"
+  fi
+  echo "    deploy tools present (awscli, certbot, certbot Route53 plugin)"
+fi
 
 echo "==> Done. relay-deploy.sh can now bring up the stack."
