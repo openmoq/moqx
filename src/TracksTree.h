@@ -14,7 +14,6 @@
 #include <moxygen/MoQTypes.h>
 #include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -121,27 +120,6 @@ public:
 
   // True if session has a SUBSCRIBE_TRACKS at prefix, an ancestor or a descendant.
   bool hasOverlap(const moxygen::TrackNamespace& prefix, moxygen::SessionId session) const;
-
-  template <typename Fn> void forEachSubscriber(Fn&& fn) const {
-    std::function<void(const Node&)> walk = [&](const Node& node) {
-      for (const auto& [_, entry] : node.subscribers_) {
-        fn(entry.participant);
-      }
-      for (const auto& [_, child] : node.children_) {
-        if (child) {
-          walk(*child);
-        }
-      }
-    };
-    walk(root_);
-  }
-
-  // Drops every subscriber and ranking. Parent pointers stay valid.
-  void clear() {
-    root_.children_.clear();
-    root_.subscribers_.clear();
-    root_.rankings_.clear();
-  }
 
 private:
   Node* find(const moxygen::TrackNamespace& prefix) const;

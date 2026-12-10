@@ -163,7 +163,7 @@ MoqxRelayContext::stageService(const std::string& name, const config::ServiceCon
 }
 
 std::unique_ptr<MoqxRelayContext::ServiceEntry>
-MoqxRelayContext::prepareService(const std::string& name, const config::ServiceConfig& svc) {
+MoqxRelayContext::prepareService(const std::string& name, const config::ServiceConfig& svc) const {
   // The relay's own thread, or none in single-thread mode. Local forwarders need a relay
   // EventBase; without one they stay off.
   auto relayThread =

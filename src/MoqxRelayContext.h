@@ -255,7 +255,7 @@ private:
   // an entry that was never started can be discarded. Throws if the backend rejects the service,
   // e.g. an upstream CA that cannot be loaded.
   std::unique_ptr<ServiceEntry>
-  prepareService(const std::string& name, const config::ServiceConfig& svc);
+  prepareService(const std::string& name, const config::ServiceConfig& svc) const;
 
   using ServiceTable = folly::F14FastMap<std::string, std::unique_ptr<ServiceEntry>>;
 
