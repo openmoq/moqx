@@ -293,5 +293,19 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
   stop();
 }
 
+// After resetSubgroups, the next object of a subgroup that was open starts a new stream.
+TEST_F(FabricSessionTest, ResetSubgroupsStartsNewStreams) {
+  ASSERT_NO_FATAL_FAILURE(start());
+  const uint64_t group = sendUntilDelivered();
+  onWorker([&] {
+    send(ftn_, group, 0, 3, false);
+    core_->resetSubgroups(ftn_);
+    send(ftn_, group, 1, 3, true);
+  });
+  EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 1); }));
+  EXPECT_FALSE(recorder_.undecodable());
+  stop();
+}
+
 } // namespace
 } // namespace openmoq::moqx
