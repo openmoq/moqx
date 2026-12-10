@@ -11,6 +11,7 @@
 #include "admin/CachePurgeHandler.h"
 #include "admin/ConfigHandler.h"
 #include "admin/ConnectionLogsHandler.h"
+#include "admin/FabricHandler.h"
 #include "admin/MetricsHandler.h"
 #include "admin/QLogCaptureHandler.h"
 #include "admin/ReloadHandler.h"
@@ -302,6 +303,12 @@ int main(int argc, char* argv[]) {
   }
   admin::registerTrackMetricsRoute(adminServer, context, trackLimits);
   admin::registerConfigRoute(adminServer, *reloader);
+  admin::registerFabricRoutes(
+      adminServer,
+      config.fabric.has_value(),
+      config.cluster ? std::optional<uint64_t>(config.cluster->hopID) : std::nullopt,
+      context
+  );
   admin::registerConnectionLogsRoutes(adminServer, config.logging);
   admin::registerQLogCaptureRoutes(adminServer, qlogCapture, qlogConfig ? qlogConfig->dir : "");
   admin::registerReopenLogsRoute(adminServer, accessLog);

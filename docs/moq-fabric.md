@@ -24,7 +24,8 @@ fabric:
 
 A config that sets `fabric` and gives any service an `upstream` or `upstreams`
 entry is rejected at load. MoQ Cluster upstream links are how a cluster mesh is
-built; a fabric mesh is the `fabric.peers` list.
+built; a fabric mesh is the `fabric.peers` list and the
+[admin peer routes](#admin-api).
 
 ## Configuration
 
@@ -90,6 +91,10 @@ peer. A peer whose host is `localhost` or a loopback address and whose port is
 this node's `listen_port` is rejected, because that entry would dial this
 process.
 
+Peers can also be added after startup. See [Admin API](#admin-api). A peer
+added only through the admin API is gone after the process exits. Put a peer
+in `fabric.peers` when it should be dialed on the next start.
+
 ### Accept only
 
 Omit `peers`, or set it to an empty list, to bind the listen port and accept
@@ -109,7 +114,7 @@ fabric:
 
 | Field | Default | Description |
 |---|---|---|
-| `node_id` | `relay_id` | Contact label, 1–128 printable ASCII characters with no spaces. The numeric node id is the hash of this string. Give every node a distinct label. |
+| `node_id` | `relay_id` | Contact label, 1–128 printable ASCII characters with no spaces. The numeric node id is the hash of this string. The admin API prints that id as `high.high:low.low`. Give every node a distinct label. |
 | `node_type` | `edge` | Role advertised to peers: `edge`, `via`, or `stub`. |
 | `node_metric` | `100` | Cost advertised for this node. Lower path sums are preferred. |
 | `listen_port` | `33434` | UDP port for inbound peering, from 1 to 65535. A port that is also a MoQT listener port loads with a warning. |
@@ -132,9 +137,13 @@ the admin `/config` dump. That dump shows `fabric` at the top level, with
 `tls.key_file` as a path. PKCS#12 bundles are not supported for fabric yet.
 
 moq-fabric does not validate the peer's certificate. Treat the peering network
-as trusted, or terminate it where the packets are already authenticated.
+as trusted, or terminate it where the packets are already authenticated. The
+admin routes that dial a peer belong on the existing admin listener; keep that
+listener on a trusted address.
 
-`fabric` is read once at startup. Changing it requires a restart.
+The rest of `fabric` is read once at startup. Changing it requires a restart.
+The peer set is the exception: [add, remove, and restart](#admin-api) take
+effect on the running process.
 
 ## Announcements and objects
 
@@ -170,3 +179,171 @@ that carries it. Closing one session resets the subgroups that session was
 delivering. A later session that reuses the same stream id starts a new
 subgroup. Objects that arrived from a peer are not sent back out. The payload
 cap is 1MiB. `FETCH` stays on MoQT sessions.
+
+## Admin API
+
+These routes are on the [admin listener](config.md#admin-server). The examples
+assume `admin.address: "::1"`, `admin.port: 8080`, and `plaintext: true`.
+Point curl at the address in your config. Keep that listener on a trusted
+network: `add-peer` dials the host you name.
+
+`GET /state` and `GET /fabric` work for either method. The POST routes answer
+`409` with `{"error":"peering method is cluster"}` when this process started
+with MoQ Cluster.
+
+### Read state
+
+`GET /fabric` returns the method this process started and, for fabric,
+the local node and every session from `PeerManager::Peers`.
+
+```bash
+curl --fail 'http://[::1]:8080/fabric'
+```
+
+```json
+{
+  "method": "fabric",
+  "node_id": "1.0:2.0",
+  "contact": "edge-sea-1",
+  "node_type": "edge",
+  "node_metric": 100,
+  "listen_port": 33434,
+  "peers": [
+    {
+      "session_id": 7,
+      "origin": "dialed",
+      "status": "connected",
+      "host": "192.0.2.10",
+      "port": 33440,
+      "identified": true,
+      "node_id": "9.0:1.0",
+      "contact": "via-1",
+      "node_type": "via",
+      "srtt_us": 1500,
+      "metric": 150,
+      "node_metric": 150,
+      "connect_time_us": 10,
+      "subscribe_tracks": 2,
+      "publishes": 3,
+      "active_streams": 4
+    }
+  ]
+}
+```
+
+`node_id` is the numeric id. `contact` is the `fabric.node_id` label. `origin`
+is `dialed` or `accepted`. `status` is `connecting`, `connected`, or
+`disconnected`. `srtt_us` is the smoothed round trip in microseconds.
+`subscribe_tracks`, `publishes`, and `active_streams` are the session's open
+counts. `identified` is false until the peer has presented its node id.
+Values that do not fit in a signed 64-bit integer are decimal strings.
+
+`GET /state` is the same peering object, plus relay sessions, the namespace
+tree, and cache stats. The body is `Transfer-Encoding: chunked`.
+
+```bash
+curl --fail 'http://[::1]:8080/state'
+```
+
+On a cluster process, `GET /fabric` is smaller. `hop_id` is present only when
+MoQ Cluster is on:
+
+```json
+{"method": "cluster", "enabled": true, "hop_id": 1001}
+```
+
+### Add a peer
+
+`POST /fabric/add-peer` dials `host` and `port`, or remembers the address when
+that peer is already accepted. `metric` is optional. The body is a JSON object
+of at most 4096 bytes. Unknown fields are rejected. `host` is a hostname or an
+IP literal, including a private address, and not a URL. Brackets around an
+IPv6 address are optional.
+
+```bash
+curl --fail -X POST 'http://[::1]:8080/fabric/add-peer' \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"192.0.2.10","port":33434,"metric":150}'
+```
+
+A second edge, without a session metric:
+
+```bash
+curl --fail -X POST 'http://[::1]:8080/fabric/add-peer' \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"edge-sea-2.example.com","port":33434}'
+```
+
+Success is HTTP 200. A duplicate peer, a missing peer, or any other refusal
+from moq-fabric is HTTP 409. Both bodies have the same fields. `metric` is
+JSON `null` when the result has no metric. `action` and `message` are the text
+moq-fabric returned for that call.
+
+```json
+{
+  "ok": true,
+  "host": "192.0.2.10",
+  "port": 33434,
+  "metric": 150,
+  "action": "<library action>",
+  "message": "<library message>"
+}
+```
+
+### Remove a peer
+
+`POST /fabric/remove-peer` disconnects `host` and `port` and drops that
+peer's forwarding state. `metric` is not accepted.
+
+```bash
+curl --fail -X POST 'http://[::1]:8080/fabric/remove-peer' \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"192.0.2.10","port":33434}'
+```
+
+A peer that is not connected answers `409`.
+
+### Restart a peer
+
+`POST /fabric/restart-peer` drops the connection and its forwarding state. A
+peer this node dialed is connected again. `metric` is not accepted.
+
+```bash
+curl --fail -X POST 'http://[::1]:8080/fabric/restart-peer' \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"192.0.2.10","port":33434}'
+```
+
+### Set a session metric
+
+`POST /fabric/set-peer-metric` sets the metric advertised on one session when
+it is greater than the node metric. `metric` is required and must be zero or
+greater.
+
+```bash
+curl --fail -X POST 'http://[::1]:8080/fabric/set-peer-metric' \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"192.0.2.10","port":33434,"metric":200}'
+```
+
+### Errors
+
+| Status | When |
+|---|---|
+| `400` | The body is missing or not a JSON object, `host` or `port` is missing or invalid, `metric` is the wrong type, or the object has an unknown field. |
+| `409` | The process is running MoQ Cluster, or moq-fabric refused the command (duplicate peer, unknown peer, or another library error). The body is `{"error":"..."}` for the wrong method, and the `ok` / `action` / `message` object for a library refusal. |
+| `413` | The body is larger than 4096 bytes. |
+| `415` | `Content-Type` is present and is not `application/json`. A missing `Content-Type` is treated as JSON. |
+| `503` | moq-fabric is not running. |
+
+```bash
+curl -i -X POST 'http://[::1]:8080/fabric/add-peer' \
+  -H 'Content-Type: application/json' \
+  -d '{"host":"http://192.0.2.10/path","port":33434}'
+```
+
+That request answers `400` because `host` is a URL:
+
+```json
+{"error": "peer host contains a character that is not allowed"}
+```
