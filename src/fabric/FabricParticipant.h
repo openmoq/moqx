@@ -26,6 +26,7 @@
 
 namespace openmoq::moqx {
 
+class FabricEgressTrack;
 class MoqxRelay;
 
 // One participant for every peer. moq-fabric collapses peers into one subscribe
@@ -146,8 +147,9 @@ private:
     // A local PUBLISH, or our SUBSCRIBE through the relay. Null while that SUBSCRIBE is in flight.
     std::shared_ptr<moxygen::SubscriptionHandle> egress;
     bool egressFromPublish{false};
-    // Names the egress. An older PUBLISH's done or subscribe's reply does not touch a newer one.
-    uint64_t egressGeneration{0};
+    // The consumer of the current egress. A replaced egress's callbacks name another one.
+    // Compared, never dereferenced.
+    const FabricEgressTrack* egressConsumer{nullptr};
 
     void clearIngress() {
       ingress = nullptr;
@@ -156,11 +158,11 @@ private:
     void clearEgress() {
       egress = nullptr;
       egressFromPublish = false;
-      egressGeneration = 0;
+      egressConsumer = nullptr;
     }
     bool idle() const {
       return peerSources == 0 && injectAttempt == 0 && !ingress && !pulled && !peerSubscribed &&
-             !announced && egressGeneration == 0;
+             !announced && !egressConsumer;
     }
   };
 
@@ -202,31 +204,29 @@ private:
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
   // A local PUBLISH_NAMESPACE still covers ns.
   bool coveredByLocalNamespace(const moxygen::TrackNamespace& ns) const;
-  // generation is the publication that is ending. A newer one keeps the announcement.
-  void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
-  void sendLocalObject(const moxygen::FullTrackName& ftn, FabricObject object);
-  void endLocalSubgroup(
+  // Callbacks from an egress consumer. Each acts only while consumer is the track's current one.
+  TrackState* currentEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
+  void egressObject(
       const moxygen::FullTrackName& ftn,
+      const FabricEgressTrack* consumer,
+      FabricObject object
+  );
+  void egressEnd(
+      const moxygen::FullTrackName& ftn,
+      const FabricEgressTrack* consumer,
       uint64_t group,
       uint64_t subgroup,
       bool reset
   );
+  void egressDone(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
+  // The local PUBLISH of ftn ended. A replacement publish keeps the announcement.
+  void onLocalTrackDone(const moxygen::FullTrackName& ftn);
   void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);
   // Subscribes ftn through the relay when a peer wants it and no local PUBLISH carries it.
   void subscribeThroughRelay(const moxygen::FullTrackName& ftn);
   void cancelRelaySubscribe(const moxygen::FullTrackName& ftn);
-  folly::coro::Task<void> runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t generation);
-  bool relaySubscribeCurrent(const moxygen::FullTrackName& ftn, uint64_t generation);
-  void
-  deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, FabricObject object);
-  void endPulledSubgroup(
-      const moxygen::FullTrackName& ftn,
-      uint64_t generation,
-      uint64_t group,
-      uint64_t subgroup,
-      bool reset
-  );
-  void finishRelaySubscribe(const moxygen::FullTrackName& ftn, uint64_t generation);
+  folly::coro::Task<void>
+  runRelaySubscribe(moxygen::FullTrackName ftn, std::shared_ptr<FabricEgressTrack> consumer);
 
   // Weak so a core that owns this participant can also be its announcer.
   std::weak_ptr<FabricAnnouncer> announcer_;
@@ -236,7 +236,7 @@ private:
   bool crossExec_{false};
   bool ready_{false};
   bool released_{false};
-  // Request ids, injection attempts, and egress generations.
+  // Request ids and injection attempts.
   uint64_t nextId_{1};
 
   std::shared_ptr<SubscribeNamespaceHandle> namespaceSub_;
