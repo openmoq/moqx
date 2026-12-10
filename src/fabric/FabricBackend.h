@@ -213,8 +213,14 @@ private:
   struct TrackPull {
     moxygen::FullTrackName ftn;
     uint32_t holders{0};
+    // The draft that peer data is read in. Unset until looked up, and reset when a peer
+    // announces or withdraws a name.
+    std::optional<std::optional<uint64_t>> version;
   };
   folly::F14FastMap<uint64_t, TrackPull> pulls_;
+  // moq-fabric hashes of tracks this node sends, while they are published or subscribed.
+  folly::F14FastMap<moxygen::FullTrackName, uint64_t, moxygen::FullTrackName::hash> sendHashes_;
+  std::optional<uint64_t> sendHash(const moxygen::FullTrackName& ftn);
   // Local publications that have announced this track and not yet withdrawn it.
   // One service ending must not withdraw the track while another still publishes it.
   folly::F14FastMap<moxygen::FullTrackName, uint32_t, moxygen::FullTrackName::hash>
