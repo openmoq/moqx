@@ -752,6 +752,7 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
         exec ? exec : static_cast<folly::Executor*>(workerEvb_),
         dumpOnOwner(service.relay, &rv)
     );
+    // Fabric peers belong to the process, not a service. /fabric reports them.
     if (!fabric_) {
       co_await reportPeers(*service.peering, service.upstreamList, visitor, rv);
     }
