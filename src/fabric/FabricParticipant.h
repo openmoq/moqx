@@ -20,6 +20,7 @@
 #include <folly/Function.h>
 #include <folly/Try.h>
 #include <folly/container/F14Map.h>
+#include <folly/hash/Hash.h>
 
 #include <moxygen/MoQConsumers.h>
 #include <moxygen/MoQTypes.h>
@@ -188,6 +189,19 @@ private:
   void endInjectedPublish(const moxygen::FullTrackName& ftn, std::string reason);
   // Closes subgroups for a track. The publish itself stays until dropPeerTrack.
   void closePeerIngressStreams(const moxygen::FullTrackName& ftn);
+  struct StreamKey {
+    uint64_t sessionId{0};
+    uint64_t streamId{0};
+    bool operator==(const StreamKey&) const = default;
+    struct Hash {
+      size_t operator()(const StreamKey& k) const {
+        return folly::hash::hash_combine(k.sessionId, k.streamId);
+      }
+    };
+  };
+  using IngressMap = folly::F14NodeMap<StreamKey, IngressStream, StreamKey::Hash>;
+  // Erases the record and, if it is the newest stream for its subgroup, that index entry.
+  IngressMap::iterator eraseIngress(IngressMap::iterator it);
   void openIngressSubgroup(IngressStream& stream);
   std::shared_ptr<moxygen::TrackConsumer> ingressConsumer(const moxygen::FullTrackName& ftn) const;
   // forward=0 for ftn: resets its open subgroups and keeps their headers, since
@@ -248,7 +262,24 @@ private:
   folly::F14NodeMap<moxygen::FullTrackName, TrackState, moxygen::FullTrackName::hash> tracks_;
   // By (peering session, QUIC stream id) alone: looked up per object, and a stream carries one
   // track.
-  folly::F14NodeMap<std::pair<uint64_t, uint64_t>, IngressStream> ingressStreams_;
+  IngressMap ingressStreams_;
+  struct SubgroupKey {
+    moxygen::FullTrackName ftn;
+    uint64_t group{0};
+    uint64_t subgroup{0};
+    bool operator==(const SubgroupKey&) const = default;
+    struct Hash {
+      size_t operator()(const SubgroupKey& k) const {
+        return folly::hash::hash_combine(
+            moxygen::FullTrackName::hash()(k.ftn),
+            k.group,
+            k.subgroup
+        );
+      }
+    };
+  };
+  // The newest stream for each subgroup. A later header for the subgroup supersedes it.
+  folly::F14FastMap<SubgroupKey, StreamKey, SubgroupKey::Hash> subgroupStreams_;
 };
 
 } // namespace openmoq::moqx
