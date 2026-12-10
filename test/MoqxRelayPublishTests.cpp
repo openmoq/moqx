@@ -555,10 +555,11 @@ TEST_P(MoQRelayTest, LastSubscriberLeavingWithAnOpenSubgroupPausesThePublisher) 
 
   auto mockSg = createMockSubgroupConsumer();
   auto downstream = createMockConsumer();
-  std::atomic<bool> gotSubgroup{false};
+  auto gotSubgroup = std::make_shared<std::atomic<bool>>(false);
   ON_CALL(*downstream, beginSubgroup(_, _, _, _))
-      .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
-        gotSubgroup.store(true);
+      .WillByDefault([gotSubgroup,
+                      mockSg](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotSubgroup->store(true);
         return folly::makeExpected<MoQPublishError>(
             std::static_pointer_cast<SubgroupConsumer>(mockSg)
         );
@@ -578,7 +579,7 @@ TEST_P(MoQRelayTest, LastSubscriberLeavingWithAnOpenSubgroupPausesThePublisher) 
     ASSERT_TRUE(sgRes.hasValue());
     sg = *sgRes;
   });
-  ASSERT_TRUE(driveUntil([&] { return gotSubgroup.load(); }));
+  ASSERT_TRUE(driveUntil([&] { return gotSubgroup->load(); }));
 
   subHandle->unsubscribe();
   EXPECT_TRUE(driveUntil([&] { return stops->load() > 0; }))
