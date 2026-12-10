@@ -120,7 +120,7 @@ fabric:
 | `tls.cert_file` | — | PEM certificate chain this node presents. Required. |
 | `tls.key_file` | — | Matching unencrypted PEM private key. Required. |
 | `object_ttl_ms` | `5000` | TTL in milliseconds attached when a subgroup stream finishes. |
-| `check_interval_ms` | `5000` | How often a disconnected outbound peer is dialed again. Values below 2000 are rejected. |
+| `check_interval_ms` | `5000` | How often a disconnected outbound peer is dialed again, from 2000 to 10000. Shutdown can wait up to half of it. |
 | `init_queue_size` | `5000` | Accepted by moq-fabric and not read by the current library. Must be at least 1 when set. |
 | `debug` | `false` | Log extra subscriber-node-set detail. |
 

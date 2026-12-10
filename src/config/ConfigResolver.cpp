@@ -1776,9 +1776,10 @@ void validateFabric(
   }
 
   if (const auto& interval = parsed.check_interval_ms.value()) {
-    if (*interval < kFabricMinCheckIntervalMs) {
+    if (*interval < kFabricMinCheckIntervalMs || *interval > kFabricMaxCheckIntervalMs) {
       errors.push_back(
-          "fabric.check_interval_ms must be at least " + std::to_string(kFabricMinCheckIntervalMs)
+          "fabric.check_interval_ms must be between " + std::to_string(kFabricMinCheckIntervalMs) +
+          " and " + std::to_string(kFabricMaxCheckIntervalMs)
       );
     }
   }
