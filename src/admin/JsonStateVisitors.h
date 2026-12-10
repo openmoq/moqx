@@ -61,6 +61,7 @@ public:
     w_.endArray();
     w_.field("track_name", info.ftn.trackName);
     w_.field("is_publish", info.isPublish);
+    w_.field("active", info.active);
     w_.field("total_groups_received", info.totalGroupsReceived);
     w_.field("total_objects_received", info.totalObjectsReceived);
     w_.field("source_address", info.sourceAddress);

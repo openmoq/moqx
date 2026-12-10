@@ -6,41 +6,27 @@
 
 #include "tls/FizzContextBuilder.h"
 
-#include <fizz/backend/openssl/certificate/CertUtils.h>
 #include <fizz/server/AeadTicketCipher.h>
-#include <fizz/server/DefaultCertManager.h>
 #include <fizz/server/ReplayCache.h>
 #include <fizz/server/TicketCodec.h>
-#include <fizz/util/Status.h>
 #include <folly/Random.h>
 #include <proxygen/httpserver/samples/hq/FizzContext.h>
 
 #include <array>
 #include <chrono>
 #include <stdexcept>
-#include <type_traits>
 #include <variant>
 
 namespace openmoq::moqx::tls {
 
 namespace {
 
-// Builds the context from in-memory PEM so a PKCS#12-derived key never touches
-// disk. Mirrors quic::samples::createFizzServerContextImpl, which the PEM-file
-// path uses, so both paths get the same TLS settings.
-// TODO(#482): replace with a buffer-based helper in the moxygen fork.
-std::shared_ptr<const fizz::server::FizzServerContext> buildFizzContextFromMaterial(
+// The context and its ticket cipher share one manager, so a reload swaps only the certificate.
+std::shared_ptr<const fizz::server::FizzServerContext> buildFizzContextWithManager(
     const std::vector<std::string>& alpns,
     fizz::server::ClientAuthMode clientAuth,
-    const std::string& certChainPem,
-    const std::string& keyPem
+    std::shared_ptr<ReloadableCertManager> certManager
 ) {
-  std::unique_ptr<fizz::SelfCert> cert;
-  fizz::Error err;
-  FIZZ_THROW_ON_ERROR(fizz::openssl::CertUtils::makeSelfCert(cert, err, certChainPem, keyPem), err);
-  auto certManager = std::make_shared<fizz::server::DefaultCertManager>();
-  certManager->addCertAndSetDefault(std::move(cert));
-
   auto ctx = std::make_shared<fizz::server::FizzServerContext>();
   ctx->setCertManager(certManager);
   auto ticketCipher = std::make_shared<fizz::server::Aead128GCMTicketCipher<
@@ -70,47 +56,39 @@ std::shared_ptr<const fizz::server::FizzServerContext> buildFizzContextFromMater
 
 } // namespace
 
-std::shared_ptr<const fizz::server::FizzServerContext>
-buildFizzServerContext(const config::TlsMode& tlsMode, const std::vector<std::string>& alpns) {
-  return std::visit(
-      [&alpns](const auto& tlsCfg) -> std::shared_ptr<const fizz::server::FizzServerContext> {
-        using T = std::decay_t<decltype(tlsCfg)>;
-        if constexpr (std::is_same_v<T, config::Insecure>) {
-          return quic::samples::createFizzServerContextWithInsecureDefault(
-              alpns,
-              fizz::server::ClientAuthMode::None,
-              "",
-              ""
-          );
-        } else {
-          // PKCS#12 source: certFile/keyFile are empty, the PEM is in material.
-          if (tlsCfg.material.has_value()) {
-            return buildFizzContextFromMaterial(
-                alpns,
-                fizz::server::ClientAuthMode::Optional,
-                tlsCfg.material->certChainPem,
-                tlsCfg.material->keyPem
-            );
-          }
-          // fizz's own error ("no certificates read") names no file.
-          try {
-            return quic::samples::createFizzServerContext(
-                alpns,
-                fizz::server::ClientAuthMode::Optional,
-                tlsCfg.certFile,
-                tlsCfg.keyFile
-            );
-          } catch (const std::exception& e) {
-            throw std::runtime_error(
-                "failed to load TLS certificate/key (cert='" + tlsCfg.certFile + "', key='" +
-                tlsCfg.keyFile + "'): " + e.what() +
-                " - check the paths exist and are readable by this process"
-            );
-          }
-        }
-      },
-      tlsMode
-  );
+FizzContextBundle buildReloadableFizzServerContext(
+    const config::TlsMode& tlsMode,
+    const std::vector<std::string>& alpns
+) {
+  if (std::holds_alternative<config::Insecure>(tlsMode)) {
+    return {
+        quic::samples::createFizzServerContextWithInsecureDefault(
+            alpns,
+            fizz::server::ClientAuthMode::None,
+            "",
+            ""
+        ),
+        nullptr,
+    };
+  }
+  std::shared_ptr<ReloadableCertManager> manager;
+  try {
+    manager = std::make_shared<ReloadableCertManager>(tlsMode);
+  } catch (const std::exception& error) {
+    const auto& tlsConfig = std::get<config::TlsConfig>(tlsMode);
+    if (!tlsConfig.material) {
+      // Startup errors name the files; install() errors do not, as they reach the reload result.
+      throw std::runtime_error(
+          "failed to load TLS certificate/key (cert='" + tlsConfig.certFile + "', key='" +
+          tlsConfig.keyFile + "'): " + error.what() +
+          " - check the paths exist and are readable by this process"
+      );
+    }
+    throw;
+  }
+  auto context =
+      buildFizzContextWithManager(alpns, fizz::server::ClientAuthMode::Optional, manager);
+  return {std::move(context), std::move(manager)};
 }
 
 } // namespace openmoq::moqx::tls

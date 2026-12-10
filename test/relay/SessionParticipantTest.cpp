@@ -159,7 +159,7 @@ TEST_F(SessionParticipantTest, AttachesParticipantToEachRequest) {
 // session that negotiated MoQ Cluster.
 TEST_F(SessionParticipantTest, AttachedParticipantCarriesTheBackendsRouting) {
   auto session = makeSession();
-  auto relay = std::make_shared<MoqxRelay>(config::CacheConfig{});
+  auto relay = std::make_shared<MoqxRelay>(MoqxRelay::Config{});
   MoqtRelayBackend backend(relay, config::ServiceConfig{}, /*hopID=*/900);
   auto relayPublisher = std::make_shared<NiceMock<MockPublisher>>();
   auto participant = std::make_shared<SessionParticipant>(

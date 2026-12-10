@@ -7,6 +7,7 @@
 #include "auth/Auth.h"
 #include "auth/Es256Key.h"
 #include "auth/HmacKey.h"
+#include "config/MatchRule.h"
 
 #include <catapult/crypto.hpp>
 
@@ -206,33 +207,18 @@ bool AuthTokenVerifier::allowsAnonymous(
   if (action == Action::ClientSetup) {
     return false;
   }
-  const auto nsBytes = canonicalNamespace(ns);
-  const auto matches = [](std::string_view actual, MatchRuleType mode, std::string_view value) {
-    switch (mode) {
-    case MatchRuleType::Exact:
-      return actual == value;
-    case MatchRuleType::Prefix:
-      return actual.starts_with(value);
-    case MatchRuleType::Suffix:
-      return actual.ends_with(value);
-    case MatchRuleType::Contains:
-      return actual.find(value) != std::string_view::npos;
-    }
-    return false;
-  };
+  using config::matchesNamespace;
+  using config::matchesTrackName;
   for (const auto& scope : config_.anonymousClaim) {
     if (std::find(scope.actions.begin(), scope.actions.end(), action) == scope.actions.end()) {
       continue;
     }
-    if (scope.namespaceSegments && !matches(
-                                       nsBytes,
-                                       scope.namespaceMatchMode,
-                                       canonicalNamespace(TrackNamespace{*scope.namespaceSegments})
-                                   )) {
+    if (scope.namespaceSegments &&
+        !matchesNamespace(ns.trackNamespace, scope.namespaceMatchMode, *scope.namespaceSegments)) {
       continue;
     }
     if (scope.trackName &&
-        (!trackName || !matches(*trackName, scope.trackMatchMode, *scope.trackName))) {
+        (!trackName || !matchesTrackName(*trackName, scope.trackMatchMode, *scope.trackName))) {
       continue;
     }
     return true;

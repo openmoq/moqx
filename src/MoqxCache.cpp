@@ -512,7 +512,7 @@ MoqxCache::CacheGroup& MoqxCache::CacheTrack::getOrCreateGroupWithEviction(
 ) {
   auto it = groups.find(groupID);
   if (it == groups.end()) {
-    cache.evictOldestGroupsIfNeeded(*this);
+    cache.evictOldestGroupsIfNeeded(*this, /*incoming=*/1);
     it = groups.emplace(groupID, std::make_shared<CacheGroup>()).first;
     // New group starts in LRU (evictable)
     cache.addGroupToLRU(ftn, groupID, *it->second, *this);
@@ -1334,7 +1334,7 @@ private:
     auto& groupMap = fetchRangeIt_.track->groups;
     auto groupIt = groupMap.find(loc.group);
     if (groupIt == groupMap.end()) {
-      cache_.evictOldestGroupsIfNeeded(*fetchRangeIt_.track);
+      cache_.evictOldestGroupsIfNeeded(*fetchRangeIt_.track, /*incoming=*/1);
       groupIt = groupMap.emplace(loc.group, std::make_shared<CacheGroup>()).first;
     }
     pinnedGroup_ = groupIt->second;
@@ -1828,6 +1828,7 @@ MoqxCache::getCachedObjectMaybe(CacheTrack& track, AbsoluteLocation current, Tim
       XLOG(DBG1) << "object expired for {" << current.group << "," << current.object << "}";
       auto expiredBytes = objIt->second->payloadSize;
       group->totalBytes -= expiredBytes;
+      track.totalBytes -= expiredBytes;
       totalCachedBytes_ -= expiredBytes;
       track.cachedContent.remove(current, current);
       group->objects.erase(objIt);
@@ -2542,12 +2543,13 @@ size_t MoqxCache::purge() {
   return all.size();
 }
 
-void MoqxCache::evictOldestGroupsIfNeeded(CacheTrack& track) {
+void MoqxCache::evictOldestGroupsIfNeeded(CacheTrack& track, size_t incoming) {
   if (maxCachedGroupsPerTrack_ == 0) {
     return; // Unlimited groups
   }
 
-  while (track.groups.size() > maxCachedGroupsPerTrack_ && !track.groupLRU.empty()) {
+  auto overLimit = [&] { return track.groups.size() + incoming > maxCachedGroupsPerTrack_; };
+  while (overLimit() && !track.groupLRU.empty()) {
     uint64_t oldestGroupID = track.groupLRU.back();
     if (!track.groups.contains(oldestGroupID)) {
       XLOG(DFATAL) << "groupLRU has stale entry for evicted group: " << oldestGroupID;
@@ -2559,7 +2561,7 @@ void MoqxCache::evictOldestGroupsIfNeeded(CacheTrack& track) {
     evictGroup(track, oldestGroupID);
   }
 
-  if (track.groups.size() > maxCachedGroupsPerTrack_ && track.groupLRU.empty()) {
+  if (overLimit()) {
     XLOG(DBG1) << "Cannot evict groups, all have active fetches. "
                << "Track has " << track.groups.size()
                << " groups, limit: " << maxCachedGroupsPerTrack_;
@@ -2593,8 +2595,10 @@ void MoqxCache::evictGroup(CacheTrack& track, uint64_t groupID) {
     );
   }
 
-  // Subtract group's bytes from the cache total
+  // Subtract group's bytes from the track and cache totals
+  XCHECK_GE(track.totalBytes, group.totalBytes);
   XCHECK_GE(totalCachedBytes_, group.totalBytes);
+  track.totalBytes -= group.totalBytes;
   totalCachedBytes_ -= group.totalBytes;
 
   // Remove from groups map
@@ -2686,15 +2690,25 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::cacheObjectAndUpdateByt
   );
   if (res.hasValue()) {
     if (group.totalBytes >= oldGroupBytes) {
-      totalCachedBytes_ += group.totalBytes - oldGroupBytes;
+      const size_t added = group.totalBytes - oldGroupBytes;
+      track.totalBytes += added;
+      totalCachedBytes_ += added;
     } else {
-      XCHECK_GE(totalCachedBytes_, oldGroupBytes - group.totalBytes);
-      totalCachedBytes_ -= oldGroupBytes - group.totalBytes;
+      const size_t removed = oldGroupBytes - group.totalBytes;
+      XCHECK_GE(track.totalBytes, removed);
+      XCHECK_GE(totalCachedBytes_, removed);
+      track.totalBytes -= removed;
+      totalCachedBytes_ -= removed;
     }
     track.lastWrite = now;
     evictForByteLimitIfNeeded();
   }
   return res;
+}
+
+size_t MoqxCache::cachedBytes(const moxygen::FullTrackName& ftn) const {
+  auto it = cache_.find(ftn);
+  return it == cache_.end() ? 0 : it->second->totalBytes;
 }
 
 void MoqxCache::forEachTrackStats(folly::FunctionRef<bool(const TrackStatsView&)> fn) const {

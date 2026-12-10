@@ -222,7 +222,20 @@ TEST_F(AccessLogRequestTest, EndBeforeReplyWaitsForStartLine) {
   pending->ended(Event::PUBLISH_DONE, Reason::PublishDone, false, 2);
   EXPECT_TRUE(log_->records.empty());
   pending->ok(std::nullopt);
-  EXPECT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::PUBLISH_DONE}));
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::PUBLISH_DONE}));
+  EXPECT_EQ(line(1).endReason, "track_ended");
+}
+
+// A PUBLISH_DONE SESSION_CLOSED that arrives while the session is open matches the end that
+// teardown writes.
+TEST_F(AccessLogRequestTest, PublishDoneEndReasonsAreLowerCase) {
+  using Code = moxygen::PublishDoneStatusCode;
+  for (auto [code, name] :
+       {std::pair{Code::GOING_AWAY, "going_away"},
+        std::pair{Code::MALFORMED_TRACK, "malformed_track"},
+        std::pair{Code::SESSION_CLOSED, "session_closed"}}) {
+    EXPECT_EQ(accessLogEndReasonName(Reason::PublishDone, folly::to_underlying(code)), name);
+  }
 }
 
 TEST_F(AccessLogRequestTest, ErrorWritesOneLine) {
@@ -474,7 +487,7 @@ TEST_F(AccessLogRequestTest, NullBlockedHandleStillEndsTheRequest) {
   pending->ok(3);
   session_->close(moxygen::SessionCloseErrorCode::NO_ERROR);
   handle.reset();
-  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_TRACKS, Event::UNSUBSCRIBE_TRACKS}));
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_TRACKS, Event::SUBSCRIBE_TRACKS_DONE}));
   EXPECT_EQ(line(1).endReason, "session_closed");
 }
 
@@ -604,6 +617,49 @@ TEST_F(AccessLogRequestTest, ANamespaceCancelWithAnErrorCodeIsAnError) {
       }
     }
   }
+}
+
+TEST_F(AccessLogRequestTest, ThePublishersEndWritesADoneLine) {
+  using Code = moxygen::ResetStreamErrorCode;
+  struct Case {
+    std::optional<Code> code;
+    std::string_view endReason;
+    std::optional<uint64_t> loggedCode;
+  };
+  auto end =
+      [](Event start, const std::shared_ptr<AccessLogRequest>& pending, std::optional<Code> code) {
+        if (start == Event::SUBSCRIBE_NAMESPACE) {
+          logged(std::shared_ptr<moxygen::Publisher::NamespacePublishHandle>(), pending, true)
+              ->subscribeNamespaceDone(code);
+        } else {
+          logged(std::shared_ptr<moxygen::Publisher::TracksPublishHandle>(), pending, true)
+              ->subscribeTracksDone(code);
+        }
+      };
+  for (auto [start, done] :
+       {std::pair{Event::SUBSCRIBE_NAMESPACE, Event::SUBSCRIBE_NAMESPACE_DONE},
+        std::pair{Event::SUBSCRIBE_TRACKS, Event::SUBSCRIBE_TRACKS_DONE}}) {
+    for (auto [code, endReason, loggedCode] :
+         {Case{std::nullopt, "fin", std::nullopt},
+          Case{Code::CANCELLED, "reset", std::nullopt},
+          Case{Code::EXCESSIVE_LOAD, "reset", 0x9}}) {
+      log_->records.clear();
+      auto pending = request(start, AccessLogDir::Tx, std::nullopt);
+      pending->ok(3);
+      end(start, pending, code);
+      ASSERT_EQ(events(), (std::vector{start, done}));
+      EXPECT_EQ(line(1).endReason, endReason);
+      EXPECT_EQ(line(1).errorCode, loggedCode);
+    }
+  }
+  // When the session closes first, the handle receives SESSION_CLOSED.
+  log_->records.clear();
+  auto pending = request(Event::SUBSCRIBE_NAMESPACE, AccessLogDir::Tx, std::nullopt);
+  pending->ok(3);
+  session_->close(moxygen::SessionCloseErrorCode::NO_ERROR);
+  end(Event::SUBSCRIBE_NAMESPACE, pending, Code::SESSION_CLOSED);
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_NAMESPACE, Event::SUBSCRIBE_NAMESPACE_DONE}));
+  EXPECT_EQ(line(1).endReason, "session_closed");
 }
 
 TEST_F(AccessLogRequestTest, NamespaceMessagesExtendThePrefix) {

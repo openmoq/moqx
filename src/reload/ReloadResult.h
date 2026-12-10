@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "config/ConfigDiff.h"
+#include "reload/CertificateReloader.h"
 
 namespace openmoq::moqx::reload {
 
@@ -35,6 +36,7 @@ struct ReloadResult {
   std::vector<std::string> warnings; // non-strict config warnings
   uint64_t generation{0};            // the running generation after this reload
   Outcome outcome{Outcome::Completed};
+  std::vector<ListenerCertificateResult> certificates; // one per secure listener
 };
 
 } // namespace openmoq::moqx::reload

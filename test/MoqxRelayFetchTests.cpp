@@ -284,6 +284,34 @@ TEST_P(MoQRelayTest, FetchAfterRepublishRunsToPublishLargest) {
   driveIfMultiThread();
 }
 
+// matchTracks reports the payload bytes the cache holds for each track.
+TEST_P(MoQRelayTest, MatchTracksReportsCachedBytes) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10});
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+  auto publisher = createMockSession();
+  auto consumer = doPublish(publisher, kTestTrackName);
+  withSessionContext(publisher, [&]() {
+    auto sg = consumer->beginSubgroup(0, 0, 0);
+    ASSERT_TRUE(sg.hasValue()) << sg.error().describe();
+    EXPECT_TRUE(sg.value()->object(0, folly::IOBuf::copyBuffer("abc")).hasValue());
+    EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
+  });
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+
+  verifyOnRelayExec([&] {
+    auto match = relay_->matchTracks(kTestNamespace, nullptr, 10);
+    ASSERT_EQ(match.tracks.size(), 1);
+    EXPECT_EQ(match.tracks[0].ftn, kTestTrackName);
+    EXPECT_EQ(match.tracks[0].cachedBytes, 3);
+  });
+
+  removeSession(publisher);
+  driveIfMultiThread();
+}
+
 // A fetch on a live track that starts after the Largest Object is refused without going upstream.
 TEST_P(MoQRelayTest, FetchAfterLargestIsInvalidRange) {
   resetRelay(config::CacheConfig{.maxCachedTracks = 10});

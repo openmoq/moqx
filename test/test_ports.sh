@@ -41,11 +41,12 @@ TEST_ADMIN_CONFIG_ADMIN=9669
 TEST_ADMIN_CONNECTION_LOGS_LISTEN=9670
 TEST_ADMIN_CONNECTION_LOGS_ADMIN=9671
 
-# test_admin_config_reload.sh
+# test_admin_config_reload.sh (plus a QMUX listener serving a certificate)
 TEST_CONFIG_RELOAD_LISTEN=9672
 TEST_CONFIG_RELOAD_ADMIN=9673
+TEST_CONFIG_RELOAD_QMUX=9674
 
-# The remaining eight ports between the block above and the one below are free: they held
+# The remaining seven ports between the block above and the one below are free: they held
 # test_relay_chain.sh and test_relay_hops_cycle.sh, which now allocate from the
 # harness bases at the end of this file. Claim them before extending the range.
 

@@ -135,7 +135,8 @@ public:
       folly::FunctionRef<FilterChainResult(std::shared_ptr<moxygen::MoQForwarder>)> chainBuilder,
       folly::FunctionRef<std::optional<ForwarderRef>(const std::shared_ptr<moxygen::MoQForwarder>&)>
           refMaker,
-      std::optional<moxygen::AbsoluteLocation> largest = std::nullopt
+      std::optional<moxygen::AbsoluteLocation> largest = std::nullopt,
+      bool active = false
   );
 
   // === Publish path ===
@@ -163,7 +164,8 @@ public:
       std::shared_ptr<moxygen::Publisher> publisher,
       moxygen::RequestID requestID,
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
-      folly::FunctionRef<FilterChainResult()> chainBuilder
+      folly::FunctionRef<FilterChainResult()> chainBuilder,
+      bool active = false
   );
 
   // === Lookup ===
@@ -190,6 +192,7 @@ public:
     folly::Executor* publisherExec{nullptr}; // executor the publisher forwarder lives on
     bool isPublish;
     bool isReady; // promise fulfilled
+    bool active;
   };
   std::optional<UpstreamView> getUpstreamView(const moxygen::FullTrackName& ftn) const;
   // Runs fn(handle) on the publisher's executor, if there is a handle.
@@ -242,6 +245,7 @@ public:
     bool isPublish;
     std::chrono::steady_clock::time_point lastObjectTime;
     const IngestCounters& ingest;
+    bool active;
   };
 
   void removeIf(folly::FunctionRef<bool(const EntryView&)> predicate);
@@ -271,6 +275,8 @@ private:
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
     folly::coro::SharedPromise<folly::Unit> promise;
     bool isPublish{false};
+    // The track matches the relay's active_tracks, decided when the entry is created.
+    bool active{false};
     std::shared_ptr<TopNFilter> topNFilter;
     std::shared_ptr<moxygen::TrackConsumer> chainHead;
     std::chrono::steady_clock::time_point lastObjectTime;

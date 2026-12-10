@@ -991,6 +991,39 @@ TEST(ResolveConfig, AuthAnonymousClaimAbsentResolvesToEmpty) {
   EXPECT_THAT(result.value().config.services.at("svc").auth.anonymousClaim, IsEmpty());
 }
 
+TEST(ResolveConfig, ActiveTracksResolveEachEntry) {
+  auto cfg = makeMinimalInsecureConfig();
+  using ActiveTrack = ParsedServiceConfig::ActiveTrack;
+  ActiveTrack contrib;
+  contrib.namespace_match =
+      std::optional<AnonymousScope::NamespaceMatch>{prefixNamespaceMatch({"contrib"})};
+  ActiveTrack video;
+  video.track_match = std::optional<AnonymousScope::TrackMatch>{exactTrackMatch("video")};
+  cfg.services.value().at("default").active_tracks =
+      std::optional<std::vector<ActiveTrack>>{std::vector<ActiveTrack>{contrib, video, {}}};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& rules = result.value().config.services.at("default").activeTracks;
+  ASSERT_EQ(rules.size(), 3u);
+  ASSERT_TRUE(rules[0].namespaceSegments.has_value());
+  EXPECT_THAT(*rules[0].namespaceSegments, ElementsAre("contrib"));
+  EXPECT_EQ(rules[0].namespaceMatchMode, auth::MatchRuleType::Prefix);
+  EXPECT_FALSE(rules[0].trackName.has_value());
+  EXPECT_FALSE(rules[1].namespaceSegments.has_value());
+  ASSERT_TRUE(rules[1].trackName.has_value());
+  EXPECT_EQ(*rules[1].trackName, "video");
+  EXPECT_EQ(rules[1].trackMatchMode, auth::MatchRuleType::Exact);
+  EXPECT_FALSE(rules[2].namespaceSegments.has_value());
+  EXPECT_FALSE(rules[2].trackName.has_value());
+}
+
+TEST(ResolveConfig, ActiveTracksAbsentResolvesToEmpty) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().config.services.at("default").activeTracks, IsEmpty());
+}
+
 TEST(ResolveConfig, AuthAnonymousClaimOmittedNamespaceAndTrackMatchAnyNamespace) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.services.value().clear();

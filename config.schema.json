@@ -2206,11 +2206,79 @@
                             "type": "null"
                         }
                     ]
+                },
+                "active_tracks": {
+                    "description": "Tracks kept unpaused upstream until their publisher ends them (default: none)",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/openmoq__moqx__config__ParsedServiceConfig__ActiveTrack"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [
                 "match"
             ]
+        },
+        "openmoq__moqx__config__ParsedServiceConfig__ActiveTrack": {
+            "type": "object",
+            "properties": {
+                "namespace_match": {
+                    "description": "Namespace match; omit to match any namespace",
+                    "anyOf": [
+                        {
+                            "anyOf": [
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ExactNamespace"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__PrefixNamespace"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__SuffixNamespace"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ContainsNamespace"
+                                }
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "track_match": {
+                    "description": "Track match; omit to match any track",
+                    "anyOf": [
+                        {
+                            "anyOf": [
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ExactTrack"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__PrefixTrack"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__SuffixTrack"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ContainsTrack"
+                                }
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
         },
         "openmoq__moqx__config__ParsedServiceConfig__MatchRule": {
             "type": "object",

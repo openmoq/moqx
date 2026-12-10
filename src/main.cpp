@@ -22,6 +22,7 @@
 #include "logging/LogSetup.h"
 #include "logging/access/AccessLogSetup.h"
 #include "moqx/Version.h"
+#include "reload/CertificateReloader.h"
 #include "reload/ConfigReloader.h"
 #include "stats/StatsRegistry.h"
 
@@ -231,9 +232,10 @@ int main(int argc, char* argv[]) {
   auto statsRegistry = std::make_shared<stats::StatsRegistry>();
 
   std::vector<std::shared_ptr<moxygen::MoQServerBase>> servers;
+  std::vector<reload::CertificateListener> certificateListeners;
   try {
     for (const auto& listenerCfg : config.listeners) {
-      servers.emplace_back(makeRelayServer(
+      auto relay = makeRelayServer(
           listenerCfg,
           context,
           ioExecutor.get(),
@@ -241,7 +243,11 @@ int main(int argc, char* argv[]) {
           mlog.factory,
           qlogConfig,
           qlogCapture
-      ));
+      );
+      servers.push_back(std::move(relay.server));
+      if (std::holds_alternative<cfg::TlsConfig>(listenerCfg.tlsMode)) {
+        certificateListeners.push_back({listenerCfg.name, std::move(relay.certificateManager)});
+      }
     }
   } catch (const std::exception& e) {
     // Listener setup (e.g. TLS cert loading) can throw. Report cleanly and exit
@@ -259,8 +265,9 @@ int main(int argc, char* argv[]) {
 
   // === 7. Start health checks / admin endpoints ===
   // Declared before the admin server, whose /config handlers hold a reference to it.
+  reload::CertificateReloader certificateReloader(std::move(certificateListeners));
   auto reloader = std::make_unique<reload::ConfigReloader>(
-      reload::ConfigReloader::Deps{&evb, context.get()},
+      reload::ConfigReloader::Deps{&evb, context.get(), &certificateReloader},
       resolvedConfig.value(),
       [path = FLAGS_config, strict = FLAGS_strict_config] {
         return cfg::loadAndResolveConfig(path, strict);

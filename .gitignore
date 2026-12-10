@@ -39,7 +39,6 @@ __pycache__/
 .claude/
 .gemini/
 .cache/
-AGENTS.md
 
 # Docker secrets (never commit)
 docker/.env

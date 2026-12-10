@@ -26,9 +26,8 @@ std::vector<std::string> buildQmuxAlpns(const std::string& versions) {
   return getMoqtProtocols(versions, /*useStandard=*/true);
 }
 
-std::shared_ptr<const fizz::server::FizzServerContext>
-buildFizzContext(const config::ListenerConfig& cfg) {
-  return tls::buildFizzServerContext(cfg.tlsMode, buildQmuxAlpns(cfg.moqtVersions));
+tls::FizzContextBundle buildFizzContext(const config::ListenerConfig& cfg) {
+  return tls::buildReloadableFizzServerContext(cfg.tlsMode, buildQmuxAlpns(cfg.moqtVersions));
 }
 
 // Translate the QUIC flow-control / idle-timeout knobs into the QMUX transport
@@ -55,13 +54,27 @@ MoqxQmuxRelayServer::MoqxQmuxRelayServer(
     std::shared_ptr<MoqxRelayContext> context,
     folly::IOThreadPoolExecutor* ioExecutor
 )
+    : MoqxQmuxRelayServer(
+          listenerCfg,
+          std::move(context),
+          ioExecutor,
+          buildFizzContext(listenerCfg)
+      ) {}
+
+MoqxQmuxRelayServer::MoqxQmuxRelayServer(
+    const config::ListenerConfig& listenerCfg,
+    std::shared_ptr<MoqxRelayContext> context,
+    folly::IOThreadPoolExecutor* ioExecutor,
+    tls::FizzContextBundle tlsContext
+)
     : MoQQmuxServer(
           std::string(kAnyEndpoint),
-          buildFizzContext(listenerCfg),
+          std::move(tlsContext.context),
           buildQmuxConfig(listenerCfg.quic)
       ),
-      listenerCfg_(listenerCfg), context_(std::move(context)),
-      listenerMatcher_(context_->listenerMatcher(listenerCfg_.name)), ioExecutor_(ioExecutor) {
+      certificateManager_(std::move(tlsContext.certificateManager)), listenerCfg_(listenerCfg),
+      context_(std::move(context)), listenerMatcher_(context_->listenerMatcher(listenerCfg_.name)),
+      ioExecutor_(ioExecutor) {
   // Advertise on every listener: activation is bilateral and loop protection
   // must not vary by listener configuration.
   for (auto& extension : context_->makeServerExtensions()) {
@@ -100,6 +113,9 @@ void MoqxQmuxRelayServer::start() {
     evbs.push_back(ka.get());
   }
   ioExecutor_ = nullptr;
+  if (certificateManager_) {
+    certificateManager_->serveOn(evbs); // before the first handshake
+  }
   MoQQmuxServer::start(listenerCfg_.address, std::move(evbs));
 }
 

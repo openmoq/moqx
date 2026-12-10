@@ -50,7 +50,7 @@ protected:
   void SetUp() override {
     relayExec_ = std::make_shared<MoQFollyExecutorImpl>(relayThread_.getEventBase());
     relay_ = std::make_shared<MoqxRelay>(
-        config::CacheConfig{.maxCachedTracks = 0},
+        MoqxRelay::Config{.cache = {.maxCachedTracks = 0}},
         /*relayID=*/"",
         relayExec_
     );

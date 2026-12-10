@@ -279,6 +279,15 @@ struct AccessLogServiceConfig {
   bool operator==(const AccessLogServiceConfig&) const = default;
 };
 
+// Matches a track the way AuthConfig::AnonymousScope does.
+struct ActiveTrackRule {
+  std::optional<std::vector<std::string>> namespaceSegments; // nullopt matches any namespace
+  auth::MatchRuleType namespaceMatchMode{auth::MatchRuleType::Exact};
+  std::optional<std::string> trackName; // nullopt matches any track
+  auth::MatchRuleType trackMatchMode{auth::MatchRuleType::Exact};
+  bool operator==(const ActiveTrackRule&) const = default;
+};
+
 struct ServiceConfig {
   struct MatchEntry {
     struct ExactAuthority {
@@ -317,6 +326,7 @@ struct ServiceConfig {
   std::vector<UpstreamConfig> upstreams; // exclusive with upstream
   uint32_t maxSubscriptionBufferKb{0};   // 0 = unlimited
   AccessLogServiceConfig accessLog;
+  std::vector<ActiveTrackRule> activeTracks;
   bool operator==(const ServiceConfig&) const = default;
 };
 

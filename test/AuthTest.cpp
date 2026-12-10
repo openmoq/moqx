@@ -924,6 +924,37 @@ TEST(AuthTest, AuthorizeAnonymousClaimNamespaceMatchRestrictsToConfiguredPrefix)
   EXPECT_EQ(otherResult.error(), AuthError::Forbidden);
 }
 
+// Suffix and contains compare whole segments, even when a segment's bytes end in a length field
+// and the configured segment.
+TEST(AuthTest, AuthorizeAnonymousClaimSuffixAndContainsMatchWholeSegments) {
+  for (auto mode : {MatchRuleType::Suffix, MatchRuleType::Contains}) {
+    auto config = makeConfig();
+    config.anonymousClaim = {config::AuthConfig::AnonymousScope{
+        .actions = {Action::Fetch},
+        .namespaceSegments = std::vector<std::string>{"live"},
+        .namespaceMatchMode = mode,
+    }};
+    AuthTokenVerifier verifier(config);
+    Parameters params(FrameType::FETCH);
+    std::vector<Grants> sessionGrants;
+    auto allowed = [&](std::vector<std::string> ns) {
+      return authorize(
+                 verifier,
+                 Action::Fetch,
+                 params,
+                 TrackNamespace(std::move(ns)),
+                 sessionGrants,
+                 "video"
+      )
+          .hasValue();
+    };
+    EXPECT_TRUE(allowed({"event1", "live"}));
+    EXPECT_EQ(allowed({"a", "live", "b"}), mode == MatchRuleType::Contains);
+    // One segment whose bytes end in the length field and bytes of "live".
+    EXPECT_FALSE(allowed({std::string("x\0\0\0\4live", 9)}));
+  }
+}
+
 // Regression: an explicitly-configured empty namespace segment list (e.g.
 // `namespace_match: {exact: []}`) must restrict to the zero-segment
 // namespace, not silently behave like "no namespace_match configured".

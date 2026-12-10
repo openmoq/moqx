@@ -24,8 +24,9 @@
 
 namespace openmoq::moqx::reload {
 
-// Re-reads the config file and adds the services it contains that are not running yet. Runs on
-// the main EventBase. Admin holds a reference, so destroy it only after the admin server stops.
+// Re-reads the config file, reloads supported listener certificates and adds the services it
+// contains that are not running yet. Runs on the main EventBase. Admin holds a reference, so
+// destroy it only after the admin server stops.
 class ConfigReloader {
 public:
   using LoaderFn =
@@ -35,6 +36,7 @@ public:
   struct Deps {
     folly::EventBase* mainEvb;
     MoqxRelayContext* context;
+    CertificateReloader* certificates{nullptr};
   };
 
   // Keep the startup config's relayIdGenerated/hopIdGenerated flags, so a generated identity is
@@ -49,6 +51,7 @@ public:
   std::optional<folly::SemiFuture<ReloadResult>> submit();
 
   // Any thread. Calls f with the running config under the read lock. f must not block.
+  // Includes certificate sources a reload applied.
   template <typename F> auto withConfig(F&& f) const {
     auto locked = state_.rlock();
     return std::forward<F>(f)(locked->running.config);

@@ -16,7 +16,6 @@
 #include <folly/Unit.h>
 #include <folly/container/EvictingCacheMap.h>
 #include <folly/hash/Hash.h>
-#include <folly/lang/Bits.h>
 #include <moxygen/MoQTypes.h>
 
 #include <chrono>
@@ -30,18 +29,6 @@
 #include <vector>
 
 namespace openmoq::moqx::auth {
-
-// Encoding for local anonymous-policy matching only. C4M token scopes match
-// individual fields and never use this representation.
-inline std::string canonicalNamespace(const moxygen::TrackNamespace& ns) {
-  std::string out;
-  for (const auto& field : ns.trackNamespace) {
-    const uint32_t lenBigEndian = folly::Endian::big(static_cast<uint32_t>(field.size()));
-    out.append(reinterpret_cast<const char*>(&lenBigEndian), sizeof(lenBigEndian));
-    out.append(field);
-  }
-  return out;
-}
 
 class AuthTokenVerifier {
 public:
