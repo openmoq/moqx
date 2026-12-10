@@ -7,6 +7,7 @@
 #pragma once
 
 #include "auth/Action.h"
+#include "config/FabricConfig.h"
 
 #include <array>
 #include <chrono>
@@ -212,6 +213,9 @@ struct ClusterConfig {
   bool operator==(const ClusterConfig&) const = default;
 };
 
+// One method is selected at process start. The other is not started.
+enum class PeeringMethod { Cluster, Fabric };
+
 struct UpstreamConfig {
   std::string url;
   UpstreamTlsConfig tls;
@@ -406,6 +410,8 @@ struct Config {
   bool mvfstBpfSteering{true};
   std::optional<LoggingConfig> logging;
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
+  PeeringMethod peeringMethod{PeeringMethod::Cluster};
+  std::optional<FabricConfig> fabric; // set only when peeringMethod is Fabric
 };
 
 } // namespace openmoq::moqx::config
