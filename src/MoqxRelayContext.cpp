@@ -55,10 +55,6 @@ MoqxRelayContext::MoqxRelayContext(
     }
   }
 
-  if (fabric_) {
-    fabric_->arm();
-  }
-
   // Lets tests route on the constructing thread; the I/O threads get theirs from
   // installServiceViews().
   *tlServiceView_ = buildView(*services_.rlock());
