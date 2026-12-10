@@ -421,6 +421,8 @@ folly::coro::Task<void> UpstreamProvider::doConnect() {
     auto session = makeRelaySession(std::move(wt), version, std::move(exec));
     auto settings = session->getMoqSettings();
     settings.bufferingThresholds.perSubscription = bufferBytes;
+    // Close the session if its control stream fails; otherwise it stays open on a closed transport.
+    settings.closeOnControlStreamFailure = true;
     session->setMoqSettings(settings);
     return session;
   };
