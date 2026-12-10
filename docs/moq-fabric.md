@@ -145,10 +145,10 @@ subscription information for that session. Routes and objects become available
 as that information is exchanged.
 
 A client's `PUBLISH_NAMESPACE` is announced to peers as a namespace, and a
-client's `PUBLISH` is announced as a track. The announcement carries that
-client's MoQT draft (`moqt-16`, `moqt-18`, or `moqt-22`). A publish keeps the
-first draft. Objects sent to peers and objects received from peers use that
-draft. An announcement encoded as `moqt-23` is ignored. When a peer subscribes
+client's `PUBLISH` is announced as a track. moqx announces in `moqt-18` and
+sends objects to peers in that draft, whatever draft the client uses. Objects
+from a peer are read in the draft its announcement carries: `moqt-16`,
+`moqt-18`, or `moqt-22`. An announcement in any other draft is ignored. When a peer subscribes
 to a track under a `PUBLISH_NAMESPACE`, the relay that received it subscribes
 that track from the client, and does not forward the `PUBLISH_NAMESPACE`.
 Withdrawing either message withdraws the
