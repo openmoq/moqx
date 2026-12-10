@@ -1357,9 +1357,10 @@ void replayPendingFowarderEvents(
     bool forward
 ) {
   localFwd->setCallback(finalCallback);
+  // Completes on return if not forwarded. A PUBLISH caller keeps pendingCb until its reply.
+  auto largest = std::move(pendingCb.lastLargest_);
   if (pendingCb.lastForward_ && *pendingCb.lastForward_ != forward) {
-    finalCallback
-        ->forwardChanged(localFwd, *pendingCb.lastForward_, std::move(pendingCb.lastLargest_));
+    finalCallback->forwardChanged(localFwd, *pendingCb.lastForward_, std::move(largest));
   }
   if (pendingCb.maxGroup_) {
     finalCallback->newGroupRequested(localFwd, *pendingCb.maxGroup_);

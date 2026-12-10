@@ -1561,6 +1561,73 @@ TEST_P(MoqxRelayResumeTest, CrossThreadResumeWaitsForPublisherReply) {
   subAux.evb->runInEventBaseThreadAndWait([] {});
 }
 
+// A subscriber pauses and resumes while the relay wires up its local forwarder for a
+// PUBLISH, so the forward state ends where it started. The resume's REQUEST_UPDATE_OK
+// does not wait for the subscriber's own PUBLISH_OK.
+TEST_P(MoqxRelayResumeTest, ResumeDuringPublishSetupDoesNotWaitForPublishOk) {
+  if (GetParam() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only a local forwarder replays events from its setup";
+  }
+  auto& subAux = makeAuxExec("publish-sub");
+  auto subSession = createMockSessionOn(subAux.exec);
+  auto consumer = createMockConsumer();
+  auto publishOkGate = std::make_shared<folly::coro::Baton>();
+  auto updatesStarted = std::make_shared<std::atomic<bool>>(false);
+  auto resumeDone = std::make_shared<std::atomic<bool>>(false);
+  EXPECT_CALL(*subSession, publish(_, _))
+      .WillOnce([&, updatesStarted, resumeDone](
+                    PublishRequest pub,
+                    std::shared_ptr<Publisher::SubscriptionHandle> handle
+                ) {
+        // Queued before the setup suspends, so it runs on this thread before setup resumes.
+        subAux.evb->runInEventBaseThread([&, handle, updatesStarted, resumeDone, pub] {
+          auto update = [&](RequestID requestID, bool forward) {
+            RequestUpdate u;
+            u.requestID = requestID;
+            u.existingRequestID = pub.requestID;
+            u.forward = forward;
+            return co_withExecutor(
+                folly::getKeepAliveToken(subAux.evb),
+                handle->requestUpdate(std::move(u))
+            );
+          };
+          withSessionContext(subSession, [&] {
+            update(RequestID(2), false).startInlineUnsafe([](auto&&) {});
+            update(RequestID(3), true).startInlineUnsafe([resumeDone](auto&&) {
+              resumeDone->store(true);
+            });
+          });
+          updatesStarted->store(true);
+        });
+        auto reply = [](std::shared_ptr<folly::coro::Baton> gate, RequestID requestID
+                     ) -> folly::coro::Task<folly::Expected<PublishOk, PublishError>> {
+          co_await *gate;
+          co_return PublishOk{
+              requestID,
+              /*forward=*/true,
+              0,
+              GroupOrder::OldestFirst,
+              LocationFilter::nextObject()
+          };
+        };
+        return Subscriber::PublishResult(
+            Subscriber::PublishConsumerAndReplyTask{consumer, reply(publishOkGate, pub.requestID)}
+        );
+      });
+  doSubscribeNamespace(subSession, kTestNamespace);
+
+  ASSERT_TRUE(driveUntil([&] { return updatesStarted->load(); }));
+  EXPECT_TRUE(driveUntil([&] { return resumeDone->load(); }))
+      << "REQUEST_UPDATE_OK waited for the PUBLISH_OK";
+
+  publishOkGate->post();
+  ASSERT_TRUE(driveUntil([&] { return resumeDone->load(); }));
+  removeSession(publisherSession_);
+  subAux.evb->runInEventBaseThreadAndWait([&] { removeSession(subSession); });
+  driveIfMultiThread();
+  subAux.evb->runInEventBaseThreadAndWait([] {});
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AllModes,
     MoqxRelayResumeTest,
