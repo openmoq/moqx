@@ -42,6 +42,10 @@ void launchUpdate(folly::Executor* exec, folly::coro::Task<void> task) {
 // Free coroutines, not inline lambdas — captures would dangle past suspension.
 folly::coro::Task<void>
 doSubscribeUpdate(std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle, bool forward) {
+  // PUBLISH handles carry no SUBSCRIBE_OK. requestUpdate cannot name one.
+  if (!handle || !handle->hasSubscribeOk()) {
+    co_return;
+  }
   auto res = co_await handle->requestUpdate(moxygen::RequestUpdate{
       .requestID = moxygen::RequestID(0),
       .existingRequestID = handle->subscribeOk().requestID,
@@ -56,6 +60,9 @@ folly::coro::Task<void> doNewGroupRequestUpdate(
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
     uint64_t group
 ) {
+  if (!handle || !handle->hasSubscribeOk()) {
+    co_return;
+  }
   XLOG(DBG4) << "Sending NEW_GROUP_REQUEST update: " << group;
   moxygen::RequestUpdate update;
   update.requestID = moxygen::RequestID(0);
@@ -1524,13 +1531,15 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeNamespace(trackNamespacePrefix_, session_, tracks_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
   // Only a PUBLISH or BOTH subscription made a tracks entry to remove.
@@ -1568,21 +1577,22 @@ public:
 
 private:
   void release() {
-    if (relay_) {
-      relay_->unsubscribeTracks(trackNamespacePrefix_, session_);
-      relay_.reset();
+    auto relay = relay_.lock();
+    relay_.reset();
+    if (relay) {
+      relay->unsubscribeTracks(trackNamespacePrefix_, session_);
     }
   }
 
-  std::shared_ptr<MoqxRelay> relay_;
+  // Weak: the subscriber that owns this handle is stored on the relay.
+  std::weak_ptr<MoqxRelay> relay_;
   SessionId session_;
   TrackNamespace trackNamespacePrefix_;
 };
 
 namespace {
 
-// Records ingested objects for one subgroup; the group ID is fixed at
-// beginSubgroup, so only the object ID varies per call.
+// Records ingested objects for one subgroup. The group id is fixed at beginSubgroup.
 class RelayIngestSubgroupFilter : public moxygen::SubgroupConsumerFilter {
 public:
   RelayIngestSubgroupFilter(
@@ -3134,8 +3144,10 @@ void MoqxRelay::forwardChangedImpl(
   if (!upstreamView || !upstreamView->forwarder.refersTo(source)) {
     return;
   }
-  if (!upstreamView->isReady) {
-    // Ignore: it's the first subscriber, forward update not needed
+  // A subscribe still in flight already carries this forward value. A PUBLISH
+  // may already have been answered with forward=false, and that publisher stays
+  // paused until REQUEST_UPDATE turns forwarding on.
+  if (!upstreamView->isReady && !upstreamView->isPublish) {
     return;
   }
   if (!upstreamView->upstreamLive) {
