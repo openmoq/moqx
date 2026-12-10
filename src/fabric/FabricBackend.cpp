@@ -15,6 +15,8 @@
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace openmoq::moqx {
@@ -218,9 +220,20 @@ FabricCore::FabricCore(const config::FabricConfig& config)
     : config_(config), callExec_(std::make_unique<folly::CPUThreadPoolExecutor>(
                            1,
                            std::make_shared<folly::NamedThreadFactory>("moqx-fabric-api")
-                       )),
-      manager_(std::make_unique<moq::fabric::PeerManager>(libraryConfig(config))) {
-  for (const auto& peer : config.peers) {
+                       )) {}
+
+void FabricCore::startManager() {
+  {
+    auto calls = calls_.wlock();
+    try {
+      manager_ = std::make_unique<moq::fabric::PeerManager>(libraryConfig(config_));
+    } catch (const std::exception& ex) {
+      throw std::runtime_error(std::string("failed to start moq-fabric: ") + ex.what());
+    }
+    // Set before a dialed session can finish its handshake and raise a callback.
+    manager_->SetDelegate(this);
+  }
+  for (const auto& peer : config_.peers) {
     if (!peer.metric) {
       continue;
     }
@@ -230,9 +243,10 @@ FabricCore::FabricCore(const config::FabricConfig& config)
                     << ": " << result.message;
     }
   }
-  XLOG(INFO) << "moq-fabric listening on UDP " << config.listenPort << " contact=" << config.nodeId
+  XLOG(INFO) << "moq-fabric listening on UDP " << config_.listenPort
+             << " contact=" << config_.nodeId
              << " node_id=" << moq::fabric::FormatNodeId(manager_->LocalNodeId())
-             << " type=" << nodeTypeName(toLibrary(config.nodeType));
+             << " type=" << nodeTypeName(toLibrary(config_.nodeType));
 }
 
 FabricCore::~FabricCore() {
@@ -409,6 +423,12 @@ void FabricCore::addRelay(const std::shared_ptr<MoqxRelay>& relay) {
 
 void FabricCore::arm() {
   XCHECK(worker_) << "FabricCore armed without a worker executor";
+  // Callbacks queue on the worker ahead of armOnWorker. It replays the announcements and
+  // sessions they record, and its own calls find the manager.
+  // A core built without a config does not start moq-fabric.
+  if (callExec_ && !manager_) {
+    startManager();
+  }
   onWorker(controlExecutor(), [](FabricCore& core) { core.armOnWorker(); });
 }
 
@@ -430,26 +450,6 @@ void FabricCore::armOnWorker() {
     participant->attach();
     replayPeerState(participant, replay);
   }
-  auto self = weak_from_this();
-  post([self](moq::fabric::PeerManager& manager) {
-    auto core = self.lock();
-    if (!core) {
-      return;
-    }
-    manager.SetDelegate(core.get());
-    // A session that connected before SetDelegate() raised no OnPeerUp.
-    std::vector<uint64_t> up;
-    for (const auto& peer : manager.Peers()) {
-      if (peer.status == moq::fabric::PeerLinkStatus::kConnected && peer.session_id != 0) {
-        up.push_back(peer.session_id);
-      }
-    }
-    core->onWorker(core->controlExecutor(), [up = std::move(up)](FabricCore& core) {
-      for (const auto sessionId : up) {
-        core.handlePeerUp(sessionId);
-      }
-    });
-  });
 }
 
 void FabricCore::detach(MoqxRelay& relay) {

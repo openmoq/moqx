@@ -45,8 +45,7 @@ class FabricCore : public FabricAnnouncer,
 public:
   // Without moq-fabric: nothing is sent, and peer events come only from the caller.
   FabricCore();
-  // Starts moq-fabric: binds the listen port and dials the configured peers.
-  // Throws when the node cannot start.
+  // moq-fabric starts on the first arm().
   explicit FabricCore(const config::FabricConfig& config);
   ~FabricCore() override;
 
@@ -60,7 +59,9 @@ public:
   // one set is kept. These lifecycle calls queue their work there.
   void setWorker(std::shared_ptr<folly::Executor> worker);
   void addRelay(const std::shared_ptr<MoqxRelay>& relay);
-  // Accepts peer callbacks. Relays must already be added.
+  // Accepts peer callbacks. Relays must already be added. The first call starts moq-fabric:
+  // it binds the listen port and dials the configured peers, and throws when the node cannot
+  // start.
   void arm();
   void detach(MoqxRelay& relay);
   // Drops every relay and clears the moq-fabric delegate. Idempotent.
@@ -147,6 +148,7 @@ private:
   folly::Executor* controlExecutor() const;
   // Queues fn on exec with the core held, so the task can outlive its caller.
   void onWorker(folly::Executor* exec, folly::Function<void(FabricCore&)> fn);
+  void startManager();
   void armOnWorker();
   void detachOnWorker(const MoqxRelay* relay);
   void resetPeerState();
