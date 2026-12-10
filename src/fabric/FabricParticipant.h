@@ -103,90 +103,25 @@ private:
   friend class FabricEgressTrack;
   friend class FabricEgressSubgroup;
 
-  struct PeerNamespace {
-    bool cancel{false};
-    std::shared_ptr<PublishNamespaceHandle> handle;
+  struct NamespaceState {
+    // Peer announces still in force. Our publish ends at zero.
+    uint32_t peerSources{0};
+    // Our PUBLISH_NAMESPACE into the relay. Canceled: withdrawn before the relay accepted it.
+    enum class PublishState { None, Pending, Canceled, Published } publish{PublishState::None};
+    std::shared_ptr<PublishNamespaceHandle> publishHandle;
+    // To moq-fabric. A namespace subscription's announce outlives the local tracks under it.
+    enum class AnnounceState { None, ForTrack, ForSubscription } announce{AnnounceState::None};
+    uint8_t encoding{0};
+    // namespaceDoneMsg withdraws one worker turn later, unless a replacement
+    // publisher's namespaceMsg arrives first.
+    bool donePending{false};
+
+    bool idle() const {
+      return peerSources == 0 && publish == PublishState::None && announce == AnnounceState::None &&
+             !donePending;
+    }
   };
 
-  void releaseState();
-  Participant asParticipant();
-  // The relay's session filters. Null once the relay is gone.
-  std::shared_ptr<moxygen::Publisher> relayPublisher() const;
-  std::shared_ptr<moxygen::Subscriber> relaySubscriber() const;
-  folly::coro::Task<void> attachToRelay();
-  folly::coro::Task<void> publishPeerNamespace(moxygen::TrackNamespace ns);
-  folly::coro::Task<void> publishPeerTrack(moxygen::FullTrackName ftn);
-  void withdrawPeerNamespace(const moxygen::TrackNamespace& ns);
-  // Ends the injected track after the last peer source withdraws it.
-  void dropPeerTrack(const moxygen::FullTrackName& ftn);
-  // Sends PUBLISH_DONE on the injected publish of ftn. A routed subscribe is left alone.
-  void endInjectedPublish(const moxygen::FullTrackName& ftn, std::string reason);
-  // Closes subgroups for a track. The publish itself stays until dropPeerTrack.
-  void closePeerIngressStreams(const moxygen::FullTrackName& ftn);
-
-  // Fabric subscribe for a track that a local subscriber or the injected publish wants.
-  void pull(const moxygen::FullTrackName& ftn);
-  void unpull(const moxygen::FullTrackName& ftn);
-  void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);
-  // Subscribes ftn through the relay when a peer wants it and no local PUBLISH carries it.
-  void subscribeThroughRelay(const moxygen::FullTrackName& ftn);
-  void cancelRelaySubscribe(const moxygen::FullTrackName& ftn);
-  folly::coro::Task<void> runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t generation);
-  bool relaySubscribeCurrent(const moxygen::FullTrackName& ftn, uint64_t generation);
-  void
-  deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, FabricObject object);
-  void endPulledSubgroup(
-      const moxygen::FullTrackName& ftn,
-      uint64_t generation,
-      uint64_t group,
-      uint64_t subgroup,
-      bool reset
-  );
-  void finishRelaySubscribe(const moxygen::FullTrackName& ftn, uint64_t generation);
-  // generation is the publication that is ending. A newer one keeps the announcement.
-  void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
-  void sendLocalObject(const moxygen::FullTrackName& ftn, FabricObject object);
-  void endLocalSubgroup(
-      const moxygen::FullTrackName& ftn,
-      uint64_t group,
-      uint64_t subgroup,
-      bool reset
-  );
-  void
-  announceNamespaceOnce(const moxygen::TrackNamespace& ns, bool fromSubscription, uint8_t encoding);
-  // Draft of an announced namespace that covers ns. The longest match wins.
-  std::optional<uint8_t> announcedEncoding(const moxygen::TrackNamespace& ns) const;
-  // Draft of the publisher whose request is running, when it is not this participant.
-  std::optional<uint8_t> requesterEncoding() const;
-  void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
-
-  template <typename T> void spawn(folly::coro::Task<T> task);
-
-  std::shared_ptr<moxygen::TrackConsumer> ingressConsumer(const moxygen::FullTrackName& ftn) const;
-  // forward=0 for ftn: resets its open subgroups and keeps their headers, since
-  // moq-fabric keeps sending them.
-  void pauseIngress(const moxygen::FullTrackName& ftn);
-  // forward=1 for ftn: opens again each subgroup that is still arriving. The relay's
-  // forwarder skips subscribers that cancelled it.
-  void reopenIngress(const moxygen::FullTrackName& ftn);
-
-  std::shared_ptr<FabricAnnouncer> announcer() const { return announcer_.lock(); }
-
-  // Weak so a core that owns this participant can also be its announcer.
-  std::weak_ptr<FabricAnnouncer> announcer_;
-  std::weak_ptr<MoqxRelay> relay_;
-  std::shared_ptr<folly::Executor> worker_;
-  std::shared_ptr<const ParticipantInfo> info_;
-  bool crossExec_{false};
-  bool ready_{false};
-  bool released_{false};
-  // Request ids, injection attempts, and egress generations.
-  uint64_t nextId_{1};
-
-  std::shared_ptr<SubscribeNamespaceHandle> namespaceSub_;
-  std::shared_ptr<SubscribeTracksHandle> tracksSub_;
-
-  std::map<moxygen::TrackNamespace, PeerNamespace> peerNamespaces_;
   struct IngressStream {
     moxygen::FullTrackName ftn;
     uint64_t group{0};
@@ -229,25 +164,98 @@ private:
              !announced && egressGeneration == 0;
     }
   };
+
+  void releaseState();
+  Participant asParticipant();
+  // The relay's session filters. Null once the relay is gone.
+  std::shared_ptr<moxygen::Publisher> relayPublisher() const;
+  std::shared_ptr<moxygen::Subscriber> relaySubscriber() const;
+  folly::coro::Task<void> attachToRelay();
+  template <typename T> void spawn(folly::coro::Task<T> task);
+  std::shared_ptr<FabricAnnouncer> announcer() const { return announcer_.lock(); }
+
+  TrackState* findTrack(const moxygen::FullTrackName& ftn);
+  void eraseIfIdle(const moxygen::FullTrackName& ftn);
+  NamespaceState* findNamespace(const moxygen::TrackNamespace& ns);
+  void eraseIfIdle(const moxygen::TrackNamespace& ns);
+
+  folly::coro::Task<void> publishPeerNamespace(moxygen::TrackNamespace ns);
+  folly::coro::Task<void> publishPeerTrack(moxygen::FullTrackName ftn);
+  // Ends the injected track after the last peer source withdraws it.
+  void dropPeerTrack(const moxygen::FullTrackName& ftn);
+  // Sends PUBLISH_DONE on the injected publish of ftn. A routed subscribe is left alone.
+  void endInjectedPublish(const moxygen::FullTrackName& ftn, std::string reason);
+  // Closes subgroups for a track. The publish itself stays until dropPeerTrack.
+  void closePeerIngressStreams(const moxygen::FullTrackName& ftn);
+  void openIngressSubgroup(IngressStream& stream);
+  std::shared_ptr<moxygen::TrackConsumer> ingressConsumer(const moxygen::FullTrackName& ftn) const;
+  // forward=0 for ftn: resets its open subgroups and keeps their headers, since
+  // moq-fabric keeps sending them.
+  void pauseIngress(const moxygen::FullTrackName& ftn);
+  // forward=1 for ftn: opens again each subgroup that is still arriving. The relay's
+  // forwarder skips subscribers that cancelled it.
+  void reopenIngress(const moxygen::FullTrackName& ftn);
+  // Fabric subscribe for a track that a local subscriber or the injected publish wants.
+  void pull(const moxygen::FullTrackName& ftn);
+  void unpull(const moxygen::FullTrackName& ftn);
+
+  void announceNamespace(
+      const moxygen::TrackNamespace& ns,
+      NamespaceState::AnnounceState reason,
+      uint8_t encoding
+  );
+  void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
+  // Draft of an announced namespace that covers ns. The longest match wins.
+  std::optional<uint8_t> announcedEncoding(const moxygen::TrackNamespace& ns) const;
+  // Draft of the publisher whose request is running, when it is not this participant.
+  std::optional<uint8_t> requesterEncoding() const;
+  // generation is the publication that is ending. A newer one keeps the announcement.
+  void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
+  void sendLocalObject(const moxygen::FullTrackName& ftn, FabricObject object);
+  void endLocalSubgroup(
+      const moxygen::FullTrackName& ftn,
+      uint64_t group,
+      uint64_t subgroup,
+      bool reset
+  );
+  void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);
+  // Subscribes ftn through the relay when a peer wants it and no local PUBLISH carries it.
+  void subscribeThroughRelay(const moxygen::FullTrackName& ftn);
+  void cancelRelaySubscribe(const moxygen::FullTrackName& ftn);
+  folly::coro::Task<void> runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t generation);
+  bool relaySubscribeCurrent(const moxygen::FullTrackName& ftn, uint64_t generation);
+  void
+  deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, FabricObject object);
+  void endPulledSubgroup(
+      const moxygen::FullTrackName& ftn,
+      uint64_t generation,
+      uint64_t group,
+      uint64_t subgroup,
+      bool reset
+  );
+  void finishRelaySubscribe(const moxygen::FullTrackName& ftn, uint64_t generation);
+
+  // Weak so a core that owns this participant can also be its announcer.
+  std::weak_ptr<FabricAnnouncer> announcer_;
+  std::weak_ptr<MoqxRelay> relay_;
+  std::shared_ptr<folly::Executor> worker_;
+  std::shared_ptr<const ParticipantInfo> info_;
+  bool crossExec_{false};
+  bool ready_{false};
+  bool released_{false};
+  // Request ids, injection attempts, and egress generations.
+  uint64_t nextId_{1};
+
+  std::shared_ptr<SubscribeNamespaceHandle> namespaceSub_;
+  std::shared_ptr<SubscribeTracksHandle> tracksSub_;
+
   // Node maps: pointers into them are held across relay calls that can re-enter and insert.
+  folly::F14NodeMap<moxygen::TrackNamespace, NamespaceState, moxygen::TrackNamespace::hash>
+      namespaces_;
   folly::F14NodeMap<moxygen::FullTrackName, TrackState, moxygen::FullTrackName::hash> tracks_;
   // By (peering session, QUIC stream id) alone: looked up per object, and a stream carries one
   // track.
   folly::F14NodeMap<std::pair<uint64_t, uint64_t>, IngressStream> ingressStreams_;
-  TrackState* findTrack(const moxygen::FullTrackName& ftn);
-  void eraseIfIdle(const moxygen::FullTrackName& ftn);
-  void openIngressSubgroup(IngressStream& stream);
-  // Peer announces still in force, per namespace.
-  std::map<moxygen::TrackNamespace, uint32_t> namespaceSources_;
-  struct AnnouncedNamespace {
-    bool announced{false};
-    bool subscription{false};
-    uint8_t encoding{0};
-  };
-  std::map<moxygen::TrackNamespace, AnnouncedNamespace> announcedNamespaces_;
-  // namespaceDoneMsg withdraws one worker turn later, unless a replacement
-  // publisher's namespaceMsg arrives first.
-  std::set<moxygen::TrackNamespace> pendingNamespaceDone_;
 };
 
 } // namespace openmoq::moqx
