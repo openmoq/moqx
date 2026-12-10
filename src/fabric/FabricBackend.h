@@ -126,9 +126,9 @@ private:
   bool post(Call call) const;
   // Runs call on callExec_ and waits for it. Not from callExec_ or a peering thread.
   bool runAndWait(Call call) const;
-  // An object waits in the queue only up to the byte budget. A drop resets that
-  // subgroup once; later objects wait for a new header.
-  void postSend(
+  // An object waits in the queue only up to the byte budget. Dropping a continuation
+  // resets its stream. False when the object was dropped.
+  bool postSend(
       uint64_t hash,
       uint8_t priority,
       moq::fabric::DataType type,
@@ -194,7 +194,6 @@ private:
   struct CallQueue {
     bool stopped{false};
     size_t queuedBytes{0};
-    folly::F14FastSet<StreamKey, StreamKey::Hash> resetSubgroups;
   };
   mutable folly::Synchronized<CallQueue> calls_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> callExec_;

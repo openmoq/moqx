@@ -282,7 +282,7 @@ bool FabricCore::runAndWait(Call call) const {
   return true;
 }
 
-void FabricCore::postSend(
+bool FabricCore::postSend(
     uint64_t hash,
     uint8_t priority,
     moq::fabric::DataType type,
@@ -290,27 +290,18 @@ void FabricCore::postSend(
     uint64_t subgroup,
     std::shared_ptr<const std::vector<uint8_t>> bytes
 ) {
-  const bool datagram = type == moq::fabric::DataType::kDatagram;
-  const bool header = datagram || type == moq::fabric::DataType::kNewStream;
-  const StreamKey key{hash, group, subgroup};
   const size_t size = bytes->size();
   auto calls = calls_.wlock();
   if (calls->stopped || !manager_) {
-    return;
-  }
-  if (!datagram && !header && calls->resetSubgroups.contains(key)) {
-    return;
-  }
-  if (!datagram && header) {
-    calls->resetSubgroups.erase(key);
+    return false;
   }
   if (calls->queuedBytes + size > kMaxQueuedObjectBytes) {
-    if (!datagram && calls->resetSubgroups.insert(key).second) {
+    if (type == moq::fabric::DataType::kExistingStream) {
       callExec_->add([this, hash, group, subgroup] {
         manager_->EndSubgroup(hash, group, subgroup, true);
       });
     }
-    return;
+    return false;
   }
   calls->queuedBytes += size;
   const auto ttl = config_.objectTtlMs;
@@ -320,6 +311,7 @@ void FabricCore::postSend(
         manager_->SendData(hash, priority, ttl, type, group, subgroup, bytes);
       }
   );
+  return true;
 }
 
 void FabricCore::postEndSubgroup(uint64_t hash, uint64_t group, uint64_t subgroup, bool reset) {
@@ -741,7 +733,7 @@ void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject obje
     XLOG(WARNING) << "moq-fabric dropped an outbound object that exceeds the size limit";
     return;
   }
-  postSend(
+  const bool queued = postSend(
       *hash,
       object.priority,
       kind,
@@ -749,6 +741,11 @@ void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject obje
       object.subgroup,
       std::make_shared<const std::vector<uint8_t>>(std::move(*encoded))
   );
+  if (!queued) {
+    // The next object opens a new stream with a header.
+    writers_.erase(StreamKey{*hash, object.group, object.subgroup});
+    return;
+  }
   if (finish) {
     postEndSubgroup(*hash, object.group, object.subgroup, false);
   }
