@@ -177,6 +177,10 @@ public:
     }
   }
 
+  // Peering publishes bind their handle to this relay's executor. That executor
+  // is destroyed before the subscription registry, so drop those handles first.
+  ~MoqxRelay() override;
+
   folly::Executor* getRelayExec() const { return relayExec_; }
   const std::string& getRelayID() const { return relayID_; }
 
@@ -222,6 +226,12 @@ public:
   // already being asked to forward. Relay executor only.
   void setPeeringFallback(Participant participant) { peeringFallback_ = std::move(participant); }
   void clearPeeringFallback() { peeringFallback_.reset(); }
+  // Drops fabric publications while the executor their handles are bound to is
+  // still alive. Registry destruction runs after that executor.
+  void releaseFabricPublications();
+  // Drops this thread's local forwarders. Their callbacks still need the relay
+  // and delivery executors, so call this before those executors stop.
+  void clearLocalForwarders() { tlForwarders_.reset(); }
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.
@@ -689,6 +699,12 @@ private:
       const Participant& publisher,
       ForwarderRef publisherRef
   );
+
+  // True when this session must leave the track alone: a subscribe to it is still
+  // in flight, or this session already holds it. Consulted only for the fabric
+  // participant. A client or cluster publish still replaces the forwarder.
+  // Relay executor only.
+  bool trackServedBy(const moxygen::FullTrackName& ftn, moxygen::SessionId session) const;
 
   std::shared_ptr<folly::Executor> ownedRelayExec_;
   std::unique_ptr<folly::EventBaseThreadTimekeeper> timekeeper_;
