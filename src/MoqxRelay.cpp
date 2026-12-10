@@ -2049,9 +2049,11 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
   std::vector<NamespaceMatch> namespaceMatches;
   std::vector<TrackMatch> trackMatches;
 
-  // Peer relay subNs uses an empty prefix by design, so it is exempt from the limit;
-  // NAMESPACE_TOO_LARGE doesn't apply pre-18.
-  bool enforceLimit = incomingPeerID.empty() && getDraftMajorVersion(subscriber.version) >= 18;
+  // A peer relay, or the in-process fabric participant, subscribes with an empty prefix by
+  // design, so it is exempt from the limit; NAMESPACE_TOO_LARGE doesn't apply pre-18.
+  const bool fabricParticipant = subscriber.routing.fromPeering && !subscriber.routing.relayHops;
+  bool enforceLimit = incomingPeerID.empty() && !fabricParticipant &&
+                      getDraftMajorVersion(subscriber.version) >= 18;
   // A small maxSelected only bounds track fan-out (via PropertyRanking); it doesn't
   // limit namespaceMatches, so namespace fan-out must always count toward the threshold.
   bool trackFilterExempt = trackFilter && trackFilter->maxSelected < kMaxNamespaceMatches;
@@ -2219,9 +2221,10 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
     ForwarderRef forwarder;
   };
   std::vector<TrackMatch> trackMatches;
-  // Peer relays are exempt, as for SUBSCRIBE_NAMESPACE.
+  // Peer relays and the fabric participant are exempt, as for SUBSCRIBE_NAMESPACE.
   const auto peerID = reciprocal_ ? reciprocal_->authorizePeer(subTracks.params) : std::nullopt;
-  const bool enforceLimit = !peerID;
+  const auto& routing = requester.info->routing;
+  const bool enforceLimit = !peerID && !(routing.fromPeering && !routing.relayHops);
   // moxygen has already checked the filter against kMaxTopTracks.
   const auto trackFilter = TopTracksExtension::find(subTracks.params, requester.info->version);
   // A top-N subscriber gets its tracks from the ranking. Like SUBSCRIBE_NAMESPACE, it

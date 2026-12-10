@@ -335,6 +335,37 @@ TEST_P(MoQRelayTest, FabricLaterSubscriberJoinsAPulledTrack) {
   exec_->drive();
 }
 
+// The participant's backfill is not held to the client match limit, as a peer relay's is not.
+TEST_P(MoQRelayTest, FabricAttachBackfillsPastTheMatchLimit) {
+  auto session = createMockSession();
+  constexpr size_t kNamespaces = MoqxRelay::kMaxNamespaceMatches + 1;
+  for (size_t i = 0; i < kNamespaces; ++i) {
+    TrackNamespace ns = kTestNamespace;
+    ns.trackNamespace.push_back(std::to_string(i));
+    doPublishNamespace(session, ns);
+  }
+  driveIfMultiThread();
+
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  EXPECT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->namespaces.size() == kNamespaces;
+  }));
+  removeSession(session);
+  // Each withdraw is a queued task, and one loop pass runs ten. SingleThread's driveUntil
+  // makes only one pass.
+  auto withdrawn = [&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->withdrawnNamespaces.size();
+  };
+  for (int i = 0; i < 500 && withdrawn() < kNamespaces; ++i) {
+    exec_->drive();
+  }
+  EXPECT_EQ(withdrawn(), kNamespaces);
+}
+
 // After a pause, only the newer of two open streams for the same subgroup opens again.
 TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
