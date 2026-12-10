@@ -256,15 +256,18 @@ protected:
     auto releaseGate = folly::makeGuard([&]() noexcept { gate.post(); });
     // A failed write removes the first subscriber, as when its session goes away.
     auto firstConsumer = createMockConsumer();
-    std::atomic<bool> firstWritten{false};
+    std::atomic<bool> firstRemoved{false};
     if (firstLeaves) {
       ON_CALL(*firstConsumer, beginSubgroup(_, _, _, _))
-          .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
-            firstWritten.store(true);
+          .WillByDefault([](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
             return folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError>(
                 folly::makeUnexpected(MoQPublishError(MoQPublishError::CANCELLED, "gone"))
             );
           });
+      ON_CALL(*firstConsumer, publishDone(_)).WillByDefault([&firstRemoved](const PublishDone&) {
+        firstRemoved.store(true);
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      });
     }
     auto sub =
         startSubscribe(sessionExec(), first, makeSubscribeRequest(RequestID(0)), firstConsumer);
@@ -273,8 +276,11 @@ protected:
       oldAux.evb->runInEventBaseThreadAndWait([&] {
         auto group = oldConsumer->beginSubgroup(0, 0, 0);
         ASSERT_TRUE(group.hasValue()) << group.error().describe();
+        // The forwarder reports itself empty only once its open subgroups end.
+        EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
       });
-      ASSERT_TRUE(driveUntil([&] { return firstWritten.load(); }));
+      ASSERT_TRUE(driveUntil([&] { return firstRemoved.load(); }));
+      drainExecs(10);
     }
 
     std::shared_ptr<TrackConsumer> published;
@@ -295,7 +301,12 @@ protected:
     gate.post();
     ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
     ASSERT_TRUE(sub.result->hasValue());
-    EXPECT_TRUE(sub.result->value().hasError());
+    ASSERT_TRUE(sub.result->value().hasError());
+    EXPECT_EQ(
+        sub.result->value().error().reasonPhrase,
+        firstLeaves ? "all subscribers cancelled during setup"
+                    : "publisher reconnected during subscribe"
+    );
     drainExecs(10);
 
     auto consumer = createMockConsumer();
@@ -689,7 +700,7 @@ TEST_P(MoQRelayActiveTrackTest, NewOriginEndsThePulledTrack) {
 
   Upstream newUpstream;
   expectOneUpstreamSubscribe(publisher, newUpstream);
-  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(2), true, createMockConsumer()), nullptr);
+  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(2), false, createMockConsumer()), nullptr);
   ASSERT_NE(newUpstream.consumer, nullptr);
   EXPECT_TRUE(newUpstream.forward.load());
 
