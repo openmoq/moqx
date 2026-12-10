@@ -105,7 +105,6 @@ protected:
     session->setPath("/live");
     auto admission = Admission::Serve;
     run(io, [&] { admission = drain_->admit(session); });
-    run(io, [] {}); // the GOAWAY that a redirect posts
     return {session, admission};
   }
 
@@ -126,16 +125,6 @@ protected:
     return drain_->drained().via(&folly::InlineExecutor::instance());
   }
 
-  bool waitForClose(IoThread& io, const std::shared_ptr<FakeSession>& session) {
-    const auto giveUp = std::chrono::steady_clock::now() + 10s;
-    bool closed = false;
-    while (!closed && std::chrono::steady_clock::now() < giveUp) {
-      std::this_thread::sleep_for(5ms);
-      run(io, [&] { closed = session->isClosed(); });
-    }
-    return closed;
-  }
-
   IoThread io1_;
   IoThread io2_;
   std::shared_ptr<ServiceDrain> drain_ = std::make_shared<ServiceDrain>("live");
@@ -144,7 +133,6 @@ protected:
 TEST_F(ServiceDrainTest, AcceptsUntilItBegins) {
   auto [session, admission] = arrive(io1_);
   EXPECT_EQ(admission, Admission::Serve);
-  EXPECT_FALSE(MoqxRelaySession::refusesNewRequests(*session));
   end(io1_, session);
   EXPECT_EQ(status().state, State::Accepting);
 }
@@ -178,7 +166,6 @@ TEST_F(ServiceDrainTest, CountsOpenSessionsOnEveryThread) {
     EXPECT_EQ(session->goaways[0].newSessionUri, "");
     EXPECT_GT(session->goaways[0].timeout, 0u);
     EXPECT_LE(session->goaways[0].timeout, 60000u);
-    EXPECT_TRUE(MoqxRelaySession::refusesNewRequests(*session));
   }
 
   end(io1_, s1);
@@ -234,14 +221,15 @@ TEST_F(ServiceDrainTest, RepeatedBeginChangesNothing) {
   end(io1_, session);
 }
 
-TEST_F(ServiceDrainTest, ClosesSessionsAtTheDeadline) {
+// The session closes itself when the GOAWAY's timeout runs out, and the drain counts that close.
+TEST_F(ServiceDrainTest, CountsSessionsClosedAtTheDeadline) {
   auto stays = arrive(io1_).first;
   auto leaves = arrive(io2_).first;
   begin(200ms);
+  ASSERT_EQ(stays->goaways.size(), 1u);
+  EXPECT_LE(stays->goaways[0].timeout, 200u);
   end(io2_, leaves);
-  ASSERT_TRUE(waitForClose(io1_, stays));
-  EXPECT_EQ(stays->getCloseResult()->error, SessionCloseErrorCode::GOAWAY_TIMEOUT);
-  EXPECT_FALSE(leaves->isClosed());
+  run(io1_, [&] { stays->close(SessionCloseErrorCode::GOAWAY_TIMEOUT); });
   end(io1_, stays);
   EXPECT_EQ(status().state, State::Drained);
   EXPECT_EQ(status().forced, 1u);
@@ -261,7 +249,6 @@ TEST_F(ServiceDrainTest, PolicyChoosesPerSession) {
   EXPECT_EQ(open->goaways[0].newSessionUri, "moqt://open:4433");
   ASSERT_EQ(late->goaways.size(), 1u);
   EXPECT_EQ(late->goaways[0].newSessionUri, "moqt://new:4433");
-  EXPECT_TRUE(MoqxRelaySession::refusesNewRequests(*late));
   ASSERT_EQ(asked.size(), 2u);
   EXPECT_EQ(asked[0].service, "live");
   EXPECT_EQ(asked[0].authority, "live.example.com");

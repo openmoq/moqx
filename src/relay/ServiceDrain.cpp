@@ -62,7 +62,7 @@ ServiceDrain::begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request)
   switches.reserve(ioEvbs_.size());
   for (auto* evb : ioEvbs_) {
     switches.push_back(
-        folly::coro::co_withExecutor(evb, beginOnThread(evb, request.policy, *deadline_))
+        folly::coro::co_withExecutor(evb, beginOnThread(request.policy, *deadline_))
     );
   }
   auto switched = folly::coro::collectAllRange(std::move(switches));
@@ -71,7 +71,6 @@ ServiceDrain::begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request)
 }
 
 folly::coro::Task<folly::SemiFuture<folly::Unit>> ServiceDrain::beginOnThread(
-    folly::EventBase* evb,
     std::shared_ptr<DrainPolicy> policy,
     Clock::time_point deadline
 ) {
@@ -80,19 +79,14 @@ folly::coro::Task<folly::SemiFuture<folly::Unit>> ServiceDrain::beginOnThread(
   // First, so that a session arriving during a yield below is new.
   local.draining = true;
   local.policy = std::move(policy);
-  local.deadline = deadline;
   auto drained = local.drained.getSemiFuture();
 
   const auto sessions = sessionsOnThread();
-  if (!sessions.empty()) {
-    scheduleDeadline(evb, deadline);
-  }
   size_t sent = 0;
   for (const auto& session : sessions) {
     if (session->isClosed()) {
       continue;
     }
-    session->refuseNewRequests();
     goaway(
         *session,
         destination(*session, local, /*isNew=*/false).value_or(""),
@@ -142,32 +136,7 @@ folly::coro::Task<std::pair<size_t, size_t>> ServiceDrain::countsOnThread() cons
   co_return std::pair{local.sessions.size(), local.forced};
 }
 
-void ServiceDrain::scheduleDeadline(folly::EventBase* evb, Clock::time_point deadline) {
-  // Internal, so a pending timer does not hold up the I/O pool's shutdown.
-  evb->runAfterDelay(
-      [weak = weak_from_this()] {
-        if (auto self = weak.lock()) {
-          self->closeRemaining();
-        }
-      },
-      static_cast<uint32_t>(timeLeft(deadline).count()),
-      folly::TimeoutManager::InternalEnum::INTERNAL
-  );
-}
-
-void ServiceDrain::closeRemaining() {
-  const auto sessions = sessionsOnThread();
-  if (sessions.empty()) {
-    return;
-  }
-  XLOG(INFO) << "Drain deadline passed for service '" << service_ << "', closing "
-             << sessions.size() << " session(s) on this I/O thread";
-  for (const auto& session : sessions) {
-    session->close(moxygen::SessionCloseErrorCode::GOAWAY_TIMEOUT);
-  }
-}
-
-// Strong references, because goaway() and close() can end a session and remove it from the set.
+// Strong references, because goaway() can end a session and remove it from the set.
 std::vector<std::shared_ptr<MoqxRelaySession>> ServiceDrain::sessionsOnThread() const {
   const auto& tracked = threads_->sessions;
   std::vector<std::shared_ptr<MoqxRelaySession>> sessions;
@@ -218,14 +187,9 @@ ServiceDrain::Admission ServiceDrain::admit(const std::shared_ptr<MoqxRelaySessi
   if (!uri) {
     return Admission::Refuse;
   }
-  session->refuseNewRequests();
-  // GOAWAY must follow SETUP, which completes after this returns. Only the GOAWAY is left to
-  // deliver, and the drain's deadline may have passed.
-  session->getExecutor()->add([session, uri = std::move(*uri)]() mutable {
-    if (!session->isClosed()) {
-      goaway(*session, std::move(uri), session->getMoqSettings().drainFlushTimeout);
-    }
-  });
+  // Called during CLIENT_SETUP, so the session sends this once SETUP completes. The timeout covers
+  // delivery only: the drain's deadline may have passed.
+  goaway(*session, std::move(*uri), session->getMoqSettings().drainFlushTimeout);
   return Admission::Redirect;
 }
 

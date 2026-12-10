@@ -972,8 +972,6 @@ protected:
       ctx_.onNewSession(listener, session);
       result = ctx_.validateAuthority(listener, ClientSetup{}, 0, session);
     });
-    // Runs the GOAWAY that a redirect posts.
-    io_.getEventBase()->runInEventBaseThreadAndWait([] {});
     return result;
   }
 
@@ -1059,7 +1057,6 @@ TEST_F(MoqxRelayContextDrainTest, RedirectedSessionGetsGoawayAndNoRelay) {
   ASSERT_EQ(session->goaways.size(), 1u);
   EXPECT_EQ(session->goaways[0].newSessionUri, "moqt://relay-b:4433");
   EXPECT_EQ(MoqxRelaySession::relayOf(*session), nullptr);
-  EXPECT_TRUE(MoqxRelaySession::refusesNewRequests(*session));
   EXPECT_THAT(states(), ElementsAre(State::Drained, State::Accepting));
   end(session);
 }

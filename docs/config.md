@@ -1167,7 +1167,7 @@ The field is static: a change requires a restart. A signal drains without a dest
   when the last one ends. A session that has none, for example a publisher that has only announced a
   namespace, closes as soon as the GOAWAY is delivered.
 - **New requests on an open session** get `GOING_AWAY`, or `INTERNAL_ERROR` on draft 16, which has
-  no such code. On draft 18 and later that includes `REQUEST_UPDATE`.
+  no such code.
 - **Deadline:** a session that is still open after `timeout_ms` is closed with `GOAWAY_TIMEOUT`. On
   draft 18 and later the GOAWAY carries a timeout: the time left on the drain for a session that was
   open, or 2 s for a new session that is redirected.
@@ -1208,8 +1208,8 @@ returns the status of every service:
 
 Repeating a request changes nothing and returns the current status. After `SIGTERM` during a drain,
 draining ends within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a later
-deadline, and [teardown](#stop-timeout) follows. An invalid body gets `400`, and an unknown service
-`404`.
+deadline. [Teardown](#stop-timeout) follows and closes any session still open. An invalid body gets
+`400`, and an unknown service `404`.
 
 ### Stop timeout
 

@@ -9,7 +9,6 @@
 #include "MockClusterPeer.h"
 
 #include "MoqxRelay.h"
-#include "MoqxRelaySession.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/MoqClusterRouteCodec.h"
 #include "relay/PublisherCrossExecFilter.h"
@@ -158,63 +157,6 @@ TEST_F(SessionParticipantTest, AttachesParticipantToEachRequest) {
 
 // The participant attached to a request carries the routing that the peering backend chose for a
 // session that negotiated MoQ Cluster.
-// The mocks are strict: a refused request must not reach the relay.
-TEST_F(SessionParticipantTest, RefusesEveryNewRequestWhileTheServiceDrains) {
-  for (auto [version, want] :
-       {std::pair{kVersionDraft16, RequestErrorCode::INTERNAL_ERROR},
-        std::pair{kVersionDraft18, RequestErrorCode::GOING_AWAY}}) {
-    auto participant = std::make_shared<SessionParticipant>(
-        std::make_shared<StrictMock<MockPublisher>>(),
-        std::make_shared<StrictMock<MockSubscriber>>(),
-        &relayExec_
-    );
-    auto session = std::make_shared<MoqxRelaySession>(
-        "main",
-        folly::MaybeManagedPtr<proxygen::WebTransport>(nullptr),
-        version,
-        exec_
-    );
-    auto expectRefused = [want = want](const auto& result, uint64_t id) {
-      ASSERT_TRUE(result.hasError());
-      EXPECT_EQ(result.error().errorCode, want);
-      EXPECT_EQ(result.error().requestID, RequestID(id));
-    };
-    onSessionThread([&] {
-      session->setPublishHandler(participant);
-      session->refuseNewRequests();
-      TrackStatus status;
-      status.requestID = RequestID(2);
-      expectRefused(folly::coro::blockingWait(participant->trackStatus(std::move(status))), 2);
-      expectRefused(folly::coro::blockingWait(participant->subscribe(makeSubscribe(), nullptr)), 1);
-      Fetch fetch;
-      fetch.requestID = RequestID(3);
-      expectRefused(folly::coro::blockingWait(participant->fetch(std::move(fetch), nullptr)), 3);
-      SubscribeNamespace subNs;
-      subNs.requestID = RequestID(4);
-      expectRefused(
-          folly::coro::blockingWait(participant->subscribeNamespace(std::move(subNs), nullptr)),
-          4
-      );
-      SubscribeTracks subTracks;
-      subTracks.requestID = RequestID(5);
-      expectRefused(
-          folly::coro::blockingWait(participant->subscribeTracks(std::move(subTracks), nullptr)),
-          5
-      );
-      PublishNamespace pubNs;
-      pubNs.requestID = RequestID(6);
-      expectRefused(
-          folly::coro::blockingWait(participant->publishNamespace(std::move(pubNs), nullptr)),
-          6
-      );
-      PublishRequest pub;
-      pub.requestID = RequestID(7);
-      expectRefused(participant->publish(std::move(pub), nullptr), 7);
-      session.reset();
-    });
-  }
-}
-
 TEST_F(SessionParticipantTest, AttachedParticipantCarriesTheBackendsRouting) {
   auto session = makeSession();
   auto relay = std::make_shared<MoqxRelay>(MoqxRelay::Config{});

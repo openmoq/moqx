@@ -34,8 +34,8 @@ struct DrainRequest {
   std::shared_ptr<DrainPolicy> policy; // null: no destination
 };
 
-// Moves clients off one service. Open sessions get a GOAWAY, and are closed if they outlast the
-// deadline. New ones are refused, or redirected when the policy has a destination for them. A
+// Moves clients off one service. Open sessions get a GOAWAY with the time left, and close when it
+// runs out. New ones are refused, or redirected when the policy has a destination for them. A
 // drain cannot be undone.
 //
 // Each I/O thread tracks the sessions that it accepted and switches to draining by itself, so a
@@ -84,22 +84,16 @@ private:
     folly::F14FastSet<MoqxRelaySession*> sessions; // from admit() to onSessionEnd()
     bool draining{false};
     std::shared_ptr<DrainPolicy> policy;
-    Clock::time_point deadline;
     size_t forced{0};
     folly::Promise<folly::Unit> drained; // once sessions is empty after the switch
   };
 
   // Switches the calling I/O thread to draining and sends its GOAWAYs. The future completes when
   // the thread's last session ends.
-  folly::coro::Task<folly::SemiFuture<folly::Unit>> beginOnThread(
-      folly::EventBase* evb,
-      std::shared_ptr<DrainPolicy> policy,
-      Clock::time_point deadline
-  );
+  folly::coro::Task<folly::SemiFuture<folly::Unit>>
+  beginOnThread(std::shared_ptr<DrainPolicy> policy, Clock::time_point deadline);
   // The calling I/O thread's open sessions and forced closes.
   folly::coro::Task<std::pair<size_t, size_t>> countsOnThread() const;
-  void scheduleDeadline(folly::EventBase* evb, Clock::time_point deadline);
-  void closeRemaining();
   std::optional<std::string>
   destination(MoqxRelaySession& session, const ThreadState& local, bool isNew) const;
   std::vector<std::shared_ptr<MoqxRelaySession>> sessionsOnThread() const;
