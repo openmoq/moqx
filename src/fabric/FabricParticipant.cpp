@@ -796,7 +796,10 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     co_return;
   }
   if (reply.hasError()) {
-    endInjectedPublish(ftn, "moq-fabric track registration failed");
+    // A newer attempt may have installed its own injection since this one was refused.
+    if (currentAttempt() == attempt) {
+      endInjectedPublish(ftn, "moq-fabric track registration failed");
+    }
     releaseAttempt();
     XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
                   << " reason=" << reply.error().reasonPhrase;
@@ -950,14 +953,15 @@ folly::coro::Task<void> FabricParticipant::runRelaySubscribe(
   req.forward = true;
   req.priority = moxygen::kDefaultPriority;
   req.filter = moxygen::LocationFilter::nextObject();
-  const auto* identity = consumer.get();
+  // Held across the call, so no newer egress can reuse this address as its identity.
+  const auto identity = consumer;
   auto tried =
       co_await folly::coro::co_awaitTry(relayPub->subscribe(std::move(req), std::move(consumer)));
   std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle;
   if (!tried.hasException() && tried.value().hasValue()) {
     handle = tried.value().value();
   }
-  if (!currentEgress(ftn, identity)) {
+  if (!currentEgress(ftn, identity.get())) {
     // Canceled while it was in flight.
     if (handle) {
       handle->unsubscribe();
