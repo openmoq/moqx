@@ -736,10 +736,6 @@ void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject obje
     XLOG(WARNING) << "moq-fabric dropped an object that could not be encoded";
     return;
   }
-  if (encoded->size() > kMaxObjectBytes) {
-    XLOG(WARNING) << "moq-fabric dropped an outbound object that exceeds the size limit";
-    return;
-  }
   const bool queued = postSend(
       *hash,
       object.priority,
