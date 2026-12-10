@@ -1,13 +1,21 @@
 name: deploy relay
 
-# Ops controls for the CI relay (moqx-main.ci.openmoq.org + moqx-000 alias).
-# Restart, redeploy with a specific image tag, or change the log level,
-# congestion control or qlog sampling. Overrides last until the next main-push
-# deploy.
+# Ops controls for the CI relay (moqx-main.ci.openmoq.org), or for a relay on
+# moqx-001 (input `host`). Restart, redeploy with a specific image tag, or change
+# the log level, congestion control or qlog sampling. Overrides on moqx-main last
+# until the next main-push deploy; only this workflow deploys to moqx-001.
 
 on:
   workflow_dispatch:
     inputs:
+      host:
+        description: "Host to deploy to (moqx-001 needs docker/setup-host.sh --deploy-tools once)"
+        required: false
+        default: "moqx-main"
+        type: choice
+        options:
+          - "moqx-main"
+          - "moqx-001"
       restart_only:
         description: "Restart container without redeploying"
         required: false
@@ -95,7 +103,9 @@ env:
 
 jobs:
   deploy:
-    runs-on: [self-hosted, relay]
+    # Only moqx-main carries `relay`, which the automatic deploy uses; moqx-001
+    # is chosen by its own label.
+    runs-on: [self-hosted, "${{ inputs.host == 'moqx-001' && 'moqx-001' || 'relay' }}"]
     steps:
       - uses: actions/checkout@v5
 
@@ -117,16 +127,45 @@ jobs:
           IMAGE_TAG="${IMAGE_TAG:-$DEFAULT_TAG}"
 
           DOMAIN="${{ inputs.domain }}"
-          DOMAIN="${DOMAIN:-moqx-${LABEL}.ci.openmoq.org}"
+          # Route53 ignores case and a trailing dot; so must the host check below.
+          DOMAIN="${DOMAIN%.}"; DOMAIN="${DOMAIN,,}"
+          if [[ "${{ inputs.host }}" == "moqx-001" ]]; then
+            DOMAIN="${DOMAIN:-moqx-001.ci.openmoq.org}"
+          else
+            DOMAIN="${DOMAIN:-moqx-${LABEL}.ci.openmoq.org}"
+          fi
           # Qualify a bare label (no dot) into the CI zone, so an explicit
           # `domain=moqx-main` works the same as the full FQDN.
           if [[ "$DOMAIN" != *.* ]]; then
             DOMAIN="${DOMAIN}.ci.openmoq.org"
           fi
+          # Route53 also accepts escapes and extra dots; allow only plain names.
+          if [[ ! "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+            echo "::error::$DOMAIN is not a plain host name"
+            exit 1
+          fi
+          # The DNS step points DOMAIN at this runner.
+          case "${{ inputs.host }}:$DOMAIN" in
+            moqx-001:moqx-main.ci.openmoq.org|moqx-main:moqx-001.ci.openmoq.org)
+              echo "::error::$DOMAIN is the other host's name"
+              exit 1 ;;
+          esac
 
           echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
           echo "domain=$DOMAIN" >> "$GITHUB_OUTPUT"
           echo "Deploying ghcr.io/${{ github.repository }}:${IMAGE_TAG} → ${DOMAIN}"
+
+      - name: Check deploy tools
+        if: ${{ !inputs.restart_only }}
+        run: |
+          missing=""
+          command -v aws >/dev/null || missing+=" awscli"
+          command -v certbot >/dev/null || missing+=" certbot"
+          python3 -c 'import certbot_dns_route53' 2>/dev/null || missing+=" certbot-dns-route53"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing on $(hostname):${missing}. Run once: sudo bash docker/setup-host.sh --deploy-tools"
+            exit 1
+          fi
 
       - name: Ensure DNS A record
         if: ${{ !inputs.restart_only }}
@@ -198,8 +237,9 @@ jobs:
           STATS_PASSWORD: ${{ secrets.STATS_PASSWORD }}
           GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
           CRASH_WATCH: "true"
-          CRASH_GH_TOKEN: ${{ secrets.OMOQ_CRASH_DEBUG_TOKEN }}
-          CRASH_SLACK_WEBHOOK_URL: ${{ secrets.OMOQ_SLACK_WEBHOOK_URL }}
+          # Only moqx-main gets these; moqx-001's crash reports stay on the host.
+          CRASH_GH_TOKEN: ${{ inputs.host != 'moqx-001' && secrets.OMOQ_CRASH_DEBUG_TOKEN || '' }}
+          CRASH_SLACK_WEBHOOK_URL: ${{ inputs.host != 'moqx-001' && secrets.OMOQ_SLACK_WEBHOOK_URL || '' }}
         run: |
           if [ "$RESTART_ONLY" = "true" ]; then
             # The copy relay-deploy.sh runs compose from.

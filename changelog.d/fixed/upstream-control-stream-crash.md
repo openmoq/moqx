@@ -1,0 +1,1 @@
+- With the [access log](/docs/config.md#loggingaccess_log) on, a relay could crash if it was stopped while connecting to an upstream that had not let it open its control stream. Such an attempt now fails at once and is retried.

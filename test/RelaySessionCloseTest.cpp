@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <thread>
+#include <vector>
 
 using namespace moxygen;
 using namespace moxygen::test;
@@ -46,6 +47,8 @@ protected:
     return participant_;
   }
   std::shared_ptr<Subscriber> createServerSubscribeHandler() override { return participant_; }
+
+  std::vector<folly::EventBase*> evbsToDrain() override { return {relayThread_.getEventBase()}; }
 
   void SetUp() override {
     relayExec_ = std::make_shared<MoQFollyExecutorImpl>(relayThread_.getEventBase());
