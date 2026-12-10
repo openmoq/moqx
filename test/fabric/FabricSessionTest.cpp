@@ -8,11 +8,13 @@
 #include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <gtest/gtest.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -22,9 +24,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <functional>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -111,28 +111,37 @@ public:
       return;
     }
     if (isNewStream) {
-      readers_[*streamId] = std::make_unique<FabricStreamReader>(moxygen::kVersionDraft18);
+      streams_.erase(*streamId);
+      streams_.try_emplace(*streamId);
     }
-    auto it = readers_.find(*streamId);
-    if (it == readers_.end() || !it->second->ingest(bytes.data(), bytes.size(), false)) {
+    auto it = streams_.find(*streamId);
+    if (it == streams_.end() || !it->second.reader.ingest(bytes.data(), bytes.size(), false)) {
       undecodable_ = true;
       return;
     }
-    for (const auto& event : it->second->take()) {
+    for (const auto& event : it->second.reader.take()) {
       if (event.kind == FabricStreamReader::Event::Kind::Object) {
-        objects_[event.object.group].push_back(event.object.objectId);
-        if (isNewStream) {
-          streamStarts_.emplace_back(event.object.group, event.object.objectId);
-          isNewStream = false;
-        }
+        it->second.group = event.object.group;
+        it->second.ids.push_back(event.object.objectId);
       }
     }
   }
 
   bool hasStreamStartingAt(uint64_t group, uint64_t objectId) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return std::find(streamStarts_.begin(), streamStarts_.end(), std::make_pair(group, objectId)) !=
-           streamStarts_.end();
+    return anyStream([&](const Stream& s) {
+      return s.group == group && !s.ids.empty() && s.ids.front() == objectId;
+    });
+  }
+
+  // One stream carried exactly these object ids.
+  bool hasStream(const std::vector<uint64_t>& ids) const {
+    return anyStream([&](const Stream& s) { return s.ids == ids; });
+  }
+
+  bool received(uint64_t group, uint64_t objectId) const {
+    return anyStream([&](const Stream& s) {
+      return s.group == group && std::find(s.ids.begin(), s.ids.end(), objectId) != s.ids.end();
+    });
   }
 
   bool undecodable() const {
@@ -140,21 +149,22 @@ public:
     return undecodable_;
   }
 
-  bool hasGroup(const std::vector<uint64_t>& ids) const {
+private:
+  struct Stream {
+    FabricStreamReader reader{moxygen::kVersionDraft18};
+    uint64_t group{0};
+    std::vector<uint64_t> ids;
+  };
+
+  bool anyStream(const std::function<bool(const Stream&)>& match) const {
     std::lock_guard<std::mutex> lock(mu_);
-    for (const auto& [group, got] : objects_) {
-      if (got == ids) {
-        return true;
-      }
-    }
-    return false;
+    return std::any_of(streams_.begin(), streams_.end(), [&](const auto& entry) {
+      return match(entry.second);
+    });
   }
 
-private:
   mutable std::mutex mu_;
-  std::map<uint64_t, std::unique_ptr<FabricStreamReader>> readers_;
-  std::map<uint64_t, std::vector<uint64_t>> objects_;
-  std::vector<std::pair<uint64_t, uint64_t>> streamStarts_;
+  std::map<uint64_t, Stream> streams_;
   bool undecodable_{false};
 };
 
@@ -246,7 +256,7 @@ protected:
         }
       });
       ++group;
-      return recorder_.undecodable() || recorder_.hasGroup({0, 1, 2});
+      return recorder_.undecodable() || recorder_.hasStream({0, 1, 2});
     }));
     return group;
   }
@@ -304,8 +314,8 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
   const uint64_t group = sendUntilDelivered();
 
   // A subscribe saves moq-fabric's sequence file through this temporary file. As a FIFO
-  // it holds the call thread until it is read. Seven 1 MiB objects on a track that has
-  // no subscriber fill most of the 8 MiB queue, so object 1 overflows it.
+  // it holds the call thread until a reader opens it. Seven 1 MiB objects on a track that
+  // has no subscriber fill most of the 8 MiB queue, so object 1 overflows it.
   const auto fifo = dir_ / "publisher" / "subscribe-seq-publisher.tmp";
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
   const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
@@ -319,8 +329,15 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
     send(ftn_, group, 1, 1u << 20, false);
     send(ftn_, group, 2, 3, true);
   });
-  std::ifstream(fifo).ignore(std::numeric_limits<std::streamsize>::max());
+  // Opening read-write does not block, and the descriptor stays a reader until the test
+  // ends, so every writer of the sequence file gets through, including the check thread.
+  const int reader = ::open(fifo.c_str(), O_RDWR);
+  ASSERT_GE(reader, 0);
+  SCOPE_EXIT {
+    ::close(reader);
+  };
   EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 2); }));
+  EXPECT_FALSE(recorder_.received(group, 1));
   EXPECT_FALSE(recorder_.undecodable());
   stop();
 }

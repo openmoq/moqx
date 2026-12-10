@@ -223,23 +223,34 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   auto added = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "added", std::move(relayExec));
   added->setAllowedNamespacePrefix(kAllowedPrefix);
   core->addRelay(added);
-  core->onNamespace(std::vector<std::string>(addedLater.trackNamespace), 18, false);
-
+  // The added relay gets the active name, and not the withdrawn one, from the replay.
   ASSERT_TRUE(driveUntil([&] {
     bool published = false;
     bool stale = true;
-    bool later = false;
     verifyOnRelayExec([&] {
       published = added->findNamespacePublisher(kTestNamespace).has_value();
       stale = added->findNamespacePublisher(withdrawn).has_value();
-      later = added->findNamespacePublisher(addedLater).has_value();
     });
-    return published && !stale && later;
+    return published && !stale;
+  }));
+
+  // A name announced after the replay reaches both relays live.
+  core->onNamespace(std::vector<std::string>(addedLater.trackNamespace), 18, false);
+  ASSERT_TRUE(driveUntil([&] {
+    bool both = false;
+    verifyOnRelayExec([&] {
+      both = added->findNamespacePublisher(addedLater).has_value() &&
+             relay_->findNamespacePublisher(addedLater).has_value();
+    });
+    return both;
   }));
   verifyOnRelayExec([&] {
     EXPECT_TRUE(relay_->findNamespacePublisher(kTestNamespace).has_value());
     EXPECT_FALSE(relay_->findNamespacePublisher(withdrawn).has_value());
   });
+  // The participants detach on the worker before their relays go.
+  core->disarm();
+  exec_->drive();
 }
 
 // A replaced publication's late objects and done do not reach moq-fabric under the
