@@ -129,6 +129,8 @@ private:
 // The participant follows the request across executor hops. XCHECKs outside a participant's
 // request.
 const Participant& requestParticipant();
+// Null outside a participant's request.
+const Participant* findRequestParticipant();
 
 // The caller must already be in a per-request context.
 void attachParticipant(Participant participant);

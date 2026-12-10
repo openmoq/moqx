@@ -433,6 +433,9 @@ std::shared_ptr<Subscriber::PublishNamespaceHandle> MoqxRelay::doPublishNamespac
                   << ") has already published trackNamespace=" << pubNs.trackNamespace;
     dropSubscriptionsFrom(pubNs.trackNamespace, *replacedPublisher);
   }
+  if (!fromPeering) {
+    endFallbackSubscriptions(pubNs.trackNamespace);
+  }
   for (auto& [subscriber, info] : nsSubscribers) {
     reconcileAdvertisement(*nodePtr, *subscriber.info, info);
   }
@@ -498,6 +501,45 @@ void MoqxRelay::dropSubscriptionsFrom(const TrackNamespace& ns, SessionId sessio
   for (const auto& forwarder : pulledActive) {
     endReplacedTrack(forwarder);
   }
+}
+
+void MoqxRelay::endSubscriptions(
+    folly::FunctionRef<bool(const SubscriptionRegistry::EntryView&)> matches
+) {
+  // Ending a track can call back into the registry, so that waits until the iteration is over.
+  std::vector<ForwarderRef> ended;
+  registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
+    if (matches(e)) {
+      ended.push_back(e.forwarder);
+    }
+  });
+  if (ended.empty()) {
+    return;
+  }
+  for (const auto& forwarder : ended) {
+    registry_.postToHandle(forwarder.track().ftn, [](const auto& handle) {
+      handle->unsubscribe();
+    });
+  }
+  registry_.removeIf(matches);
+  for (const auto& forwarder : ended) {
+    XLOG(DBG1) << "Ending subscription to " << forwarder.track().ftn;
+    endReplacedTrack(forwarder);
+  }
+}
+
+void MoqxRelay::endFallbackSubscriptions(const TrackNamespace& ns) {
+  if (!peeringFallback_) {
+    return;
+  }
+  const auto fallback = peeringFallback_->info->sessionId;
+  endSubscriptions([&](const SubscriptionRegistry::EntryView& e) {
+    return !e.isPublish && e.ftn.trackNamespace.startsWith(ns) && e.upstream &&
+           e.upstream->sessionId == fallback &&
+           !namespaceTree_.hasRouteAlongPath(e.ftn.trackNamespace, fallback, [](const auto&) {
+             return true;
+           });
+  });
 }
 
 Subscriber::PublishNamespaceHandle::RequestUpdateResult MoqxRelay::updatePublishNamespace(
@@ -680,10 +722,10 @@ MoqxRelay::~MoqxRelay() {
   // The namespace tree, the tracks tree, and the peering fallback keep the
   // fabric participant alive. Dropping its ingress filters posts deletes and
   // subscriber resets onto other executors, and those resets hop back here.
-  // Drain them before this executor, and the delivery thread, are destroyed.
+  // Drain them before this executor is destroyed.
   std::vector<std::shared_ptr<FabricParticipant>> held;
   auto collect = [&](const Participant& participant) {
-    auto peering = std::dynamic_pointer_cast<FabricParticipant>(participant.subscriber);
+    auto peering = FabricParticipant::fromSubscriber(participant.subscriber);
     if (!peering) {
       return;
     }
@@ -711,7 +753,7 @@ MoqxRelay::~MoqxRelay() {
       collect(*peeringFallback_);
     }
     for (auto& peering : held) {
-      peering->releaseState(/*stopDelivery=*/false);
+      peering->releaseState();
     }
     registry_.removeIf([](const SubscriptionRegistry::EntryView&) { return true; });
     peeringFallback_.reset();
@@ -729,23 +771,6 @@ MoqxRelay::~MoqxRelay() {
   tlForwarders_.reset();
   if (relayEvb_) {
     drainEvb(relayEvb_);
-  }
-  auto stopDelivery = [&] {
-    for (auto& peering : held) {
-      // relay_.lock() fails during ~MoqxRelay, so drop this thread's forwarders
-      // here, while the delivery event base and this executor are both alive.
-      if (auto* evb = peering->publisherEvb()) {
-        evb->runInEventBaseThreadAndWait([this] { clearLocalForwarders(); });
-        evb->runInEventBaseThreadAndWait([] {});
-      }
-      peering->stopDeliveryThread();
-    }
-  };
-  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
-    relayEvb_->runInEventBaseThreadAndWait(std::move(stopDelivery));
-    relayEvb_->runInEventBaseThreadAndWait([] {});
-  } else {
-    stopDelivery();
   }
   held.clear();
   if (relayEvb_) {

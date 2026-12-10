@@ -8,7 +8,6 @@
 
 #include "MoqxRelayTestFixture.h"
 #include "MockClusterPeer.h"
-#include "fabric/FabricParticipant.h"
 
 namespace openmoq::moqx::test {
 
@@ -39,7 +38,6 @@ void TestMoQExecutor::drive() {
     return;
   }
   evb->loopOnce();
-  drainFabricDelivery();
   if (relayEvb_) {
     // flush our pending task to relay
     relayEvb_->runInEventBaseThreadAndWait([]() {});
@@ -47,7 +45,6 @@ void TestMoQExecutor::drive() {
     relayEvb_->runInEventBaseThreadAndWait([]() {});
     evb->loopOnce();
   }
-  drainFabricDelivery();
 }
 void TestMoQExecutor::driveSessionExecOnly() {
   if (auto* evb = getBackingEventBase()) {

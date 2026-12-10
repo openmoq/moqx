@@ -9,19 +9,16 @@
 #include "fabric/FabricAnnouncer.h"
 #include "relay/Participant.h"
 
-#include <atomic>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <tuple>
 #include <vector>
 
+#include <folly/Executor.h>
 #include <folly/Function.h>
 #include <folly/Try.h>
-#include <folly/io/async/ScopedEventBaseThread.h>
-#include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <moxygen/MoQConsumers.h>
 #include <moxygen/MoQTypes.h>
@@ -30,41 +27,43 @@ namespace openmoq::moqx {
 
 class MoqxRelay;
 
-// Runs queued local-forwarder ingress tasks. Tests call this from their executor pump.
-void drainFabricDelivery();
-
 // One participant for every peer. moq-fabric collapses peers into one subscribe
 // per track, so the relay sees a single publisher and a single subscriber.
-// Peer announces are published into the relay. Local publishes are announced
-// back out. A PUBLISH_NAMESPACE stays here: a matching local or peered subscribe
-// subscribes that track from the client that published the namespace. Objects
-// use the track consumers the relay already gives a client.
 //
-// announcer is kept alive until in-flight relay callbacks finish. Callbacks that
-// touch the relay run on the relay executor.
+// It reaches the relay the way a session does: every method runs on worker, an
+// I/O executor, and requests go through the relay's session filters. Peer
+// announces are published into the relay. Local publishes are announced back
+// out. A peer subscribe to a track without a PUBLISH subscribes through the relay.
 class FabricParticipant : public moxygen::Publisher,
                           public moxygen::Subscriber,
                           public moxygen::Publisher::NamespacePublishHandle,
                           public std::enable_shared_from_this<FabricParticipant> {
 public:
-  FabricParticipant(std::shared_ptr<FabricAnnouncer> announcer, std::shared_ptr<MoqxRelay> relay);
+  FabricParticipant(
+      std::shared_ptr<FabricAnnouncer> announcer,
+      std::shared_ptr<MoqxRelay> relay,
+      std::shared_ptr<folly::Executor> worker
+  );
   ~FabricParticipant();
 
+  // Queues fn on worker. Every other method here must run there.
+  void post(folly::Function<void()> fn);
+
   // Subscribes to the whole namespace and to every track, with forward=false.
-  // A later peer subscribe turns forwarding on for that track only.
   void attach();
   void detach();
-  bool ready() const { return ready_.load(std::memory_order_acquire); }
+  bool ready() const { return ready_; }
 
   std::shared_ptr<MoqxRelay> relay() const { return relay_.lock(); }
+
+  // The participant behind a Participant::subscriber, or null for anyone else.
+  static std::shared_ptr<FabricParticipant>
+  fromSubscriber(const std::shared_ptr<moxygen::Subscriber>& subscriber);
 
   void onNamespace(moxygen::TrackNamespace ns, bool withdrawn);
   void onTrack(moxygen::FullTrackName ftn, bool withdrawn);
   void onSubscribe(const moxygen::FullTrackName& ftn);
   void onUnsubscribe(const moxygen::FullTrackName& ftn);
-  // Queues fn on the local-forwarder publisher executor. fn is taken by value.
-  // False means it was not queued. The caller does not get fn back.
-  bool postPublisher(folly::Function<void()> fn);
 
   void deliverObject(const moxygen::FullTrackName& ftn, const FabricObject& object);
   // sessionId is the ingress peering session. streamId is unique only on that session.
@@ -88,11 +87,13 @@ public:
   void namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) override;
   void namespaceDoneMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) override;
 
+  // The relay asks for a track it routed here.
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,
       std::shared_ptr<moxygen::TrackConsumer> callback
   ) override;
 
+  // A local PUBLISH, delivered because of the subscribeTracks() in attach().
   PublishResult publish(
       moxygen::PublishRequest pub,
       std::shared_ptr<moxygen::SubscriptionHandle> handle
@@ -100,32 +101,21 @@ public:
 
 private:
   friend class MoqxRelay;
+  friend class FabricPullHandle;
+  friend class FabricEgressTrack;
+  friend class FabricEgressSubgroup;
 
   struct PeerNamespace {
     bool cancel{false};
     std::shared_ptr<PublishNamespaceHandle> handle;
   };
 
-  void prepare();
-  // Drops ingress consumers and subscriptions. The relay executor must still be
-  // alive: those consumers post their destruction there. stopDelivery is false
-  // when the caller still has to drain executors that the drop posts to.
-  void releaseState(bool stopDelivery = true);
-  folly::coro::Task<void> attachOnRelay();
-  // Egress setup for a local publish. Runs on relayExec_. False rejects the publish.
-  bool startEgress(
-      const moxygen::FullTrackName& ftn,
-      std::shared_ptr<moxygen::SubscriptionHandle> handle,
-      uint64_t generation
-  );
-  // PUBLISH_OK for a local publish. Read on relayExec_. rejected is set by the
-  // startEgress() call queued ahead of this read, or is null when there is none.
-  static folly::coro::Task<folly::Expected<moxygen::PublishOk, moxygen::PublishError>> egressReply(
-      std::weak_ptr<FabricParticipant> self,
-      moxygen::FullTrackName ftn,
-      moxygen::RequestID requestID,
-      std::shared_ptr<const bool> rejected
-  );
+  void releaseState();
+  Participant asParticipant();
+  // The relay's session filters. Null once the relay is gone.
+  std::shared_ptr<moxygen::Publisher> relayPublisher() const;
+  std::shared_ptr<moxygen::Subscriber> relaySubscriber() const;
+  folly::coro::Task<void> attachToRelay();
   folly::coro::Task<void> publishPeerNamespace(moxygen::TrackNamespace ns);
   folly::coro::Task<void> publishPeerTrack(moxygen::FullTrackName ftn);
   void withdrawPeerNamespace(const moxygen::TrackNamespace& ns);
@@ -134,41 +124,27 @@ private:
   // Closes subgroups for a track. The publish itself stays until dropPeerTrack.
   void closePeerIngressStreams(const moxygen::FullTrackName& ftn);
 
+  // Fabric subscribe for a track that a local subscriber or the injected publish wants.
   void pull(const moxygen::FullTrackName& ftn);
   void unpull(const moxygen::FullTrackName& ftn);
   void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);
-  // Subscribes ftn from the client that published a covering namespace.
-  void pullPublishedNamespace(const moxygen::TrackNamespace& ns);
-  // retry is set when a subscribe was rejected before the track existed.
-  void pullTrack(const moxygen::FullTrackName& ftn, bool retry = false);
-  void cancelNamespacePull(const moxygen::FullTrackName& ftn);
-  bool hasLocalSubscription(const moxygen::FullTrackName& ftn) const;
-  folly::coro::Task<void> subscribeNamespacePublisher(
-      moxygen::FullTrackName ftn,
-      uint64_t generation,
-      std::shared_ptr<moxygen::Publisher> publisher
-  );
-  void finishNamespacePull(
+  // Subscribes ftn through the relay when a peer wants it and no local PUBLISH carries it.
+  void subscribeThroughRelay(const moxygen::FullTrackName& ftn);
+  void cancelRelaySubscribe(const moxygen::FullTrackName& ftn);
+  folly::coro::Task<void> runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t generation);
+  bool relaySubscribeCurrent(const moxygen::FullTrackName& ftn, uint64_t generation) const;
+  void
+  deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, FabricObject object);
+  void endPulledSubgroup(
       const moxygen::FullTrackName& ftn,
-      uint64_t generation,
-      folly::Try<moxygen::Publisher::SubscribeResult> result
-  );
-  bool namespacePullCurrent(const moxygen::FullTrackName& ftn, uint64_t generation) const;
-  void postPulledObject(moxygen::FullTrackName ftn, uint64_t generation, FabricObject object);
-  void postPulledEnd(
-      moxygen::FullTrackName ftn,
       uint64_t generation,
       uint64_t group,
       uint64_t subgroup,
       bool reset
   );
-  void postPullFinished(moxygen::FullTrackName ftn, uint64_t generation);
-  void
-  deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, FabricObject object);
+  void finishRelaySubscribe(const moxygen::FullTrackName& ftn, uint64_t generation);
   // generation is the publication that is ending. A newer one keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
-  // Runs onLocalTrackDone on relayExec_.
-  void postLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
   void sendLocalObject(const moxygen::FullTrackName& ftn, FabricObject object);
   void endLocalSubgroup(
       const moxygen::FullTrackName& ftn,
@@ -180,6 +156,8 @@ private:
   announceNamespaceOnce(const moxygen::TrackNamespace& ns, bool fromSubscription, uint8_t encoding);
   // Draft of an announced namespace that covers ns. The longest match wins.
   std::optional<uint8_t> announcedEncoding(const moxygen::TrackNamespace& ns) const;
+  // Draft of the publisher whose request is running, when it is not this participant.
+  std::optional<uint8_t> requesterEncoding() const;
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
 
   template <typename T> void spawn(folly::coro::Task<T> task);
@@ -201,34 +179,16 @@ private:
   void
   retireIngressGeneration(const moxygen::FullTrackName& ftn, uint64_t group, uint64_t subgroup);
 
-  Participant asParticipant() const;
-
   std::shared_ptr<FabricAnnouncer> announcer() const { return announcer_.lock(); }
-
-  void runOnPublisher(folly::Function<void()> fn);
-  void startDeliveryThread();
-  void stopDeliveryThread();
-  folly::EventBase* publisherEvb() const { return deliveryEvb_.load(std::memory_order_acquire); }
-  bool onDeliveryThread() const {
-    auto* evb = publisherEvb();
-    return evb && evb->isInEventBaseThread();
-  }
 
   // Weak so a core that owns this participant can also be its announcer.
   std::weak_ptr<FabricAnnouncer> announcer_;
   std::weak_ptr<MoqxRelay> relay_;
-  // Local-forwarder mode writes ingress here, not on relayExec_.
-  // deliveryMu_ serializes starting and stopping the thread. postPublisher()
-  // reads deliveryEvb_ in an RCU read section and takes no lock.
-  std::mutex deliveryMu_;
-  std::unique_ptr<folly::ScopedEventBaseThread> deliveryThread_;
-  std::unique_ptr<moxygen::MoQFollyExecutorImpl> deliveryExec_;
-  std::atomic<folly::EventBase*> deliveryEvb_{nullptr};
+  std::shared_ptr<folly::Executor> worker_;
   std::shared_ptr<const ParticipantInfo> info_;
-  folly::Executor* executor_{nullptr};
-  std::atomic<bool> ready_{false};
+  bool crossExec_{false};
+  bool ready_{false};
   bool attached_{false};
-  // Set by releaseState(). Egress setup queued after that is rejected.
   bool released_{false};
   uint64_t nextRequest_{1};
 
@@ -237,6 +197,7 @@ private:
 
   std::map<moxygen::TrackNamespace, PeerNamespace> peerNamespaces_;
   std::map<moxygen::FullTrackName, std::shared_ptr<moxygen::TrackConsumer>> ingress_;
+  // Local subscribers the relay routed here.
   std::map<moxygen::FullTrackName, std::vector<std::shared_ptr<moxygen::TrackConsumer>>>
       pullConsumers_;
   // group, subgroup, and header options stay after the consumers are reset.
@@ -287,27 +248,20 @@ private:
   std::map<moxygen::FullTrackName, uint64_t> originated_;
   uint64_t nextOriginated_{1};
   std::set<moxygen::FullTrackName> pulled_;
-  // Peered subscribes that still want a track. Used to pull a PUBLISH_NAMESPACE client.
+  // Peered subscribes that still want a track.
   std::set<moxygen::FullTrackName> peerTracks_;
-  struct NamespacePull {
+  struct RelaySubscribe {
     bool cancel{false};
-    bool retried{false};
     uint64_t generation{0};
-    moxygen::SessionId publisher{};
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle;
   };
-  std::map<moxygen::FullTrackName, NamespacePull> namespacePulls_;
-  uint64_t nextPull_{1};
+  std::map<moxygen::FullTrackName, RelaySubscribe> relaySubscribes_;
+  uint64_t nextRelaySubscribe_{1};
 
   std::map<moxygen::FullTrackName, std::shared_ptr<moxygen::SubscriptionHandle>> egress_;
-  // Last forward flag a peer subscribe asked for. PUBLISH_OK is filled from this
-  // when the relay reads it, so a subscribe that arrived first is not cleared
-  // by a later forward=false ok.
-  std::map<moxygen::FullTrackName, bool> egressForward_;
   std::set<moxygen::FullTrackName> announcedTracks_;
   // Latest local publication of a track. An older publishDone must not withdraw it.
   std::map<moxygen::FullTrackName, uint64_t> localPublishGeneration_;
-  // Used only by publish(), on info_->executor.
   uint64_t nextLocalPublish_{1};
   struct AnnouncedNamespace {
     bool announced{false};
@@ -315,11 +269,9 @@ private:
     uint8_t encoding{0};
   };
   std::map<moxygen::TrackNamespace, AnnouncedNamespace> announcedNamespaces_;
-
-  friend class FabricIngressHandle;
-  friend class FabricPullHandle;
-  friend class FabricEgressTrack;
-  friend class FabricEgressSubgroup;
+  // namespaceDoneMsg withdraws one worker turn later, unless a replacement
+  // publisher's namespaceMsg arrives first.
+  std::set<moxygen::TrackNamespace> pendingNamespaceDone_;
 };
 
 } // namespace openmoq::moqx
