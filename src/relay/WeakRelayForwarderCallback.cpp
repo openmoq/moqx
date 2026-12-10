@@ -18,8 +18,12 @@ void WeakRelayForwarderCallback::onPublishDone(moxygen::MoQForwarder* forwarder)
   onPublishDone(forwarder->fullTrackName());
 }
 
-void WeakRelayForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
-  forwardChanged(forwarder->fullTrackName(), forwarder, forward);
+void WeakRelayForwarderCallback::forwardChanged(
+    moxygen::MoQForwarder* forwarder,
+    bool forward,
+    moxygen::MoQForwarder::LargestPromise largest
+) {
+  forwardChanged(forwarder->fullTrackName(), forwarder, forward, std::move(largest));
 }
 
 void WeakRelayForwarderCallback::newGroupRequested(
@@ -51,10 +55,11 @@ void WeakRelayForwarderCallback::onEmpty(
 void WeakRelayForwarderCallback::forwardChanged(
     const moxygen::FullTrackName& ftn,
     const moxygen::MoQForwarder* source,
-    bool forward
+    bool forward,
+    moxygen::MoQForwarder::LargestPromise largest
 ) {
   if (auto r = relay_.lock()) {
-    r->forwardChangedImpl(ftn, source, forward);
+    r->forwardChangedImpl(ftn, source, forward, std::move(largest));
   }
 }
 

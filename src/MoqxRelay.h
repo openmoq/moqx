@@ -365,7 +365,11 @@ private:
   // RelayIngestFilter calls onPublishDone(ftn). This callback stays empty so a
   // publish is not torn down twice.
   void onPublishDone(moxygen::MoQForwarder* /*forwarder*/) override {}
-  void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
+  void forwardChanged(
+      moxygen::MoQForwarder* forwarder,
+      bool forward,
+      moxygen::MoQForwarder::LargestPromise largest
+  ) override;
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override;
   void fillRequested(
       moxygen::MoQForwarder* forwarder,
@@ -385,12 +389,24 @@ private:
   void forwardChangedImpl(
       const moxygen::FullTrackName& ftn,
       const moxygen::MoQForwarder* source,
-      bool forward
+      bool forward,
+      moxygen::MoQForwarder::LargestPromise largest
   );
   void newGroupRequestedImpl(
       const moxygen::FullTrackName& ftn,
       const moxygen::MoQForwarder* source,
       uint64_t group
+  );
+
+  // Posts the Largest from a resume's REQUEST_UPDATE_OK to the cache on relayExec_.
+  folly::Function<void(moxygen::AbsoluteLocation)> cacheUpstreamLargestCallback(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source
+  );
+  void cacheUpstreamLargest(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      moxygen::AbsoluteLocation value
   );
 
   struct PreparedPublish {
