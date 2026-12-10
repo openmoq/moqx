@@ -14,18 +14,17 @@
 
 #include <folly/Function.h>
 #include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/hash/Hash.h>
 #include <moq/fabric/peer_manager.h>
 
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
-#include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -178,8 +177,7 @@ private:
   std::shared_ptr<FabricParticipant> makeParticipant(const std::shared_ptr<MoqxRelay>& relay);
   // One onNamespace/onTrack per source still announced.
   PeerReplay peerReplay() const;
-  // One draft is returned. Several remaining drafts cannot be
-  // chosen: peer data does not carry the source.
+  // The track's announced draft, or that of the longest announced namespace covering it.
   std::optional<uint8_t> encodingForPeer(const moxygen::FullTrackName& ftn) const;
 
   config::FabricConfig config_;
@@ -187,14 +185,17 @@ private:
     uint64_t hash{0};
     uint64_t group{0};
     uint64_t subgroup{0};
-    bool operator<(const StreamKey& other) const {
-      return std::tie(hash, group, subgroup) < std::tie(other.hash, other.group, other.subgroup);
-    }
+    bool operator==(const StreamKey&) const = default;
+    struct Hash {
+      size_t operator()(const StreamKey& k) const {
+        return folly::hash::hash_combine(k.hash, k.group, k.subgroup);
+      }
+    };
   };
   struct CallQueue {
     bool stopped{false};
     size_t queuedBytes{0};
-    std::set<StreamKey> resetSubgroups;
+    folly::F14FastSet<StreamKey, StreamKey::Hash> resetSubgroups;
   };
   mutable folly::Synchronized<CallQueue> calls_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> callExec_;
@@ -207,46 +208,53 @@ private:
   // Relays added before arm(). Their participants are made once the worker is known.
   std::vector<std::weak_ptr<MoqxRelay>> pendingRelays_;
   std::vector<std::shared_ptr<FabricParticipant>> participants_;
-  std::map<uint64_t, moxygen::FullTrackName> peerSubs_;
+  folly::F14FastMap<uint64_t, moxygen::FullTrackName> peerSubs_;
   // One fabric subscribe for a track, shared by every service that pulls it.
   // holders is the number of services that still want objects.
   struct TrackPull {
     moxygen::FullTrackName ftn;
     uint32_t holders{0};
   };
-  std::map<uint64_t, TrackPull> pulls_;
+  folly::F14FastMap<uint64_t, TrackPull> pulls_;
   // Local publications that have announced this track and not yet withdrawn it.
   // One service ending must not withdraw the track while another still publishes it.
-  std::map<moxygen::FullTrackName, uint32_t> localTrackPublications_;
-  std::map<moxygen::TrackNamespace, uint32_t> localNamespacePublications_;
-  // Drafts of peer sources that are still announced. A withdraw drops only that
-  // source's draft. The name stays while another source remains.
-  struct EncodingHold {
-    std::map<uint8_t, uint32_t> counts;
+  folly::F14FastMap<moxygen::FullTrackName, uint32_t, moxygen::FullTrackName::hash>
+      localTrackPublications_;
+  folly::F14FastMap<moxygen::TrackNamespace, uint32_t, moxygen::TrackNamespace::hash>
+      localNamespacePublications_;
+  // Peer announces of a name still in force, and the draft the latest one carried.
+  struct PeerSource {
+    uint32_t count{0};
+    uint8_t encoding{0};
   };
-  std::map<moxygen::FullTrackName, EncodingHold> peerTrackEncodings_;
-  std::map<moxygen::TrackNamespace, EncodingHold> peerNamespaceEncodings_;
+  folly::F14FastMap<moxygen::FullTrackName, PeerSource, moxygen::FullTrackName::hash> peerTracks_;
+  folly::F14FastMap<moxygen::TrackNamespace, PeerSource, moxygen::TrackNamespace::hash>
+      peerNamespaces_;
   // Namespaces peers have announced and not withdrawn, in announce order.
   std::vector<moxygen::TrackNamespace> activePeerNamespaces_;
-  std::map<StreamKey, std::unique_ptr<FabricSubgroupWriter>> writers_;
+  folly::F14FastMap<StreamKey, std::unique_ptr<FabricSubgroupWriter>, StreamKey::Hash> writers_;
   // A QUIC stream id is unique only on the ingress session that carries it.
   struct ReaderKey {
     uint64_t sessionId{0};
     uint64_t hash{0};
     uint64_t streamId{0};
-    bool operator<(const ReaderKey& other) const {
-      return std::tie(sessionId, hash, streamId) <
-             std::tie(other.sessionId, other.hash, other.streamId);
-    }
+    bool operator==(const ReaderKey&) const = default;
+    struct Hash {
+      size_t operator()(const ReaderKey& k) const {
+        return folly::hash::hash_combine(k.sessionId, k.hash, k.streamId);
+      }
+    };
   };
   struct IngressReader {
     std::unique_ptr<FabricStreamReader> parser;
     moxygen::FullTrackName ftn;
   };
-  std::map<ReaderKey, IngressReader> readers_;
+  // Node map: ingestStream holds an iterator while it calls into the participants.
+  using Readers = folly::F14NodeMap<ReaderKey, IngressReader, ReaderKey::Hash>;
+  Readers readers_;
   // Parses data on an open stream and passes its events to the participants.
   void ingestStream(
-      std::map<ReaderKey, IngressReader>::iterator reader,
+      Readers::iterator reader,
       uint64_t sessionId,
       uint64_t streamId,
       std::shared_ptr<const std::vector<uint8_t>> data
@@ -254,7 +262,7 @@ private:
   bool armed_{false};
   // Session ids that have reached connected. Empty means the next subgroup
   // object has to open a new stream: the previous one died with the session.
-  std::unordered_set<uint64_t> peerSessions_;
+  folly::F14FastSet<uint64_t> peerSessions_;
   bool restartStreams_{false};
 };
 
