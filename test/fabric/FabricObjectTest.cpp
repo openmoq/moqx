@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,44 @@ FabricObject sampleObject() {
   object.objectId = 4;
   object.payload = {'h', 'i'};
   return object;
+}
+
+// One object on a subgroup stream, written with moxygen's writer for header
+// bits and statuses FabricSubgroupWriter never sends.
+std::vector<uint8_t>
+rawSubgroup(bool endOfGroup, moxygen::ObjectStatus status, const std::string& payload) {
+  moxygen::MoQFrameWriter raw;
+  raw.initializeVersion(moxygen::kVersionDraft18);
+  moxygen::ObjectHeader header;
+  header.group = 9;
+  header.subgroup = 2;
+  header.id = 4;
+  header.priority = 6;
+  header.status = status;
+  header.length = payload.size();
+  moxygen::SubgroupOptions options;
+  options.hasExtensions = true;
+  options.subgroupIDFormat = moxygen::SubgroupIDFormat::Present;
+  options.hasEndOfGroup = endOfGroup;
+  const auto streamType = moxygen::getSubgroupStreamType(
+      moxygen::kVersionDraft18,
+      moxygen::SubgroupIDFormat::Present,
+      true,
+      endOfGroup,
+      true,
+      false
+  );
+  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
+  EXPECT_TRUE(raw.writeSubgroupHeader(queue, moxygen::TrackAlias(42), header, options));
+  moxygen::Payload body = payload.empty() ? nullptr : folly::IOBuf::copyBuffer(payload);
+  EXPECT_TRUE(raw.writeStreamObject(queue, streamType, header, std::move(body), false));
+  auto buf = queue.move();
+  auto bytes = buf->coalesce();
+  return {bytes.begin(), bytes.end()};
+}
+
+bool feed(FabricStreamReader& reader, const std::vector<uint8_t>& bytes, bool endOfStream) {
+  return reader.ingest(bytes.data(), bytes.size(), endOfStream);
 }
 
 } // namespace
@@ -48,7 +87,7 @@ TEST(FabricObjectTest, SubgroupRoundTrip) {
   EXPECT_EQ(events[0].object.subgroup, 2u);
   EXPECT_EQ(events[0].object.priority, 6);
   EXPECT_TRUE(events[0].options.hasExtensions);
-  EXPECT_TRUE(events[0].options.beginsWithFirstObject);
+  EXPECT_FALSE(events[0].options.beginsWithFirstObject);
   EXPECT_EQ(events[1].kind, FabricStreamReader::Event::Kind::Object);
   EXPECT_EQ(events[1].object.objectId, 4u);
   EXPECT_EQ(events[1].object.payload, firstObject.payload);
@@ -85,9 +124,11 @@ TEST(FabricObjectTest, RejectedWriteEndsSubgroup) {
   auto oversized = sampleObject();
   oversized.objectId = 7;
   oversized.payload.assign(kMaxFabricPayload, std::uint8_t{1});
-  oversized.extensions.insertMutableExtension(
-      moxygen::Extension(1, folly::IOBuf::copyBuffer(std::string(8192, 'x')))
-  );
+  for (uint64_t type = 1; type <= 15; type += 2) {
+    oversized.extensions.insertMutableExtension(
+        moxygen::Extension(type, folly::IOBuf::copyBuffer(std::string(1000, 'x')))
+    );
+  }
   EXPECT_FALSE(writer.write(oversized, false).has_value());
 
   auto next = sampleObject();
@@ -120,41 +161,162 @@ TEST(FabricObjectTest, SubgroupFinIsNotEndOfGroup) {
   EXPECT_FALSE(events[0].options.hasEndOfGroup);
   EXPECT_TRUE(events[1].fin);
   EXPECT_FALSE(events[1].object.lastInGroup);
+  EXPECT_FALSE(events.back().object.lastInGroup);
 
-  moxygen::MoQFrameWriter raw;
-  raw.initializeVersion(moxygen::kVersionDraft18);
-  moxygen::ObjectHeader header;
-  header.group = 9;
-  header.subgroup = 2;
-  header.id = 4;
-  header.priority = 6;
-  header.length = 2;
-  moxygen::SubgroupOptions options;
-  options.hasExtensions = true;
-  options.subgroupIDFormat = moxygen::SubgroupIDFormat::Present;
-  options.hasEndOfGroup = true;
-  options.beginsWithFirstObject = true;
-  const auto streamType = moxygen::getSubgroupStreamType(
-      moxygen::kVersionDraft18,
-      moxygen::SubgroupIDFormat::Present,
-      true,
-      true,
-      true,
-      true
-  );
-  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
-  ASSERT_TRUE(raw.writeSubgroupHeader(queue, moxygen::TrackAlias(42), header, options));
-  auto payload = folly::IOBuf::copyBuffer("hi");
-  ASSERT_TRUE(raw.writeStreamObject(queue, streamType, header, std::move(payload), false));
-  auto endOfGroupBuf = queue.move();
-  auto endOfGroup = endOfGroupBuf->coalesce();
+  auto endOfGroup = rawSubgroup(true, moxygen::ObjectStatus::NORMAL, "hi");
   FabricStreamReader endReader(moxygen::kVersionDraft18);
-  ASSERT_TRUE(endReader.ingest(endOfGroup.data(), endOfGroup.size(), true));
+  ASSERT_TRUE(feed(endReader, endOfGroup, true));
   events = endReader.take();
   ASSERT_GE(events.size(), 2u);
   EXPECT_TRUE(events[0].options.hasEndOfGroup);
   EXPECT_TRUE(events[1].fin);
   EXPECT_TRUE(events[1].object.lastInGroup);
+}
+
+TEST(FabricObjectTest, EndOfGroupSurvivesSplitDelivery) {
+  const auto bytes = rawSubgroup(true, moxygen::ObjectStatus::NORMAL, "hi");
+  const std::vector<uint8_t> head(bytes.begin(), bytes.end() - 1);
+  const std::vector<uint8_t> tail(bytes.end() - 1, bytes.end());
+
+  // The last payload byte arrives with the FIN, then separately before an empty FIN.
+  for (const bool separateFin : {false, true}) {
+    FabricStreamReader reader(moxygen::kVersionDraft18);
+    ASSERT_TRUE(feed(reader, head, false));
+    ASSERT_TRUE(feed(reader, tail, !separateFin));
+    if (separateFin) {
+      ASSERT_TRUE(reader.ingest(nullptr, 0, true));
+    }
+    auto events = reader.take();
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[1].object.payload, (std::vector<uint8_t>{'h', 'i'}));
+    EXPECT_EQ(events[2].kind, FabricStreamReader::Event::Kind::End);
+    EXPECT_TRUE(events[2].object.lastInGroup);
+  }
+
+  FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+  auto plain = writer.write(sampleObject(), true);
+  ASSERT_TRUE(plain.has_value());
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(feed(reader, *plain, false));
+  ASSERT_TRUE(reader.ingest(nullptr, 0, true));
+  auto events = reader.take();
+  ASSERT_EQ(events.size(), 3u);
+  EXPECT_EQ(events[2].kind, FabricStreamReader::Event::Kind::End);
+  EXPECT_FALSE(events[2].object.lastInGroup);
+}
+
+TEST(FabricObjectTest, RejectsFinInsideObject) {
+  FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+  auto bytes = writer.write(sampleObject(), true);
+  ASSERT_TRUE(bytes.has_value());
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(reader.ingest(bytes->data(), bytes->size() - 1, false));
+  EXPECT_FALSE(reader.ingest(nullptr, 0, true));
+  EXPECT_TRUE(reader.failed());
+
+  FabricStreamReader complete(moxygen::kVersionDraft18);
+  ASSERT_TRUE(feed(complete, *bytes, false));
+  EXPECT_TRUE(complete.ingest(nullptr, 0, true));
+}
+
+TEST(FabricObjectTest, RejectsReservedStreamStatus) {
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  EXPECT_FALSE(feed(reader, rawSubgroup(false, moxygen::ObjectStatus{1}, ""), false));
+
+  FabricStreamReader endOfGroup(moxygen::kVersionDraft18);
+  EXPECT_TRUE(feed(endOfGroup, rawSubgroup(false, moxygen::ObjectStatus::END_OF_GROUP, ""), false));
+}
+
+TEST(FabricObjectTest, ReadsChunksLargerThanOneFrame) {
+  FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+  auto first = sampleObject();
+  first.payload.assign(600 * 1024, std::uint8_t{1});
+  auto second = first;
+  second.objectId = 5;
+  second.payload.assign(600 * 1024, std::uint8_t{2});
+  auto firstBytes = writer.write(first, true);
+  auto secondBytes = writer.write(second, false);
+  ASSERT_TRUE(firstBytes.has_value());
+  ASSERT_TRUE(secondBytes.has_value());
+  auto chunk = std::make_shared<std::vector<uint8_t>>(*firstBytes);
+  chunk->insert(chunk->end(), secondBytes->begin(), secondBytes->end());
+
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(reader.ingest(chunk, true));
+  auto events = reader.take();
+  ASSERT_EQ(events.size(), 4u);
+  EXPECT_EQ(events[1].object.payload, first.payload);
+  EXPECT_EQ(events[2].object.payload, second.payload);
+  EXPECT_EQ(events[3].kind, FabricStreamReader::Event::Kind::End);
+
+  FabricStreamReader copied(moxygen::kVersionDraft18);
+  ASSERT_TRUE(feed(copied, *chunk, true));
+  EXPECT_EQ(copied.take().size(), 4u);
+}
+
+TEST(FabricObjectTest, ContinuationMustMatchSubgroup) {
+  FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+  ASSERT_TRUE(writer.write(sampleObject(), true).has_value());
+  auto same = sampleObject();
+  same.objectId = 5;
+  EXPECT_TRUE(writer.write(same, false).has_value());
+
+  auto otherGroup = sampleObject();
+  otherGroup.objectId = 6;
+  otherGroup.group = 10;
+  EXPECT_FALSE(writer.write(otherGroup, false).has_value());
+
+  ASSERT_TRUE(writer.write(sampleObject(), true).has_value());
+  auto otherPriority = sampleObject();
+  otherPriority.objectId = 6;
+  otherPriority.priority = 9;
+  EXPECT_FALSE(writer.write(otherPriority, false).has_value());
+  EXPECT_TRUE(writer.write(otherPriority, true).has_value());
+}
+
+TEST(FabricObjectTest, EncodesOnlyWhatTheParserAccepts) {
+  auto endOfGroup = sampleObject();
+  endOfGroup.status = static_cast<uint8_t>(moxygen::ObjectStatus::END_OF_GROUP);
+  endOfGroup.payload.clear();
+  FabricSubgroupWriter bare(42, moxygen::kVersionDraft18);
+  EXPECT_TRUE(bare.write(endOfGroup, true).has_value());
+  EXPECT_TRUE(encodeFabricDatagram(42, endOfGroup, moxygen::kVersionDraft18).has_value());
+
+  endOfGroup.extensions.insertMutableExtension(moxygen::Extension(2, 7));
+  FabricSubgroupWriter withProperty(42, moxygen::kVersionDraft18);
+  EXPECT_FALSE(withProperty.write(endOfGroup, true).has_value());
+  EXPECT_FALSE(encodeFabricDatagram(42, endOfGroup, moxygen::kVersionDraft18).has_value());
+
+  for (const size_t size : {size_t{1024}, size_t{1025}}) {
+    auto object = sampleObject();
+    object.extensions.insertMutableExtension(
+        moxygen::Extension(1, folly::IOBuf::copyBuffer(std::string(size, 'x')))
+    );
+    FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+    auto stream = writer.write(object, true);
+    auto datagram = encodeFabricDatagram(42, object, moxygen::kVersionDraft18);
+    EXPECT_EQ(stream.has_value(), size == 1024);
+    EXPECT_EQ(datagram.has_value(), size == 1024);
+    if (datagram) {
+      auto decoded =
+          decodeFabricDatagram(datagram->data(), datagram->size(), moxygen::kVersionDraft18);
+      ASSERT_TRUE(decoded.has_value());
+      EXPECT_EQ(decoded->extensions.size(), 1u);
+    }
+  }
+
+  auto immutable = sampleObject();
+  immutable.extensions = moxygen::Extensions(
+      {},
+      {moxygen::Extension(1, folly::IOBuf::copyBuffer(std::string(1024, 'x')))}
+  );
+  EXPECT_FALSE(encodeFabricDatagram(42, immutable, moxygen::kVersionDraft18).has_value());
+
+  auto empty = sampleObject();
+  empty.payload.clear();
+  EXPECT_TRUE(encodeFabricDatagram(42, empty, moxygen::kVersionDraft18).has_value());
+  empty.lastInGroup = true;
+  EXPECT_FALSE(encodeFabricDatagram(42, empty, moxygen::kVersionDraft18).has_value());
 }
 
 TEST(FabricObjectTest, DatagramRoundTrip) {

@@ -9,15 +9,58 @@
 #include <folly/io/Cursor.h>
 #include <folly/io/IOBufQueue.h>
 
+#include <algorithm>
+
 namespace openmoq::moqx {
 namespace {
 
 constexpr size_t kMaxFrameBytes = kMaxFabricPayload + 4096;
+// moxygen's parser rejects anything larger; its writer does not check.
+constexpr size_t kMaxExtensionBytes = 1024;
+constexpr size_t kMaxExtensionBlockBytes = 64 * 1024;
 
 bool validStatus(uint8_t status) {
   return status == static_cast<uint8_t>(moxygen::ObjectStatus::NORMAL) ||
          status == static_cast<uint8_t>(moxygen::ObjectStatus::END_OF_GROUP) ||
          status == static_cast<uint8_t>(moxygen::ObjectStatus::END_OF_TRACK);
+}
+
+size_t extensionBytes(
+    const moxygen::MoQFrameWriter& writer,
+    const moxygen::Extensions& extensions,
+    bool& error
+) {
+  folly::IOBufQueue scratch{folly::IOBufQueue::cacheChainLength()};
+  size_t size = 0;
+  writer.writeExtensions(scratch, extensions, size, error, false);
+  return size;
+}
+
+// Whether the encoding of this object is one the reader accepts.
+bool encodable(const moxygen::MoQFrameWriter& writer, const FabricObject& object) {
+  if (object.payload.size() > kMaxFabricPayload || !validStatus(object.status)) {
+    return false;
+  }
+  if (object.extensions.empty()) {
+    return true;
+  }
+  if (object.status != static_cast<uint8_t>(moxygen::ObjectStatus::NORMAL)) {
+    return false;
+  }
+  for (const auto& ext : object.extensions.getMutableExtensions()) {
+    if (ext.isOddType() && ext.arrayValue &&
+        ext.arrayValue->computeChainDataLength() > kMaxExtensionBytes) {
+      return false;
+    }
+  }
+  bool error = false;
+  const auto& immutable = object.extensions.getImmutableExtensions();
+  // The immutable extensions travel as the value of one extension.
+  if (!immutable.empty() &&
+      extensionBytes(writer, moxygen::Extensions(immutable, {}), error) > kMaxExtensionBytes) {
+    return false;
+  }
+  return extensionBytes(writer, object.extensions, error) <= kMaxExtensionBlockBytes && !error;
 }
 
 moxygen::ObjectHeader headerFrom(const FabricObject& object) {
@@ -68,7 +111,7 @@ moxygen::StreamType subgroupStreamType(uint64_t version, const moxygen::ObjectHe
       true,
       false,
       header.priority.has_value(),
-      true
+      false
   );
 }
 
@@ -99,7 +142,12 @@ FabricSubgroupWriter::write(const FabricObject& object, bool start) {
 }
 
 std::optional<std::vector<uint8_t>> FabricSubgroupWriter::encode(const FabricObject& object) {
-  if (object.payload.size() > kMaxFabricPayload || !validStatus(object.status)) {
+  if (!encodable(writer_, object)) {
+    return std::nullopt;
+  }
+  // Only the subgroup header carries these, so a later object must match it.
+  if (started_ &&
+      (object.group != group_ || object.subgroup != subgroup_ || object.priority != priority_)) {
     return std::nullopt;
   }
   folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
@@ -109,12 +157,17 @@ std::optional<std::vector<uint8_t>> FabricSubgroupWriter::encode(const FabricObj
     options.hasExtensions = true;
     options.subgroupIDFormat = moxygen::SubgroupIDFormat::Present;
     options.hasEndOfGroup = false;
-    options.beginsWithFirstObject = true;
+    // A stream can start mid-subgroup, and the writer does not know where the
+    // original publisher began it.
+    options.beginsWithFirstObject = false;
     options.priorityPresent = header.priority.has_value();
     streamType_ = subgroupStreamType(version_, header);
     if (!writer_.writeSubgroupHeader(queue, moxygen::TrackAlias(alias_), header, options)) {
       return std::nullopt;
     }
+    group_ = object.group;
+    subgroup_ = object.subgroup;
+    priority_ = object.priority;
     started_ = true;
   }
 
@@ -130,12 +183,17 @@ std::optional<std::vector<uint8_t>> FabricSubgroupWriter::encode(const FabricObj
 
 std::optional<std::vector<uint8_t>>
 encodeFabricDatagram(uint64_t trackAlias, const FabricObject& object, uint64_t version) {
-  if (object.payload.size() > kMaxFabricPayload || !validStatus(object.status)) {
+  moxygen::MoQFrameWriter writer;
+  writer.initializeVersion(version);
+  if (!encodable(writer, object)) {
+    return std::nullopt;
+  }
+  // An empty object goes out as a status datagram, which has no END_OF_GROUP bit.
+  if (object.lastInGroup && object.payload.empty() &&
+      object.status == static_cast<uint8_t>(moxygen::ObjectStatus::NORMAL)) {
     return std::nullopt;
   }
   folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
-  moxygen::MoQFrameWriter writer;
-  writer.initializeVersion(version);
   auto header = headerFrom(object);
   moxygen::Payload payload;
   if (header.status == moxygen::ObjectStatus::NORMAL && !object.payload.empty()) {
@@ -158,7 +216,7 @@ FabricStreamReader::FabricStreamReader(uint64_t version) : codec_(this) {
 }
 
 bool FabricStreamReader::ingest(const uint8_t* data, size_t size, bool endOfStream) {
-  if (size > kMaxFrameBytes || (size > 0 && data == nullptr)) {
+  if (size > 0 && data == nullptr) {
     failed_ = true;
     return false;
   }
@@ -190,15 +248,21 @@ bool FabricStreamReader::ingest(
 }
 
 bool FabricStreamReader::ingest(std::unique_ptr<folly::IOBuf> buf, bool endOfStream) {
-  if (failed_ || buf->computeChainDataLength() > kMaxFrameBytes) {
-    failed_ = true;
+  if (failed_) {
     return false;
   }
-  auto result = codec_.onIngress(std::move(buf), endOfStream);
-  if (result == moxygen::MoQCodec::ParseResult::ERROR_TERMINATE || failed_) {
-    failed_ = true;
-    return false;
-  }
+  // A chunk can hold many objects. Slicing it bounds what the codec takes per call.
+  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
+  queue.append(std::move(buf));
+  do {
+    const size_t sliceBytes = std::min(queue.chainLength(), kMaxFrameBytes);
+    auto slice = sliceBytes == 0 ? std::make_unique<folly::IOBuf>() : queue.split(sliceBytes);
+    auto result = codec_.onIngress(std::move(slice), endOfStream && queue.empty());
+    if (result == moxygen::MoQCodec::ParseResult::ERROR_TERMINATE || failed_) {
+      failed_ = true;
+      return false;
+    }
+  } while (!queue.empty());
   return true;
 }
 
@@ -296,6 +360,10 @@ moxygen::MoQCodec::ParseResult FabricStreamReader::onObjectStatus(
     std::optional<uint8_t> priority,
     moxygen::ObjectStatus status
 ) {
+  if (!validStatus(static_cast<uint8_t>(status))) {
+    failed_ = true;
+    return moxygen::MoQCodec::ParseResult::ERROR_TERMINATE;
+  }
   const bool fin = status == moxygen::ObjectStatus::END_OF_GROUP ||
                    status == moxygen::ObjectStatus::END_OF_TRACK;
   Event event;
@@ -329,9 +397,17 @@ moxygen::MoQCodec::ParseResult FabricStreamReader::onEndOfRange(uint64_t, uint64
 }
 
 void FabricStreamReader::onEndOfStream() {
+  if (pendingActive_) {
+    failed_ = true;
+    return;
+  }
   Event event;
   event.kind = Event::Kind::End;
   event.fin = true;
+  event.object.group = group_;
+  event.object.subgroup = subgroup_;
+  event.object.priority = priority_;
+  event.object.lastInGroup = options_.hasEndOfGroup;
   events_.push_back(std::move(event));
 }
 

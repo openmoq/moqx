@@ -49,7 +49,8 @@ struct FabricObject {
 // Writes one subgroup stream the way MoQFrameWriter writes it for a client.
 // The first write emits the subgroup header and the first object. Later writes
 // emit only the next object, with the object id delta the client session uses.
-// A failed write ends the subgroup: later writes fail until one passes start.
+// Later objects must keep the first one's group, subgroup and priority. A
+// failed write ends the subgroup: later writes fail until one passes start.
 class FabricSubgroupWriter {
 public:
   FabricSubgroupWriter(uint64_t trackAlias, uint64_t version);
@@ -63,6 +64,9 @@ private:
   uint64_t version_;
   moxygen::MoQFrameWriter writer_;
   moxygen::StreamType streamType_{moxygen::StreamType::SUBGROUP_HEADER_SG};
+  uint64_t group_{0};
+  uint64_t subgroup_{0};
+  uint8_t priority_{0};
   bool started_{false};
 };
 
@@ -70,6 +74,8 @@ std::optional<std::vector<uint8_t>>
 encodeFabricDatagram(uint64_t trackAlias, const FabricObject& object, uint64_t version);
 
 // Parses one peering subgroup stream with the client session's object codec.
+// The End event's object.lastInGroup says the stream's last object ended its
+// group. An Object event knows this only when the FIN arrived with it.
 class FabricStreamReader : public moxygen::MoQObjectStreamCodec::ObjectCallback {
 public:
   struct Event {
