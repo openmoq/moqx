@@ -190,6 +190,10 @@ Merges the sync PR if CI passed. Deletes the branch after merge.
 Deploys a specific image tag to a named instance. Handles TLS cert
 provisioning/renewal via Route53, health check verification, Slack notification.
 
+Both this workflow and the `ci main` deploy run compose from a copy of `docker/` in
+`~/moqx-relay` on the host, not from the runner's workspace: other jobs on the runner
+check out over the workspace, which deletes `.env` and replaces the files the relay mounts.
+
 Reserved instances:
 - `moqx-main` — CI auto-deploy target (updated automatically by `ci main`)
 

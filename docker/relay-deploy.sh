@@ -2,12 +2,14 @@
 # Shared relay deploy core — used by both ci-main (auto-deploy on main) and
 # deploy-relay (manual workflow_dispatch), so the two never drift.
 #
-# Writes docker/.env, (re)creates the relay — plus the stats stack when
-# ENABLE_STATS=true — and runs a health check. Cert/DNS/GHCR-login and any
-# restart-only or image-tag logic stay in the calling workflow.
+# Copies docker/ to RELAY_DIR, writes its .env, (re)creates the relay — plus the
+# stats stack when ENABLE_STATS=true — and runs a health check. Cert/DNS/GHCR-login
+# and any restart-only or image-tag logic stay in the calling workflow.
 #
 # Inputs (env vars):
 #   DOMAIN            (required) relay hostname / cert name
+#   RELAY_DIR         (default ~/moqx-relay) where compose runs from, outside the
+#                     runner's workspace
 #   RELAY_PORT        (default 4433)
 #   ADMIN_PORT        (default 8000)
 #   MOQX_LOGGING      (optional) folly XLOG config; empty = baseline INFO
@@ -29,6 +31,16 @@
 #   CRASH_SLACK_WEBHOOK_URL (optional) Slack webhook for new crash issues
 set -euo pipefail
 cd "$(dirname "$0")"        # docker/
+
+# Other jobs check out over the workspace, deleting .env and replacing the files
+# the containers mount, so compose runs from a copy.
+RELAY_DIR="${RELAY_DIR:-$HOME/moqx-relay}"
+mkdir -p "$RELAY_DIR/docker" "$RELAY_DIR/tools"
+if ! [ "$PWD" -ef "$RELAY_DIR/docker" ]; then
+  cp -a ./. "$RELAY_DIR/docker/"
+  cp -a ../tools/metrics-dashboard.html "$RELAY_DIR/tools/"
+fi
+cd "$RELAY_DIR/docker"
 
 RELAY_PORT="${RELAY_PORT:-4433}"
 ADMIN_PORT="${ADMIN_PORT:-8000}"
