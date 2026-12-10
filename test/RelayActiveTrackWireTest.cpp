@@ -21,6 +21,7 @@
 #include <chrono>
 #include <map>
 #include <thread>
+#include <vector>
 
 using namespace moxygen;
 
@@ -156,6 +157,8 @@ protected:
     return participant_;
   }
   std::shared_ptr<Subscriber> createServerSubscribeHandler() override { return participant_; }
+
+  std::vector<folly::EventBase*> evbsToDrain() override { return {relayThread_.getEventBase()}; }
 
   void SetUp() override {
     relayExec_ = std::make_shared<MoQFollyExecutorImpl>(relayThread_.getEventBase());
@@ -403,7 +406,7 @@ TEST_P(RelayActiveTrackWireTest, Forward0ActivePublishStartsForAnExistingTracksS
 // A paused SUBSCRIBE pulls an announced active track with FORWARD=1, and the relay neither pauses
 // nor unsubscribes it when that subscriber leaves. A track that is not active is pulled paused and
 // unsubscribed.
-TEST_P(RelayActiveTrackWireTest, PausedSubscribePullsAnActiveTrackThatOutlivesIt) {
+TEST_P(RelayActiveTrackWireTest, PausedSubscriberPullsActiveTrack) {
   auto upstream = std::make_shared<UpstreamPublisher>();
   auto publisher = connect(upstream);
   publishNamespace(*publisher);
