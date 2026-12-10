@@ -67,6 +67,7 @@ public:
   void disarm();
 
   std::optional<fabric::FabricStatus> status() const;
+  PeerAdminResult execute(PeerAdminOp op);
   std::vector<PeerLink> links() const;
 
   void announceNamespace(const moxygen::TrackNamespace& ns) override;

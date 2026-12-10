@@ -7,6 +7,7 @@
 #include "fabric/FabricBackend.h"
 
 #include "MoqxRelay.h"
+#include "config/PeerEndpoint.h"
 #include "relay/PlainRouteCodec.h"
 
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
@@ -20,6 +21,7 @@
 namespace openmoq::moqx {
 namespace {
 
+constexpr size_t kMaxPeerTokenBytes = 300;
 // A peer name that is larger than this is dropped rather than copied into relay state.
 constexpr size_t kMaxNameElements = 64;
 constexpr size_t kMaxNameBytes = 4096;
@@ -103,6 +105,17 @@ fabric::PeerInfo toPeerInfo(const moq::fabric::PeerSnapshot& peer) {
   return info;
 }
 
+fabric::PeerCommandResult toCommand(const moq::fabric::PeerAdminResult& result) {
+  return fabric::PeerCommandResult{
+      .ok = result.ok,
+      .host = result.host,
+      .port = result.port,
+      .metric = result.metric,
+      .action = result.action,
+      .message = result.message
+  };
+}
+
 moq::fabric::Config libraryConfig(const config::FabricConfig& config) {
   moq::fabric::Config library;
   library.node_id = config.nodeId;
@@ -183,6 +196,26 @@ std::optional<uint64_t> moqtVersion(uint8_t encoding) {
   default:
     return std::nullopt;
   }
+}
+
+folly::Expected<config::PeerEndpoint, std::string> parsePeerToken(std::string_view peer) {
+  if (peer.size() > kMaxPeerTokenBytes) {
+    return folly::makeUnexpected(std::string("peer is too long"));
+  }
+  return config::parsePeerEndpoint(peer);
+}
+
+PeerAdminResult::Error errorFor(const fabric::PeerCommandResult& result) {
+  if (result.ok) {
+    return PeerAdminResult::Error::None;
+  }
+  if (result.message.find("does not exist") != std::string::npos) {
+    return PeerAdminResult::Error::NotFound;
+  }
+  if (result.message.find("duplicate") != std::string::npos) {
+    return PeerAdminResult::Error::Duplicate;
+  }
+  return PeerAdminResult::Error::Invalid;
 }
 
 PeerLink::State linkState(std::string_view status) {
@@ -541,6 +574,60 @@ std::optional<fabric::FabricStatus> FabricCore::status() const {
     return std::nullopt;
   }
   return out;
+}
+
+PeerAdminResult FabricCore::execute(PeerAdminOp op) {
+  auto parsed = parsePeerToken(op.peer);
+  if (!parsed) {
+    return PeerAdminResult{
+        .error = PeerAdminResult::Error::Invalid,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "peer must be host:port: " + parsed.error()
+    };
+  }
+  if (op.kind == PeerAdminOp::Kind::SetMetric && !op.metric) {
+    return PeerAdminResult{
+        .error = PeerAdminResult::Error::Invalid,
+        .peer = std::move(op.peer),
+        .message = "metric is required"
+    };
+  }
+  fabric::PeerCommandResult result;
+  const bool ran = runAndWait([&](moq::fabric::PeerManager& manager) {
+    const auto& [host, port] = *parsed;
+    switch (op.kind) {
+    case PeerAdminOp::Kind::Add:
+      result = toCommand(manager.AddPeer(host, port, op.metric));
+      break;
+    case PeerAdminOp::Kind::Remove:
+      result = toCommand(manager.RemovePeer(host, port));
+      break;
+    case PeerAdminOp::Kind::Restart:
+      result = toCommand(manager.RestartPeer(host, port));
+      break;
+    case PeerAdminOp::Kind::SetMetric:
+      result = toCommand(manager.SetPeerMetric(host, port, *op.metric));
+      break;
+    }
+  });
+  if (!ran) {
+    return PeerAdminResult{
+        .error = PeerAdminResult::Error::Invalid,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "moq-fabric is not running"
+    };
+  }
+  const auto& host = result.host.empty() ? parsed->host : result.host;
+  const auto port = result.port == 0 ? parsed->port : result.port;
+  return PeerAdminResult{
+      .error = errorFor(result),
+      .peer = moqPeerToken(host, port),
+      .metric = result.metric ? result.metric : op.metric,
+      .message = std::move(result.message),
+      .action = std::move(result.action)
+  };
 }
 
 std::vector<PeerLink> FabricCore::links() const {
@@ -1207,12 +1294,7 @@ folly::coro::Task<void> FabricBackend::visitPeers(PeerVisitor& visitor) const {
 }
 
 folly::coro::Task<PeerAdminResult> FabricBackend::executePeerAdminOp(PeerAdminOp op) {
-  co_return PeerAdminResult{
-      .error = PeerAdminResult::Error::Unsupported,
-      .peer = std::move(op.peer),
-      .metric = op.metric,
-      .message = "moq-fabric peer commands are not available"
-  };
+  co_return core_->execute(std::move(op));
 }
 
 } // namespace openmoq::moqx
