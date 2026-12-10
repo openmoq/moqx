@@ -162,6 +162,7 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/ExecBoundTest.cpp
     relay/RouteCodecTest.cpp
     relay/SessionParticipantTest.cpp
+    fabric/FabricObjectTest.cpp
   LIBS
     moqx_core
     moqx_cache
