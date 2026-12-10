@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
 #include <vector>
 
 using namespace openmoq::moqx;
@@ -72,6 +73,88 @@ TEST(FabricObjectTest, SubgroupRoundTrip) {
   EXPECT_EQ(events[0].object.subgroup, 0u);
   EXPECT_EQ(events[0].options.subgroupIDFormat, moxygen::SubgroupIDFormat::Zero);
   EXPECT_EQ(events[1].object.objectId, 1u);
+}
+
+TEST(FabricObjectTest, RejectedWriteEndsSubgroup) {
+  FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+  auto first = sampleObject();
+  auto firstBytes = writer.write(first, true);
+  ASSERT_TRUE(firstBytes.has_value());
+
+  // The payload fits the cap, but the extensions push the frame past it.
+  auto oversized = sampleObject();
+  oversized.objectId = 7;
+  oversized.payload.assign(kMaxFabricPayload, std::uint8_t{1});
+  oversized.extensions.insertMutableExtension(
+      moxygen::Extension(1, folly::IOBuf::copyBuffer(std::string(8192, 'x')))
+  );
+  EXPECT_FALSE(writer.write(oversized, false).has_value());
+
+  auto next = sampleObject();
+  next.objectId = 10;
+  EXPECT_FALSE(writer.write(next, false).has_value());
+
+  auto restart = writer.write(next, true);
+  ASSERT_TRUE(restart.has_value());
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(reader.ingest(restart->data(), restart->size(), false));
+  auto events = reader.take();
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events[1].object.objectId, 10u);
+
+  // A rejected start leaves no subgroup to continue.
+  auto badStart = sampleObject();
+  badStart.status = 1;
+  EXPECT_FALSE(writer.write(badStart, true).has_value());
+  EXPECT_FALSE(writer.write(next, false).has_value());
+}
+
+TEST(FabricObjectTest, SubgroupFinIsNotEndOfGroup) {
+  FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+  auto bytes = writer.write(sampleObject(), true);
+  ASSERT_TRUE(bytes.has_value());
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(reader.ingest(bytes->data(), bytes->size(), true));
+  auto events = reader.take();
+  ASSERT_GE(events.size(), 2u);
+  EXPECT_FALSE(events[0].options.hasEndOfGroup);
+  EXPECT_TRUE(events[1].fin);
+  EXPECT_FALSE(events[1].object.lastInGroup);
+
+  moxygen::MoQFrameWriter raw;
+  raw.initializeVersion(moxygen::kVersionDraft18);
+  moxygen::ObjectHeader header;
+  header.group = 9;
+  header.subgroup = 2;
+  header.id = 4;
+  header.priority = 6;
+  header.length = 2;
+  moxygen::SubgroupOptions options;
+  options.hasExtensions = true;
+  options.subgroupIDFormat = moxygen::SubgroupIDFormat::Present;
+  options.hasEndOfGroup = true;
+  options.beginsWithFirstObject = true;
+  const auto streamType = moxygen::getSubgroupStreamType(
+      moxygen::kVersionDraft18,
+      moxygen::SubgroupIDFormat::Present,
+      true,
+      true,
+      true,
+      true
+  );
+  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
+  ASSERT_TRUE(raw.writeSubgroupHeader(queue, moxygen::TrackAlias(42), header, options));
+  auto payload = folly::IOBuf::copyBuffer("hi");
+  ASSERT_TRUE(raw.writeStreamObject(queue, streamType, header, std::move(payload), false));
+  auto endOfGroupBuf = queue.move();
+  auto endOfGroup = endOfGroupBuf->coalesce();
+  FabricStreamReader endReader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(endReader.ingest(endOfGroup.data(), endOfGroup.size(), true));
+  events = endReader.take();
+  ASSERT_GE(events.size(), 2u);
+  EXPECT_TRUE(events[0].options.hasEndOfGroup);
+  EXPECT_TRUE(events[1].fin);
+  EXPECT_TRUE(events[1].object.lastInGroup);
 }
 
 TEST(FabricObjectTest, DatagramRoundTrip) {

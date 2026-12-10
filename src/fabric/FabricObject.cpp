@@ -81,9 +81,6 @@ FabricSubgroupWriter::FabricSubgroupWriter(uint64_t trackAlias, uint64_t version
 
 std::optional<std::vector<uint8_t>>
 FabricSubgroupWriter::write(const FabricObject& object, bool start) {
-  if (object.payload.size() > kMaxFabricPayload || !validStatus(object.status)) {
-    return std::nullopt;
-  }
   if (start) {
     writer_ = moxygen::MoQFrameWriter{};
     writer_.initializeVersion(version_);
@@ -92,7 +89,19 @@ FabricSubgroupWriter::write(const FabricObject& object, bool start) {
   if (!started_ && !start) {
     return std::nullopt;
   }
+  auto bytes = encode(object);
+  if (!bytes) {
+    // The writer may already hold this object's id as the base for the next
+    // delta, and the reader never saw it.
+    started_ = false;
+  }
+  return bytes;
+}
 
+std::optional<std::vector<uint8_t>> FabricSubgroupWriter::encode(const FabricObject& object) {
+  if (object.payload.size() > kMaxFabricPayload || !validStatus(object.status)) {
+    return std::nullopt;
+  }
   folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
   auto header = headerFrom(object);
   if (!started_) {
@@ -237,7 +246,7 @@ bool FabricStreamReader::appendPayload(const moxygen::Payload& payload) {
 
 void FabricStreamReader::finishObject(bool fin) {
   pending_.datagram = false;
-  pending_.lastInGroup = fin;
+  pending_.lastInGroup = fin && options_.hasEndOfGroup;
   pending_.group = group_;
   pending_.subgroup = subgroup_;
   pending_.priority = priority_;

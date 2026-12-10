@@ -49,6 +49,7 @@ struct FabricObject {
 // Writes one subgroup stream the way MoQFrameWriter writes it for a client.
 // The first write emits the subgroup header and the first object. Later writes
 // emit only the next object, with the object id delta the client session uses.
+// A failed write ends the subgroup: later writes fail until one passes start.
 class FabricSubgroupWriter {
 public:
   FabricSubgroupWriter(uint64_t trackAlias, uint64_t version);
@@ -56,6 +57,8 @@ public:
   std::optional<std::vector<uint8_t>> write(const FabricObject& object, bool start);
 
 private:
+  std::optional<std::vector<uint8_t>> encode(const FabricObject& object);
+
   uint64_t alias_;
   uint64_t version_;
   moxygen::MoQFrameWriter writer_;
