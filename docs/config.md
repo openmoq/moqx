@@ -1154,7 +1154,8 @@ drain:
 | `drain.timeout_ms` | `5000` | How long open sessions may stay, at most `86400000` (1 day). `0` makes a signal stop the relay at once, without GOAWAY, and makes `timeout_ms` required in `POST /drain`. |
 
 The field is static: a change requires a restart. A signal drains without a destination; only
-[`POST /drain`](#drain-endpoint) can name one.
+[`POST /drain`](#drain-endpoint) can name one. A service that is already draining to a destination
+when the signal arrives keeps sending new clients there until the relay stops.
 
 ### What clients see
 
@@ -1168,9 +1169,10 @@ The field is static: a change requires a restart. A signal drains without a dest
   namespace, closes as soon as the GOAWAY is delivered.
 - **New requests on an open session** get `GOING_AWAY`, or `INTERNAL_ERROR` on draft 16, which has
   no such code.
-- **Deadline:** a session that is still open after `timeout_ms` is closed with `GOAWAY_TIMEOUT`. On
-  draft 18 and later the GOAWAY carries a timeout: the time left on the drain for a session that was
-  open, or 2 s for a new session that is redirected.
+- **Deadline:** a session that still has open requests after `timeout_ms` is closed with
+  `GOAWAY_TIMEOUT`. One that is only waiting for the client to acknowledge the GOAWAY is closed with
+  `NO_ERROR`. On draft 18 and later the GOAWAY carries a timeout: the time left on the drain for a
+  session that was open, or 2 s for a new session that is redirected.
 - **`picoquic` listeners:** the relay cannot tell when a client has received data on this stack, so a
   session without open requests usually closes before its GOAWAY arrives. New clients are then
   refused rather than redirected. Open subscribers do get the GOAWAY.
@@ -1204,7 +1206,7 @@ returns the status of every service:
 | `state` | `accepting`, `draining`, or `drained` once `sessions` reaches 0. |
 | `sessions` | How many of the sessions that were open when the drain started are still open. |
 | `remaining_ms` | Time until the deadline. |
-| `forced` | Sessions closed by the deadline. |
+| `forced` | Sessions closed by the deadline, with either code. |
 
 Repeating a request changes nothing and returns the current status. After `SIGTERM` during a drain,
 draining ends within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a later

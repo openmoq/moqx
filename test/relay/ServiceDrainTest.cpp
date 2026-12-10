@@ -10,6 +10,7 @@
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/executors/InlineExecutor.h>
+#include <folly/executors/TimedDrivableExecutor.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
@@ -198,16 +199,19 @@ TEST_F(ServiceDrainTest, WaitsForAStuckThread) {
   auto open = arrive(io2_).first;
   folly::Baton<> release;
   io2_.evb->runInEventBaseThread([&] { release.wait(); });
+  folly::TimedDrivableExecutor mainExec;
   auto begun = folly::coro::co_withExecutor(
-                   &folly::InlineExecutor::instance(),
+                   &mainExec,
                    drain_->begin({io1_.evb, io2_.evb}, {.timeout = 60s, .policy = nullptr})
   )
                    .start();
+  mainExec.drain();
   run(io1_, [] {});
   EXPECT_EQ(arrive(io1_).second, Admission::Refuse);
+  mainExec.drain();
   EXPECT_FALSE(begun.isReady());
   release.post();
-  std::move(begun).get(10s);
+  std::move(begun).via(&mainExec).getVia(&mainExec, 10s);
   EXPECT_EQ(open->goaways.size(), 1u);
   end(io2_, open);
 }

@@ -11,7 +11,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
-#include <folly/executors/InlineExecutor.h>
+#include <folly/executors/TimedDrivableExecutor.h>
 #include <folly/futures/Future.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
@@ -990,12 +990,20 @@ protected:
     return folly::coro::blockingWait(ctx_.drain(std::move(service), std::move(request)));
   }
 
+  // Returns once both services are draining. They begin in turn.
   folly::SemiFuture<folly::Unit> drainForShutdown(DrainRequest request = drainRequest()) {
-    return folly::coro::co_withExecutor(
-               &folly::InlineExecutor::instance(),
-               ctx_.drainForShutdown(std::move(request))
-    )
-        .start();
+    auto done =
+        folly::coro::co_withExecutor(&main_, ctx_.drainForShutdown(std::move(request))).start();
+    main_.drain();
+    for (int service = 0; service < 2; ++service) {
+      io_.getEventBase()->runInEventBaseThreadAndWait([] {});
+      main_.drain();
+    }
+    return done;
+  }
+
+  void finish(folly::SemiFuture<folly::Unit> done) {
+    std::move(done).via(&main_).getVia(&main_, std::chrono::seconds(5));
   }
 
   std::vector<ServiceDrain::State> states() {
@@ -1008,6 +1016,7 @@ protected:
 
   using State = ServiceDrain::State;
 
+  folly::TimedDrivableExecutor main_;
   folly::ScopedEventBaseThread io_;
   folly::ScopedEventBaseThread worker_;
   std::shared_ptr<MoQExecutor> exec_ = std::make_shared<MoQFollyExecutorImpl>(io_.getEventBase());
@@ -1066,9 +1075,10 @@ TEST_F(MoqxRelayContextDrainTest, ShutdownDrainCompletesWithTheLastSession) {
   auto b = open("b.example.com");
   auto done = drainForShutdown();
   end(a);
+  main_.drain();
   EXPECT_FALSE(done.isReady());
   end(b);
-  std::move(done).get(std::chrono::seconds(5));
+  finish(std::move(done));
   EXPECT_THAT(states(), ElementsAre(State::Drained, State::Drained));
 }
 
@@ -1079,7 +1089,7 @@ TEST_F(MoqxRelayContextDrainTest, ShutdownWaitsForAnEarlierDrain) {
   EXPECT_EQ(a->goaways.size(), 1u);
   EXPECT_FALSE(done.isReady());
   end(a);
-  std::move(done).get(std::chrono::seconds(5));
+  finish(std::move(done));
 }
 
 TEST_F(MoqxRelayContextDrainTest, NoServiceIsAddedWhileTheRelayDrains) {
