@@ -107,14 +107,21 @@ std::shared_ptr<folly::Executor> sessionWorker(const std::shared_ptr<TestMoQExec
   return std::shared_ptr<folly::Executor>(exec, static_cast<folly::DrivableExecutor*>(exec.get()));
 }
 
+// The participant is detached at teardown, before the relay goes, as FabricBackend::stop does.
 std::shared_ptr<FabricParticipant> makeFabricParticipant(
     const std::shared_ptr<MoqxRelay>& relay,
     std::shared_ptr<RecordingAnnouncer> announcer,
-    const std::shared_ptr<TestMoQExecutor>& exec
+    const std::shared_ptr<TestMoQExecutor>& exec,
+    std::vector<folly::Function<void()>>& teardowns
 ) {
   auto participant =
       std::make_shared<FabricParticipant>(std::move(announcer), relay, sessionWorker(exec));
   participant->attach();
+  teardowns.emplace_back([weak = std::weak_ptr<FabricParticipant>(participant)] {
+    if (auto participant = weak.lock()) {
+      participant->detach();
+    }
+  });
   return participant;
 }
 
@@ -137,7 +144,7 @@ void deliverPeerObject(
 
 TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto first = createMockSession();
   auto second = createMockSession();
@@ -192,7 +199,7 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
 // replacement's name.
 TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto publish = [&](RequestID id) {
     PublishRequest pub;
@@ -224,7 +231,7 @@ TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
 // A replacement publish resets the subgroups that the old one left open, before it sends.
 TEST_P(MoQRelayTest, FabricReplacementResetsOpenSubgroups) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto publish = [&](RequestID id) {
     PublishRequest pub;
@@ -255,7 +262,7 @@ TEST_P(MoQRelayTest, FabricReplacementResetsOpenSubgroups) {
 // leaving a gap that ends with FIN.
 TEST_P(MoQRelayTest, FabricOversizedObjectResetsItsSubgroup) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   PublishRequest pub;
   pub.fullTrackName = kTestTrackName;
@@ -283,7 +290,7 @@ TEST_P(MoQRelayTest, FabricOversizedObjectResetsItsSubgroup) {
 // injection does not block a local publisher that later publishes the track.
 TEST_P(MoQRelayTest, FabricLocalPublishAfterRejectedInjection) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   ASSERT_TRUE(driveUntil([&] {
@@ -319,7 +326,7 @@ TEST_P(MoQRelayTest, FabricLocalPublishAfterRejectedInjection) {
 // subscriber still receives objects.
 TEST_P(MoQRelayTest, FabricLaterSubscriberJoinsAPulledTrack) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   ASSERT_TRUE(driveUntil([&] {
@@ -388,7 +395,7 @@ TEST_P(MoQRelayTest, FabricAttachBackfillsPastTheMatchLimit) {
   driveIfMultiThread();
 
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   EXPECT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(announcer->mu);
@@ -410,7 +417,7 @@ TEST_P(MoQRelayTest, FabricAttachBackfillsPastTheMatchLimit) {
 // After a pause, only the newer of two open streams for the same subgroup opens again.
 TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto consumer = createMockConsumer();
   int begins = 0;
@@ -481,7 +488,7 @@ TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
 // Detaching from a running relay ends the injected track there.
 TEST_P(MoQRelayTest, FabricDetachEndsInjectedTrack) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onTrack(kTestTrackName, false);
   auto injected = [&] {
@@ -500,7 +507,7 @@ TEST_P(MoQRelayTest, FabricDetachEndsInjectedTrack) {
 
 TEST_P(MoQRelayTest, FabricReplacementPublishKeepsTrackAnnouncement) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto session = createMockSession();
   doPublishNamespace(session, kTestNamespace);
@@ -551,7 +558,7 @@ TEST_P(MoQRelayTest, FabricReplacementPublishKeepsTrackAnnouncement) {
 
 TEST_P(MoQRelayTest, FabricInjectsNamespaceAndTrack) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
 
   peering->onNamespace(kTestNamespace, false);
@@ -592,7 +599,7 @@ TEST_P(MoQRelayTest, FabricInjectsNamespaceAndTrack) {
 // Publishing one track does not claim the rest of its namespace.
 TEST_P(MoQRelayTest, FabricPeerTrackDoesNotPublishNamespace) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onTrack(kTestTrackName, false);
   ASSERT_TRUE(driveUntil([&] {
@@ -612,7 +619,7 @@ TEST_P(MoQRelayTest, FabricPeerTrackDoesNotPublishNamespace) {
 // must not remove the namespace or the track the new publish is using.
 TEST_P(MoQRelayTest, FabricAnnounceBeforeWithdrawKeepsTrack) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   peering->onTrack(kTestTrackName, false);
@@ -690,7 +697,7 @@ TEST_P(MoQRelayTest, FabricAnnounceBeforeWithdrawKeepsTrack) {
 // not tear the pull down.
 TEST_P(MoQRelayTest, FabricSubscribeBeforeTrackInjectPulls) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   ASSERT_TRUE(driveUntil([&] {
@@ -747,7 +754,7 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforeTrackInjectPulls) {
 // A pull that PUBLISH_OK started ends when the last local subscriber leaves.
 TEST_P(MoQRelayTest, FabricInjectedPullEndsWhenSubscribersLeave) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto subscriber = createMockSession();
   setupPublishSucceeds(subscriber);
@@ -769,7 +776,7 @@ TEST_P(MoQRelayTest, FabricInjectedPullEndsWhenSubscribersLeave) {
 // A replaced subscription's late unsubscribe leaves its replacement pulling.
 TEST_P(MoQRelayTest, FabricReplacedSubscribeUnsubscribeKeepsReplacement) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto first = createMockConsumer();
   auto second = createMockConsumer();
@@ -794,7 +801,7 @@ TEST_P(MoQRelayTest, FabricReplacedSubscribeUnsubscribeKeepsReplacement) {
 // Detaching ends the participant's pulls, so peers stop sending those tracks here.
 TEST_P(MoQRelayTest, FabricDetachUnpulls) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto request = makeSubscribeRequest(RequestID(1));
   auto handle = folly::coro::blockingWait(peering->subscribe(request, createMockConsumer()));
@@ -810,7 +817,7 @@ TEST_P(MoQRelayTest, FabricDetachUnpulls) {
 // A shorter local namespace ending leaves a subscribe that a longer one still serves.
 TEST_P(MoQRelayTest, FabricNamespaceDoneKeepsSubscribeUnderLongerNamespace) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   TrackNamespace inner = kTestNamespace;
   inner.trackNamespace.push_back("inner");
@@ -859,7 +866,7 @@ TEST_P(MoQRelayTest, FabricAnnouncesNamesPublishedBeforeAttach) {
   driveIfMultiThread();
 
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(announcer->mu);
@@ -872,7 +879,7 @@ TEST_P(MoQRelayTest, FabricAnnouncesNamesPublishedBeforeAttach) {
 // to pull immediately, and the later announce must not drop that pull.
 TEST_P(MoQRelayTest, FabricSubscribeBeforeAnnouncePulls) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
 
   auto subscriber = createMockSession();
@@ -901,7 +908,7 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforeAnnouncePulls) {
 // track from the client. A track outside the namespace does not.
 TEST_P(MoQRelayTest, FabricNamespaceSubscribePullsPublisher) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto session = createMockSession();
   std::atomic<int> pulls{0};
@@ -930,7 +937,7 @@ TEST_P(MoQRelayTest, FabricNamespaceSubscribePullsPublisher) {
 // PUBLISH_NAMESPACE subscribes the matching track from that client.
 TEST_P(MoQRelayTest, FabricSubscribeBeforeNamespacePullsPublisher) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onSubscribe(kTestTrackName);
 
@@ -956,7 +963,7 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforeNamespacePullsPublisher) {
 // subscription ends and the subscriber's next SUBSCRIBE reaches the local publisher.
 TEST_P(MoQRelayTest, FabricLocalPublisherEndsFallbackSubscription) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
 
   auto subscriber = createMockSession();
@@ -1000,7 +1007,7 @@ TEST_P(MoQRelayTest, FabricLocalPublisherEndsFallbackSubscription) {
 
 TEST_P(MoQRelayTest, FabricSendsObjectsToSubscribedPeer) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto session = createMockSession();
   allowPublisherSubscribe(*session);
@@ -1038,7 +1045,7 @@ TEST_P(MoQRelayTest, FabricSendsObjectsToSubscribedPeer) {
 // subscribe has to send REQUEST_UPDATE forward=true or it never writes objects.
 TEST_P(MoQRelayTest, FabricSubscribeResumesPausedPublisher) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto session = createMockSession();
   allowPublisherSubscribe(*session);
@@ -1062,7 +1069,7 @@ TEST_P(MoQRelayTest, FabricSubscribeResumesPausedPublisher) {
 // has to carry forward=1, which the relay applies as a request update.
 TEST_P(MoQRelayTest, FabricSubscribeBeforePublisherResumes) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onSubscribe(kTestTrackName);
 
@@ -1087,7 +1094,7 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforePublisherResumes) {
 // publisher then keeps sending after the last peer subscriber has left.
 TEST_P(MoQRelayTest, FabricUnsubscribePausesPublisher) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto session = createMockSession();
   allowPublisherSubscribe(*session);
@@ -1130,7 +1137,7 @@ TEST_P(MoQRelayTest, FabricUnsubscribePausesPublisher) {
 // after the last peering subscriber leaves.
 TEST_P(MoQRelayTest, FabricUnsubscribeKeepsForwardingClient) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto session = createMockSession();
   allowPublisherSubscribe(*session);
@@ -1173,7 +1180,7 @@ TEST_P(MoQRelayTest, FabricUnsubscribeKeepsForwardingClient) {
 
 TEST_P(MoQRelayTest, FabricDeliversObjectsToLocalSubscriber) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   peering->onTrack(kTestTrackName, false);
@@ -1252,7 +1259,7 @@ TEST_P(MoQRelayTest, FabricDeliversObjectsToLocalSubscriber) {
 // reset that subgroup, so the next object has to open it again.
 TEST_P(MoQRelayTest, FabricResubscribeReceivesOpenSubgroup) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   peering->onTrack(kTestTrackName, false);
@@ -1357,7 +1364,7 @@ TEST_P(MoQRelayTest, FabricResubscribeReceivesOpenSubgroup) {
 // arriving on the previous stream must not open the subgroup over the new one.
 TEST_P(MoQRelayTest, FabricOldStreamDoesNotResetNewSubgroup) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   peering->onTrack(kTestTrackName, false);
@@ -1454,7 +1461,7 @@ TEST_P(MoQRelayTest, FabricOldStreamDoesNotResetNewSubgroup) {
 // and a second copy resets the first consumer.
 TEST_P(MoQRelayTest, FabricStreamIdIsScopedToSession) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   peering->onTrack(kTestTrackName, false);
@@ -1586,7 +1593,7 @@ TEST_P(MoQRelayTest, FabricStreamIdIsScopedToSession) {
 // subgroup must not hide forward=0, or the peered publisher keeps sending.
 TEST_P(MoQRelayTest, FabricOpenSubgroupDisconnectUnpulls) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   peering->onNamespace(kTestNamespace, false);
   peering->onTrack(kTestTrackName, false);

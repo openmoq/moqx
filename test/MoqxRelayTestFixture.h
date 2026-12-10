@@ -107,6 +107,9 @@ protected:
   void SetUp() override;
   void TearDown() override;
 
+  // Run first in TearDown, before the relay is released.
+  std::vector<folly::Function<void()>> teardowns_;
+
   std::shared_ptr<MockMoQSession> createMockSession(uint64_t version = kVersionDraft16);
   // A session whose executor is some other iothread, for tests that split publisher and
   // subscriber across threads.

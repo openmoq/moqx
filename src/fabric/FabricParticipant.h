@@ -56,6 +56,7 @@ public:
   void attach();
   void detach();
   bool ready() const { return ready_; }
+  bool released() const { return released_; }
 
   std::shared_ptr<MoqxRelay> relay() const { return relay_.lock(); }
 
