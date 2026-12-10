@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <functional>
+#include <thread>
 
 using namespace moxygen;
 using namespace openmoq::moqx;
@@ -221,18 +222,24 @@ TEST_F(ServiceDrainTest, RepeatedBeginChangesNothing) {
   end(io1_, session);
 }
 
-// The session closes itself when the GOAWAY's timeout runs out, and the drain counts that close.
+// At the deadline a session closes itself, with GOAWAY_TIMEOUT if it has requests open and
+// NO_ERROR if it only waits for acks. Both count as forced.
 TEST_F(ServiceDrainTest, CountsSessionsClosedAtTheDeadline) {
-  auto stays = arrive(io1_).first;
+  auto withRequests = arrive(io1_).first;
+  auto flushing = arrive(io1_).first;
   auto leaves = arrive(io2_).first;
   begin(200ms);
-  ASSERT_EQ(stays->goaways.size(), 1u);
-  EXPECT_LE(stays->goaways[0].timeout, 200u);
+  ASSERT_EQ(withRequests->goaways.size(), 1u);
+  EXPECT_LE(withRequests->goaways[0].timeout, 200u);
   end(io2_, leaves);
-  run(io1_, [&] { stays->close(SessionCloseErrorCode::GOAWAY_TIMEOUT); });
-  end(io1_, stays);
-  EXPECT_EQ(status().state, State::Drained);
+  run(io1_, [&] { withRequests->close(SessionCloseErrorCode::GOAWAY_TIMEOUT); });
+  end(io1_, withRequests);
   EXPECT_EQ(status().forced, 1u);
+  std::this_thread::sleep_for(250ms);
+  run(io1_, [&] { flushing->close(SessionCloseErrorCode::NO_ERROR); });
+  end(io1_, flushing);
+  EXPECT_EQ(status().state, State::Drained);
+  EXPECT_EQ(status().forced, 2u);
 }
 
 TEST_F(ServiceDrainTest, PolicyChoosesPerSession) {

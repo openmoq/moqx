@@ -76,6 +76,7 @@ ServiceDrain::beginOnThread(std::shared_ptr<DrainPolicy> policy, Clock::time_poi
   // First, so that a session arriving during a yield below is new.
   local.draining = true;
   local.policy = std::move(policy);
+  local.deadline = deadline;
   auto drained = local.drained.getSemiFuture();
 
   const auto sessions = sessionsOnThread();
@@ -196,8 +197,11 @@ void ServiceDrain::onSessionEnd(MoqxRelaySession& session) {
   if (local.sessions.erase(&session) == 0 || !local.draining) {
     return;
   }
+  // At the deadline the session closes itself: GOAWAY_TIMEOUT with requests open, NO_ERROR while
+  // it waits for acks.
   const auto& result = session.getCloseResult();
-  if (result && result->error == moxygen::SessionCloseErrorCode::GOAWAY_TIMEOUT) {
+  if ((result && result->error == moxygen::SessionCloseErrorCode::GOAWAY_TIMEOUT) ||
+      Clock::now() >= local.deadline) {
     ++local.forced;
   }
   maybeDrained(local);

@@ -84,6 +84,7 @@ private:
     folly::F14FastSet<MoqxRelaySession*> sessions; // from admit() to onSessionEnd()
     bool draining{false};
     std::shared_ptr<DrainPolicy> policy;
+    Clock::time_point deadline;
     size_t forced{0};
     folly::Promise<folly::Unit> drained; // once sessions is empty after the switch
   };

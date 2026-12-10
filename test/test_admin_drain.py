@@ -145,7 +145,7 @@ def run(h):
         actor.proc.send_signal(signal.SIGSTOP)
     h.expect_drain("B", service="default", timeout_ms=500)
     h.wait_drain("B", "default", state="drained", sessions=0)
-    # Closing the publisher can end the subscriber's request, so it closes normally.
+    # The frozen publisher's connection can fail before the deadline, which is not forced.
     h.expect_drain_status("B", "default", "forced", "ge", 1)
     h.expect_drain_status("B", "default", "forced", "le", 2)
     for actor in stuck:
