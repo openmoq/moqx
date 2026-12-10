@@ -139,6 +139,11 @@ jobs:
           if [[ "$DOMAIN" != *.* ]]; then
             DOMAIN="${DOMAIN}.ci.openmoq.org"
           fi
+          # Route53 also accepts escapes and extra dots; allow only plain names.
+          if [[ ! "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+            echo "::error::$DOMAIN is not a plain host name"
+            exit 1
+          fi
           # The DNS step points DOMAIN at this runner.
           case "${{ inputs.host }}:$DOMAIN" in
             moqx-001:moqx-main.ci.openmoq.org|moqx-main:moqx-001.ci.openmoq.org)
