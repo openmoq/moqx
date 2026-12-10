@@ -202,7 +202,10 @@ jobs:
           CRASH_SLACK_WEBHOOK_URL: ${{ secrets.OMOQ_SLACK_WEBHOOK_URL }}
         run: |
           if [ "$RESTART_ONLY" = "true" ]; then
+            # The copy relay-deploy.sh runs compose from.
+            if [ -d "$HOME/moqx-relay/docker" ]; then cd "$HOME/moqx-relay/docker"; fi
             echo "==> Restarting relay..."
+            since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
             docker compose restart moqx
             for i in $(seq 1 30); do
               curl -sf "http://127.0.0.1:${ADMIN_PORT}/info" >/dev/null 2>&1 && break
@@ -210,6 +213,15 @@ jobs:
               [ "$i" -eq 30 ] && { echo "::error::relay did not respond after restart"; docker compose logs moqx; exit 1; }
             done
             echo "==> Relay restarted: $(curl -sf http://127.0.0.1:${ADMIN_PORT}/info)"
+            # Time from SIGTERM to exit, exit code, and the relay's log from the stop.
+            read -r stop_ms rc until < <(docker events --since "$since" --until "$(date +%s.%N)" \
+              --filter container=moqx --filter event=kill --filter event=die \
+              --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "exitCode"}}' |
+              awk '$2 == "kill" && !t { t = $1 } $2 == "die" { printf "%s %s %.3f\n", (t ? int(($1 - t) / 1e6) : "?"), $3, $1 / 1e9 + 0.05; exit }') || true
+            echo "==> Relay stopped in ${stop_ms:-?} ms, exit code ${rc:-?}. Its log from the stop:"
+            [ -z "${until:-}" ] || docker logs --since "$since" --until "$until" moqx 2>&1 |
+              awk '/Received signal/ { on = 1 } on && n++ < 20'
+            [ "${rc:-}" != 137 ] || echo "::warning::Relay was killed at the end of stop_grace_period"
             exit 0
           fi
 
