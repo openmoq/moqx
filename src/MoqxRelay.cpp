@@ -1581,8 +1581,7 @@ private:
 
 namespace {
 
-// Records ingested objects for one subgroup; the group ID is fixed at
-// beginSubgroup, so only the object ID varies per call.
+// Records ingested objects for one subgroup. The group id is fixed at beginSubgroup.
 class RelayIngestSubgroupFilter : public moxygen::SubgroupConsumerFilter {
 public:
   RelayIngestSubgroupFilter(
