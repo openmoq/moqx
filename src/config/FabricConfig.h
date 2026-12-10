@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -15,6 +16,14 @@
 // Certificate and key values are filesystem paths. The private key is never
 // copied into this struct.
 namespace openmoq::moqx::config {
+
+inline constexpr uint16_t kFabricDefaultListenPort = 33434;
+inline constexpr uint64_t kFabricDefaultNodeMetric = 100;
+inline constexpr uint32_t kFabricDefaultObjectTtlMs = 5000;
+inline constexpr uint64_t kFabricDefaultCheckIntervalMs = 5000;
+inline constexpr uint64_t kFabricMinCheckIntervalMs = 2000;
+inline constexpr uint32_t kFabricDefaultInitQueueSize = 5000;
+inline constexpr size_t kFabricMaxPeers = 128;
 
 enum class FabricNodeType { Via, Edge, Stub };
 
@@ -34,13 +43,13 @@ struct FabricPeer {
 struct FabricConfig {
   std::string nodeId;
   FabricNodeType nodeType{FabricNodeType::Edge};
-  uint64_t nodeMetric{100};
-  uint16_t listenPort{33434};
+  uint64_t nodeMetric{kFabricDefaultNodeMetric};
+  uint16_t listenPort{kFabricDefaultListenPort};
   std::vector<FabricPeer> peers;
   FabricTlsConfig tls;
-  uint32_t objectTtlMs{5000};
-  uint64_t checkIntervalMs{5000};
-  uint32_t initQueueSize{5000};
+  uint32_t objectTtlMs{kFabricDefaultObjectTtlMs};
+  uint64_t checkIntervalMs{kFabricDefaultCheckIntervalMs};
+  uint32_t initQueueSize{kFabricDefaultInitQueueSize};
   bool debug{false};
   bool operator==(const FabricConfig&) const = default;
 };

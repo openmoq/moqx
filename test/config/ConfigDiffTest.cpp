@@ -193,10 +193,9 @@ TEST(PlanReload, GlobalChangeIsIgnored) {
   EXPECT_THAT(paths(planReload(makeCandidate(baseConfig()), candidate)), ElementsAre("threads"));
 }
 
-TEST(PlanReload, PeeringChangeRequiresRestart) {
+TEST(PlanReload, SwitchingClusterToFabricRequiresRestart) {
   auto candidate = makeCandidate(baseConfig());
   candidate.config.cluster.reset();
-  candidate.config.peeringMethod = PeeringMethod::Fabric;
   candidate.config.fabric = FabricConfig{};
 
   EXPECT_THAT(
@@ -208,17 +207,15 @@ TEST(PlanReload, PeeringChangeRequiresRestart) {
 TEST(PlanReload, GeneratedFabricNodeIdIsNotReported) {
   auto current = makeCandidate(baseConfig());
   current.relayIdGenerated = true;
-  current.config.peeringMethod = PeeringMethod::Fabric;
-  FabricConfig peering{};
-  peering.nodeId = current.config.relayID;
-  current.config.fabric = peering;
+  FabricConfig fabric{};
+  fabric.nodeId = current.config.relayID;
+  current.config.fabric = fabric;
 
   auto candidate = makeCandidate(baseConfig());
   candidate.relayIdGenerated = true;
   candidate.config.relayID = "other-generated";
-  candidate.config.peeringMethod = PeeringMethod::Fabric;
-  peering.nodeId = candidate.config.relayID;
-  candidate.config.fabric = peering;
+  fabric.nodeId = candidate.config.relayID;
+  candidate.config.fabric = fabric;
 
   EXPECT_THAT(planReload(current, candidate).ignored, IsEmpty());
 }

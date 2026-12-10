@@ -1144,7 +1144,7 @@
                     ]
                 },
                 "cluster": {
-                    "description": "MoQ Cluster settings. MoQ Cluster is the peering method unless fabric is set. Cannot be combined with fabric.",
+                    "description": "MoQ Cluster settings. MoQ Cluster is on unless fabric is set. Cannot be combined with fabric.",
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedClusterConfig"
@@ -1155,7 +1155,7 @@
                     ]
                 },
                 "fabric": {
-                    "description": "moq-fabric settings. Setting this block selects moq-fabric as the peering method instead of MoQ Cluster. Cannot be combined with cluster.",
+                    "description": "moq-fabric settings. Setting this block uses moq-fabric instead of MoQ Cluster. Cannot be combined with cluster or with service upstreams.",
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricConfig"
@@ -1408,7 +1408,7 @@
             "properties": {
                 "cert_file": {
                     "type": "string",
-                    "description": "PEM certificate this node presents"
+                    "description": "PEM certificate chain this node presents"
                 },
                 "key_file": {
                     "type": "string",

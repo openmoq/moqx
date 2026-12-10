@@ -213,10 +213,6 @@ struct ClusterConfig {
   bool operator==(const ClusterConfig&) const = default;
 };
 
-// Selected at process start: Fabric when the fabric block is set, otherwise Cluster.
-// The other method is not started.
-enum class PeeringMethod { Cluster, Fabric };
-
 struct UpstreamConfig {
   std::string url;
   UpstreamTlsConfig tls;
@@ -411,8 +407,7 @@ struct Config {
   bool mvfstBpfSteering{true};
   std::optional<LoggingConfig> logging;
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
-  PeeringMethod peeringMethod{PeeringMethod::Cluster};
-  std::optional<FabricConfig> fabric; // set only when peeringMethod is Fabric
+  std::optional<FabricConfig> fabric;   // set when the fabric block selects moq-fabric
 };
 
 } // namespace openmoq::moqx::config
