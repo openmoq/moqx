@@ -177,6 +177,7 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
 
 TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
   core->addRelay(relay_);
   core->arm();
 
