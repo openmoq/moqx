@@ -158,6 +158,9 @@ announcement is published as a `PUBLISH` alone, so a local `SUBSCRIBE_TRACKS`
 receives it, and other tracks in its namespace do not route to the peer. Names
 learned from a peer are not announced back.
 
+Services share one track namespace on the fabric. A track that is announced or
+published in one service is reachable from every service on every node.
+
 Objects use that same split. When a peer subscribes to a locally published
 track, each object the publisher writes is sent on the peering session with
 the same MoQT framing a client session uses. A new subgroup stream starts with
