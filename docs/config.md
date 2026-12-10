@@ -630,12 +630,14 @@ actions are scoped by `--auth-namespace`, and track actions are scoped by
 segments are slash-separated on the CLI, for example `live/event/main`.
 `publish_namespace` and track actions are limited to exactly the supplied
 namespace; `subscribe_namespace` and `subscribe_tracks` cover it and every
-namespace under it, and so does `request_update` when it is requested with
-either of them. The issuer refuses claims the relay's decoder would reject. A
-track restriction without a supplied
-namespace is limited to the zero-field namespace. `SUBSCRIBE_TRACKS` requires
-its own grant; `subscribe_namespace` does not cover it. REQUEST_UPDATE requires
-an independent grant for the original request target. A
+namespace under it. Without `--auth-track`, `request_update` has the same
+prefix reach when requested with either subscription action. With
+`--auth-track`, `request_update` is limited to the named track in the exact
+namespace. A namespace update requires a grant without a track restriction.
+The issuer refuses claims the relay's decoder would reject. A track restriction
+without a supplied namespace is limited to the zero-field namespace.
+`SUBSCRIBE_TRACKS` requires its own grant. `REQUEST_UPDATE` requires a grant
+for the original request target. A
 REQUEST_UPDATE that carries `TRACK_NAMESPACE_PREFIX`, even one repeating the
 current prefix, is refused with `NOT_SUPPORTED` by this initial core.
 

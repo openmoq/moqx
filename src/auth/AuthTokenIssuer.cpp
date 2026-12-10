@@ -172,8 +172,10 @@ IssuedToken issueToken(const IssueTokenOptions& options) {
                       : (isNamespaceAction(action) ? namespaceActions : trackActions);
     group.push_back(static_cast<uint64_t>(action));
   }
-  // An update to one of those subscriptions names its namespace, so it needs the same reach.
-  if (!prefixActions.empty() && containsAction(options.actions, Action::RequestUpdate)) {
+  // A namespace-wide REQUEST_UPDATE also matches track targets, so keep it out of the
+  // prefix scope when the operator limits updates to a specific track.
+  if (!options.trackName && !prefixActions.empty() &&
+      containsAction(options.actions, Action::RequestUpdate)) {
     prefixActions.push_back(static_cast<uint64_t>(Action::RequestUpdate));
   }
   const bool hasNamespace = !options.trackNamespace.trackNamespace.empty();
