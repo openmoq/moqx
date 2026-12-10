@@ -154,8 +154,9 @@ that track from the client, and does not forward the `PUBLISH_NAMESPACE`.
 Withdrawing either message withdraws the
 announcement. A peer's namespace announcement is published into every service
 relay, so a local `SUBSCRIBE_NAMESPACE` receives it. A peer's track
-announcement is published the same way, so a local `SUBSCRIBE_TRACKS` receives
-the `PUBLISH`. Names learned from a peer are not announced back.
+announcement is published as a `PUBLISH` alone, so a local `SUBSCRIBE_TRACKS`
+receives it, and other tracks in its namespace do not route to the peer. Names
+learned from a peer are not announced back.
 
 Objects use that same split. When a peer subscribes to a locally published
 track, each object the publisher writes is sent on the peering session with
