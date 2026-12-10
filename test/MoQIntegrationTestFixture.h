@@ -21,6 +21,7 @@
 #include <proxygen/httpserver/samples/hq/FizzContext.h>
 #include <proxygen/lib/utils/URL.h>
 
+#include <optional>
 #include <thread>
 
 namespace openmoq::moqx::test {
@@ -45,6 +46,11 @@ protected:
 
   // Override to add setup parameters; runs before the server accepts sessions.
   virtual void configureServer(moxygen::MoQServer& /*server*/) {}
+
+  // The server's QUIC settings; nullopt keeps MoQServer's defaults.
+  virtual std::optional<quic::TransportSettings> serverTransportSettings() const {
+    return std::nullopt;
+  }
 
   // Runs on the server thread for each CLIENT_SETUP it accepts.
   virtual void onServerClientSetup(const moxygen::Setup& /*clientSetup*/) {}
@@ -154,7 +160,12 @@ private:
         MoQIntegrationTestFixture& fixture,
         std::shared_ptr<const fizz::server::FizzServerContext> fizzContext
     )
-        : MoQServer(std::move(fizzContext), "/test"), fixture_(fixture) {}
+        : MoQServer(
+              std::move(fizzContext),
+              "/test",
+              Options{.transportSettings = fixture.serverTransportSettings()}
+          ),
+          fixture_(fixture) {}
 
     folly::Try<moxygen::Setup> onClientSetup(
         moxygen::Setup clientSetup,

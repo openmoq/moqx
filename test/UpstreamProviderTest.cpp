@@ -8,6 +8,8 @@
 #include "MoQIntegrationTestFixture.h"
 #include "MoqxRelay.h"
 #include "MoqxRelayContext.h"
+#include "logging/access/AccessLog.h"
+#include "logging/access/AccessLogRecord.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/SessionParticipant.h"
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
@@ -29,8 +31,10 @@
 
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 using namespace moxygen;
 using namespace testing;
@@ -96,6 +100,36 @@ struct NoopObjectCallback : public ObjectReceiverCallback {
   void onEndOfStream() override {}
   void onError(ResetStreamErrorCode) override {}
   void onPublishDone(PublishDone) override {}
+};
+
+// Keeps every record. Only the provider's executor writes to it.
+class CapturingAccessLog : public logging::AccessLog {
+public:
+  logging::AccessLogSessionGate
+  gateSession(std::string_view, std::string_view, std::string_view) const override {
+    return {.matched = 1, .sampled = true};
+  }
+  logging::AccessLogSinkMask
+  eventMask(const logging::AccessLogSessionGate&, logging::AccessLogEvent, bool) const override {
+    return 1;
+  }
+  void
+  submit(std::unique_ptr<logging::AccessLogRecord> record, logging::AccessLogSinkMask) override {
+    records_.push_back(*record);
+  }
+
+  std::vector<logging::AccessLogRecord> of(logging::AccessLogEvent event) const {
+    std::vector<logging::AccessLogRecord> out;
+    for (const auto& record : records_) {
+      if (record.event == event) {
+        out.push_back(record);
+      }
+    }
+    return out;
+  }
+
+private:
+  std::vector<logging::AccessLogRecord> records_;
 };
 
 } // namespace
@@ -851,6 +885,46 @@ TEST_F(UpstreamSetupCancelledTest, ConnectCancelledDuringSetupRetries) {
         EXPECT_EQ(provider_->stateString(), "connected");
       }(),
       &clientEvb()
+  );
+}
+
+// The upstream allows no unidirectional streams, so the client cannot open its draft 18 control
+// stream.
+class UpstreamNoControlStreamTest : public UpstreamProviderTest {
+protected:
+  std::optional<quic::TransportSettings> serverTransportSettings() const override {
+    auto settings = moxygen::MoQServer::defaultTransportSettings();
+    settings.advertisedInitialMaxStreamsUni = 0;
+    return settings;
+  }
+};
+
+// The attempt fails at once and is logged, and stop() afterwards does not crash.
+TEST_F(UpstreamNoControlStreamTest, ControlStreamFailureEndsTheAttempt) {
+  auto log = std::make_shared<CapturingAccessLog>();
+  provider_->setAccessLog(log, "default");
+  folly::coro::blockingWait(
+      [&]() -> folly::coro::Task<void> {
+        folly::coro::co_withExecutor(&clientEvb(), provider_->start()).start();
+        // Shorter than the 5 s setup timeout, which closes the session itself.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (log->of(logging::AccessLogEvent::SETUP).empty() &&
+               std::chrono::steady_clock::now() < deadline) {
+          co_await folly::coro::sleep(std::chrono::milliseconds(10));
+        }
+        provider_->stop();
+        co_await folly::coro::co_reschedule_on_current_executor;
+      }(),
+      &clientEvb()
+  );
+  auto setups = log->of(logging::AccessLogEvent::SETUP);
+  ASSERT_FALSE(setups.empty());
+  EXPECT_EQ(setups.front().status, logging::AccessLogStatus::Rejected);
+  auto ends = log->of(logging::AccessLogEvent::SESSION_END);
+  ASSERT_FALSE(ends.empty());
+  EXPECT_EQ(
+      ends.front().errorCode,
+      std::optional<uint64_t>(folly::to_underlying(SessionCloseErrorCode::INTERNAL_ERROR))
   );
 }
 
