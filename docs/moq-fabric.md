@@ -8,26 +8,19 @@ follow `moq::fabric::Config`.
 
 ## Cluster and fabric
 
-A process starts one interconnect. `peering.method` selects it:
+A process starts one interconnect. The top-level block that is set selects it:
 
-| Method | What starts |
+| Block | What starts |
 |---|---|
-| `cluster` | MoQ Cluster on draft 18+ links. This is the default, including when `peering` is omitted. |
+| `cluster`, or neither block | MoQ Cluster on draft 18+ links. This is the default. |
 | `fabric` | The moq-fabric node. MoQ Cluster is not negotiated. |
 
-The two do not run together. These combinations are rejected at load:
-
-- `peering.method: fabric` with a `cluster` block whose `enabled` is `true` or omitted. Omit `cluster`, or set `cluster.enabled: false`.
-- `peering.method: cluster`, including the default when `peering` is omitted, together with a `fabric` block. Remove `fabric`, or set `peering.method: fabric`.
+The two do not run together. A config that sets both `cluster` and `fabric` is
+rejected at load, even with `cluster.enabled: false`. Remove one of the two
+blocks.
 
 ```yaml
 # This relay uses fabric. Cluster stays off.
-peering:
-  method: fabric
-
-cluster:
-  enabled: false
-
 fabric:
   listen_port: 33434
   tls:
@@ -42,8 +35,7 @@ admin peer routes below.
 
 ## Configuration
 
-`fabric` is required when `peering.method` is `fabric`. `peering` itself
-holds only `method`.
+Setting the top-level `fabric` block selects fabric as the peering method.
 
 ### One peer
 
@@ -51,9 +43,6 @@ An edge that dials a single via:
 
 ```yaml
 relay_id: edge-sea-1
-
-peering:
-  method: fabric
 
 fabric:
   node_id: edge-sea-1       # optional; defaults to relay_id
@@ -83,9 +72,6 @@ advertise `node_metric` for that session.
 
 ```yaml
 relay_id: via-1
-
-peering:
-  method: fabric
 
 fabric:
   node_id: via-1
@@ -120,9 +106,6 @@ Omit `peers`, or set it to an empty list, to bind the listen port and accept
 connections without dialing anyone:
 
 ```yaml
-peering:
-  method: fabric
-
 fabric:
   node_id: via-1
   node_type: via

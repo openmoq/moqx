@@ -2966,12 +2966,6 @@ ParsedFabricConfig makeFabric(const TempFabricCert& files) {
 
 ParsedConfig makeFabricConfig(const TempFabricCert& files) {
   auto cfg = makeMinimalInsecureConfig();
-  ParsedClusterConfig cluster;
-  cluster.enabled = false;
-  cfg.cluster = cluster;
-  ParsedPeeringConfig peering;
-  peering.method = ParsedPeeringMethod::make<"fabric">();
-  cfg.peering = peering;
   cfg.fabric = makeFabric(files);
   return cfg;
 }
@@ -3008,39 +3002,34 @@ TEST(ResolveConfig, FabricDefaultsNodeIdToRelayId) {
   EXPECT_EQ(result.value().config.fabric->nodeId, "relay-a");
 }
 
-TEST(ResolveConfig, FabricRejectsClusterEnabled) {
+TEST(ResolveConfig, FabricRejectsClusterBlock) {
   TempFabricCert files;
   auto cfg = makeFabricConfig(files);
-  cfg.cluster.value()->enabled = true;
+  cfg.cluster = ParsedClusterConfig{};
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("Only one peering method"));
+  EXPECT_THAT(result.error(), HasSubstr("cluster and fabric are both set"));
 }
 
-TEST(ResolveConfig, ClusterMethodRejectsFabricBlock) {
-  auto cfg = makeMinimalInsecureConfig();
-  ParsedPeeringConfig peering;
-  peering.method = ParsedPeeringMethod::make<"cluster">();
-  ParsedFabricConfig moq;
-  ParsedFabricTlsConfig tls;
-  tls.cert_file = std::string{"/cert.pem"};
-  tls.key_file = std::string{"/key.pem"};
-  moq.tls = std::move(tls);
-  cfg.fabric = std::move(moq);
-  cfg.peering = std::move(peering);
+TEST(ResolveConfig, FabricRejectsDisabledClusterBlock) {
+  TempFabricCert files;
+  auto cfg = makeFabricConfig(files);
+  ParsedClusterConfig cluster;
+  cluster.enabled = false;
+  cfg.cluster = cluster;
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("peering.method is cluster"));
+  EXPECT_THAT(result.error(), HasSubstr("cluster and fabric are both set"));
 }
 
-TEST(ResolveConfig, FabricRequiresItsBlock) {
+TEST(ResolveConfig, ClusterBlockSelectsCluster) {
   auto cfg = makeMinimalInsecureConfig();
-  ParsedPeeringConfig peering;
-  peering.method = ParsedPeeringMethod::make<"fabric">();
-  cfg.peering = peering;
+  cfg.cluster = ParsedClusterConfig{};
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("fabric is required"));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.peeringMethod, PeeringMethod::Cluster);
+  EXPECT_TRUE(result.value().config.cluster);
+  EXPECT_FALSE(result.value().config.fabric);
 }
 
 TEST(ResolveConfig, FabricRejectsEncryptedKey) {

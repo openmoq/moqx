@@ -26,13 +26,13 @@ listener `moqt_versions`.
 
 ## Configuration Model
 
-MoQ Cluster is the default peering method. `peering.method: fabric` starts
+MoQ Cluster is the default peering method. A top-level `fabric` block starts
 the moq-fabric node instead, and this process does not negotiate MoQ Cluster.
-The two do not run in the same process. See [moq-fabric.md](moq-fabric.md) and
+The two do not run in the same process, and a config with both a `cluster` and
+a `fabric` block is rejected. See [moq-fabric.md](moq-fabric.md) and
 [config.md](config.md#peering-method).
 
-The optional top-level `cluster` block controls MoQ Cluster when that method is
-selected:
+The optional top-level `cluster` block controls MoQ Cluster:
 
 ```yaml
 cluster:

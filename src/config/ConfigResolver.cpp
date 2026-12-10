@@ -1931,21 +1931,14 @@ void validateFabric(
   }
   if (!upstreamServices.empty()) {
     warnings.push_back(
-        "peering.method is fabric, so service upstreams are not dialed (" +
+        "fabric is set, so service upstreams are not dialed (" +
         folly::join(", ", upstreamServices) + ")"
     );
   }
 }
 
 PeeringMethod peeringMethodOf(const ParsedConfig& config) {
-  const auto& peering = config.peering.value();
-  if (!peering || !peering->method.value()) {
-    return PeeringMethod::Cluster;
-  }
-  if (peering->method.value()->str() == "fabric") {
-    return PeeringMethod::Fabric;
-  }
-  return PeeringMethod::Cluster;
+  return config.fabric.value() ? PeeringMethod::Fabric : PeeringMethod::Cluster;
 }
 
 void validatePeeringSelection(
@@ -1953,23 +1946,14 @@ void validatePeeringSelection(
     std::vector<std::string>& errors,
     std::vector<std::string>& warnings
 ) {
-  const auto method = peeringMethodOf(config);
-  const bool hasFabric = config.fabric.value().has_value();
-  if (method == PeeringMethod::Cluster && hasFabric) {
-    errors.push_back("fabric is set, but peering.method is cluster. Only one peering method is used"
-    );
+  if (!config.fabric.value()) {
+    return;
   }
-  if (method == PeeringMethod::Fabric && !hasFabric) {
-    errors.push_back("peering.method is fabric, so fabric is required");
+  if (config.cluster.value()) {
+    errors.push_back("cluster and fabric are both set. Only one peering method is used: remove "
+                     "one of the two blocks");
   }
-  if (method == PeeringMethod::Fabric && config.cluster.value() &&
-      config.cluster.value()->enabled.value().value_or(true)) {
-    errors.push_back("cluster is enabled, but peering.method is fabric. Omit cluster or set "
-                     "cluster.enabled: false. Only one peering method is used");
-  }
-  if (method == PeeringMethod::Fabric && hasFabric) {
-    validateFabric(config, *config.fabric.value(), errors, warnings);
-  }
+  validateFabric(config, *config.fabric.value(), errors, warnings);
 }
 
 FabricNodeType resolveNodeType(const ParsedFabricConfig& parsed) {
@@ -2325,7 +2309,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   std::optional<ClusterConfig> cluster;
   bool hopIdGenerated = false;
   if (peeringMethod == PeeringMethod::Fabric) {
-    // The cluster method stays off even when the cluster block is absent.
+    // MoQ Cluster stays off, although an absent cluster block normally enables it.
     fabric = resolveFabric(*config.fabric.value(), relayID);
   } else {
     const auto& parsedCluster = config.cluster.value();

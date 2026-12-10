@@ -435,7 +435,6 @@ struct ParsedClusterConfig {
       hop_id;
 };
 
-using ParsedPeeringMethod = rfl::Literal<"cluster", "fabric">;
 using ParsedFabricNodeType = rfl::Literal<"edge", "via", "stub">;
 
 struct ParsedFabricTlsConfig {
@@ -489,14 +488,6 @@ struct ParsedFabricConfig {
       init_queue_size;
   rfl::Description<"Log extra subscriber-node-set detail (default: false)", std::optional<bool>>
       debug;
-};
-
-struct ParsedPeeringConfig {
-  rfl::Description<
-      "Peering method started with the process: cluster or fabric (default: cluster). "
-      "Only the selected method is used.",
-      std::optional<ParsedPeeringMethod>>
-      method;
 };
 
 struct ParsedUpstreamConfig {
@@ -893,17 +884,16 @@ struct ParsedConfig {
       std::optional<bool>>
       mvfst_bpf_steering;
   rfl::Description<"Logging configuration", std::optional<ParsedLoggingConfig>> logging;
-  rfl::Description<"MoQ Cluster settings", std::optional<ParsedClusterConfig>> cluster;
   rfl::Description<
-      "moq-fabric settings. Required when peering.method is fabric, and rejected "
-      "when the method is cluster.",
+      "MoQ Cluster settings. MoQ Cluster is the peering method unless fabric is set. "
+      "Cannot be combined with fabric.",
+      std::optional<ParsedClusterConfig>>
+      cluster;
+  rfl::Description<
+      "moq-fabric settings. Setting this block selects moq-fabric as the peering method "
+      "instead of MoQ Cluster. Cannot be combined with cluster.",
       std::optional<ParsedFabricConfig>>
       fabric;
-  rfl::Description<
-      "Which peering method this process starts. cluster is MoQ Cluster. fabric dials "
-      "relays with the moq-fabric library. Only one method is used.",
-      std::optional<ParsedPeeringConfig>>
-      peering;
 };
 
 } // namespace openmoq::moqx::config

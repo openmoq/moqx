@@ -30,14 +30,11 @@ A config outside the repo may use the following form:
 relay_id: "my-relay"       # optional; auto-generated if absent
 threads: 1                 # optional; IO worker threads, default 1 (see Threading)
 
-cluster:                   # optional; MoQ Cluster when peering.method is cluster (the default)
+cluster:                   # optional; MoQ Cluster, the default peering method
   { ... }
 
-fabric:                    # required when peering.method is fabric
+fabric:                    # optional; peer with moq-fabric instead (not with cluster)
   { ... }                  # see moq-fabric.md
-
-peering:                   # optional; which interconnect starts with the process
-  method: cluster          # cluster (default) or fabric; only one is used
 
 listener_defaults:         # optional; QUIC defaults inherited by all listeners
   quic: { ... }
@@ -784,22 +781,21 @@ advertisement.
 
 ### Peering method
 
-A process starts one interconnect. `peering.method` selects it. MoQ Cluster and
-fabric do not run together.
+A process starts one interconnect. The top-level block that is set selects it.
+MoQ Cluster and fabric do not run together.
 
-| Method | What starts |
+| Block | What starts |
 |---|---|
-| `cluster` | MoQ Cluster on draft 18+ links. This is the default, including when `peering` is omitted. Settings are the top-level [`cluster`](#cluster) block. |
-| `fabric` | A [moq-fabric](https://github.com/Quicr/moq-fabric) node. MoQ Cluster is not negotiated. Settings are the top-level [`fabric`](moq-fabric.md) block, which is required for this method. |
+| [`cluster`](#cluster), or neither block | MoQ Cluster on draft 18+ links. This is the default. |
+| [`fabric`](moq-fabric.md) | A [moq-fabric](https://github.com/Quicr/moq-fabric) node. MoQ Cluster is not negotiated. |
 
-`peering` holds only `method`. With `fabric`, omit `cluster` or set
-`cluster.enabled: false`. A `fabric` block is rejected when the method is
-`cluster`. Peer lists, TLS, and the admin routes that read or change peers are
-in [moq-fabric.md](moq-fabric.md).
+A config that sets both `cluster` and `fabric` is rejected at load, even with
+`cluster.enabled: false`. Peer lists, TLS, and the admin routes that read or
+change peers are in [moq-fabric.md](moq-fabric.md).
 
 ### Cluster
 
-Used when `peering.method` is `cluster` (the default).
+Used unless `fabric` is set.
 
 ```yaml
 cluster:
@@ -807,8 +803,8 @@ cluster:
   hop_id: 1001    # optional; random if absent, 0 is anonymous
 ```
 
-Do not combine an enabled `cluster` block with `peering.method: fabric`.
-See [moq-fabric.md](moq-fabric.md#cluster-and-fabric).
+Do not combine a `cluster` block with a `fabric` block. See
+[moq-fabric.md](moq-fabric.md#cluster-and-fabric).
 
 With `enabled: false`, listeners and upstream connections do not declare
 `HOP_ID`, so no link negotiates MoQ Cluster. This lets the relay peer with a
