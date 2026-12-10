@@ -10,6 +10,7 @@
 #include "config/Pkcs12TestUtils.h"
 
 #include <catapult/cwt.hpp>
+#include <gmock/gmock.h>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -1140,30 +1141,66 @@ TEST(AuthTest, HmacKeyIsTheDerivationEarlierReleasesUsed) {
   EXPECT_EQ(hmacKey("secret")->sign(input), before.sign(input));
 }
 
-TEST(AuthTest, Es256KeyFilesRejectTheWrongKindOfKeyAndOtherCurves) {
+TEST(AuthTest, Es256KeyFilesRequireTheExpectedKeyKind) {
   const auto dir = std::string(TEST_C4M_KEY_DIR);
   EXPECT_THROW(loadEs256PublicKey(dir + "/c4m_es256_private.pem"), std::invalid_argument);
   EXPECT_THROW(loadEs256PrivateKey(dir + "/c4m_es256_public.pem"), std::invalid_argument);
   EXPECT_THROW(loadEs256PublicKey(dir + "/missing-public-key.pem"), std::runtime_error);
   EXPECT_THROW(loadEs256PublicKey(dir + "/test_cert.pem"), std::exception);
-  // catapult reads a P-384 key as ES384, and cannot read secp256k1 at all.
-  const auto publicKeyOn = [](const char* group) {
-    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_EC_gen(group), EVP_PKEY_free);
-    std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
-    if (!key || !output || PEM_write_bio_PUBKEY(output.get(), key.get()) != 1) {
-      throw std::runtime_error(std::string("cannot generate a key on ") + group);
-    }
-    char* data = nullptr;
-    const auto size = BIO_get_mem_data(output.get(), &data);
-    return std::make_unique<config::test::TempFile>(
-        std::string_view(data, static_cast<size_t>(size)),
-        ".pem"
-    );
-  };
-  EXPECT_THROW(loadEs256PublicKey(publicKeyOn("secp384r1")->path()), std::invalid_argument);
-  EXPECT_THROW(loadEs256PublicKey(publicKeyOn("secp256k1")->path()), std::runtime_error);
   EXPECT_NO_THROW(loadEs256PublicKey(dir + "/c4m_es256_public.pem"));
   EXPECT_NO_THROW(loadEs256PrivateKey(dir + "/c4m_es256_private.pem"));
+}
+
+TEST(AuthTest, Es256KeyFilesRejectOtherEcCurves) {
+  using config::test::TempFile;
+  using testing::HasSubstr;
+  using testing::ThrowsMessage;
+
+  const auto pem = [](BIO* output) {
+    char* data = nullptr;
+    const auto size = BIO_get_mem_data(output, &data);
+    return std::string_view(data, static_cast<size_t>(size));
+  };
+  for (const auto* group : {"secp384r1", "secp256k1"}) {
+    SCOPED_TRACE(group);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_EC_gen(group), EVP_PKEY_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> publicPem(BIO_new(BIO_s_mem()), BIO_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> privatePem(BIO_new(BIO_s_mem()), BIO_free);
+    ASSERT_TRUE(key);
+    ASSERT_TRUE(publicPem);
+    ASSERT_TRUE(privatePem);
+    ASSERT_EQ(PEM_write_bio_PUBKEY(publicPem.get(), key.get()), 1);
+    ASSERT_EQ(
+        PEM_write_bio_PrivateKey(
+            privatePem.get(),
+            key.get(),
+            nullptr,
+            nullptr,
+            0,
+            nullptr,
+            nullptr
+        ),
+        1
+    );
+
+    const TempFile publicKey(pem(publicPem.get()), ".pem");
+    const TempFile privateKey(pem(privatePem.get()), ".pem");
+    const auto loadPublic = [&] { loadEs256PublicKey(publicKey.path()); };
+    const auto loadPrivate = [&] { loadEs256PrivateKey(privateKey.path()); };
+    if (std::string_view(group) == "secp384r1") {
+      // Catapult identifies P-384 as ES384. The ES256 loader rejects it.
+      const auto wrongAlgorithm =
+          ThrowsMessage<std::invalid_argument>(HasSubstr("ES256 requires a PEM P-256"));
+      EXPECT_THAT(loadPublic, wrongAlgorithm);
+      EXPECT_THAT(loadPrivate, wrongAlgorithm);
+    } else {
+      // Catapult decodes the PEM and rejects the unsupported EC group.
+      const auto unsupportedCurve =
+          ThrowsMessage<std::runtime_error>(HasSubstr("unsupported EC curve"));
+      EXPECT_THAT(loadPublic, unsupportedCurve);
+      EXPECT_THAT(loadPrivate, unsupportedCurve);
+    }
+  }
 }
 
 TEST(AuthTest, VerifiesThePublishedEs256VectorBeforeCheckingItsClaims) {
