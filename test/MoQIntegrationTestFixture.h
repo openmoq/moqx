@@ -7,6 +7,7 @@
 #pragma once
 
 #include <folly/io/async/EventBase.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
 #include <folly/portability/GTest.h>
 #include <folly/synchronization/Baton.h>
@@ -23,6 +24,7 @@
 
 #include <optional>
 #include <thread>
+#include <vector>
 
 namespace openmoq::moqx::test {
 
@@ -55,6 +57,9 @@ protected:
   // Runs on the server thread for each CLIENT_SETUP it accepts.
   virtual void onServerClientSetup(const moxygen::Setup& /*clientSetup*/) {}
 
+  // Running loops that exchange work with the server's sessions. TearDown() drains them.
+  virtual std::vector<folly::EventBase*> evbsToDrain() { return {}; }
+
   // Empty paths make the server present proxygen's built-in insecure cert.
   virtual std::string serverCertFile() const { return ""; }
   virtual std::string serverKeyFile() const { return ""; }
@@ -83,7 +88,7 @@ protected:
       // Create and start the server on this thread
       server_ = std::make_shared<TestServer>(*this, std::move(fizzContext));
       configureServer(*server_);
-      server_->start(folly::SocketAddress("::1", 0));
+      server_->start(folly::SocketAddress("::1", 0), {sessionThread_.getEventBase()});
 
       // Get the assigned port
       auto addr = server_->getAddress();
@@ -92,7 +97,7 @@ protected:
 
       serverReady.post();
 
-      // Run event loop (server creates its own worker EVBs)
+      // Run event loop (sessions run on sessionThread_)
       serverEvb_.loopForever();
       XLOG(DBG1) << "Server thread exiting";
     });
@@ -114,6 +119,8 @@ protected:
     // Drain the client EventBase so any pending close/cleanup work can run
     // before tearing down the server.
     clientEvb_.loop();
+
+    drainSessionWork();
 
     // Stop event bases
     serverEvb_.terminateLoopSoon();
@@ -208,6 +215,20 @@ private:
     MoQIntegrationTestFixture& fixture_;
   };
 
+  // Lets work that the closed sessions queued across threads finish. It can refer to the session
+  // loop and to executors that the server owns, so both must still exist.
+  void drainSessionWork() {
+    constexpr int kRounds = 10; // each round completes one hop between threads
+    auto evbs = evbsToDrain();
+    evbs.push_back(sessionThread_.getEventBase());
+    for (int round = 0; round < kRounds; ++round) {
+      for (auto* evb : evbs) {
+        evb->runInEventBaseThreadAndWait([] {});
+      }
+    }
+  }
+
+  folly::ScopedEventBaseThread sessionThread_{"session"};
   std::shared_ptr<TestServer> server_;
   folly::EventBase serverEvb_;
   folly::EventBase clientEvb_;
