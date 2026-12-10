@@ -48,13 +48,20 @@ bool encodable(const moxygen::MoQFrameWriter& writer, const FabricObject& object
     return false;
   }
   for (const auto& ext : object.extensions.getMutableExtensions()) {
-    if (ext.isOddType() && ext.arrayValue &&
-        ext.arrayValue->computeChainDataLength() > kMaxExtensionBytes) {
+    if (ext.type == moxygen::kImmutableExtensionType ||
+        (ext.isOddType() && ext.arrayValue &&
+         ext.arrayValue->computeChainDataLength() > kMaxExtensionBytes)) {
+      return false;
+    }
+  }
+  const auto& immutable = object.extensions.getImmutableExtensions();
+  // The parser reads this type as the immutable container, which cannot nest.
+  for (const auto& ext : immutable) {
+    if (ext.type == moxygen::kImmutableExtensionType) {
       return false;
     }
   }
   bool error = false;
-  const auto& immutable = object.extensions.getImmutableExtensions();
   // The immutable extensions travel as the value of one extension.
   if (!immutable.empty() &&
       extensionBytes(writer, moxygen::Extensions(immutable, {}), error) > kMaxExtensionBytes) {

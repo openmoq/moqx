@@ -312,6 +312,37 @@ TEST(FabricObjectTest, EncodesOnlyWhatTheParserAccepts) {
   );
   EXPECT_FALSE(encodeFabricDatagram(42, immutable, moxygen::kVersionDraft18).has_value());
 
+  auto ordinaryImmutable = sampleObject();
+  ordinaryImmutable.extensions =
+      moxygen::Extensions({}, {moxygen::Extension(1, folly::IOBuf::copyBuffer("ok"))});
+  FabricSubgroupWriter ordinaryWriter(42, moxygen::kVersionDraft18);
+  auto ordinaryStream = ordinaryWriter.write(ordinaryImmutable, true);
+  ASSERT_TRUE(ordinaryStream.has_value());
+  FabricStreamReader ordinaryReader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(feed(ordinaryReader, *ordinaryStream, false));
+  auto ordinaryEvents = ordinaryReader.take();
+  ASSERT_EQ(ordinaryEvents.size(), 2u);
+  EXPECT_EQ(ordinaryEvents[1].object.extensions.getImmutableExtensions().size(), 1u);
+  auto ordinaryDatagram = encodeFabricDatagram(42, ordinaryImmutable, moxygen::kVersionDraft18);
+  ASSERT_TRUE(ordinaryDatagram.has_value());
+  auto decoded = decodeFabricDatagram(
+      ordinaryDatagram->data(),
+      ordinaryDatagram->size(),
+      moxygen::kVersionDraft18
+  );
+  EXPECT_TRUE(decoded.has_value());
+
+  // Type 11 is the immutable container itself.
+  for (const bool nested : {true, false}) {
+    auto container = sampleObject();
+    std::vector<moxygen::Extension> exts;
+    exts.emplace_back(moxygen::kImmutableExtensionType, folly::IOBuf::create(0));
+    container.extensions = nested ? moxygen::Extensions({}, exts) : moxygen::Extensions(exts, {});
+    FabricSubgroupWriter containerWriter(42, moxygen::kVersionDraft18);
+    EXPECT_FALSE(containerWriter.write(container, true).has_value());
+    EXPECT_FALSE(encodeFabricDatagram(42, container, moxygen::kVersionDraft18).has_value());
+  }
+
   auto empty = sampleObject();
   empty.payload.clear();
   EXPECT_TRUE(encodeFabricDatagram(42, empty, moxygen::kVersionDraft18).has_value());
