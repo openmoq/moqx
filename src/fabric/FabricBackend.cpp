@@ -969,13 +969,11 @@ void FabricCore::subscribeTrack(const moxygen::FullTrackName& ftn) {
     const bool first = pull.holders == 0;
     if (first) {
       pull.ftn = ftn;
-      pull.generation = ++nextPullGeneration_;
     }
     ++pull.holders;
     if (!first) {
       return;
     }
-    // Queued before the lock is released, so a later unsubscribe cannot run first.
     moq::fabric::SubscribeParams params;
     params.priority = moxygen::kDefaultPriority;
     params.forward = 1;
@@ -992,43 +990,17 @@ void FabricCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
   if (!hash) {
     return;
   }
-  struct ResetStream {
-    uint64_t sessionId{0};
-    uint64_t streamId{0};
-    uint64_t pullGeneration{0};
-  };
-  std::vector<ResetStream> reset;
-  {
-    auto it = pulls_.find(*hash);
-    if (it == pulls_.end() || it->second.holders == 0) {
-      return;
-    }
-    if (--it->second.holders > 0) {
-      return;
-    }
-    // The peer may still close the stream. Drop the reader now, and reset the
-    // subgroup that header already opened. A later pull uses a new generation.
-    for (auto reader = readers_.begin(); reader != readers_.end();) {
-      if (reader->first.hash != *hash) {
-        ++reader;
-        continue;
-      }
-      reset.push_back(ResetStream{
-          reader->first.sessionId,
-          reader->first.streamId,
-          reader->second.pullGeneration
-      });
-      reader = readers_.erase(reader);
-    }
-    pulls_.erase(it);
-    post([hash = *hash](moq::fabric::PeerManager& manager) { manager.Unsubscribe(hash); });
+  auto it = pulls_.find(*hash);
+  if (it == pulls_.end() || it->second.holders == 0) {
+    return;
   }
-  for (const auto& stream : reset) {
-    dispatch([ftn, stream](FabricParticipant& participant) {
-      participant
-          .finishIngress(ftn, stream.sessionId, stream.streamId, true, stream.pullGeneration, true);
-    });
+  if (--it->second.holders > 0) {
+    return;
   }
+  pulls_.erase(it);
+  // Peers stop opening streams for the track. A stream already arriving keeps its
+  // reader until it ends, so forwarding that resumes can open its subgroup again.
+  post([hash = *hash](moq::fabric::PeerManager& manager) { manager.Unsubscribe(hash); });
 }
 
 void FabricCore::OnPeerUp(std::uint64_t sessionId) {
@@ -1053,7 +1025,6 @@ void FabricCore::handlePeerDown(std::uint64_t sessionId) {
     moxygen::FullTrackName ftn;
     uint64_t sessionId{0};
     uint64_t streamId{0};
-    uint64_t pullGeneration{0};
   };
   std::vector<OpenStream> open;
   bool last = false;
@@ -1084,15 +1055,7 @@ void FabricCore::handlePeerDown(std::uint64_t sessionId) {
         ++it;
         continue;
       }
-      auto pull = pulls_.find(it->first.hash);
-      if (pull != pulls_.end()) {
-        open.push_back(OpenStream{
-            pull->second.ftn,
-            it->first.sessionId,
-            it->first.streamId,
-            it->second.pullGeneration
-        });
-      }
+      open.push_back(OpenStream{it->second.ftn, it->first.sessionId, it->first.streamId});
       it = readers_.erase(it);
     }
   }
@@ -1102,14 +1065,8 @@ void FabricCore::handlePeerDown(std::uint64_t sessionId) {
                         : " ingress streams from a closed peer session");
   }
   for (const auto& stream : open) {
-    dispatch([stream](FabricParticipant& participant) {
-      participant.finishIngress(
-          stream.ftn,
-          stream.sessionId,
-          stream.streamId,
-          true,
-          stream.pullGeneration
-      );
+    dispatch([&](FabricParticipant& participant) {
+      participant.finishIngress(stream.ftn, stream.sessionId, stream.streamId, true);
     });
   }
 }
@@ -1297,91 +1254,66 @@ void FabricCore::handlePeerData(
     std::optional<std::uint64_t> streamId,
     std::shared_ptr<const std::vector<uint8_t>> data
 ) {
-  const auto& bytes = *data;
-  moxygen::FullTrackName ftn;
-  std::optional<FabricObject> datagram;
-  std::vector<FabricStreamReader::Event> events;
-  bool broken = false;
-  uint64_t pullGeneration = 0;
-  std::optional<uint64_t> replacedGeneration;
-  std::optional<uint64_t> brokenGeneration;
-  {
-    if (!armed_) {
-      return;
-    }
-    auto it = pulls_.find(trackHash);
-    if (it == pulls_.end()) {
-      return;
-    }
-    ftn = it->second.ftn;
-    pullGeneration = it->second.generation;
-    const auto encoding = encodingForPeer(ftn);
-    const auto version = encoding ? moqtVersion(*encoding) : std::nullopt;
-    if (!version) {
-      XLOG(WARNING) << "moq-fabric dropped peer data with no announce encoding";
-      return;
-    }
-    if (!streamId) {
-      datagram = decodeFabricDatagram(bytes.data(), bytes.size(), *version);
-      if (!datagram) {
-        XLOG(WARNING) << "moq-fabric dropped a datagram that could not be decoded";
-        return;
-      }
-    } else {
-      const ReaderKey key{sessionId, trackHash, *streamId};
-      if (isNewStream) {
-        auto existing = readers_.find(key);
-        if (existing != readers_.end()) {
-          replacedGeneration = existing->second.pullGeneration;
-        }
-        readers_[key] =
-            IngressReader{std::make_unique<FabricStreamReader>(*version), pullGeneration, ftn};
-      }
-      auto reader = readers_.find(key);
-      if (reader == readers_.end()) {
-        XLOG(WARNING) << "moq-fabric dropped stream bytes with no open stream";
-        return;
-      }
-      if (!reader->second.parser->ingest(data, false)) {
-        brokenGeneration = reader->second.pullGeneration;
-        readers_.erase(reader);
-        broken = true;
-        XLOG(WARNING) << "moq-fabric dropped a stream that could not be decoded";
-      } else {
-        events = reader->second.parser->take();
-      }
-    }
-  }
-  if (streamId && replacedGeneration) {
-    const uint64_t id = *streamId;
-    const uint64_t generation = *replacedGeneration;
-    dispatch([ftn, sessionId, id, generation](FabricParticipant& participant) {
-      participant.finishIngress(ftn, sessionId, id, true, generation);
-    });
-  }
-  if (streamId && brokenGeneration && brokenGeneration != replacedGeneration) {
-    const uint64_t id = *streamId;
-    const uint64_t generation = *brokenGeneration;
-    dispatch([ftn, sessionId, id, generation](FabricParticipant& participant) {
-      participant.finishIngress(ftn, sessionId, id, true, generation);
-    });
-  }
-  if (broken) {
+  if (!armed_) {
     return;
   }
-  if (datagram) {
-    dispatch([ftn, object = std::move(*datagram)](FabricParticipant& participant) {
-      participant.deliverObject(ftn, object);
-    });
+  // Bytes on a stream already open go to its reader, even after the pull ended.
+  if (streamId && !isNewStream) {
+    auto reader = readers_.find(ReaderKey{sessionId, trackHash, *streamId});
+    if (reader == readers_.end()) {
+      XLOG(DBG1) << "moq-fabric dropped stream bytes with no open stream";
+      return;
+    }
+    ingestStream(reader, sessionId, *streamId, std::move(data));
+    return;
+  }
+  auto pull = pulls_.find(trackHash);
+  if (pull == pulls_.end()) {
+    return;
+  }
+  const auto ftn = pull->second.ftn;
+  const auto encoding = encodingForPeer(ftn);
+  const auto version = encoding ? moqtVersion(*encoding) : std::nullopt;
+  if (!version) {
+    XLOG(WARNING) << "moq-fabric dropped peer data with no announce encoding";
+    return;
   }
   if (!streamId) {
+    auto datagram = decodeFabricDatagram(data->data(), data->size(), *version);
+    if (!datagram) {
+      XLOG(WARNING) << "moq-fabric dropped a datagram that could not be decoded";
+      return;
+    }
+    dispatch([&](FabricParticipant& participant) { participant.deliverObject(ftn, *datagram); });
     return;
   }
-  const uint64_t id = *streamId;
-  for (auto& event : events) {
-    dispatch([ftn, sessionId, id, pullGeneration, event = std::move(event)](
-                 FabricParticipant& participant
-             ) { participant.acceptEvent(ftn, sessionId, id, event, pullGeneration); });
+  // The subgroup header on this new stream replaces any subgroup still open on its id.
+  auto [reader, _] = readers_.insert_or_assign(
+      ReaderKey{sessionId, trackHash, *streamId},
+      IngressReader{std::make_unique<FabricStreamReader>(*version), ftn}
+  );
+  ingestStream(reader, sessionId, *streamId, std::move(data));
+}
+
+void FabricCore::ingestStream(
+    std::map<ReaderKey, IngressReader>::iterator reader,
+    uint64_t sessionId,
+    uint64_t streamId,
+    std::shared_ptr<const std::vector<uint8_t>> data
+) {
+  const auto ftn = reader->second.ftn;
+  if (!reader->second.parser->ingest(std::move(data), false)) {
+    readers_.erase(reader);
+    XLOG(WARNING) << "moq-fabric dropped a stream that could not be decoded";
+    dispatch([&](FabricParticipant& participant) {
+      participant.finishIngress(ftn, sessionId, streamId, true);
+    });
+    return;
+  }
+  for (const auto& event : reader->second.parser->take()) {
+    dispatch([&](FabricParticipant& participant) {
+      participant.acceptEvent(ftn, sessionId, streamId, event);
+    });
   }
 }
 
@@ -1402,54 +1334,28 @@ void FabricCore::handlePeerStreamClosed(
     std::uint64_t streamId,
     bool reset
 ) {
-  moxygen::FullTrackName ftn;
+  if (!armed_) {
+    return;
+  }
+  auto reader = readers_.find(ReaderKey{sessionId, trackHash, streamId});
+  if (reader == readers_.end()) {
+    return;
+  }
+  const auto ftn = reader->second.ftn;
   std::vector<FabricStreamReader::Event> events;
-  uint64_t pullGeneration = 0;
-  bool known = false;
-  {
-    if (!armed_) {
-      return;
-    }
-    auto reader = readers_.find(ReaderKey{sessionId, trackHash, streamId});
-    if (reader == readers_.end()) {
-      return;
-    }
-    pullGeneration = reader->second.pullGeneration;
-    ftn = reader->second.ftn;
-    auto it = pulls_.find(trackHash);
-    // The last pull already ended. Drop the reader and do not deliver the
-    // tail into a pull that was acquired later. Still reset this generation.
-    if (it == pulls_.end()) {
-      readers_.erase(reader);
-      reset = true;
-      known = true;
-    } else {
-      known = true;
-      const bool parsed = !reset && reader->second.parser->ingest(nullptr, 0, true);
-      if (parsed) {
-        events = reader->second.parser->take();
-      } else if (!reset) {
-        reset = true;
-      }
-      readers_.erase(reader);
-    }
+  if (!reset && reader->second.parser->ingest(nullptr, 0, true)) {
+    events = reader->second.parser->take();
+  } else {
+    reset = true;
   }
-  if (!known) {
-    return;
-  }
-  if (reset) {
-    dispatch([ftn, sessionId, streamId, pullGeneration](FabricParticipant& participant) {
-      participant.finishIngress(ftn, sessionId, streamId, true, pullGeneration);
+  readers_.erase(reader);
+  for (const auto& event : events) {
+    dispatch([&](FabricParticipant& participant) {
+      participant.acceptEvent(ftn, sessionId, streamId, event);
     });
-    return;
   }
-  for (auto& event : events) {
-    dispatch([ftn, sessionId, streamId, pullGeneration, event = std::move(event)](
-                 FabricParticipant& participant
-             ) { participant.acceptEvent(ftn, sessionId, streamId, event, pullGeneration); });
-  }
-  dispatch([ftn, sessionId, streamId, pullGeneration](FabricParticipant& participant) {
-    participant.finishIngress(ftn, sessionId, streamId, false, pullGeneration);
+  dispatch([&](FabricParticipant& participant) {
+    participant.finishIngress(ftn, sessionId, streamId, reset);
   });
 }
 
