@@ -16,7 +16,7 @@ Usage: python3 test/test_admin_drain.py [path/to/moqx] [--save-logs [DIR]]
 
 import signal
 
-from lib.moq_harness import main
+from lib.moq_harness import HarnessError, main
 
 NAMESPACE = "moq-date"
 OTHER_NAMESPACE = "moq-other"
@@ -144,7 +144,12 @@ def run(h):
     for actor in stuck:
         actor.proc.send_signal(signal.SIGSTOP)
     h.expect_drain("B", service="default", timeout_ms=500)
-    h.wait_drain("B", "default", state="drained", sessions=0, forced=2)
+    status = h.wait_drain("B", "default", state="drained", sessions=0)
+    # Closing the publisher can end the subscriber's request, so it closes normally.
+    if status["forced"] not in (1, 2):
+        raise HarnessError(
+            f"relay B: {status['forced']} sessions closed by the deadline, want 1 or 2"
+        )
     for actor in stuck:
         actor.proc.send_signal(signal.SIGCONT)
         actor.stop()

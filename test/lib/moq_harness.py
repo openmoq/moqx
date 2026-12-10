@@ -1233,14 +1233,14 @@ class Harness:
         raise HarnessError(f"[{actor.name}] no output line matches /{pattern}/")
 
     def wait_drain(self, name, service, **want):
-        """Wait until GET /drain reports every field in <want> for <service>."""
+        """Wait until GET /drain reports <want> for <service>, and return the status."""
         status = None
         for _ in _until(READY_TIMEOUT):
             status = _dig(
                 json.loads(self._admin(name, "drain") or "{}"), "services", service
             )
             if status and want.items() <= status.items():
-                return
+                return status
         self._dump_relay_log(name)
         raise HarnessError(f"relay {name}: {service} drain is {status}, want {want}")
 
