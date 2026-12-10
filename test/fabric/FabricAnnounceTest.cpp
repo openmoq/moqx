@@ -6,6 +6,7 @@
 
 #include "MoqxRelayTestFixture.h"
 #include "fabric/FabricAnnouncer.h"
+#include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 #include "fabric/FabricParticipant.h"
 
@@ -172,6 +173,51 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
 
   removeSession(first);
   removeSession(second);
+}
+
+TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
+  auto core = std::make_shared<FabricCore>();
+  core->addRelay(relay_);
+  core->arm();
+
+  const TrackNamespace withdrawn{{"test", "withdrawn"}};
+  const TrackNamespace addedLater{{"test", "later"}};
+  core->onNamespace(std::vector<std::string>(kTestNamespace.trackNamespace), 18, false);
+  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, false);
+  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, true);
+
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] {
+      published = relay_->findNamespacePublisher(kTestNamespace).has_value();
+    });
+    return published;
+  }));
+
+  std::shared_ptr<folly::Executor> relayExec;
+  if (relayEvb_) {
+    relayExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(relayEvb_);
+  }
+  auto added = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "added", std::move(relayExec));
+  added->setAllowedNamespacePrefix(kAllowedPrefix);
+  core->addRelay(added);
+  core->onNamespace(std::vector<std::string>(addedLater.trackNamespace), 18, false);
+
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    bool stale = true;
+    bool later = false;
+    verifyOnRelayExec([&] {
+      published = added->findNamespacePublisher(kTestNamespace).has_value();
+      stale = added->findNamespacePublisher(withdrawn).has_value();
+      later = added->findNamespacePublisher(addedLater).has_value();
+    });
+    return published && !stale && later;
+  }));
+  verifyOnRelayExec([&] {
+    EXPECT_TRUE(relay_->findNamespacePublisher(kTestNamespace).has_value());
+    EXPECT_FALSE(relay_->findNamespacePublisher(withdrawn).has_value());
+  });
 }
 
 // The replacement publish is delivered before the old publishDone. The old done

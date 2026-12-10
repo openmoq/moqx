@@ -787,9 +787,9 @@ with neither, MoQ Cluster is on. A config that sets both is rejected at load,
 even with `cluster.enabled: false`. A config that sets `fabric` and gives any
 service an upstream is also rejected.
 
-The `fabric` block is loaded and validated, but this release does not start a
-moq-fabric node yet, so a relay with `fabric` set runs without peering. Its
-fields are in [moq-fabric.md](moq-fabric.md).
+With `fabric`, the process starts a
+[moq-fabric](https://github.com/Quicr/moq-fabric) node. Its fields are in
+[moq-fabric.md](moq-fabric.md).
 
 ### Cluster
 
