@@ -536,6 +536,103 @@ TEST_P(MoQRelayTest, UpstreamUpdatesFromAReplacedForwarderAreDropped) {
   driveIfMultiThread();
 }
 
+// The forwarder's onEmpty waits for an open subgroup, so the publisher is paused when its last
+// subscriber leaves, not when the subgroup ends.
+TEST_P(MoQRelayTest, LastSubscriberLeavingWithAnOpenSubgroupPausesThePublisher) {
+  auto publisherSession = createMockSession();
+  auto subscriberSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  auto handle = makePublishHandle();
+  // The relay pauses again from onEmpty when the subgroup closes, which can be in teardown.
+  auto stops = std::make_shared<std::atomic<int>>(0);
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([stops](const RequestUpdate& update) {
+    if (update.forward.has_value() && !*update.forward) {
+      stops->fetch_add(1);
+    }
+  });
+  auto publisher = doPublishWithHandle(publisherSession, kTestTrackName, handle);
+  ASSERT_NE(publisher, nullptr);
+
+  auto mockSg = createMockSubgroupConsumer();
+  auto downstream = createMockConsumer();
+  std::atomic<bool> gotSubgroup{false};
+  ON_CALL(*downstream, beginSubgroup(_, _, _, _))
+      .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotSubgroup.store(true);
+        return folly::makeExpected<MoQPublishError>(
+            std::static_pointer_cast<SubgroupConsumer>(mockSg)
+        );
+      });
+  auto subHandle = subscribeToTrack(
+      subscriberSession,
+      kTestTrackName,
+      downstream,
+      RequestID(0),
+      /*addToState=*/false
+  );
+  ASSERT_NE(subHandle, nullptr);
+
+  std::shared_ptr<SubgroupConsumer> sg;
+  withSessionContext(publisherSession, [&]() {
+    auto sgRes = publisher->beginSubgroup(0, 0, 0, moxygen::BeginSubgroupOptions{});
+    ASSERT_TRUE(sgRes.hasValue());
+    sg = *sgRes;
+  });
+  ASSERT_TRUE(driveUntil([&] { return gotSubgroup.load(); }));
+
+  subHandle->unsubscribe();
+  EXPECT_TRUE(driveUntil([&] { return stops->load() > 0; }))
+      << "the publisher kept forwarding with nobody subscribed";
+
+  EXPECT_TRUE(sg->endOfSubgroup().hasValue());
+  sg.reset();
+  removeSession(subscriberSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+namespace {
+// A handle that, like a PUBLISH handle, carries no SUBSCRIBE_OK.
+class HandleWithoutSubscribeOk : public SubscriptionHandle {
+public:
+  void unsubscribe(ResetStreamErrorCode) override {}
+  folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate) override {
+    updates.fetch_add(1);
+    co_return RequestOk{};
+  }
+  std::atomic<int> updates{0};
+};
+} // namespace
+
+// REQUEST_UPDATE names the request in SUBSCRIBE_OK, so a handle without one gets none.
+TEST_P(MoQRelayTest, ForwardChangesSkipAPublishHandleWithoutSubscribeOk) {
+  auto publisherSession = createMockSession();
+  auto subscriberSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  auto handle = std::make_shared<HandleWithoutSubscribeOk>();
+  ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, handle), nullptr);
+
+  auto subHandle = subscribeToTrack(
+      subscriberSession,
+      kTestTrackName,
+      createMockConsumer(),
+      RequestID(0),
+      /*addToState=*/false
+  );
+  ASSERT_NE(subHandle, nullptr);
+  // The last subscriber leaving sends forward=false to a PUBLISH.
+  subHandle->unsubscribe();
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(handle->updates.load(), 0);
+
+  removeSession(subscriberSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
 // ============================================================
 // Publish Replaces Subscribe Tests
 // ============================================================

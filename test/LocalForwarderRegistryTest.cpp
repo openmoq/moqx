@@ -6,6 +6,7 @@
 
 #include "relay/LocalForwarderRegistry.h"
 #include "relay/ChannelSubscriber.h"
+#include "relay/LocalForwarderCallback.h"
 #include "relay/NullConsumers.h"
 
 #include <folly/executors/InlineExecutor.h>
@@ -606,6 +607,53 @@ TEST(LocalForwarderRegistryTest, OneChannelPerRegistry) {
   openmoq::moqx::removeChannelSubscriber(fwd, regA.channelId());
   EXPECT_EQ(fwd.subscriberCount(), 1u);
   EXPECT_NE(fwd.findSubscriber(regB.channelId()), nullptr);
+}
+
+// === LocalForwarderCallback ===
+
+struct CountingCallback : public MoQForwarder::Callback {
+  explicit CountingCallback(int* calls) : calls(calls) {}
+  void onEmpty(MoQForwarder*) override { ++*calls; }
+  void onPublishDone(MoQForwarder*) override { ++*calls; }
+  void forwardChanged(MoQForwarder*, bool) override { ++*calls; }
+  void newGroupRequested(MoQForwarder*, uint64_t) override { ++*calls; }
+  int* calls;
+};
+
+TEST(LocalForwarderCallbackTest, EventsReachDownstreamWhileTheRegistryLives) {
+  int calls = 0;
+  Registry reg;
+  openmoq::moqx::LocalForwarderCallback cb(
+      &reg,
+      kFtn,
+      std::make_shared<CountingCallback>(&calls),
+      /*removeOnEmpty=*/false
+  );
+  auto fwd = makeForwarder();
+  cb.forwardChanged(fwd.get(), false);
+  cb.newGroupRequested(fwd.get(), 1);
+  cb.onEmpty(fwd.get());
+  EXPECT_EQ(calls, 3);
+}
+
+// A subgroup on another executor can keep a forwarder, and its callback, alive past the registry.
+TEST(LocalForwarderCallbackTest, EventsAfterTheRegistryIsGoneAreDropped) {
+  int calls = 0;
+  auto downstream = std::make_shared<CountingCallback>(&calls);
+  std::weak_ptr<CountingCallback> weakDownstream = downstream;
+  auto reg = std::make_unique<Registry>();
+  openmoq::moqx::LocalForwarderCallback cb(reg.get(), kFtn, std::move(downstream));
+  auto fwd = makeForwarder();
+  reg.reset();
+
+  cb.forwardChanged(fwd.get(), false);
+  cb.newGroupRequested(fwd.get(), 1);
+  cb.onPublishDone(fwd.get());
+  EXPECT_FALSE(weakDownstream.expired());
+  cb.onEmpty(fwd.get());
+  EXPECT_EQ(calls, 0);
+  // The downstream chain leads back to the forwarder, and only onEmpty would have cut it.
+  EXPECT_TRUE(weakDownstream.expired());
 }
 
 } // namespace
