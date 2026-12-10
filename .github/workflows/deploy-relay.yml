@@ -127,6 +127,8 @@ jobs:
           IMAGE_TAG="${IMAGE_TAG:-$DEFAULT_TAG}"
 
           DOMAIN="${{ inputs.domain }}"
+          # Route53 ignores case and a trailing dot; so must the host check below.
+          DOMAIN="${DOMAIN%.}"; DOMAIN="${DOMAIN,,}"
           if [[ "${{ inputs.host }}" == "moqx-001" ]]; then
             DOMAIN="${DOMAIN:-moqx-001.ci.openmoq.org}"
           else
@@ -230,8 +232,9 @@ jobs:
           STATS_PASSWORD: ${{ secrets.STATS_PASSWORD }}
           GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
           CRASH_WATCH: "true"
-          CRASH_GH_TOKEN: ${{ secrets.OMOQ_CRASH_DEBUG_TOKEN }}
-          CRASH_SLACK_WEBHOOK_URL: ${{ secrets.OMOQ_SLACK_WEBHOOK_URL }}
+          # Only moqx-main gets these; moqx-001's crash reports stay on the host.
+          CRASH_GH_TOKEN: ${{ inputs.host != 'moqx-001' && secrets.OMOQ_CRASH_DEBUG_TOKEN || '' }}
+          CRASH_SLACK_WEBHOOK_URL: ${{ inputs.host != 'moqx-001' && secrets.OMOQ_SLACK_WEBHOOK_URL || '' }}
         run: |
           if [ "$RESTART_ONLY" = "true" ]; then
             echo "==> Restarting relay..."

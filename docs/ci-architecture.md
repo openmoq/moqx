@@ -192,8 +192,10 @@ provisioning/renewal via Route53, health check verification, Slack notification.
 
 Hosts (input `host`):
 - `moqx-main` — CI auto-deploy target (updated automatically by `ci main`). Runner label `relay`.
-- `moqx-001` — manual deploys only, at moqx-001.ci.openmoq.org. Runner label `moqx-001`. The
-  host also runs build jobs. Provision it once with `sudo bash docker/setup-host.sh --deploy-tools`.
+- `moqx-001` — manual deploys only, at moqx-001.ci.openmoq.org. Its runner carries the label
+  `moqx-001`, added by an org admin, and must not carry `relay`, which `ci main` and the perf
+  test use. The host also runs build jobs. Its relay's crash reports stay on the host instead of
+  being filed as issues. Provision it once with `sudo bash docker/setup-host.sh --deploy-tools`.
 
 ---
 
