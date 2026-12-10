@@ -61,8 +61,7 @@ ServiceDrain::begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request)
   std::vector<folly::coro::TaskWithExecutor<folly::SemiFuture<folly::Unit>>> switches;
   switches.reserve(ioEvbs_.size());
   for (auto* evb : ioEvbs_) {
-    switches.push_back(
-        folly::coro::co_withExecutor(evb, beginOnThread(request.policy, *deadline_))
+    switches.push_back(folly::coro::co_withExecutor(evb, beginOnThread(request.policy, *deadline_))
     );
   }
   auto switched = folly::coro::collectAllRange(std::move(switches));
@@ -70,10 +69,8 @@ ServiceDrain::begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request)
   started_.post();
 }
 
-folly::coro::Task<folly::SemiFuture<folly::Unit>> ServiceDrain::beginOnThread(
-    std::shared_ptr<DrainPolicy> policy,
-    Clock::time_point deadline
-) {
+folly::coro::Task<folly::SemiFuture<folly::Unit>>
+ServiceDrain::beginOnThread(std::shared_ptr<DrainPolicy> policy, Clock::time_point deadline) {
   auto self = shared_from_this();
   auto& local = *threads_;
   // First, so that a session arriving during a yield below is new.
