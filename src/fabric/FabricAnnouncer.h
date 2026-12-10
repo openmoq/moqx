@@ -43,6 +43,8 @@ public:
       uint64_t /*subgroup*/,
       bool /*reset*/
   ) {}
+  // Resets every open subgroup of the track, so the next object starts a new stream.
+  virtual void resetSubgroups(const moxygen::FullTrackName& /*ftn*/) {}
 
   // Local subscribers want a track a peer announced.
   virtual void subscribeTrack(const moxygen::FullTrackName& /*ftn*/) {}
