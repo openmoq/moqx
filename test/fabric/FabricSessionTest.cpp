@@ -14,12 +14,16 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -86,6 +90,7 @@ moq::fabric::Config libraryConfig(const config::FabricConfig& config) {
   library.listen_port = config.listenPort;
   library.tls_cert_filename = config.tls.certFile;
   library.tls_key_filename = config.tls.keyFile;
+  library.check_interval_ms = config.checkIntervalMs;
   return library;
 }
 
@@ -115,8 +120,18 @@ public:
     for (const auto& event : it->second->take()) {
       if (event.kind == FabricStreamReader::Event::Kind::Object) {
         objects_[event.object.group].push_back(event.object.objectId);
+        if (isNewStream) {
+          streamStarts_.emplace_back(event.object.group, event.object.objectId);
+          isNewStream = false;
+        }
       }
     }
+  }
+
+  bool hasStreamStartingAt(uint64_t group, uint64_t objectId) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return std::find(streamStarts_.begin(), streamStarts_.end(), std::make_pair(group, objectId)) !=
+           streamStarts_.end();
   }
 
   bool undecodable() const {
@@ -138,6 +153,7 @@ private:
   mutable std::mutex mu_;
   std::map<uint64_t, std::unique_ptr<FabricStreamReader>> readers_;
   std::map<uint64_t, std::vector<uint64_t>> objects_;
+  std::vector<std::pair<uint64_t, uint64_t>> streamStarts_;
   bool undecodable_{false};
 };
 
@@ -163,6 +179,8 @@ protected:
     config.listenPort = port;
     config.tls.certFile = (dir / "cert.pem").string();
     config.tls.keyFile = (dir / "key.pem").string();
+    // Shutdown waits for half an interval.
+    config.checkIntervalMs = config::kFabricMinCheckIntervalMs;
     return config;
   }
 
@@ -225,6 +243,85 @@ TEST_F(FabricSessionTest, SessionUpBeforeArmKeepsOneHeaderPerSubgroup) {
   subscriber->SetDelegate(nullptr);
   // The listener closes first: moq-fabric 0.1.3 leaks an accepted session that
   // its peer closes.
+  subscriber.reset();
+}
+
+// A subgroup whose object overflowed the call queue resumes on a new stream.
+TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
+  const uint16_t port = ephemeralUdpPort();
+  StreamRecorder recorder;
+  auto subscriber =
+      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
+  subscriber->SetDelegate(&recorder);
+  folly::ScopedEventBaseThread workerThread("fabric-worker");
+  auto onWorker = [&](folly::Function<void()> fn) {
+    workerThread.getEventBase()->runInEventBaseThreadAndWait(std::move(fn));
+  };
+  auto config = makeConfig("publisher", ephemeralUdpPort());
+  config.peers = {{"127.0.0.1", port, std::nullopt}};
+  auto core = std::make_shared<FabricCore>(config);
+  ASSERT_TRUE(waitFor([&] { return connected(*core) && connected(*subscriber); }));
+  core->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(workerThread.getEventBase()));
+  core->arm();
+
+  const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"ns"}}, "track"};
+  onWorker([&] { core->announceTrack(ftn); });
+  moq::fabric::TrackName name;
+  name.name_space = {{'n', 's'}};
+  name.name = {'t', 'r', 'a', 'c', 'k'};
+  moq::fabric::SubscribeParams params;
+  params.priority = moxygen::kDefaultPriority;
+  params.forward = 1;
+  subscriber->Subscribe(name, params);
+
+  auto sendOn =
+      [&](const moxygen::FullTrackName& track, uint64_t group, uint64_t id, size_t bytes, bool last
+      ) {
+        FabricObject object;
+        object.group = group;
+        object.objectId = id;
+        object.priority = moxygen::kDefaultPriority;
+        object.lastInGroup = last;
+        object.payload.assign(bytes, 1);
+        core->sendObject(track, std::move(object));
+      };
+  auto send = [&](uint64_t group, uint64_t id, size_t bytes, bool last) {
+    sendOn(ftn, group, id, bytes, last);
+  };
+  uint64_t group = 0;
+  ASSERT_TRUE(waitFor([&] {
+    onWorker([&] {
+      for (uint64_t id = 0; id < 3; ++id) {
+        send(group, id, 3, id == 2);
+      }
+    });
+    ++group;
+    return recorder.hasGroup({0, 1, 2});
+  }));
+
+  // A subscribe saves moq-fabric's sequence file through this temporary file. As a FIFO
+  // it holds the call thread until it is read. Seven 1 MiB objects on a track that has
+  // no subscriber fill most of the 8 MiB queue, so object 1 overflows it.
+  const auto fifo = dir_ / "publisher" / "subscribe-seq-publisher.tmp";
+  ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+  const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
+  onWorker([&] {
+    core->announceTrack(filler);
+    core->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
+    send(group, 0, 3, false);
+    for (uint64_t id = 0; id < 7; ++id) {
+      sendOn(filler, 0, id, 1u << 20, id == 6);
+    }
+    send(group, 1, 1u << 20, false);
+    send(group, 2, 3, true);
+  });
+  std::ifstream(fifo).ignore(std::numeric_limits<std::streamsize>::max());
+  EXPECT_TRUE(waitFor([&] { return recorder.hasStreamStartingAt(group, 2); }));
+  EXPECT_FALSE(recorder.undecodable());
+
+  core->disarm();
+  onWorker([] {});
+  subscriber->SetDelegate(nullptr);
   subscriber.reset();
 }
 
