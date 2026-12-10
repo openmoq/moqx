@@ -521,6 +521,7 @@ void FabricCore::resetPeerState() {
   readers_.clear();
   peerSubs_.clear();
   pulls_.clear();
+  sendHashes_.clear();
   peerSessions_.clear();
   restartStreams_ = false;
 }
@@ -585,6 +586,17 @@ std::optional<uint8_t> FabricCore::encodingForPeer(const moxygen::FullTrackName&
   }
 }
 
+std::optional<uint64_t> FabricCore::sendHash(const moxygen::FullTrackName& ftn) {
+  if (auto it = sendHashes_.find(ftn); it != sendHashes_.end()) {
+    return it->second;
+  }
+  auto hash = hashTrack(ftn);
+  if (hash) {
+    sendHashes_.emplace(ftn, *hash);
+  }
+  return hash;
+}
+
 void FabricCore::announceNamespace(const moxygen::TrackNamespace& ns) {
   if (localNamespacePublications_[ns]++ > 0) {
     return;
@@ -643,6 +655,7 @@ void FabricCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
     return;
   }
   localTrackPublications_.erase(it);
+  sendHashes_.erase(ftn);
   // The replacement publish can reuse this group before the old subgroup
   // closes. Drop the writer so the next object is a new stream, then withdraw.
   auto name = fabricName(ftn);
@@ -664,7 +677,7 @@ void FabricCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
 }
 
 void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject object) {
-  auto hash = hashTrack(ftn);
+  auto hash = sendHash(ftn);
   if (!hash || !armed_) {
     return;
   }
@@ -747,7 +760,7 @@ void FabricCore::endSubgroup(
     uint64_t subgroup,
     bool reset
 ) {
-  auto hash = hashTrack(ftn);
+  auto hash = sendHash(ftn);
   if (!hash) {
     return;
   }
@@ -943,6 +956,9 @@ void FabricCore::onNamespace(std::vector<std::string> nameSpace, uint8_t encodin
     }
     source.encoding = encoding;
   }
+  for (auto& [_, pull] : pulls_) {
+    pull.version.reset();
+  }
   dispatch([ns = std::move(ns), withdrawn](FabricParticipant& participant) {
     participant.onNamespace(ns, withdrawn);
   });
@@ -964,6 +980,9 @@ void FabricCore::onTrack(
     auto& source = peerTracks_[ftn];
     ++source.count;
     source.encoding = encoding;
+  }
+  for (auto& [_, pull] : pulls_) {
+    pull.version.reset();
   }
   dispatch([ftn = std::move(ftn), withdrawn](FabricParticipant& participant) {
     participant.onTrack(ftn, withdrawn);
@@ -1002,6 +1021,7 @@ void FabricCore::handlePeerUnsubscribe(std::uint64_t trackHash) {
   }
   auto ftn = std::move(it->second);
   peerSubs_.erase(it);
+  sendHashes_.erase(ftn);
   dispatch([&](FabricParticipant& participant) { participant.onUnsubscribe(ftn); });
 }
 
@@ -1052,9 +1072,14 @@ void FabricCore::handlePeerData(
   if (pull == pulls_.end()) {
     return;
   }
+  auto& cached = pull->second.version;
+  if (!cached) {
+    const auto encoding = encodingForPeer(pull->second.ftn);
+    cached = encoding ? moqtVersion(*encoding) : std::nullopt;
+  }
+  const auto version = *cached;
+  // A copy: a participant's handler can end the pull while this delivers.
   const auto ftn = pull->second.ftn;
-  const auto encoding = encodingForPeer(ftn);
-  const auto version = encoding ? moqtVersion(*encoding) : std::nullopt;
   if (!version) {
     XLOG(WARNING) << "moq-fabric dropped peer data with no announce encoding";
     return;
