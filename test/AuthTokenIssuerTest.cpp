@@ -181,8 +181,43 @@ TEST(AuthTokenIssuerTest, RequestUpdateReachesWhatAPrefixSubscriptionReaches) {
   EXPECT_TRUE(allows(grants.value(), Action::SubscribeNamespace, liveSports));
   EXPECT_TRUE(allows(grants.value(), Action::RequestUpdate, liveSports));
   EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, TrackNamespace{{"vod"}}));
-  // The prefix scope does not widen the track actions.
-  EXPECT_FALSE(allows(grants.value(), Action::Subscribe, liveSports));
+  // The prefix scope does not widen the ordinary track subscription.
+  EXPECT_TRUE(
+      allows(grants.value(), Action::Subscribe, FullTrackName{TrackNamespace{{"live"}}, "video"})
+  );
+  EXPECT_FALSE(allows(grants.value(), Action::Subscribe, FullTrackName{liveSports, "video"}));
+}
+
+TEST(AuthTokenIssuerTest, RequestUpdateStaysTrackRestrictedWithPrefixSubscriptions) {
+  const std::string secret = "operator-test-secret-with-enough-entropy";
+  AuthTokenVerifier verifier(config::AuthConfig{
+      .enabled = true,
+      .tokenType = 1,
+      .hmacKeys = {config::AuthConfig::HmacKey{.id = "cat-dev", .secret = secret}},
+  });
+  const TrackNamespace live{{"live"}};
+  const TrackNamespace liveSports{{"live", "sports"}};
+  for (const auto action : {Action::SubscribeNamespace, Action::SubscribeTracks}) {
+    SCOPED_TRACE(actionName(action));
+    const auto issued = issueToken(IssueTokenOptions{
+        .keyID = "cat-dev",
+        .secret = secret,
+        .actions = {action, Action::Subscribe, Action::RequestUpdate},
+        .trackNamespace = live,
+        .trackName = "video",
+    });
+    auto grants = verifier.verify(AuthToken{
+        .tokenType = 1,
+        .tokenValue = issued.tokenValue,
+        .alias = AuthToken::DontRegister,
+    });
+    ASSERT_TRUE(grants.hasValue());
+    EXPECT_TRUE(allows(grants.value(), action, liveSports));
+    EXPECT_TRUE(allows(grants.value(), Action::RequestUpdate, FullTrackName{live, "video"}));
+    EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, FullTrackName{live, "audio"}));
+    EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, FullTrackName{liveSports, "video"}));
+    EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, liveSports));
+  }
 }
 
 TEST(AuthTokenIssuerTest, ParsesOperatorActionNames) {
