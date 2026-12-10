@@ -7,7 +7,9 @@
 #include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 
+#include <folly/io/async/ScopedEventBaseThread.h>
 #include <gtest/gtest.h>
+#include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -174,15 +176,22 @@ TEST_F(FabricSessionTest, SessionUpBeforeArmKeepsOneHeaderPerSubgroup) {
       std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
   subscriber->SetDelegate(&recorder);
 
+  // The core runs on its worker, as it does on a relay's I/O thread. Declared
+  // first so it outlives the core's queued tasks.
+  folly::ScopedEventBaseThread workerThread("fabric-worker");
+  auto onWorker = [&](folly::Function<void()> fn) {
+    workerThread.getEventBase()->runInEventBaseThreadAndWait(std::move(fn));
+  };
   auto config = makeConfig("publisher", ephemeralUdpPort());
   config.peers = {{"127.0.0.1", port, std::nullopt}};
   auto core = std::make_shared<FabricCore>(config);
   ASSERT_TRUE(waitFor([&] { return connected(*core) && connected(*subscriber); }));
 
+  core->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(workerThread.getEventBase()));
   core->arm();
 
   const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"ns"}}, "track"};
-  core->announceTrack(ftn, 18);
+  onWorker([&] { core->announceTrack(ftn, 18); });
   moq::fabric::TrackName name;
   name.name_space = {{'n', 's'}};
   name.name = {'t', 'r', 'a', 'c', 'k'};
@@ -195,21 +204,24 @@ TEST_F(FabricSessionTest, SessionUpBeforeArmKeepsOneHeaderPerSubgroup) {
   // sending groups until one gets through.
   uint64_t group = 0;
   EXPECT_TRUE(waitFor([&] {
-    for (uint64_t id = 0; id < 3; ++id) {
-      FabricObject object;
-      object.group = group;
-      object.objectId = id;
-      object.priority = moxygen::kDefaultPriority;
-      object.lastInGroup = id == 2;
-      object.payload = {1, 2, 3};
-      core->sendObject(ftn, std::move(object));
-    }
+    onWorker([&] {
+      for (uint64_t id = 0; id < 3; ++id) {
+        FabricObject object;
+        object.group = group;
+        object.objectId = id;
+        object.priority = moxygen::kDefaultPriority;
+        object.lastInGroup = id == 2;
+        object.payload = {1, 2, 3};
+        core->sendObject(ftn, std::move(object));
+      }
+    });
     ++group;
     return recorder.undecodable() || recorder.hasGroup({0, 1, 2});
   }));
   EXPECT_FALSE(recorder.undecodable());
 
   core->disarm();
+  onWorker([] {});
   subscriber->SetDelegate(nullptr);
   // The listener closes first: moq-fabric 0.1.3 leaks an accepted session that
   // its peer closes.
