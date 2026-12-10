@@ -316,6 +316,7 @@ tail, the actor's output, the publishers on that namespace.
 | `expect_relay_id(name, want)` | `/state` `relay_id` |
 | `expect_metric(name, metric, op, want)` | A `moqx_*` Prometheus metric |
 | `expect_drain(name, want=200, **body)` | `POST /drain` with `body` returns HTTP status `want` |
+| `expect_drain_status(name, service, field, op, want)` | A field of that service's `GET /drain` status |
 | `expect_relay_alive(name)` | The relay process is still running |
 | `relay_stop(name, within=None)` | Doubles as an assertion: the relay exited 0 on `SIGTERM`, within `within` seconds if given |
 | `expect_settled(settle, *names)` | Every named relay's whole `namespace_tree` is unchanged over a `settle`-second window; defaults to all relays still up |

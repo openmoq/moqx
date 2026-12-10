@@ -1223,6 +1223,23 @@ class Harness:
         else:
             self._fail(f"[{name}] POST /drain {body} returned {got}, want {want}")
 
+    def expect_drain_status(self, name, service, field, op, want):
+        """Compare <field> of <service> in GET /drain with <want>."""
+        body = self._admin(name, "drain")
+        if body is None:
+            self._fail(f"[{name} /drain] request failed: {self._admin_error}")
+            return
+        try:
+            got = _dig(json.loads(body), "services", service, field)
+        except ValueError:
+            self._fail(f"[{name} /drain] not valid JSON")
+            print(body, file=sys.stderr)
+            return
+        if got is not None and _cmp(got, op, want):
+            self._pass(f"[{name} /drain] {service}.{field}={got} ({op} {want})")
+        else:
+            self._fail(f"[{name} /drain] {service}.{field}={got}, want {op} {want}")
+
     def wait_actor_output(self, actor, pattern):
         """Wait until a line of the actor's output matches the regex."""
         regex = re.compile(pattern)
@@ -1236,9 +1253,15 @@ class Harness:
         """Wait until GET /drain reports <want> for <service>, and return the status."""
         status = None
         for _ in _until(READY_TIMEOUT):
-            status = _dig(
-                json.loads(self._admin(name, "drain") or "{}"), "services", service
-            )
+            body = self._admin(name, "drain")
+            try:
+                status = _dig(json.loads(body or "{}"), "services", service)
+            except ValueError:
+                self._fail(f"[{name} /drain] not valid JSON")
+                print(body, file=sys.stderr)
+                raise HarnessError(
+                    f"relay {name}: cannot read the drain status"
+                ) from None
             if status and want.items() <= status.items():
                 return status
         self._dump_relay_log(name)

@@ -1169,7 +1169,8 @@ The field is static: a change requires a restart. A signal drains without a dest
 - **New requests on an open session** get `GOING_AWAY`, or `INTERNAL_ERROR` on draft 16, which has
   no such code. On draft 18 and later that includes `REQUEST_UPDATE`.
 - **Deadline:** a session that is still open after `timeout_ms` is closed with `GOAWAY_TIMEOUT`. On
-  draft 18 and later the GOAWAY carries the time left.
+  draft 18 and later the GOAWAY carries a timeout: the time left on the drain for a session that was
+  open, or 2 s for a new session that is redirected.
 - **`picoquic` listeners:** the relay cannot tell when a client has received data on this stack, so a
   session without open requests usually closes before its GOAWAY arrives. New clients are then
   refused rather than redirected. Open subscribers do get the GOAWAY.
@@ -1206,8 +1207,9 @@ returns the status of every service:
 | `forced` | Sessions closed by the deadline. |
 
 Repeating a request changes nothing and returns the current status. After `SIGTERM` during a drain,
-the relay exits within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a
-later deadline. An invalid body gets `400`, and an unknown service `404`.
+draining ends within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a later
+deadline, and [teardown](#stop-timeout) follows. An invalid body gets `400`, and an unknown service
+`404`.
 
 ### Stop timeout
 
