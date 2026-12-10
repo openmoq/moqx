@@ -290,6 +290,8 @@ void FabricCore::shutdown() {
     manager_->SetDelegate(nullptr);
     manager_.reset();
   }
+  // The I/O threads stop after this, so later lifecycle calls do not post.
+  workerGone_ = true;
 }
 
 bool FabricCore::post(Call call) const {
@@ -360,18 +362,6 @@ void FabricCore::postEndSubgroup(uint64_t hash, uint64_t group, uint64_t subgrou
   });
 }
 
-std::unordered_set<uint64_t> FabricCore::connectedSessions() const {
-  std::unordered_set<uint64_t> sessions;
-  runAndWait([&](moq::fabric::PeerManager& manager) {
-    for (const auto& peer : manager.Peers()) {
-      if (peer.status == moq::fabric::PeerLinkStatus::kConnected && peer.session_id != 0) {
-        sessions.insert(peer.session_id);
-      }
-    }
-  });
-  return sessions;
-}
-
 uint32_t encodingHolders(const std::map<uint8_t, uint32_t>& counts) {
   uint32_t total = 0;
   for (const auto& [encoding, count] : counts) {
@@ -406,17 +396,15 @@ void FabricCore::replayPeerState(
   if (replay.namespaces.empty() && replay.tracks.empty() && replay.subscriptions.empty()) {
     return;
   }
-  participant->post([participant, replay = std::move(replay)] {
-    for (const auto& ns : replay.namespaces) {
-      participant->onNamespace(ns, false);
-    }
-    for (const auto& ftn : replay.tracks) {
-      participant->onTrack(ftn, false);
-    }
-    for (const auto& ftn : replay.subscriptions) {
-      participant->onSubscribe(ftn);
-    }
-  });
+  for (const auto& ns : replay.namespaces) {
+    participant->onNamespace(ns, false);
+  }
+  for (const auto& ftn : replay.tracks) {
+    participant->onTrack(ftn, false);
+  }
+  for (const auto& ftn : replay.subscriptions) {
+    participant->onSubscribe(ftn);
+  }
 }
 
 FabricCore::PeerReplay FabricCore::peerReplay() const {
@@ -443,128 +431,179 @@ FabricCore::PeerReplay FabricCore::peerReplay() const {
 }
 
 void FabricCore::setWorker(std::shared_ptr<folly::Executor> worker) {
-  std::lock_guard<std::mutex> lock(mu_);
   if (!worker_) {
     worker_ = std::move(worker);
   }
 }
 
+folly::Executor* FabricCore::executorFor(uint64_t /*trackHash*/) const {
+  return worker_.get();
+}
+
+folly::Executor* FabricCore::controlExecutor() const {
+  return worker_.get();
+}
+
+void FabricCore::onWorker(folly::Executor* exec, folly::Function<void(FabricCore&)> fn) {
+  auto self = weak_from_this().lock();
+  if (!self || !exec) {
+    return;
+  }
+  // Holds the core, not this: a queued task can outlive the caller's reference.
+  exec->add([self = std::move(self), fn = std::move(fn)]() mutable { fn(*self); });
+}
+
 std::shared_ptr<FabricParticipant>
 FabricCore::makeParticipant(const std::shared_ptr<MoqxRelay>& relay) {
-  XCHECK(worker_) << "FabricCore armed without a worker executor";
   return std::make_shared<FabricParticipant>(shared_from_this(), relay, worker_);
 }
 
 void FabricCore::addRelay(const std::shared_ptr<MoqxRelay>& relay) {
-  if (!relay) {
+  if (!relay || workerGone_) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!armed_) {
+  if (!worker_) {
+    // Before start(): nothing runs on the worker yet.
     pendingRelays_.push_back(relay);
     return;
   }
-  // A service added after arm(), such as by config reload. The replay is queued
-  // on the participant's executor before it is visible, so a live dispatch
-  // cannot queue ahead of it.
-  auto participant = makeParticipant(relay);
-  participant->post([participant] { participant->attach(); });
-  replayPeerState(participant, peerReplay());
-  participants_.push_back(std::move(participant));
+  // A service added after arm(), such as by config reload.
+  onWorker(controlExecutor(), [weak = std::weak_ptr<MoqxRelay>(relay)](FabricCore& core) {
+    auto relay = weak.lock();
+    if (!relay) {
+      return;
+    }
+    if (!core.armed_) {
+      core.pendingRelays_.push_back(relay);
+      return;
+    }
+    auto participant = core.makeParticipant(relay);
+    participant->attach();
+    core.replayPeerState(participant, core.peerReplay());
+    core.participants_.push_back(std::move(participant));
+  });
 }
 
 void FabricCore::arm() {
-  std::vector<std::shared_ptr<FabricParticipant>> participants;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (armed_) {
+  XCHECK(worker_) << "FabricCore armed without a worker executor";
+  onWorker(controlExecutor(), [](FabricCore& core) { core.armOnWorker(); });
+}
+
+void FabricCore::armOnWorker() {
+  if (armed_) {
+    return;
+  }
+  armed_ = true;
+  for (const auto& pending : pendingRelays_) {
+    if (auto relay = pending.lock()) {
+      participants_.push_back(makeParticipant(relay));
+    }
+  }
+  pendingRelays_.clear();
+  // Peer events recorded before this turn are replayed, as for a relay added later.
+  const auto replay = peerReplay();
+  auto participants = participants_;
+  for (const auto& participant : participants) {
+    participant->attach();
+    replayPeerState(participant, replay);
+  }
+  auto self = weak_from_this();
+  post([self](moq::fabric::PeerManager& manager) {
+    auto core = self.lock();
+    if (!core) {
       return;
     }
-    armed_ = true;
-    for (const auto& pending : pendingRelays_) {
-      if (auto relay = pending.lock()) {
-        participants_.push_back(makeParticipant(relay));
+    manager.SetDelegate(core.get());
+    // A session that connected before SetDelegate() raised no OnPeerUp. One that
+    // closed in between has already raised its OnPeerDown, so it is skipped.
+    auto connected = [&] {
+      std::unordered_set<uint64_t> sessions;
+      for (const auto& peer : manager.Peers()) {
+        if (peer.status == moq::fabric::PeerLinkStatus::kConnected && peer.session_id != 0) {
+          sessions.insert(peer.session_id);
+        }
+      }
+      return sessions;
+    };
+    const auto found = connected();
+    const auto open = connected();
+    std::vector<uint64_t> up;
+    for (const auto sessionId : found) {
+      if (open.contains(sessionId)) {
+        up.push_back(sessionId);
       }
     }
-    pendingRelays_.clear();
-    participants = participants_;
-  }
-  for (const auto& participant : participants) {
-    participant->post([participant] { participant->attach(); });
-  }
-  if (post([this](moq::fabric::PeerManager& manager) { manager.SetDelegate(this); })) {
-    // A session that connected before SetDelegate() raised no OnPeerUp. With
-    // peerSessions_ empty, every object is written as the start of a subgroup.
-    const auto found = connectedSessions();
-    for (const auto sessionId : found) {
-      OnPeerUp(sessionId);
-    }
-    // One that closed before it was added has already raised its OnPeerDown.
-    const auto open = connectedSessions();
-    for (const auto sessionId : found) {
-      if (!open.contains(sessionId)) {
-        OnPeerDown(sessionId);
+    core->onWorker(core->controlExecutor(), [up = std::move(up)](FabricCore& core) {
+      for (const auto sessionId : up) {
+        core.handlePeerUp(sessionId);
       }
-    }
-  }
+    });
+  });
 }
 
 void FabricCore::detach(MoqxRelay& relay) {
-  std::shared_ptr<FabricParticipant> gone;
-  bool last = false;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
+  if (workerGone_) {
+    return;
+  }
+  if (!worker_) {
     std::erase_if(pendingRelays_, [&](const std::weak_ptr<MoqxRelay>& pending) {
       auto held = pending.lock();
       return !held || held.get() == &relay;
     });
-    std::erase_if(participants_, [&](const std::shared_ptr<FabricParticipant>& participant) {
-      auto held = participant->relay();
-      if (held && held.get() == &relay) {
-        gone = participant;
-        return true;
-      }
-      return !held;
-    });
-    last = participants_.empty();
-    if (last) {
-      armed_ = false;
-      writers_.clear();
-      readers_.clear();
-      peerSubs_.clear();
-      pulls_.clear();
-      peerSessions_.clear();
-      restartStreams_ = false;
+    return;
+  }
+  // The address is compared only, never dereferenced.
+  onWorker(controlExecutor(), [gone = &relay](FabricCore& core) { core.detachOnWorker(gone); });
+}
+
+void FabricCore::detachOnWorker(const MoqxRelay* relay) {
+  std::erase_if(pendingRelays_, [&](const std::weak_ptr<MoqxRelay>& pending) {
+    auto held = pending.lock();
+    return !held || held.get() == relay;
+  });
+  std::shared_ptr<FabricParticipant> gone;
+  std::erase_if(participants_, [&](const std::shared_ptr<FabricParticipant>& participant) {
+    auto held = participant->relay();
+    if (held && held.get() == relay) {
+      gone = participant;
+      return true;
     }
-  }
+    return !held;
+  });
   if (gone) {
-    gone->post([gone] { gone->detach(); });
+    gone->detach();
   }
-  if (last) {
+  if (participants_.empty() && armed_) {
+    resetPeerState();
     post([](moq::fabric::PeerManager& manager) { manager.SetDelegate(nullptr); });
   }
 }
 
 void FabricCore::disarm() {
-  std::vector<std::shared_ptr<FabricParticipant>> participants;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!armed_ && participants_.empty()) {
-      return;
+  if (workerGone_ || !worker_) {
+    return;
+  }
+  onWorker(controlExecutor(), [](FabricCore& core) {
+    auto participants = std::move(core.participants_);
+    core.participants_.clear();
+    if (core.armed_) {
+      core.resetPeerState();
+      core.post([](moq::fabric::PeerManager& manager) { manager.SetDelegate(nullptr); });
     }
-    armed_ = false;
-    participants = std::move(participants_);
-    writers_.clear();
-    readers_.clear();
-    peerSubs_.clear();
-    pulls_.clear();
-    peerSessions_.clear();
-    restartStreams_ = false;
-  }
-  post([](moq::fabric::PeerManager& manager) { manager.SetDelegate(nullptr); });
-  for (const auto& participant : participants) {
-    participant->post([participant] { participant->detach(); });
-  }
+    for (const auto& participant : participants) {
+      participant->detach();
+    }
+  });
+}
+
+void FabricCore::resetPeerState() {
+  armed_ = false;
+  writers_.clear();
+  readers_.clear();
+  peerSubs_.clear();
+  pulls_.clear();
+  peerSessions_.clear();
+  restartStreams_ = false;
 }
 
 std::optional<fabric::FabricStatus> FabricCore::status() const {
@@ -713,7 +752,6 @@ void FabricCore::announceNamespace(const moxygen::TrackNamespace& ns, uint8_t en
     XLOG(WARNING) << "moq-fabric dropped a namespace announce with an unknown encoding";
     return;
   }
-  std::lock_guard<std::mutex> lock(mu_);
   auto& publications = localNamespacePublications_[ns];
   const bool first = publications == 0;
   ++publications;
@@ -733,7 +771,6 @@ void FabricCore::announceNamespace(const moxygen::TrackNamespace& ns, uint8_t en
 }
 
 void FabricCore::withdrawNamespace(const moxygen::TrackNamespace& ns) {
-  std::lock_guard<std::mutex> lock(mu_);
   auto it = localNamespacePublications_.find(ns);
   if (it == localNamespacePublications_.end() || it->second == 0) {
     return;
@@ -755,7 +792,6 @@ void FabricCore::announceTrack(const moxygen::FullTrackName& ftn, uint8_t encodi
     XLOG(WARNING) << "moq-fabric dropped a track announce with an unknown encoding";
     return;
   }
-  std::lock_guard<std::mutex> lock(mu_);
   auto& publications = localTrackPublications_[ftn];
   const bool first = publications == 0;
   ++publications;
@@ -777,7 +813,6 @@ void FabricCore::announceTrack(const moxygen::FullTrackName& ftn, uint8_t encodi
 }
 
 void FabricCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
-  std::lock_guard<std::mutex> lock(mu_);
   auto it = localTrackPublications_.find(ftn);
   if (it == localTrackPublications_.end()) {
     return;
@@ -820,7 +855,6 @@ void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject obje
   bool finish = false;
   bool resetStream = false;
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (!armed_) {
       return;
     }
@@ -912,7 +946,6 @@ void FabricCore::endSubgroup(
   }
   bool open = false;
   {
-    std::lock_guard<std::mutex> lock(mu_);
     open = writers_.erase(StreamKey{*hash, group, subgroup}) > 0;
   }
   if (!open) {
@@ -929,7 +962,6 @@ void FabricCore::subscribeTrack(const moxygen::FullTrackName& ftn) {
   }
   const auto hash = moq::fabric::PeerManager::HashTrack(*name);
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (!armed_) {
       return;
     }
@@ -967,7 +999,6 @@ void FabricCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
   };
   std::vector<ResetStream> reset;
   {
-    std::lock_guard<std::mutex> lock(mu_);
     auto it = pulls_.find(*hash);
     if (it == pulls_.end() || it->second.holders == 0) {
       return;
@@ -1002,15 +1033,22 @@ void FabricCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
 
 void FabricCore::OnPeerUp(std::uint64_t sessionId) {
   XLOG(INFO) << "moq-fabric session up id=" << sessionId;
-  if (sessionId == 0) {
-    return;
-  }
-  std::lock_guard<std::mutex> lock(mu_);
-  peerSessions_.insert(sessionId);
+  onWorker(controlExecutor(), [sessionId](FabricCore& core) { core.handlePeerUp(sessionId); });
 }
 
 void FabricCore::OnPeerDown(std::uint64_t sessionId) {
   XLOG(INFO) << "moq-fabric session down id=" << sessionId;
+  onWorker(controlExecutor(), [sessionId](FabricCore& core) { core.handlePeerDown(sessionId); });
+}
+
+void FabricCore::handlePeerUp(std::uint64_t sessionId) {
+  if (sessionId == 0) {
+    return;
+  }
+  peerSessions_.insert(sessionId);
+}
+
+void FabricCore::handlePeerDown(std::uint64_t sessionId) {
   struct OpenStream {
     moxygen::FullTrackName ftn;
     uint64_t sessionId{0};
@@ -1020,7 +1058,6 @@ void FabricCore::OnPeerDown(std::uint64_t sessionId) {
   std::vector<OpenStream> open;
   bool last = false;
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (sessionId == 0) {
       // The dialer drops the connection before the id can be read. With one
       // session, that was the only peer. With several, the other sessions are
@@ -1091,7 +1128,12 @@ void FabricCore::OnPeerNamespace(
     XLOG(WARNING) << "moq-fabric ignored a namespace announce with an unsupported draft";
     return;
   }
-  onNamespace(std::move(*parsed), static_cast<uint8_t>(encoding), withdrawn);
+  onWorker(
+      controlExecutor(),
+      [ns = std::move(*parsed), encoding, withdrawn](FabricCore& core) mutable {
+        core.onNamespace(std::move(ns), static_cast<uint8_t>(encoding), withdrawn);
+      }
+  );
 }
 
 void FabricCore::OnPeerTrack(
@@ -1108,11 +1150,14 @@ void FabricCore::OnPeerTrack(
     XLOG(WARNING) << "moq-fabric ignored a track announce with an unsupported draft";
     return;
   }
-  onTrack(
-      std::move(*parsed),
-      std::string(name.name.begin(), name.name.end()),
-      static_cast<uint8_t>(encoding),
-      withdrawn
+  onWorker(
+      controlExecutor(),
+      [ns = std::move(*parsed),
+       track = std::string(name.name.begin(), name.name.end()),
+       encoding,
+       withdrawn](FabricCore& core) mutable {
+        core.onTrack(std::move(ns), std::move(track), static_cast<uint8_t>(encoding), withdrawn);
+      }
   );
 }
 
@@ -1126,13 +1171,17 @@ void FabricCore::OnPeerSubscribe(
     XLOG(WARNING) << "moq-fabric dropped a subscribe that exceeds name limits";
     return;
   }
-  onSubscribe(std::move(*parsed), std::string(name.name.begin(), name.name.end()), trackHash);
+  onWorker(
+      executorFor(trackHash),
+      [ns = std::move(*parsed), track = std::string(name.name.begin(), name.name.end()), trackHash](
+          FabricCore& core
+      ) mutable { core.onSubscribe(std::move(ns), std::move(track), trackHash); }
+  );
 }
 
 void FabricCore::onNamespace(std::vector<std::string> nameSpace, uint8_t encoding, bool withdrawn) {
   moxygen::TrackNamespace ns{std::move(nameSpace)};
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (withdrawn) {
       auto held = peerNamespaceEncodings_.find(ns);
       const bool gone =
@@ -1164,7 +1213,6 @@ void FabricCore::onTrack(
 ) {
   moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (withdrawn) {
       auto held = peerTrackEncodings_.find(ftn);
       if (held != peerTrackEncodings_.end() && releaseEncoding(held->second.counts, encoding)) {
@@ -1189,7 +1237,6 @@ void FabricCore::onSubscribe(
   // so the publisher never wrote the objects the peering session would send.
   moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (!armed_) {
       return;
     }
@@ -1202,9 +1249,14 @@ void FabricCore::OnPeerUnsubscribe(std::uint64_t trackHash, bool subscribersRema
   if (subscribersRemain) {
     return;
   }
+  onWorker(executorFor(trackHash), [trackHash](FabricCore& core) {
+    core.handlePeerUnsubscribe(trackHash);
+  });
+}
+
+void FabricCore::handlePeerUnsubscribe(std::uint64_t trackHash) {
   moxygen::FullTrackName ftn;
   {
-    std::lock_guard<std::mutex> lock(mu_);
     auto it = peerSubs_.find(trackHash);
     if (it == peerSubs_.end()) {
       return;
@@ -1229,6 +1281,22 @@ void FabricCore::OnPeerData(
     XLOG(WARNING) << "moq-fabric dropped an object that exceeds the size limit";
     return;
   }
+  onWorker(
+      executorFor(trackHash),
+      [sessionId, trackHash, isNewStream, streamId, data = std::move(data)](FabricCore& core
+      ) mutable {
+        core.handlePeerData(sessionId, trackHash, isNewStream, streamId, std::move(data));
+      }
+  );
+}
+
+void FabricCore::handlePeerData(
+    std::uint64_t sessionId,
+    std::uint64_t trackHash,
+    bool isNewStream,
+    std::optional<std::uint64_t> streamId,
+    std::shared_ptr<const std::vector<uint8_t>> data
+) {
   const auto& bytes = *data;
   moxygen::FullTrackName ftn;
   std::optional<FabricObject> datagram;
@@ -1238,7 +1306,6 @@ void FabricCore::OnPeerData(
   std::optional<uint64_t> replacedGeneration;
   std::optional<uint64_t> brokenGeneration;
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (!armed_) {
       return;
     }
@@ -1324,12 +1391,22 @@ void FabricCore::OnPeerStreamClosed(
     std::uint64_t streamId,
     bool reset
 ) {
+  onWorker(executorFor(trackHash), [sessionId, trackHash, streamId, reset](FabricCore& core) {
+    core.handlePeerStreamClosed(sessionId, trackHash, streamId, reset);
+  });
+}
+
+void FabricCore::handlePeerStreamClosed(
+    std::uint64_t sessionId,
+    std::uint64_t trackHash,
+    std::uint64_t streamId,
+    bool reset
+) {
   moxygen::FullTrackName ftn;
   std::vector<FabricStreamReader::Event> events;
   uint64_t pullGeneration = 0;
   bool known = false;
   {
-    std::lock_guard<std::mutex> lock(mu_);
     if (!armed_) {
       return;
     }
@@ -1376,19 +1453,14 @@ void FabricCore::OnPeerStreamClosed(
   });
 }
 
-void FabricCore::dispatch(std::function<void(FabricParticipant&)> fn) {
-  // One shared callback so an object payload is not copied once per service.
-  auto shared = std::make_shared<std::function<void(FabricParticipant&)>>(std::move(fn));
-  std::vector<std::shared_ptr<FabricParticipant>> participants;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!armed_) {
-      return;
-    }
-    participants = participants_;
+void FabricCore::dispatch(folly::FunctionRef<void(FabricParticipant&)> fn) {
+  if (!armed_) {
+    return;
   }
+  // A participant's handler can add or remove participants.
+  auto participants = participants_;
   for (const auto& participant : participants) {
-    participant->post([participant, shared] { (*shared)(*participant); });
+    fn(*participant);
   }
 }
 
