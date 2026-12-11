@@ -676,7 +676,7 @@ private:
   trackStatusOnSubscriberExec(const moxygen::TrackStatus& req);
 
   // Rewrites a joining fetch to a standalone fetch against this thread's local forwarder. Returns
-  // the setup to wait for while that forwarder is pending, and a ready future otherwise.
+  // the setup or resume to wait for before resolving again, and a ready future otherwise.
   folly::Expected<folly::SemiFuture<folly::Unit>, moxygen::FetchError>
   resolveJoiningFetchOnSubscriberExec(moxygen::Fetch& fetch, const ParticipantInfo& subscriber);
 
