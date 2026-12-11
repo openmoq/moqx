@@ -302,6 +302,7 @@ moqx_add_dual_stack_test(relay_chain
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_chain.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -309,6 +310,7 @@ moqx_add_dual_stack_test(relay_hops_cycle
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_hops_cycle.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -316,6 +318,7 @@ moqx_add_dual_stack_test(relay_pyramid
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_pyramid.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -323,6 +326,32 @@ moqx_add_dual_stack_test(relay_cluster_diamond
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_cluster_diamond.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+# C notices that B died only after moq-fabric's 20s idle timeout.
+moqx_add_dual_stack_test(fabric_restart
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_restart.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 60
+  MOQT_VERSIONS 16 18 22
+  PEERING fabric
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(fabric_publisher_moves
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_publisher_moves.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING fabric
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(fabric_fanout
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_fanout.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
