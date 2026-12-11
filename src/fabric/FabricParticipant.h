@@ -131,7 +131,7 @@ private:
   void subscribeThroughRelay(const moxygen::FullTrackName& ftn);
   void cancelRelaySubscribe(const moxygen::FullTrackName& ftn);
   folly::coro::Task<void> runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t generation);
-  bool relaySubscribeCurrent(const moxygen::FullTrackName& ftn, uint64_t generation) const;
+  bool relaySubscribeCurrent(const moxygen::FullTrackName& ftn, uint64_t generation);
   void
   deliverPulledObject(const moxygen::FullTrackName& ftn, uint64_t generation, FabricObject object);
   void endPulledSubgroup(
@@ -186,13 +186,43 @@ private:
   std::shared_ptr<SubscribeTracksHandle> tracksSub_;
 
   std::map<moxygen::TrackNamespace, PeerNamespace> peerNamespaces_;
-  // The relay's consumer for a track that arrives from moq-fabric. The relay allows one.
-  struct IngressTarget {
-    std::shared_ptr<moxygen::TrackConsumer> consumer;
-    // Our PUBLISH of a peer's track, rather than a SUBSCRIBE the relay routed here.
+  struct TrackState {
+    // Peer announces still in force. The injected publish ends only at zero.
+    uint32_t peerSources{0};
+    // The injection attempt that owns the name. A rejected install clears only its own.
+    uint64_t injectAttempt{0};
+    // The relay's consumer for the track. The relay allows one.
+    std::shared_ptr<moxygen::TrackConsumer> ingress;
+    // ingress is our PUBLISH of a peer's track, rather than a SUBSCRIBE the relay routed here.
     bool injectedPublish{false};
+    bool pulled{false};
+    bool peerSubscribed{false};
+    bool announced{false};
+    // A local PUBLISH, or our SUBSCRIBE through the relay. Null while that SUBSCRIBE is in flight.
+    std::shared_ptr<moxygen::SubscriptionHandle> egress;
+    bool egressFromPublish{false};
+    // Names the egress. An older PUBLISH's done or subscribe's reply does not touch a newer one.
+    uint64_t egressGeneration{0};
+
+    void clearIngress() {
+      ingress = nullptr;
+      injectedPublish = false;
+    }
+    void clearEgress() {
+      egress = nullptr;
+      egressFromPublish = false;
+      egressGeneration = 0;
+    }
+    bool idle() const {
+      return peerSources == 0 && injectAttempt == 0 && !ingress && !pulled && !peerSubscribed &&
+             !announced && egressGeneration == 0;
+    }
   };
-  std::map<moxygen::FullTrackName, IngressTarget> ingress_;
+  std::map<moxygen::FullTrackName, TrackState> tracks_;
+  uint64_t nextInjectAttempt_{1};
+  uint64_t nextEgress_{1};
+  TrackState* findTrack(const moxygen::FullTrackName& ftn);
+  void eraseIfIdle(const moxygen::FullTrackName& ftn);
   // QUIC stream ids are reused across peering sessions, so the session is part of the key.
   struct IngressStreamKey {
     uint64_t sessionId{0};
@@ -214,29 +244,8 @@ private:
   };
   std::map<IngressStreamKey, IngressStream> ingressStreams_;
   void openIngressSubgroup(const moxygen::FullTrackName& ftn, IngressStream& stream);
-  // Peer announces still in force. A withdraw removes the inject only at zero,
-  // so an announce-before-withdraw replacement stays up.
+  // Peer announces still in force, per namespace.
   std::map<moxygen::TrackNamespace, uint32_t> namespaceSources_;
-  std::map<moxygen::FullTrackName, uint32_t> trackSources_;
-  // Attempt that currently owns the injected name. A rejected install clears only its own.
-  std::map<moxygen::FullTrackName, uint64_t> originated_;
-  uint64_t nextOriginated_{1};
-  std::set<moxygen::FullTrackName> pulled_;
-  // Peered subscribes that still want a track.
-  std::set<moxygen::FullTrackName> peerTracks_;
-  struct RelaySubscribe {
-    bool cancel{false};
-    uint64_t generation{0};
-    std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle;
-  };
-  std::map<moxygen::FullTrackName, RelaySubscribe> relaySubscribes_;
-  uint64_t nextRelaySubscribe_{1};
-
-  std::map<moxygen::FullTrackName, std::shared_ptr<moxygen::SubscriptionHandle>> egress_;
-  std::set<moxygen::FullTrackName> announcedTracks_;
-  // Latest local publication of a track. An older publishDone must not withdraw it.
-  std::map<moxygen::FullTrackName, uint64_t> localPublishGeneration_;
-  uint64_t nextLocalPublish_{1};
   struct AnnouncedNamespace {
     bool announced{false};
     bool subscription{false};

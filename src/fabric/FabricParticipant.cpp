@@ -106,9 +106,9 @@ public:
     }
     setForward(*owner, false);
     // A later subscribe may already have replaced this consumer.
-    if (auto it = owner->ingress_.find(ftn_);
-        consumer_ && it != owner->ingress_.end() && it->second.consumer == consumer_) {
-      owner->ingress_.erase(it);
+    if (auto* track = owner->findTrack(ftn_); consumer_ && track && track->ingress == consumer_) {
+      track->clearIngress();
+      owner->eraseIfIdle(ftn_);
     }
   }
 
@@ -574,7 +574,8 @@ void FabricParticipant::releaseState() {
       stream.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
     }
   }
-  ingress_.clear();
+  auto tracks = std::move(tracks_);
+  tracks_.clear();
   if (auto relay = relay_.lock()) {
     relay->deferOnRelay([weak = relay_] {
       if (auto relay = weak.lock()) {
@@ -584,8 +585,10 @@ void FabricParticipant::releaseState() {
     });
   }
   if (auto peer = announcer()) {
-    for (const auto& ftn : announcedTracks_) {
-      peer->withdrawTrack(ftn);
+    for (const auto& [ftn, track] : tracks) {
+      if (track.announced) {
+        peer->withdrawTrack(ftn);
+      }
     }
     for (auto& [ns, state] : announcedNamespaces_) {
       if (state.announced) {
@@ -593,7 +596,6 @@ void FabricParticipant::releaseState() {
       }
     }
   }
-  announcedTracks_.clear();
   announcedNamespaces_.clear();
   if (namespaceSub_) {
     namespaceSub_->unsubscribeNamespace(moxygen::ResetStreamErrorCode::CANCELLED);
@@ -603,15 +605,11 @@ void FabricParticipant::releaseState() {
     tracksSub_->unsubscribeTracks(moxygen::ResetStreamErrorCode::CANCELLED);
     tracksSub_.reset();
   }
-  for (auto& [_, pull] : relaySubscribes_) {
-    pull.cancel = true;
-    if (pull.handle) {
-      pull.handle->unsubscribe();
+  for (auto& [_, track] : tracks) {
+    if (!track.egressFromPublish && track.egress) {
+      track.egress->unsubscribe();
     }
   }
-  relaySubscribes_.clear();
-  peerTracks_.clear();
-  egress_.clear();
   // These handles release on the relay executor, so drop them while it is alive.
   peerNamespaces_.clear();
 }
@@ -642,25 +640,23 @@ void FabricParticipant::onNamespace(moxygen::TrackNamespace ns, bool withdrawn) 
 
 void FabricParticipant::onTrack(moxygen::FullTrackName ftn, bool withdrawn) {
   if (withdrawn) {
-    auto it = trackSources_.find(ftn);
-    if (it == trackSources_.end() || it->second == 0) {
+    auto* track = findTrack(ftn);
+    if (!track || track->peerSources == 0) {
       return;
     }
-    if (--it->second > 0) {
+    if (--track->peerSources > 0) {
       return;
     }
-    trackSources_.erase(it);
-    originated_.erase(ftn);
+    track->injectAttempt = 0;
     // A local subscriber routed here keeps its fabric subscription. The injected
     // publication did not own that pull.
-    if (auto target = ingress_.find(ftn);
-        target == ingress_.end() || target->second.injectedPublish) {
+    if (!track->ingress || track->injectedPublish) {
       unpull(ftn);
     }
     dropPeerTrack(ftn);
     return;
   }
-  ++trackSources_[ftn];
+  ++tracks_[ftn].peerSources;
   spawn(publishPeerTrack(std::move(ftn)));
 }
 
@@ -710,27 +706,29 @@ folly::coro::Task<void> FabricParticipant::publishPeerNamespace(moxygen::TrackNa
 
 folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackName ftn) {
   // A withdraw queued ahead of this task has already dropped the source.
-  if (!trackSources_.contains(ftn) || originated_.contains(ftn)) {
+  if (auto* track = findTrack(ftn); !track || track->peerSources == 0 || track->injectAttempt) {
     co_return;
   }
-  const uint64_t attempt = nextOriginated_++;
-  originated_.emplace(ftn, attempt);
-  auto ownsAttempt = [&] {
-    auto it = originated_.find(ftn);
-    return it != originated_.end() && it->second == attempt;
+  const uint64_t attempt = nextInjectAttempt_++;
+  tracks_[ftn].injectAttempt = attempt;
+  // The entry can be erased while this task waits.
+  auto currentAttempt = [&]() -> uint64_t {
+    const auto* track = findTrack(ftn);
+    return track ? track->injectAttempt : 0;
   };
   auto releaseAttempt = [&] {
-    auto it = originated_.find(ftn);
-    if (it != originated_.end() && it->second == attempt) {
-      originated_.erase(it);
+    if (currentAttempt() == attempt) {
+      findTrack(ftn)->injectAttempt = 0;
+      eraseIfIdle(ftn);
     }
   };
   co_await publishPeerNamespace(ftn.trackNamespace);
   auto relaySub = relaySubscriber();
-  if (!info_ || !relaySub || released_ || !ownsAttempt() || !trackSources_.contains(ftn)) {
+  if (!info_ || !relaySub || released_ || currentAttempt() != attempt ||
+      findTrack(ftn)->peerSources == 0) {
     releaseAttempt();
     // A newer attempt owns the name. Leave its consumer in place.
-    if (!originated_.contains(ftn)) {
+    if (currentAttempt() == 0) {
       dropPeerTrack(ftn);
     }
     co_return;
@@ -755,14 +753,16 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     }
     co_return;
   }
-  ingress_[ftn] = IngressTarget{published->consumer, true};
+  auto& injected = tracks_[ftn];
+  injected.ingress = published->consumer;
+  injected.injectedPublish = true;
   XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
   auto reply = co_await std::move(published->reply);
   if (reply.hasError()) {
     if (reply.error().reasonPhrase == kTrackAlreadyServed) {
-      if (auto target = ingress_.find(ftn);
-          target != ingress_.end() && target->second.injectedPublish) {
-        ingress_.erase(target);
+      if (auto* track = findTrack(ftn); track && track->injectedPublish) {
+        track->clearIngress();
+        eraseIfIdle(ftn);
       }
       co_return;
     }
@@ -772,8 +772,8 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
                   << " reason=" << reply.error().reasonPhrase;
     co_return;
   }
-  if (!ownsAttempt()) {
-    if (!originated_.contains(ftn)) {
+  if (currentAttempt() != attempt) {
+    if (currentAttempt() == 0) {
       dropPeerTrack(ftn);
     }
     co_return;
@@ -790,12 +790,13 @@ void FabricParticipant::dropPeerTrack(const moxygen::FullTrackName& ftn) {
 }
 
 void FabricParticipant::endInjectedPublish(const moxygen::FullTrackName& ftn, std::string reason) {
-  auto it = ingress_.find(ftn);
-  if (it == ingress_.end() || !it->second.injectedPublish) {
+  auto* track = findTrack(ftn);
+  if (!track || !track->injectedPublish) {
     return;
   }
-  auto consumer = std::move(it->second.consumer);
-  ingress_.erase(it);
+  auto consumer = std::move(track->ingress);
+  track->clearIngress();
+  eraseIfIdle(ftn);
   if (consumer) {
     consumer->publishDone(moxygen::PublishDone{
         moxygen::RequestID(0),
@@ -837,22 +838,27 @@ void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ft
 
 void FabricParticipant::onSubscribe(const moxygen::FullTrackName& ftn) {
   XLOG(INFO) << "moq-fabric subscribe ftn=" << safeName(ftn);
-  peerTracks_.insert(ftn);
+  tracks_[ftn].peerSubscribed = true;
   setEgressForward(ftn, true);
   subscribeThroughRelay(ftn);
 }
 
 void FabricParticipant::onUnsubscribe(const moxygen::FullTrackName& ftn) {
   XLOG(INFO) << "moq-fabric unsubscribe ftn=" << safeName(ftn);
-  peerTracks_.erase(ftn);
+  if (auto* track = findTrack(ftn)) {
+    track->peerSubscribed = false;
+  }
   setEgressForward(ftn, false);
   cancelRelaySubscribe(ftn);
+  eraseIfIdle(ftn);
 }
 
 void FabricParticipant::pull(const moxygen::FullTrackName& ftn) {
-  if (!pulled_.insert(ftn).second) {
+  auto& track = tracks_[ftn];
+  if (track.pulled) {
     return;
   }
+  track.pulled = true;
   XLOG(INFO) << "moq-fabric subscribe track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
     announcer->subscribeTrack(ftn);
@@ -860,9 +866,12 @@ void FabricParticipant::pull(const moxygen::FullTrackName& ftn) {
 }
 
 void FabricParticipant::unpull(const moxygen::FullTrackName& ftn) {
-  if (pulled_.erase(ftn) == 0) {
+  auto* track = findTrack(ftn);
+  if (!track || !track->pulled) {
     return;
   }
+  track->pulled = false;
+  eraseIfIdle(ftn);
   XLOG(INFO) << "moq-fabric unsubscribe track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
     announcer->unsubscribeTrack(ftn);
@@ -870,43 +879,38 @@ void FabricParticipant::unpull(const moxygen::FullTrackName& ftn) {
 }
 
 void FabricParticipant::setEgressForward(const moxygen::FullTrackName& ftn, bool forward) {
-  if (released_) {
-    return;
-  }
-  auto it = egress_.find(ftn);
-  if (it == egress_.end() || !it->second) {
+  auto* track = findTrack(ftn);
+  if (released_ || !track || !track->egressFromPublish || !track->egress) {
     return;
   }
   moxygen::RequestUpdate update;
   update.forward = forward;
-  // The task owns the handle. publishDone can drop egress_ before it runs.
-  spawn(updateEgress(it->second, std::move(update)));
+  // The task owns the handle. publishDone can clear the egress before it runs.
+  spawn(updateEgress(track->egress, std::move(update)));
 }
 
 void FabricParticipant::subscribeThroughRelay(const moxygen::FullTrackName& ftn) {
-  // A local PUBLISH already carries the track: setEgressForward() turns it on.
-  auto target = ingress_.find(ftn);
-  const bool injected = target != ingress_.end() && target->second.injectedPublish;
-  if (!info_ || released_ || egress_.contains(ftn) || injected || trackSources_.contains(ftn)) {
+  auto* track = findTrack(ftn);
+  // A track that arrives from moq-fabric is not subscribed back from the relay.
+  if (!info_ || released_ || !track || !track->peerSubscribed || track->injectedPublish ||
+      track->peerSources > 0) {
     return;
   }
-  if (!peerTracks_.contains(ftn)) {
+  // A local PUBLISH or a subscribe through the relay already carries the track.
+  if (track->egressGeneration != 0) {
     return;
   }
-  if (auto it = relaySubscribes_.find(ftn); it != relaySubscribes_.end() && !it->second.cancel) {
-    return;
-  }
-  const auto generation = nextRelaySubscribe_++;
-  relaySubscribes_.insert_or_assign(ftn, RelaySubscribe{.generation = generation});
+  track->egressFromPublish = false;
+  track->egressGeneration = nextEgress_++;
   XLOG(INFO) << "moq-fabric subscribe local publisher ftn=" << safeName(ftn);
-  spawn(runRelaySubscribe(ftn, generation));
+  spawn(runRelaySubscribe(ftn, track->egressGeneration));
 }
 
 folly::coro::Task<void>
 FabricParticipant::runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t generation) {
   auto relayPub = relayPublisher();
   if (!relayPub) {
-    relaySubscribes_.erase(ftn);
+    cancelRelaySubscribe(ftn);
     co_return;
   }
   ParticipantScope scope(asParticipant());
@@ -923,45 +927,46 @@ FabricParticipant::runRelaySubscribe(moxygen::FullTrackName ftn, uint64_t genera
   if (!tried.hasException() && tried.value().hasValue()) {
     handle = tried.value().value();
   }
-  auto it = relaySubscribes_.find(ftn);
-  const bool current = it != relaySubscribes_.end() && it->second.generation == generation;
-  const bool failed = !handle;
-  if (!current || it->second.cancel || failed) {
+  if (!relaySubscribeCurrent(ftn, generation)) {
+    // Canceled while it was in flight.
     if (handle) {
       handle->unsubscribe();
     }
-    if (current) {
-      if (tried.hasException()) {
-        XLOG(INFO) << "moq-fabric local subscribe failed ftn=" << safeName(ftn);
-      } else if (tried.value().hasError()) {
-        XLOG(INFO) << "moq-fabric local subscribe failed ftn=" << safeName(ftn)
-                   << " reason=" << tried.value().error().reasonPhrase;
-      }
-      relaySubscribes_.erase(it);
-    }
     co_return;
   }
-  it->second.handle = std::move(handle);
+  if (!handle) {
+    if (tried.hasException()) {
+      XLOG(INFO) << "moq-fabric local subscribe failed ftn=" << safeName(ftn);
+    } else if (tried.value().hasError()) {
+      XLOG(INFO) << "moq-fabric local subscribe failed ftn=" << safeName(ftn)
+                 << " reason=" << tried.value().error().reasonPhrase;
+    }
+    cancelRelaySubscribe(ftn);
+    co_return;
+  }
+  findTrack(ftn)->egress = std::move(handle);
 }
 
 void FabricParticipant::cancelRelaySubscribe(const moxygen::FullTrackName& ftn) {
-  auto it = relaySubscribes_.find(ftn);
-  if (it == relaySubscribes_.end()) {
+  auto* track = findTrack(ftn);
+  if (!track || track->egressFromPublish || track->egressGeneration == 0) {
     return;
   }
-  it->second.cancel = true;
-  if (it->second.handle) {
-    it->second.handle->unsubscribe();
+  auto handle = std::move(track->egress);
+  track->clearEgress();
+  eraseIfIdle(ftn);
+  if (handle) {
+    handle->unsubscribe();
   }
-  relaySubscribes_.erase(it);
 }
 
 bool FabricParticipant::relaySubscribeCurrent(
     const moxygen::FullTrackName& ftn,
     uint64_t generation
-) const {
-  auto it = relaySubscribes_.find(ftn);
-  return it != relaySubscribes_.end() && !it->second.cancel && it->second.generation == generation;
+) {
+  const auto* track = findTrack(ftn);
+  return generation != 0 && track && !track->egressFromPublish &&
+         track->egressGeneration == generation;
 }
 
 void FabricParticipant::deliverPulledObject(
@@ -969,7 +974,7 @@ void FabricParticipant::deliverPulledObject(
     uint64_t generation,
     FabricObject object
 ) {
-  if (relaySubscribeCurrent(ftn, generation) && peerTracks_.contains(ftn)) {
+  if (relaySubscribeCurrent(ftn, generation) && findTrack(ftn)->peerSubscribed) {
     sendLocalObject(ftn, std::move(object));
   }
 }
@@ -981,7 +986,7 @@ void FabricParticipant::endPulledSubgroup(
     uint64_t subgroup,
     bool reset
 ) {
-  if (relaySubscribeCurrent(ftn, generation) && peerTracks_.contains(ftn)) {
+  if (relaySubscribeCurrent(ftn, generation) && findTrack(ftn)->peerSubscribed) {
     endLocalSubgroup(ftn, group, subgroup, reset);
   }
 }
@@ -990,9 +995,10 @@ void FabricParticipant::finishRelaySubscribe(
     const moxygen::FullTrackName& ftn,
     uint64_t generation
 ) {
-  auto it = relaySubscribes_.find(ftn);
-  if (it != relaySubscribes_.end() && it->second.generation == generation) {
-    relaySubscribes_.erase(it);
+  if (relaySubscribeCurrent(ftn, generation)) {
+    // The local publisher ended the subscription, so there is nothing to unsubscribe.
+    findTrack(ftn)->clearEgress();
+    eraseIfIdle(ftn);
   }
 }
 
@@ -1086,8 +1092,8 @@ void FabricParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespa
                   << "; publisher draft is not 16, 18, or 22";
   }
   std::vector<moxygen::FullTrackName> wanted;
-  for (const auto& ftn : peerTracks_) {
-    if (ftn.trackNamespace.startsWith(trackNamespaceSuffix)) {
+  for (const auto& [ftn, track] : tracks_) {
+    if (track.peerSubscribed && ftn.trackNamespace.startsWith(trackNamespaceSuffix)) {
       wanted.push_back(ftn);
     }
   }
@@ -1109,8 +1115,9 @@ void FabricParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trackNam
     }
     owner->withdrawAnnouncedNamespace(ns);
     std::vector<moxygen::FullTrackName> drop;
-    for (const auto& [ftn, _] : owner->relaySubscribes_) {
-      if (ftn.trackNamespace.startsWith(ns)) {
+    for (const auto& [ftn, track] : owner->tracks_) {
+      if (!track.egressFromPublish && track.egressGeneration != 0 &&
+          ftn.trackNamespace.startsWith(ns)) {
         drop.push_back(ftn);
       }
     }
@@ -1121,23 +1128,24 @@ void FabricParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trackNam
 }
 
 void FabricParticipant::onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation) {
-  // The replacement publish is delivered before this publishDone. Its insert
-  // does not announce again, so withdrawing here would remove the track it is using.
-  auto current = localPublishGeneration_.find(ftn);
-  if (current == localPublishGeneration_.end() || current->second != generation) {
+  // A replacement publish arrives before this publishDone and does not announce
+  // again, so withdrawing here would remove the track it is using.
+  auto* track = findTrack(ftn);
+  if (!track || !track->egressFromPublish || track->egressGeneration != generation) {
     return;
   }
-  localPublishGeneration_.erase(current);
-  egress_.erase(ftn);
-  if (!announcedTracks_.erase(ftn)) {
+  track->clearEgress();
+  const bool announced = std::exchange(track->announced, false);
+  eraseIfIdle(ftn);
+  if (!announced) {
     return;
   }
   XLOG(INFO) << "moq-fabric withdraw track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
     announcer->withdrawTrack(ftn);
   }
-  for (const auto& announced : announcedTracks_) {
-    if (announced.trackNamespace == ftn.trackNamespace) {
+  for (const auto& [other, state] : tracks_) {
+    if (state.announced && other.trackNamespace == ftn.trackNamespace) {
       return;
     }
   }
@@ -1155,18 +1163,19 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> FabricParticipant::subscr
   // A peered namespace is published before its track. A local subscribe in that
   // window is asking us for the track, including one we are about to inject.
   if (callback) {
-    auto& current = ingress_[sub.fullTrackName];
-    if (current.consumer && current.consumer != callback) {
+    auto& track = tracks_[sub.fullTrackName];
+    if (track.ingress && track.ingress != callback) {
       // The relay replaced its subscription. Subgroups still arriving move to the new one.
       pauseIngress(sub.fullTrackName);
-      current.consumer->publishDone(moxygen::PublishDone{
+      track.ingress->publishDone(moxygen::PublishDone{
           moxygen::RequestID(0),
           moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
           0,
           "moq-fabric subscription replaced"
       });
     }
-    current = IngressTarget{callback, false};
+    track.ingress = callback;
+    track.injectedPublish = false;
     reopenIngress(sub.fullTrackName);
   }
   auto handle = std::make_shared<FabricPullHandle>(
@@ -1185,24 +1194,28 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
 ) {
   const auto ftn = pub.fullTrackName;
   const auto requestID = pub.requestID;
-  if (released_ || originated_.contains(ftn)) {
+  if (const auto* existing = findTrack(ftn); released_ || (existing && existing->injectAttempt)) {
     return folly::makeUnexpected(moxygen::PublishError{
         requestID,
         moxygen::PublishErrorCode::INTERNAL_ERROR,
         "moq-fabric does not subscribe to its own publish"
     });
   }
-  const uint64_t generation = nextLocalPublish_++;
+  cancelRelaySubscribe(ftn);
+  const uint64_t generation = nextEgress_++;
   auto encoding = requesterEncoding();
   if (!encoding) {
     encoding = announcedEncoding(ftn.trackNamespace);
   }
-  localPublishGeneration_[ftn] = generation;
+  auto& track = tracks_[ftn];
+  track.egress = std::move(handle);
+  track.egressFromPublish = true;
+  track.egressGeneration = generation;
   if (encoding) {
     // Announce the track first. An empty track name hashes the same as its namespace, and a
     // peer that still keeps only the first announcement must keep the track so objects arrive.
-    // A replacement is the same name, so the insert fails and the first announcement stays.
-    if (announcedTracks_.insert(ftn).second) {
+    // A replacement is the same name, so the first announcement stays.
+    if (!std::exchange(track.announced, true)) {
       XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(ftn)
                  << " encoding=" << int(*encoding);
       if (auto announcer = this->announcer()) {
@@ -1214,13 +1227,11 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
     XLOG(WARNING) << "moq-fabric did not announce track ftn=" << safeName(ftn)
                   << "; publisher draft is not 16, 18, or 22";
   }
-  egress_[ftn] = std::move(handle);
-  cancelRelaySubscribe(ftn);
   auto consumer = std::make_shared<FabricEgressTrack>(weak_from_this(), ftn, 0);
   consumer->setLocalGeneration(generation);
   moxygen::PublishOk ok;
   ok.requestID = requestID;
-  ok.forward = peerTracks_.contains(ftn);
+  ok.forward = track.peerSubscribed;
   return moxygen::Subscriber::PublishConsumerAndReplyTask{
       std::move(consumer),
       folly::coro::makeTask<folly::Expected<moxygen::PublishOk, moxygen::PublishError>>(std::move(ok
@@ -1229,10 +1240,21 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   };
 }
 
+FabricParticipant::TrackState* FabricParticipant::findTrack(const moxygen::FullTrackName& ftn) {
+  auto it = tracks_.find(ftn);
+  return it == tracks_.end() ? nullptr : &it->second;
+}
+
+void FabricParticipant::eraseIfIdle(const moxygen::FullTrackName& ftn) {
+  if (auto it = tracks_.find(ftn); it != tracks_.end() && it->second.idle()) {
+    tracks_.erase(it);
+  }
+}
+
 std::shared_ptr<moxygen::TrackConsumer>
 FabricParticipant::ingressConsumer(const moxygen::FullTrackName& ftn) const {
-  auto it = ingress_.find(ftn);
-  return it == ingress_.end() ? nullptr : it->second.consumer;
+  auto it = tracks_.find(ftn);
+  return it == tracks_.end() ? nullptr : it->second.ingress;
 }
 
 void FabricParticipant::deliverObject(
