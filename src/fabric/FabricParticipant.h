@@ -111,7 +111,6 @@ private:
     std::shared_ptr<PublishNamespaceHandle> publishHandle;
     // To moq-fabric. A namespace subscription's announce outlives the local tracks under it.
     enum class AnnounceState { None, ForTrack, ForSubscription } announce{AnnounceState::None};
-    uint8_t encoding{0};
     // namespaceDoneMsg withdraws one worker turn later, unless a replacement
     // publisher's namespaceMsg arrives first.
     bool donePending{false};
@@ -199,16 +198,8 @@ private:
   void pull(const moxygen::FullTrackName& ftn);
   void unpull(const moxygen::FullTrackName& ftn);
 
-  void announceNamespace(
-      const moxygen::TrackNamespace& ns,
-      NamespaceState::AnnounceState reason,
-      uint8_t encoding
-  );
+  void announceNamespace(const moxygen::TrackNamespace& ns, NamespaceState::AnnounceState reason);
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
-  // Draft of an announced namespace that covers ns. The longest match wins.
-  std::optional<uint8_t> announcedEncoding(const moxygen::TrackNamespace& ns) const;
-  // Draft of the publisher whose request is running, when it is not this participant.
-  std::optional<uint8_t> requesterEncoding() const;
   // generation is the publication that is ending. A newer one keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
   void sendLocalObject(const moxygen::FullTrackName& ftn, FabricObject object);

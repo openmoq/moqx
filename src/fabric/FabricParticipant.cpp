@@ -60,17 +60,6 @@ moxygen::ObjectHeader headerFrom(const FabricObject& object) {
   );
 }
 
-std::optional<uint8_t> encodingOf(uint64_t version) {
-  switch (moxygen::getDraftMajorVersion(version)) {
-  case 16:
-  case 18:
-  case 22:
-    return static_cast<uint8_t>(moxygen::getDraftMajorVersion(version));
-  default:
-    return std::nullopt;
-  }
-}
-
 } // namespace
 
 // Returned when a local subscribe is already serving a track we are injecting.
@@ -482,7 +471,7 @@ void FabricParticipant::attach() {
   }
   auto info = std::make_shared<ParticipantInfo>();
   info->sessionId = announcer->sessionId();
-  info->version = moxygen::kVersionDraft18;
+  info->version = kFabricVersion;
   info->executor = worker_.get();
   info->address = "moq-fabric";
   info->routing = plainRouting({});
@@ -1002,44 +991,18 @@ void FabricParticipant::endLocalSubgroup(
   }
 }
 
-std::optional<uint8_t> FabricParticipant::announcedEncoding(const moxygen::TrackNamespace& ns
-) const {
-  std::optional<uint8_t> found;
-  size_t best = 0;
-  for (const auto& [announced, state] : namespaces_) {
-    if (state.announce == NamespaceState::AnnounceState::None || !ns.startsWith(announced) ||
-        announced.trackNamespace.size() < best) {
-      continue;
-    }
-    best = announced.trackNamespace.size();
-    found = state.encoding;
-  }
-  return found;
-}
-
-std::optional<uint8_t> FabricParticipant::requesterEncoding() const {
-  const auto* requester = findRequestParticipant();
-  if (!requester || !requester->info || !info_ || requester->info->sessionId == info_->sessionId) {
-    return std::nullopt;
-  }
-  return encodingOf(requester->info->version);
-}
-
 void FabricParticipant::announceNamespace(
     const moxygen::TrackNamespace& ns,
-    NamespaceState::AnnounceState reason,
-    uint8_t encoding
+    NamespaceState::AnnounceState reason
 ) {
   auto& state = namespaces_[ns];
   const auto previous = std::exchange(state.announce, std::max(state.announce, reason));
   if (previous != NamespaceState::AnnounceState::None) {
     return;
   }
-  state.encoding = encoding;
-  XLOG(INFO) << "moq-fabric announce namespace ns=" << safeName(ns)
-             << " encoding=" << int(encoding);
+  XLOG(INFO) << "moq-fabric announce namespace ns=" << safeName(ns);
   if (auto announcer = this->announcer()) {
-    announcer->announceNamespace(ns, encoding);
+    announcer->announceNamespace(ns);
   }
 }
 
@@ -1064,20 +1027,7 @@ void FabricParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespa
     state->donePending = false;
     eraseIfIdle(trackNamespaceSuffix);
   }
-  auto encoding = requesterEncoding();
-  if (!encoding) {
-    encoding = announcedEncoding(trackNamespaceSuffix);
-  }
-  if (encoding) {
-    announceNamespace(
-        trackNamespaceSuffix,
-        NamespaceState::AnnounceState::ForSubscription,
-        *encoding
-    );
-  } else {
-    XLOG(WARNING) << "moq-fabric did not announce namespace ns=" << safeName(trackNamespaceSuffix)
-                  << "; publisher draft is not 16, 18, or 22";
-  }
+  announceNamespace(trackNamespaceSuffix, NamespaceState::AnnounceState::ForSubscription);
   std::vector<moxygen::FullTrackName> wanted;
   for (const auto& [ftn, track] : tracks_) {
     if (track.peerSubscribed && ftn.trackNamespace.startsWith(trackNamespaceSuffix)) {
@@ -1191,30 +1141,20 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   }
   cancelRelaySubscribe(ftn);
   const uint64_t generation = nextId_++;
-  auto encoding = requesterEncoding();
-  if (!encoding) {
-    encoding = announcedEncoding(ftn.trackNamespace);
-  }
   auto& track = tracks_[ftn];
   track.egress = std::move(handle);
   track.egressFromPublish = true;
   track.egressGeneration = generation;
-  if (encoding) {
-    // Announce the track first. An empty track name hashes the same as its namespace, and a
-    // peer that still keeps only the first announcement must keep the track so objects arrive.
-    // A replacement is the same name, so the first announcement stays.
-    if (!std::exchange(track.announced, true)) {
-      XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(ftn)
-                 << " encoding=" << int(*encoding);
-      if (auto announcer = this->announcer()) {
-        announcer->announceTrack(ftn, *encoding);
-      }
+  // Announce the track first. An empty track name hashes the same as its namespace, and a
+  // peer that still keeps only the first announcement must keep the track so objects arrive.
+  // A replacement is the same name, so the first announcement stays.
+  if (!std::exchange(track.announced, true)) {
+    XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(ftn);
+    if (auto announcer = this->announcer()) {
+      announcer->announceTrack(ftn);
     }
-    announceNamespace(ftn.trackNamespace, NamespaceState::AnnounceState::ForTrack, *encoding);
-  } else {
-    XLOG(WARNING) << "moq-fabric did not announce track ftn=" << safeName(ftn)
-                  << "; publisher draft is not 16, 18, or 22";
   }
+  announceNamespace(ftn.trackNamespace, NamespaceState::AnnounceState::ForTrack);
   auto consumer = std::make_shared<FabricEgressTrack>(weak_from_this(), ftn, 0);
   consumer->setLocalGeneration(generation);
   moxygen::PublishOk ok;

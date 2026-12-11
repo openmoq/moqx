@@ -23,19 +23,17 @@ class RecordingAnnouncer : public FabricAnnouncer {
 public:
   RecordingAnnouncer() : session(makeSessionId()) {}
 
-  void announceNamespace(const TrackNamespace& ns, uint8_t encoding) override {
+  void announceNamespace(const TrackNamespace& ns) override {
     std::lock_guard<std::mutex> lock(mu);
     namespaces.push_back(ns);
-    namespaceEncodings.push_back(encoding);
   }
   void withdrawNamespace(const TrackNamespace& ns) override {
     std::lock_guard<std::mutex> lock(mu);
     withdrawnNamespaces.push_back(ns);
   }
-  void announceTrack(const FullTrackName& ftn, uint8_t encoding) override {
+  void announceTrack(const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     tracks.push_back(ftn);
-    trackEncodings.push_back(encoding);
   }
   void withdrawTrack(const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
@@ -58,10 +56,8 @@ public:
   SessionId session;
   std::mutex mu;
   std::vector<TrackNamespace> namespaces;
-  std::vector<uint8_t> namespaceEncodings;
   std::vector<TrackNamespace> withdrawnNamespaces;
   std::vector<FullTrackName> tracks;
-  std::vector<uint8_t> trackEncodings;
   std::vector<FullTrackName> withdrawnTracks;
 
   struct SentObject {

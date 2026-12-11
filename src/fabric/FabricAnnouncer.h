@@ -14,6 +14,11 @@
 
 namespace openmoq::moqx {
 
+// The MoQT draft this node announces and encodes objects in. Peer objects are
+// decoded in the draft that the peer announced.
+inline constexpr uint64_t kFabricVersion = moxygen::kVersionDraft18;
+inline constexpr uint8_t kFabricEncoding = 18;
+
 // Local PUBLISH and PUBLISH_NAMESPACE cross this into moq-fabric. The fabric
 // participant calls it on its worker executor. Implementations must not re-enter
 // the relay.
@@ -21,11 +26,9 @@ class FabricAnnouncer {
 public:
   virtual ~FabricAnnouncer() = default;
 
-  // encoding is the publisher draft: 16, 18, or 22. A name keeps the first one.
-  // moqt-23 is not supported yet.
-  virtual void announceNamespace(const moxygen::TrackNamespace& ns, uint8_t encoding) = 0;
+  virtual void announceNamespace(const moxygen::TrackNamespace& ns) = 0;
   virtual void withdrawNamespace(const moxygen::TrackNamespace& ns) = 0;
-  virtual void announceTrack(const moxygen::FullTrackName& ftn, uint8_t encoding) = 0;
+  virtual void announceTrack(const moxygen::FullTrackName& ftn) = 0;
   virtual void withdrawTrack(const moxygen::FullTrackName& ftn) = 0;
 
   // A locally published object a peer has subscribed to. The implementation

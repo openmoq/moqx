@@ -26,11 +26,6 @@ const folly::RequestToken& participantToken() {
 
 } // namespace
 
-const Participant* findRequestParticipant() {
-  auto* data = folly::RequestContext::get()->getContextData(participantToken());
-  return data ? &static_cast<ParticipantRequestData*>(data)->participant : nullptr;
-}
-
 const Participant& requestParticipant() {
   auto* data = folly::RequestContext::get()->getContextData(participantToken());
   XCHECK(data) << "requestParticipant() outside a participant's request";
