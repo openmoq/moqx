@@ -176,6 +176,37 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
 
 // The replacement publish is delivered before the old publishDone. The old done
 // must not withdraw the announcement the replacement is still using.
+// A replaced publication's late objects and done do not reach moq-fabric under the
+// replacement's name.
+TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publish = [&](RequestID id) {
+    PublishRequest pub;
+    pub.fullTrackName = kTestTrackName;
+    pub.requestID = id;
+    auto result = peering->publish(pub, createMockSubscriptionHandle());
+    EXPECT_TRUE(result.hasValue());
+    return result->consumer;
+  };
+  auto objectOn = [](const std::shared_ptr<TrackConsumer>& consumer, uint64_t id) {
+    auto subgroup = consumer->beginSubgroup(0, 0, kDefaultPriority);
+    ASSERT_TRUE(subgroup.hasValue());
+    EXPECT_TRUE(subgroup.value()->object(id, folly::IOBuf::copyBuffer("x")).hasValue());
+  };
+  auto first = publish(RequestID(1));
+  auto second = publish(RequestID(2));
+
+  objectOn(first, 1);
+  first->publishDone(PublishDone{RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "old"});
+  objectOn(second, 2);
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  ASSERT_EQ(announcer->sent.size(), 1u);
+  EXPECT_EQ(announcer->sent[0].object.objectId, 2u);
+  EXPECT_TRUE(announcer->withdrawnTracks.empty());
+}
+
 TEST_P(MoQRelayTest, FabricReplacementPublishKeepsTrackAnnouncement) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
   auto peering = makeFabricParticipant(relay_, announcer, exec_);
