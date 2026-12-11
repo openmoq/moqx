@@ -989,6 +989,28 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeMovesToTheNextPublisher) {
   removeSession(second);
 }
 
+// A peer subscribe that arrives before the core is armed reaches the relay once it is.
+TEST_P(MoQRelayTest, FabricPeerSubscribeBeforeArmReachesRelay) {
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
+  core->addRelay(relay_);
+  auto publisher = createMockSession();
+  auto probe = expectRelaySubscribe(*publisher);
+  doPublishNamespace(publisher, kTestNamespace);
+
+  core->onSubscribe(
+      std::vector<std::string>(kTestTrackName.trackNamespace.trackNamespace),
+      kTestTrackName.trackName,
+      1
+  );
+  core->arm();
+  EXPECT_TRUE(driveUntil([&] { return probe->subscribed.load(); }));
+  // The participants detach on the worker before their relays go.
+  core->disarm();
+  exec_->drive();
+  removeSession(publisher);
+}
+
 // Names published before the participant attaches are announced when the relay
 // replays them.
 TEST_P(MoQRelayTest, FabricAnnouncesNamesPublishedBeforeAttach) {

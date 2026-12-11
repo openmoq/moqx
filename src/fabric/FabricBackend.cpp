@@ -997,9 +997,6 @@ void FabricCore::onSubscribe(
   // forward=0 is still a subscriber. LAPS resumes a paused publisher for every
   // peer subscribe. Dropping forward=0 left PUBLISH_OK forward=false in place,
   // so the publisher never wrote the objects the peering session would send.
-  if (!armed_) {
-    return;
-  }
   moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
   peerSubs_[trackHash] = ftn;
   dispatch([ftn](FabricParticipant& participant) { participant.onSubscribe(ftn); });
