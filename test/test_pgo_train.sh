@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # test_pgo_train.sh — the scenarios scripts/pgo/train.sh trains for a relay build.
 #
-# train.sh reads the relay's CMakeCache.txt: a build with the mvfstr stack (MOQX_WITH_MVFSTR=ON)
-# also trains mvfstr-quic, on bbr3 as the perf harness runs mvfstr, and merges its profile with the
-# llvm-profdata of the build's rustc (RUSTC in the cache, asked in the crate's directory, not the
-# rustc on PATH); a build without it trains mvfst and picoquic only. Each case points
+# train.sh reads the relay's CMakeCache.txt: a build with the mvfstr stack (MOQX_WITH_MVFSTR=ON,
+# YES or another value CMake's if() reads as true) also trains mvfstr-quic, on bbr3 as the perf
+# harness runs mvfstr, and merges its profile with the llvm-profdata of the build's rustc (RUSTC in
+# the cache, asked in the crate's directory, not the rustc on PATH); a build without it trains
+# mvfst and picoquic only. Each case points
 # train.sh --dry-run at a stand-in build directory (an executable named moqx beside the
 # CMakeCache.txt of a MOQX_PGO=generate build) and reads the lines it prints. A dry run starts
 # nothing and leaves the profile directory as it was.
@@ -12,8 +13,8 @@
 # train.sh --merge-only runs only the last step for the mvfstr stack: llvm-profdata merges the raw
 # profiles, and every hot crate needs a function with a non-zero block count in `llvm-profdata
 # show --all-functions --counts`. The stand-in llvm-profdata "merges" into the listing a case gives
-# it and shows that listing, so the cases cover counts in every crate, a crate with only zero
-# counts, a failed merge, and a build without the stack.
+# it and shows that listing, so the cases cover counts in every crate (with the stack set ON and set
+# YES), a crate with only zero counts, a failed merge, and a build without the stack.
 #
 # Usage: bash test/test_pgo_train.sh
 
@@ -92,7 +93,7 @@ Total functions: 3
 EOF
 }
 
-for with_mvfstr in OFF ON; do
+for with_mvfstr in OFF ON YES; do
   dir="$TMP/build-$with_mvfstr"
   stand_in_build "$dir" "$with_mvfstr"
   rc=0
@@ -104,14 +105,14 @@ for with_mvfstr in OFF ON; do
   fi
   got="$(sed -n 's/^\[pgo-train\] scenario \([^:]*\):.*/\1/p' "$OUT" | tr '\n' ' ')"
   want="mvfst-quic mvfst-wt picoquic-quic picoquic-wt "
-  [[ "$with_mvfstr" == ON ]] && want+="mvfstr-quic "
+  [[ "$with_mvfstr" != OFF ]] && want+="mvfstr-quic "
   if [[ "$got" == "$want" ]]; then
     echo "PASS: MOQX_WITH_MVFSTR=$with_mvfstr trains: $want"
   else
     fail "MOQX_WITH_MVFSTR=$with_mvfstr: scenarios '$got', want '$want'"
   fi
   profdata="$(sed -n 's/^\[pgo-train\] llvm-profdata: //p' "$OUT")"
-  if [[ "$with_mvfstr" == ON ]]; then
+  if [[ "$with_mvfstr" != OFF ]]; then
     if grep -qE '^\[pgo-train\] scenario mvfstr-quic: mvfstr/quic .*cc=bbr3( |$)' "$OUT"; then
       echo "PASS: mvfstr-quic runs the mvfstr stack over raw QUIC on bbr3"
     else
@@ -133,6 +134,26 @@ for with_mvfstr in OFF ON; do
     fail "MOQX_WITH_MVFSTR=$with_mvfstr: the dry run removed counter files from the profile directory"
   fi
 done
+
+# value_case VALUE WANT: whether train.sh --dry-run finds the mvfstr stack (WANT on or off) in a
+# build whose cache holds MOQX_WITH_MVFSTR=VALUE. It reads the value as if(MOQX_WITH_MVFSTR) does:
+# only CMake's false constants leave the stack out (the empty value, and 0, N, NO, OFF, FALSE and
+# IGNORE in any case; NOTFOUND and a -NOTFOUND suffix in capitals only), so 0.0, which is not one
+# of them, turns it on.
+value_case() {
+  local dir="$TMP/value-$1" rc=0 got=off
+  stand_in_build "$dir" "$1"
+  bash "$REPO/scripts/pgo/train.sh" --relay "$dir/moqx" --dry-run >"$OUT" 2>&1 || rc=$?
+  if grep -q '^\[pgo-train\] scenario mvfstr-quic:' "$OUT"; then got=on; fi
+  if ((rc == 0)) && [[ "$got" == "$2" ]]; then
+    echo "PASS: MOQX_WITH_MVFSTR=$1: the mvfstr stack is $2"
+  else
+    fail "MOQX_WITH_MVFSTR=$1: train.sh --dry-run exited $rc with the mvfstr stack $got, want $2"
+  fi
+}
+
+for value in yes y True 2 0.0 notfound; do value_case "$value" on; done
+for value in no N false 0 IGNORE NOTFOUND x-NOTFOUND; do value_case "$value" off; done
 
 # merge_case NAME WITH_MVFSTR PROTO_COUNTS MERGE_FAILS WANT_RC WANT_LINE: train.sh --merge-only on
 # a stand-in build with two raw profiles; passes when it exits WANT_RC and prints a line matching
@@ -159,8 +180,9 @@ merge_case() {
   fi
 }
 
-merge_case counts ON "0, 7" no 0 \
-  '^\[pgo-train\] rust profile: 2 \.profraw files merged into .*/mvfstr\.profdata, counters in moqx_mvfstr mvfstr_driver mvfstr_proto$'
+merged='^\[pgo-train\] rust profile: 2 \.profraw files merged into .*/mvfstr\.profdata, counters in moqx_mvfstr mvfstr_driver mvfstr_proto$'
+merge_case counts ON "0, 7" no 0 "$merged"
+merge_case counts-yes YES "0, 7" no 0 "$merged"
 merge_case all-zero ON "0, 0" no 1 'no non-zero counters for mvfstr_proto in '
 merge_case merge-fails ON "0, 7" yes 1 'llvm-profdata merge failed'
 merge_case no-stack OFF "0, 7" no 1 'built without the mvfstr stack'

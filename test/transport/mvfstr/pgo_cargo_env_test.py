@@ -6,7 +6,9 @@ of the crate. Each case configures a small project that includes those two files
 cargo that records the arguments and environment it runs with and reports a small archive as the
 crate's, where cargo puts it (under the target triple when CARGO_BUILD_TARGET is set), builds the
 localized archive with the build's environment, and checks the record. The profile directory's
-name has a space in it.
+name has a space in it, and so has the directory the cases run in under --work, as when --work names
+a directory with a space: the build directories, and the profiler runtime archive in them, have one
+too.
 
   off               RUSTFLAGS as the environment gave it, no profile override, no RUSTC,
                     `cargo build`;
@@ -331,7 +333,7 @@ def check_runtime(
         fail(
             label, f"moqx_mvfstr does not force __llvm_profile_runtime in: {interface}"
         )
-    archives = [a for a in re.split(r"[ ;]", interface) if a.endswith(".a")]
+    archives = [a for a in interface.split(";") if a.endswith(".a")]
     if len(archives) != 1 or not os.path.isfile(archives[0]):
         failures += 1
         fail(label, f"moqx_mvfstr links no one profiler runtime archive: {interface}")
@@ -363,9 +365,7 @@ def check_rebuild_keeps_runtime(
 ) -> int:
     """A second configure and build leave the profiler runtime archive untouched, so the
     executables that link it do not relink."""
-    archives = [
-        a for a in re.split(r"[ ;]", interface_of(configured)) if a.endswith(".a")
-    ]
+    archives = [a for a in interface_of(configured).split(";") if a.endswith(".a")]
     if len(archives) != 1 or not os.path.isfile(archives[0]):
         return 0  # check_runtime has reported it
     st = os.stat(archives[0])
@@ -404,7 +404,7 @@ def main() -> int:
     parser.add_argument("--make-program", default="")
     args = parser.parse_args()
     os.makedirs(args.work, exist_ok=True)
-    base = tempfile.mkdtemp(prefix="run-", dir=args.work)
+    base = tempfile.mkdtemp(prefix="run ", dir=args.work)
     fixture = make_fixture(args, base)
     failures = 0
 

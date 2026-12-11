@@ -8,11 +8,11 @@
 # instrumented stack, so they write theirs under a discard GCOV_PREFIX.
 # Scenarios share the profile dir, which libgcov sums into; it is emptied first.
 #
-# A relay built with the mvfstr stack (MOQX_WITH_MVFSTR=ON in its CMakeCache.txt)
-# also runs on mvfstr over raw QUIC. When the relay stops, LLVM's profiler
-# runtime writes the Rust code's raw profiles under <profile dir>/rust, which
-# llvm-profdata then merges into <profile dir>/rust/mvfstr.profdata for the
-# MOQX_PGO=use build.
+# A relay built with the mvfstr stack (its CMakeCache.txt holds MOQX_WITH_MVFSTR
+# set to ON, YES or another value CMake's if() reads as true) also runs on mvfstr
+# over raw QUIC. When the relay stops, LLVM's profiler runtime writes the Rust
+# code's raw profiles under <profile dir>/rust, which llvm-profdata then merges
+# into <profile dir>/rust/mvfstr.profdata for the MOQX_PGO=use build.
 #
 # Usage:
 #   scripts/pgo/train.sh [--relay PATH] [--moqbin DIR] [--profile-dir DIR]
@@ -109,8 +109,18 @@ if [[ -z "$PROFILE_DIR" && -f "$BUILD_DIR/CMakeCache.txt" ]]; then
 fi
 [[ -n "$PROFILE_DIR" ]] || die "no --profile-dir and no MOQX_PGO_DIR in $BUILD_DIR/CMakeCache.txt"
 RUST_PROFILE="$PROFILE_DIR/rust/mvfstr.profdata"
+
+# True unless $1 is one of CMake's false constants, as if(<variable>) reads it:
+# NOTFOUND and the -NOTFOUND suffix match in capitals only, the rest in any case.
+cmake_true() {
+  case "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" in
+    ""|0|N|NO|OFF|FALSE|IGNORE) return 1 ;;
+  esac
+  [[ "$1" != NOTFOUND && "$1" != *-NOTFOUND ]]
+}
 MVFSTR=0
-if grep -qE '^MOQX_WITH_MVFSTR:BOOL=(ON|TRUE|1)$' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then
+with_mvfstr="$(sed -n 's/^MOQX_WITH_MVFSTR:[A-Z]*=//p' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null || true)"
+if cmake_true "$with_mvfstr"; then
   MVFSTR=1
   SCENARIOS+=("$MVFSTR_SCENARIO")
 fi
