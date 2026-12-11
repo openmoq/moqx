@@ -1082,8 +1082,8 @@ void FabricCore::ingestStream(
     uint64_t streamId,
     std::shared_ptr<const std::vector<uint8_t>> data
 ) {
-  const auto ftn = reader->second.ftn;
   if (!reader->second.parser->ingest(std::move(data), false)) {
+    const auto ftn = std::move(reader->second.ftn);
     readers_.erase(reader);
     XLOG(WARNING) << "moq-fabric dropped a stream that could not be decoded";
     dispatch([&](FabricParticipant& participant) {
@@ -1091,6 +1091,7 @@ void FabricCore::ingestStream(
     });
     return;
   }
+  const auto& ftn = reader->second.ftn;
   for (const auto& event : reader->second.parser->take()) {
     dispatch([&](FabricParticipant& participant) {
       participant.acceptEvent(ftn, sessionId, streamId, event);
@@ -1144,10 +1145,9 @@ void FabricCore::dispatch(folly::FunctionRef<void(FabricParticipant&)> fn) {
   if (!armed_) {
     return;
   }
-  // A participant's handler can add or remove participants.
-  auto participants = participants_;
-  for (const auto& participant : participants) {
-    fn(*participant);
+  // Participants are added and removed only by queued tasks, never by a handler.
+  for (size_t i = 0; i < participants_.size(); ++i) {
+    fn(*participants_[i]);
   }
 }
 
