@@ -1,0 +1,67 @@
+diff --git a/src/fabric/engine.cc b/src/fabric/engine.cc
+index 49f49e8..951a7cd 100644
+--- a/src/fabric/engine.cc
++++ b/src/fabric/engine.cc
+@@ -2200,9 +2200,11 @@ namespace moq::fabric {
+         SPDLOG_LOGGER_DEBUG(LOGGER, "Peer conn_id {0} closed", session_id);
+ 
+         /*
+-         * The connection holds a weak reference to the session, so the session's own disconnect notification
+-         * is not guaranteed to be delivered before the session is dropped here. Report it only when the
+-         * session has not already seen the status change, to avoid withdrawing the peer's info twice.
++         * The connection's handlers hold only a weak reference to the session (see PeerSession::Handlers()),
++         * so dropping peer_sess at the end of this function destroys the session and releases its connection.
++         * The session's own disconnect notification is not guaranteed to be delivered before that happens, so
++         * report it here only when the session has not already seen the status change, to avoid withdrawing
++         * the peer's info twice.
+          */
+         if (peer_sess->Status() != PeerSession::StatusValue::kDisconnected) {
+             SessionChanged(session_id, PeerSession::StatusValue::kDisconnected, peer_sess->remote_node_info_);
+diff --git a/src/fabric/peer_session.cc b/src/fabric/peer_session.cc
+index 73f8352..e7fe202 100644
+--- a/src/fabric/peer_session.cc
++++ b/src/fabric/peer_session.cc
+@@ -59,16 +59,35 @@ namespace moq::fabric {
+ 
+     QuicConnection::Handlers PeerSession::Handlers()
+     {
+-        auto self = shared_from_this();
++        // The session owns the connection, so the connection's handlers hold only a weak reference back to the
++        // session. A strong capture would form a cycle that keeps both alive until Disconnect() clears the
++        // handlers, which leaks any session that is dropped without an explicit Disconnect().
++        std::weak_ptr<PeerSession> weak = weak_from_this();
+         QuicConnection::Handlers handlers;
+-        handlers.on_ready = [self] { self->OnReady(); };
+-        handlers.on_closed = [self] { self->OnTransportClosed(); };
+-        handlers.on_stream = [self](uint64_t stream_id, bool bidirectional, std::vector<uint8_t> data, bool fin) {
+-            self->OnStream(stream_id, bidirectional, std::move(data), fin);
++        handlers.on_ready = [weak] {
++            if (auto self = weak.lock()) {
++                self->OnReady();
++            }
++        };
++        handlers.on_closed = [weak] {
++            if (auto self = weak.lock()) {
++                self->OnTransportClosed();
++            }
++        };
++        handlers.on_stream = [weak](uint64_t stream_id, bool bidirectional, std::vector<uint8_t> data, bool fin) {
++            if (auto self = weak.lock()) {
++                self->OnStream(stream_id, bidirectional, std::move(data), fin);
++            }
++        };
++        handlers.on_datagram = [weak](std::vector<uint8_t> data) {
++            if (auto self = weak.lock()) {
++                self->OnDatagram(std::move(data));
++            }
+         };
+-        handlers.on_datagram = [self](std::vector<uint8_t> data) { self->OnDatagram(std::move(data)); };
+-        handlers.on_stream_closed = [self](uint64_t stream_id, StreamClose how) {
+-            self->OnStreamClosed(stream_id, how);
++        handlers.on_stream_closed = [weak](uint64_t stream_id, StreamClose how) {
++            if (auto self = weak.lock()) {
++                self->OnStreamClosed(stream_id, how);
++            }
+         };
+         return handlers;
+     }

@@ -362,6 +362,11 @@ CPMAddPackage(
   NAME moq-fabric
   GITHUB_REPOSITORY ${MOQ_FABRIC_REPOSITORY}
   GIT_TAG ${MOQ_FABRIC_REV}
+  # Fixes from Quicr/moq-fabric#39 (#37, a closed connection called back after it is freed) and
+  # Quicr/moq-fabric#23 (#14, an accepted session leaked). Drop each with a release that has it.
+  PATCHES
+    ${PROJECT_SOURCE_DIR}/cmake/patches/moq-fabric-clear-callback-on-close.patch
+    ${PROJECT_SOURCE_DIR}/cmake/patches/moq-fabric-weak-session-handlers.patch
   EXCLUDE_FROM_ALL YES
   OPTIONS
     "MOQ_FABRIC_BUILD_TESTS OFF"
