@@ -745,8 +745,10 @@ void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject obje
       std::make_shared<const std::vector<uint8_t>>(std::move(*encoded))
   );
   if (!queued) {
-    // The next object opens a new stream with a header.
-    writers_.erase(StreamKey{*hash, object.group, object.subgroup});
+    // The next object opens a new stream. A datagram's subgroup 0 can be an open stream's.
+    if (!object.datagram) {
+      writers_.erase(StreamKey{*hash, object.group, object.subgroup});
+    }
     return;
   }
   if (finish) {
@@ -1182,6 +1184,10 @@ FabricBackend::FabricBackend(std::shared_ptr<MoqxRelay> relay, std::shared_ptr<F
     : relay_(std::move(relay)), core_(std::move(core)) {}
 
 void FabricBackend::start(folly::EventBase* evb) {
+  // After staging, so a reload does not attach a service that is still staging.
+  if (auto relay = relay_.lock()) {
+    core_->addRelay(relay);
+  }
   // Every service's participant runs on this I/O thread, like an upstream session.
   core_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(evb));
   core_->arm();
