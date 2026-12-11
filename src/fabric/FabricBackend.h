@@ -20,7 +20,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -58,7 +57,8 @@ public:
   FabricCore(const FabricCore&) = delete;
   FabricCore& operator=(const FabricCore&) = delete;
 
-  // Participants run on worker. Set it before arm(). The first one set is kept.
+  // The core and its participants run on worker. Set it before arm(). The first
+  // one set is kept. These lifecycle calls queue their work there.
   void setWorker(std::shared_ptr<folly::Executor> worker);
   void addRelay(const std::shared_ptr<MoqxRelay>& relay);
   // Accepts peer callbacks. Relays must already be added.
@@ -82,14 +82,14 @@ public:
   void unsubscribeTrack(const moxygen::FullTrackName& ftn) override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
 
-  // Peer events with names already checked against the peering limits.
-  // encoding is the publisher draft: 16, 18, or 22.
+  // Peer events with names already checked against the peering limits. Run on the
+  // worker. encoding is the publisher draft: 16, 18, or 22.
   void onNamespace(std::vector<std::string> nameSpace, uint8_t encoding, bool withdrawn);
   void
   onTrack(std::vector<std::string> nameSpace, std::string track, uint8_t encoding, bool withdrawn);
   void onSubscribe(std::vector<std::string> nameSpace, std::string track, uint64_t trackHash);
 
-  // moq::fabric::Delegate. These run on peering threads.
+  // moq::fabric::Delegate. These run on peering threads and queue the event on the worker.
   void OnPeerUp(std::uint64_t sessionId) override;
   void OnPeerDown(std::uint64_t sessionId) override;
   void OnPeerNamespace(
@@ -139,29 +139,53 @@ private:
       std::shared_ptr<const std::vector<uint8_t>> bytes
   );
   void postEndSubgroup(uint64_t hash, uint64_t group, uint64_t subgroup, bool reset);
-  std::unordered_set<uint64_t> connectedSessions() const;
 
-  // Runs fn on every participant's worker executor.
-  void dispatch(std::function<void(FabricParticipant&)> fn);
+  // Where a track's events run. Every track maps to the one worker today.
+  folly::Executor* executorFor(uint64_t trackHash) const;
+  // Where namespace, session, and lifecycle events run.
+  folly::Executor* controlExecutor() const;
+  // Queues fn on exec with the core held, so the task can outlive its caller.
+  void onWorker(folly::Executor* exec, folly::Function<void(FabricCore&)> fn);
+  void armOnWorker();
+  void detachOnWorker(const MoqxRelay* relay);
+  void resetPeerState();
+  void handlePeerUp(std::uint64_t sessionId);
+  void handlePeerDown(std::uint64_t sessionId);
+  void handlePeerUnsubscribe(std::uint64_t trackHash);
+  void handlePeerData(
+      std::uint64_t sessionId,
+      std::uint64_t trackHash,
+      bool isNewStream,
+      std::optional<std::uint64_t> streamId,
+      std::shared_ptr<const std::vector<uint8_t>> data
+  );
+  void handlePeerStreamClosed(
+      std::uint64_t sessionId,
+      std::uint64_t trackHash,
+      std::uint64_t streamId,
+      bool reset
+  );
+
+  // Runs fn for every participant. The participants share the core's worker.
+  void dispatch(folly::FunctionRef<void(FabricParticipant&)> fn);
   struct PeerReplay {
     std::vector<moxygen::TrackNamespace> namespaces;
     std::vector<moxygen::FullTrackName> tracks;
     std::vector<moxygen::FullTrackName> subscriptions;
   };
-  // Queues the snapshot on relay ahead of any later live event for participant.
+  // Applies the snapshot to a participant before it sees any live event.
   void replayPeerState(const std::shared_ptr<FabricParticipant>& participant, PeerReplay replay);
-  // Caller holds mu_.
   std::shared_ptr<FabricParticipant> makeParticipant(const std::shared_ptr<MoqxRelay>& relay);
-  // Caller holds mu_. One onNamespace/onTrack per source still announced.
+  // One onNamespace/onTrack per source still announced.
   PeerReplay peerReplay() const;
-  // Caller holds mu_. The longest matching namespace is used when the track has none.
+  // The longest matching namespace is used when the track has none.
   // encoding is the publisher draft: 16, 18, or 22. moqt-23 is not supported yet.
   std::optional<uint8_t> encodingFor(
       const moxygen::FullTrackName& ftn,
       const std::map<moxygen::FullTrackName, uint8_t>& tracks,
       const std::map<moxygen::TrackNamespace, uint8_t>& namespaces
   ) const;
-  // Caller holds mu_. One draft is returned. Several remaining drafts cannot be
+  // One draft is returned. Several remaining drafts cannot be
   // chosen: peer data does not carry the source.
   std::optional<uint8_t> encodingForPeer(const moxygen::FullTrackName& ftn) const;
 
@@ -184,8 +208,9 @@ private:
   // Outside the constructor and shutdown(), used only on callExec_.
   std::unique_ptr<moq::fabric::PeerManager> manager_;
   moxygen::SessionId sessionId_{makeSessionId()};
-  std::mutex mu_;
   std::shared_ptr<folly::Executor> worker_;
+  // Set by shutdown(), on the thread that drives the lifecycle calls.
+  bool workerGone_{false};
   // Relays added before arm(). Their participants are made once the worker is known.
   std::vector<std::weak_ptr<MoqxRelay>> pendingRelays_;
   std::vector<std::shared_ptr<FabricParticipant>> participants_;
