@@ -530,6 +530,24 @@ TEST_P(MoQRelayTest, FabricDetachEndsNamespaceRoutes) {
   EXPECT_TRUE(refused.hasError());
 }
 
+// A namespace callback queued for the worker before detach runs after it. It must
+// not announce a namespace that nothing would withdraw.
+TEST_P(MoQRelayTest, FabricNamespaceCallbackAfterDetachIsIgnored) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+
+  peering->detach();
+  peering->namespaceMsg(kTestNamespace);
+  peering->namespaceDoneMsg(kTestNamespace);
+  driveIfMultiThread();
+  exec_->drive();
+
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_TRUE(announcer->namespaces.empty());
+  EXPECT_TRUE(announcer->withdrawnNamespaces.empty());
+}
+
 TEST_P(MoQRelayTest, FabricReplacementPublishKeepsTrackAnnouncement) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
   auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);

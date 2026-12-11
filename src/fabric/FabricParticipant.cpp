@@ -1095,6 +1095,10 @@ void FabricParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNamespace
 }
 
 void FabricParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) {
+  // Unsubscribing does not cancel a callback already queued for this executor.
+  if (released_) {
+    return;
+  }
   if (auto* state = findNamespace(trackNamespaceSuffix)) {
     state->donePending = false;
     eraseIfIdle(trackNamespaceSuffix);
@@ -1112,6 +1116,9 @@ void FabricParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespa
 }
 
 void FabricParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) {
+  if (released_) {
+    return;
+  }
   // The relay ends one publisher's advertisement before it sends the next
   // publisher's. Withdraw only when no replacement arrives in the same turn.
   if (std::exchange(namespaces_[trackNamespaceSuffix].donePending, true)) {
