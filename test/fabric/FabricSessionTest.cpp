@@ -4,6 +4,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include "MoqxRelay.h"
 #include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 
@@ -184,8 +185,8 @@ protected:
     return config;
   }
 
-  // Connects a subscriber node to a publishing core, arms the core after both sides see the
-  // session, announces ftn_ from the core, and subscribes the subscriber to it.
+  // Connects a subscriber node to a publishing core, announces ftn_ from the core, and
+  // subscribes the subscriber to it.
   void start() {
     const uint16_t port = ephemeralUdpPort();
     subscriber_ =
@@ -194,9 +195,9 @@ protected:
     auto config = makeConfig("publisher", ephemeralUdpPort());
     config.peers = {{"127.0.0.1", port, std::nullopt}};
     core_ = std::make_shared<FabricCore>(config);
-    ASSERT_TRUE(waitFor([&] { return connected(*core_) && connected(*subscriber_); }));
     core_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase()));
     core_->arm();
+    ASSERT_TRUE(waitFor([&] { return connected(*core_) && connected(*subscriber_); }));
 
     onWorker([&] { core_->announceTrack(ftn_); });
     moq::fabric::TrackName name;
@@ -259,10 +260,41 @@ protected:
   std::shared_ptr<FabricCore> core_;
 };
 
-TEST_F(FabricSessionTest, SessionUpBeforeArmKeepsOneHeaderPerSubgroup) {
+// The core sees the session come up, so a subgroup's objects share one stream and header.
+TEST_F(FabricSessionTest, SubgroupKeepsOneHeader) {
   ASSERT_NO_FATAL_FAILURE(start());
   sendUntilDelivered();
   EXPECT_FALSE(recorder_.undecodable());
+  stop();
+}
+
+// A track that a peer announced before this node started reaches the relay. The node does
+// not dial until arm(), so the announcement does not arrive before the delegate is set.
+TEST_F(FabricSessionTest, PeerTrackAnnouncedBeforeStartReachesRelay) {
+  const uint16_t port = ephemeralUdpPort();
+  subscriber_ =
+      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
+  moq::fabric::TrackName name;
+  name.name_space = {{'p', 'e', 'e', 'r'}};
+  name.name = {'t'};
+  subscriber_->Announce(name, moq::fabric::Announcement::kTrack, moq::fabric::Encoding::kMoqt18);
+
+  auto relay = std::make_shared<MoqxRelay>();
+  auto config = makeConfig("publisher", ephemeralUdpPort());
+  config.peers = {{"127.0.0.1", port, std::nullopt}};
+  core_ = std::make_shared<FabricCore>(config);
+  core_->addRelay(relay);
+  // As main() builds the services before the peering backends start.
+  std::this_thread::sleep_for(500ms);
+  core_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase()));
+  core_->arm();
+
+  const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"peer"}}, "t"};
+  EXPECT_TRUE(waitFor([&] {
+    bool published = false;
+    onWorker([&] { published = relay->findPublishState(ftn).publisher.has_value(); });
+    return published;
+  }));
   stop();
 }
 

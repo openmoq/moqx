@@ -196,16 +196,11 @@ int main(int argc, char* argv[]) {
   SignalHandler signalHandler(&evb, accessLog);
 
   // === 4. Initialize resources ===
-  // Cluster or fabric, never both. moq-fabric binds its UDP port here, before
-  // listeners, so a failure exits without accepting MoQT sessions.
+  // Cluster or fabric, never both. moq-fabric starts with the peering backends, before the
+  // servers accept, so a failure to bind its UDP port exits without accepting MoQT sessions.
   std::shared_ptr<FabricCore> fabricCore;
   if (config.fabric) {
-    try {
-      fabricCore = std::make_shared<FabricCore>(*config.fabric);
-    } catch (const std::exception& ex) {
-      std::cerr << "Error: failed to start moq-fabric: " << ex.what() << "\n";
-      return 1;
-    }
+    fabricCore = std::make_shared<FabricCore>(*config.fabric);
   }
 
   quicReuseportSetEnabled(config.mvfstBpfSteering);
