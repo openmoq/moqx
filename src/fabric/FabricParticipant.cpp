@@ -105,16 +105,10 @@ public:
       return;
     }
     setForward(*owner, false);
-    if (!consumer_) {
-      return;
-    }
-    auto consumers = owner->pullConsumers_.find(ftn_);
-    if (consumers == owner->pullConsumers_.end()) {
-      return;
-    }
-    std::erase(consumers->second, consumer_);
-    if (consumers->second.empty()) {
-      owner->pullConsumers_.erase(consumers);
+    // A later subscribe may already have replaced this consumer.
+    if (auto it = owner->ingress_.find(ftn_);
+        consumer_ && it != owner->ingress_.end() && it->second.consumer == consumer_) {
+      owner->ingress_.erase(it);
     }
   }
 
@@ -133,7 +127,9 @@ private:
     pulling_ = forward;
     if (forward) {
       owner.pull(ftn_);
+      owner.reopenIngress(ftn_);
     } else {
+      owner.pauseIngress(ftn_);
       owner.unpull(ftn_);
     }
   }
@@ -574,16 +570,11 @@ void FabricParticipant::releaseState() {
   auto open = std::move(ingressStreams_);
   ingressStreams_.clear();
   for (auto& [_, stream] : open) {
-    for (const auto& consumer : stream.consumers) {
-      if (consumer) {
-        consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
-      }
+    if (stream.consumer) {
+      stream.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
     }
   }
   ingress_.clear();
-  pullConsumers_.clear();
-  ingressGeneration_.clear();
-  retiredPullGeneration_.clear();
   if (auto relay = relay_.lock()) {
     relay->deferOnRelay([weak = relay_] {
       if (auto relay = weak.lock()) {
@@ -662,7 +653,8 @@ void FabricParticipant::onTrack(moxygen::FullTrackName ftn, bool withdrawn) {
     originated_.erase(ftn);
     // A local subscriber routed here keeps its fabric subscription. The injected
     // publication did not own that pull.
-    if (!pullConsumers_.contains(ftn)) {
+    if (auto target = ingress_.find(ftn);
+        target == ingress_.end() || target->second.injectedPublish) {
       unpull(ftn);
     }
     dropPeerTrack(ftn);
@@ -763,23 +755,18 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     }
     co_return;
   }
-  ingress_[ftn] = published->consumer;
+  ingress_[ftn] = IngressTarget{published->consumer, true};
   XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
   auto reply = co_await std::move(published->reply);
   if (reply.hasError()) {
     if (reply.error().reasonPhrase == kTrackAlreadyServed) {
-      ingress_.erase(ftn);
+      if (auto target = ingress_.find(ftn);
+          target != ingress_.end() && target->second.injectedPublish) {
+        ingress_.erase(target);
+      }
       co_return;
     }
-    if (auto consumer = ingress_.find(ftn); consumer != ingress_.end() && consumer->second) {
-      consumer->second->publishDone(moxygen::PublishDone{
-          moxygen::RequestID(0),
-          moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
-          0,
-          "moq-fabric track registration failed"
-      });
-    }
-    ingress_.erase(ftn);
+    endInjectedPublish(ftn, "moq-fabric track registration failed");
     releaseAttempt();
     XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
                   << " reason=" << reply.error().reasonPhrase;
@@ -799,16 +786,24 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
 
 void FabricParticipant::dropPeerTrack(const moxygen::FullTrackName& ftn) {
   closePeerIngressStreams(ftn);
+  endInjectedPublish(ftn, "moq-fabric track withdrawn");
+}
+
+void FabricParticipant::endInjectedPublish(const moxygen::FullTrackName& ftn, std::string reason) {
   auto it = ingress_.find(ftn);
-  if (it != ingress_.end() && it->second) {
-    it->second->publishDone(moxygen::PublishDone{
+  if (it == ingress_.end() || !it->second.injectedPublish) {
+    return;
+  }
+  auto consumer = std::move(it->second.consumer);
+  ingress_.erase(it);
+  if (consumer) {
+    consumer->publishDone(moxygen::PublishDone{
         moxygen::RequestID(0),
         moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
         0,
-        "moq-fabric track withdrawn"
+        std::move(reason)
     });
   }
-  ingress_.erase(ftn);
 }
 
 void FabricParticipant::withdrawPeerNamespace(const moxygen::TrackNamespace& ns) {
@@ -828,25 +823,15 @@ void FabricParticipant::withdrawPeerNamespace(const moxygen::TrackNamespace& ns)
 }
 
 void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
-  auto streams = ingressStreams_.begin();
-  while (streams != ingressStreams_.end()) {
-    if (streams->first.name == ftn) {
-      for (const auto& consumer : streams->second.consumers) {
-        if (consumer) {
-          consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
-        }
-      }
-      streams = ingressStreams_.erase(streams);
-    } else {
-      ++streams;
+  for (auto it = ingressStreams_.begin(); it != ingressStreams_.end();) {
+    if (it->first.name != ftn) {
+      ++it;
+      continue;
     }
-  }
-  for (auto gen = ingressGeneration_.begin(); gen != ingressGeneration_.end();) {
-    if (gen->first.ftn == ftn) {
-      gen = ingressGeneration_.erase(gen);
-    } else {
-      ++gen;
+    if (it->second.consumer) {
+      it->second.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
     }
+    it = ingressStreams_.erase(it);
   }
 }
 
@@ -900,8 +885,9 @@ void FabricParticipant::setEgressForward(const moxygen::FullTrackName& ftn, bool
 
 void FabricParticipant::subscribeThroughRelay(const moxygen::FullTrackName& ftn) {
   // A local PUBLISH already carries the track: setEgressForward() turns it on.
-  if (!info_ || released_ || egress_.contains(ftn) || ingress_.contains(ftn) ||
-      trackSources_.contains(ftn)) {
+  auto target = ingress_.find(ftn);
+  const bool injected = target != ingress_.end() && target->second.injectedPublish;
+  if (!info_ || released_ || egress_.contains(ftn) || injected || trackSources_.contains(ftn)) {
     return;
   }
   if (!peerTracks_.contains(ftn)) {
@@ -1169,7 +1155,19 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> FabricParticipant::subscr
   // A peered namespace is published before its track. A local subscribe in that
   // window is asking us for the track, including one we are about to inject.
   if (callback) {
-    pullConsumers_[sub.fullTrackName].push_back(callback);
+    auto& current = ingress_[sub.fullTrackName];
+    if (current.consumer && current.consumer != callback) {
+      // The relay replaced its subscription. Subgroups still arriving move to the new one.
+      pauseIngress(sub.fullTrackName);
+      current.consumer->publishDone(moxygen::PublishDone{
+          moxygen::RequestID(0),
+          moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+          0,
+          "moq-fabric subscription replaced"
+      });
+    }
+    current = IngressTarget{callback, false};
+    reopenIngress(sub.fullTrackName);
   }
   auto handle = std::make_shared<FabricPullHandle>(
       weak_from_this(),
@@ -1231,263 +1229,148 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   };
 }
 
-std::vector<std::shared_ptr<moxygen::TrackConsumer>>
-FabricParticipant::ingressTargets(const moxygen::FullTrackName& ftn) const {
-  std::vector<std::shared_ptr<moxygen::TrackConsumer>> targets;
-  if (auto it = ingress_.find(ftn); it != ingress_.end() && it->second) {
-    targets.push_back(it->second);
-  }
-  if (auto it = pullConsumers_.find(ftn); it != pullConsumers_.end()) {
-    for (const auto& consumer : it->second) {
-      if (consumer) {
-        targets.push_back(consumer);
-      }
-    }
-  }
-  return targets;
-}
-
-void FabricParticipant::writeObject(const moxygen::FullTrackName& ftn, const FabricObject& object) {
-  if (object.payload.size() > kMaxFabricPayload) {
-    XLOG(WARNING) << "moq-fabric dropped an object larger than 1MiB";
-    return;
-  }
-  auto header = headerFrom(object);
-  auto payload = folly::IOBuf::copyBuffer(object.payload.data(), object.payload.size());
-  for (const auto& consumer : ingressTargets(ftn)) {
-    folly::Expected<folly::Unit, moxygen::MoQPublishError> result = folly::unit;
-    if (object.datagram) {
-      result = consumer->datagram(header, payload ? payload->clone() : nullptr, object.lastInGroup);
-    } else {
-      result =
-          consumer->objectStream(header, payload ? payload->clone() : nullptr, object.lastInGroup);
-    }
-    if (result.hasError()) {
-      XLOG(DBG1) << "moq-fabric object not delivered ftn=" << safeName(ftn);
-    }
-  }
+std::shared_ptr<moxygen::TrackConsumer>
+FabricParticipant::ingressConsumer(const moxygen::FullTrackName& ftn) const {
+  auto it = ingress_.find(ftn);
+  return it == ingress_.end() ? nullptr : it->second.consumer;
 }
 
 void FabricParticipant::deliverObject(
     const moxygen::FullTrackName& ftn,
     const FabricObject& object
 ) {
-  writeObject(ftn, object);
-}
-
-bool FabricParticipant::openIngressSubgroup(
-    const moxygen::FullTrackName& ftn,
-    uint64_t sessionId,
-    uint64_t streamId,
-    uint64_t objectId,
-    bool firstObject
-) {
-  const IngressStreamKey key{sessionId, ftn, streamId};
-  auto it = ingressStreams_.find(key);
-  if (it == ingressStreams_.end()) {
-    return false;
+  auto consumer = ingressConsumer(ftn);
+  if (!consumer || object.payload.size() > kMaxFabricPayload) {
+    return;
   }
-  const auto group = it->second.group;
-  const auto subgroup = it->second.subgroup;
-  const auto priority = it->second.priority;
-  auto options = it->second.options;
-  // A continuation must not claim it starts at the first object. Only the
-  // first object read from the stream keeps the header.
-  if (!firstObject) {
-    options.beginsWithFirstObject = false;
-    if (options.subgroupIDFormat == moxygen::SubgroupIDFormat::FirstObject &&
-        objectId != subgroup) {
-      options.subgroupIDFormat = moxygen::SubgroupIDFormat::Present;
-    }
+  auto header = headerFrom(object);
+  auto payload = folly::IOBuf::copyBuffer(object.payload.data(), object.payload.size());
+  auto result = object.datagram
+                    ? consumer->datagram(header, std::move(payload), object.lastInGroup)
+                    : consumer->objectStream(header, std::move(payload), object.lastInGroup);
+  if (result.hasError()) {
+    XLOG(DBG1) << "moq-fabric object not delivered ftn=" << safeName(ftn);
   }
-  std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> opened;
-  for (const auto& track : ingressTargets(ftn)) {
-    auto begun = track->beginSubgroup(group, subgroup, priority, options);
-    if (!begun) {
-      continue;
-    }
-    opened.push_back(std::move(begun.value()));
-  }
-  it = ingressStreams_.find(key);
-  if (it == ingressStreams_.end()) {
-    return false;
-  }
-  it->second.consumers = std::move(opened);
-  return !it->second.consumers.empty();
 }
 
 void FabricParticipant::acceptEvent(
     const moxygen::FullTrackName& ftn,
     uint64_t sessionId,
     uint64_t streamId,
-    const FabricStreamReader::Event& event,
-    uint64_t pullGeneration
+    const FabricStreamReader::Event& event
 ) {
-  if (pullGenerationRetired(ftn, pullGeneration)) {
-    return;
-  }
   const IngressStreamKey key{sessionId, ftn, streamId};
   if (event.kind == FabricStreamReader::Event::Kind::End) {
-    finishIngress(ftn, sessionId, streamId, false, pullGeneration);
+    finishIngress(ftn, sessionId, streamId, false);
     return;
   }
   if (event.kind == FabricStreamReader::Event::Kind::Subgroup) {
-    moxygen::BeginSubgroupOptions options;
-    options.includeExtensions = event.options.hasExtensions;
-    options.subgroupIDFormat = event.options.subgroupIDFormat;
-    options.containsLastInGroup = event.options.hasEndOfGroup;
-    options.beginsWithFirstObject = event.options.beginsWithFirstObject;
-    IngressSubgroup stream;
+    // A new header on a stream id still open replaces that subgroup.
+    finishIngress(ftn, sessionId, streamId, true);
+    IngressStream stream;
     stream.group = event.object.group;
     stream.subgroup = event.object.subgroup;
     stream.priority = event.object.priority;
-    stream.options = options;
-    const IngressGenKey genKey{ftn, event.object.group, event.object.subgroup};
-    stream.generation = ++ingressGeneration_[genKey];
-    stream.pullGeneration = pullGeneration;
-    for (const auto& track : ingressTargets(ftn)) {
-      auto subgroup = track->beginSubgroup(
-          event.object.group,
-          event.object.subgroup,
-          event.object.priority,
-          options
-      );
-      if (!subgroup) {
-        XLOG(DBG1) << "moq-fabric subgroup not opened ftn=" << safeName(ftn);
-        continue;
-      }
-      stream.consumers.push_back(std::move(subgroup.value()));
-    }
-    // Keep the header even when nobody is listening. The next subscriber joins
-    // this subgroup, and the following object has to be able to open it.
+    stream.options.includeExtensions = event.options.hasExtensions;
+    stream.options.subgroupIDFormat = event.options.subgroupIDFormat;
+    stream.options.containsLastInGroup = event.options.hasEndOfGroup;
+    stream.options.beginsWithFirstObject = event.options.beginsWithFirstObject;
+    openIngressSubgroup(ftn, stream);
     ingressStreams_[key] = std::move(stream);
     return;
   }
 
-  auto streams = ingressStreams_.find(key);
-  if (streams == ingressStreams_.end()) {
+  auto stream = ingressStreams_.find(key);
+  if (stream == ingressStreams_.end()) {
     return;
   }
-  auto payload = folly::IOBuf::copyBuffer(event.object.payload.data(), event.object.payload.size());
   const auto status = static_cast<moxygen::ObjectStatus>(event.object.status);
-  auto deliver = [&](const std::shared_ptr<moxygen::SubgroupConsumer>& consumer) {
-    if (!consumer) {
-      return false;
-    }
+  const bool last = event.fin || status == moxygen::ObjectStatus::END_OF_GROUP ||
+                    status == moxygen::ObjectStatus::END_OF_TRACK;
+  auto& ingress = stream->second;
+  ingress.sawObject = true;
+  if (auto subgroup = ingress.consumer) {
     folly::Expected<folly::Unit, moxygen::MoQPublishError> result = folly::unit;
     if (status == moxygen::ObjectStatus::END_OF_GROUP) {
-      result = consumer->endOfGroup(event.object.objectId);
+      result = subgroup->endOfGroup(event.object.objectId);
     } else if (status == moxygen::ObjectStatus::END_OF_TRACK) {
-      result = consumer->endOfTrackAndGroup(event.object.objectId);
+      result = subgroup->endOfTrackAndGroup(event.object.objectId);
     } else {
-      // fin closes the subgroup. A second endOfSubgroup runs after a cross-executor
-      // filter has already dropped itself.
-      result = consumer->object(
+      result = subgroup->object(
           event.object.objectId,
-          payload ? payload->clone() : nullptr,
+          folly::IOBuf::copyBuffer(event.object.payload.data(), event.object.payload.size()),
           event.object.extensions,
           event.fin
       );
     }
-    return result.hasValue();
-  };
-  const bool firstInput = !streams->second.sawObject;
-  streams->second.sawObject = true;
-  bool delivered = false;
-  for (const auto& consumer : streams->second.consumers) {
-    delivered = deliver(consumer) || delivered;
-  }
-  // Forwarding stopped while this subgroup was open, and the relay reset it.
-  // The peer is still writing the same stream. Open it again for whoever is
-  // listening now. A newer stream of this same subgroup means the publisher
-  // moved on, and reopening this stream would reset that subscriber.
-  const IngressGenKey genKey{ftn, streams->second.group, streams->second.subgroup};
-  const auto generation = ingressGeneration_.find(genKey);
-  const bool current =
-      generation != ingressGeneration_.end() && streams->second.generation == generation->second;
-  if (!delivered && current &&
-      openIngressSubgroup(ftn, sessionId, streamId, event.object.objectId, firstInput)) {
-    streams = ingressStreams_.find(key);
-    if (streams != ingressStreams_.end()) {
-      for (const auto& consumer : streams->second.consumers) {
-        delivered = deliver(consumer) || delivered;
-      }
+    if (result.hasError()) {
+      // The relay stopped taking this subgroup, as STOP_SENDING stops a session's
+      // stream. The rest of it is dropped.
+      XLOG(DBG1) << "moq-fabric subgroup dropped ftn=" << safeName(ftn);
+      ingress.consumer = nullptr;
     }
   }
-  if (delivered) {
-    streams = ingressStreams_.find(key);
-    if (streams != ingressStreams_.end()) {
-      streams->second.delivered = true;
-    }
-  }
-  if (!delivered) {
-    XLOG(DBG1) << "moq-fabric object not delivered ftn=" << safeName(ftn);
-  }
-  if (delivered && (event.fin || status == moxygen::ObjectStatus::END_OF_GROUP ||
-                    status == moxygen::ObjectStatus::END_OF_TRACK)) {
-    const auto group = streams->second.group;
-    const auto subgroup = streams->second.subgroup;
-    ingressStreams_.erase(key);
-    retireIngressGeneration(ftn, group, subgroup);
+  if (last) {
+    ingressStreams_.erase(stream);
   }
 }
 
-bool FabricParticipant::pullGenerationRetired(
+void FabricParticipant::openIngressSubgroup(
     const moxygen::FullTrackName& ftn,
-    uint64_t generation
-) const {
-  auto it = retiredPullGeneration_.find(ftn);
-  return it != retiredPullGeneration_.end() && generation <= it->second;
-}
-
-void FabricParticipant::retireIngressGeneration(
-    const moxygen::FullTrackName& ftn,
-    uint64_t group,
-    uint64_t subgroup
+    IngressStream& stream
 ) {
-  for (const auto& [key, stream] : ingressStreams_) {
-    if (key.name == ftn && stream.group == group && stream.subgroup == subgroup) {
-      return;
+  auto consumer = ingressConsumer(ftn);
+  if (!consumer) {
+    return;
+  }
+  auto options = stream.options;
+  if (stream.sawObject) {
+    // The reopened stream starts mid-subgroup, so it names the subgroup itself.
+    options.beginsWithFirstObject = false;
+    options.subgroupIDFormat = moxygen::SubgroupIDFormat::Present;
+  }
+  auto begun = consumer->beginSubgroup(stream.group, stream.subgroup, stream.priority, options);
+  if (begun) {
+    stream.consumer = std::move(begun.value());
+  }
+}
+
+void FabricParticipant::pauseIngress(const moxygen::FullTrackName& ftn) {
+  for (auto& [key, stream] : ingressStreams_) {
+    if (key.name == ftn && stream.consumer) {
+      stream.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+      stream.consumer = nullptr;
     }
   }
-  ingressGeneration_.erase(IngressGenKey{ftn, group, subgroup});
+}
+
+void FabricParticipant::reopenIngress(const moxygen::FullTrackName& ftn) {
+  for (auto& [key, stream] : ingressStreams_) {
+    if (key.name == ftn && !stream.consumer) {
+      openIngressSubgroup(ftn, stream);
+    }
+  }
 }
 
 void FabricParticipant::finishIngress(
     const moxygen::FullTrackName& ftn,
     uint64_t sessionId,
     uint64_t streamId,
-    bool reset,
-    uint64_t pullGeneration,
-    bool endPull
+    bool reset
 ) {
-  if (endPull) {
-    auto& retired = retiredPullGeneration_[ftn];
-    if (pullGeneration > retired) {
-      retired = pullGeneration;
-    }
-  }
   auto it = ingressStreams_.find(IngressStreamKey{sessionId, ftn, streamId});
-  if (it == ingressStreams_.end() || it->second.pullGeneration != pullGeneration) {
+  if (it == ingressStreams_.end()) {
     return;
   }
-  const auto group = it->second.group;
-  const auto subgroup = it->second.subgroup;
-  auto consumers = std::move(it->second.consumers);
+  auto subgroup = std::move(it->second.consumer);
   ingressStreams_.erase(it);
-  retireIngressGeneration(ftn, group, subgroup);
-  for (const auto& consumer : consumers) {
-    if (!consumer) {
-      continue;
-    }
-    if (reset) {
-      consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
-      continue;
-    }
-    auto result = consumer->endOfSubgroup();
-    if (result.hasError()) {
-      XLOG(DBG1) << "moq-fabric subgroup end failed ftn=" << safeName(ftn);
-    }
+  if (!subgroup) {
+    return;
+  }
+  if (reset) {
+    subgroup->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+  } else if (subgroup->endOfSubgroup().hasError()) {
+    XLOG(DBG1) << "moq-fabric subgroup end failed ftn=" << safeName(ftn);
   }
 }
 

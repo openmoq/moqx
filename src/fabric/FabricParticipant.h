@@ -71,16 +71,13 @@ public:
       const moxygen::FullTrackName& ftn,
       uint64_t sessionId,
       uint64_t streamId,
-      const FabricStreamReader::Event& event,
-      uint64_t pullGeneration = 0
+      const FabricStreamReader::Event& event
   );
   void finishIngress(
       const moxygen::FullTrackName& ftn,
       uint64_t sessionId,
       uint64_t streamId,
-      bool reset,
-      uint64_t pullGeneration = 0,
-      bool endPull = false
+      bool reset
   );
 
   using moxygen::Publisher::NamespacePublishHandle::namespaceMsg;
@@ -121,6 +118,8 @@ private:
   void withdrawPeerNamespace(const moxygen::TrackNamespace& ns);
   // Ends the injected track after the last peer source withdraws it.
   void dropPeerTrack(const moxygen::FullTrackName& ftn);
+  // Sends PUBLISH_DONE on the injected publish of ftn. A routed subscribe is left alone.
+  void endInjectedPublish(const moxygen::FullTrackName& ftn, std::string reason);
   // Closes subgroups for a track. The publish itself stays until dropPeerTrack.
   void closePeerIngressStreams(const moxygen::FullTrackName& ftn);
 
@@ -162,22 +161,13 @@ private:
 
   template <typename T> void spawn(folly::coro::Task<T> task);
 
-  std::vector<std::shared_ptr<moxygen::TrackConsumer>>
-  ingressTargets(const moxygen::FullTrackName& ftn) const;
-  void writeObject(const moxygen::FullTrackName& ftn, const FabricObject& object);
-  // Opens the subgroup on every ingress consumer. beginsWithFirstObject is cleared
-  // when the object is not the first, so a reopened stream does not claim object 0.
-  bool openIngressSubgroup(
-      const moxygen::FullTrackName& ftn,
-      uint64_t sessionId,
-      uint64_t streamId,
-      uint64_t objectId,
-      bool firstObject
-  );
-  bool pullGenerationRetired(const moxygen::FullTrackName& ftn, uint64_t generation) const;
-  // Drops the generation once no stream of this subgroup is left.
-  void
-  retireIngressGeneration(const moxygen::FullTrackName& ftn, uint64_t group, uint64_t subgroup);
+  std::shared_ptr<moxygen::TrackConsumer> ingressConsumer(const moxygen::FullTrackName& ftn) const;
+  // forward=0 for ftn: resets its open subgroups and keeps their headers, since
+  // moq-fabric keeps sending them.
+  void pauseIngress(const moxygen::FullTrackName& ftn);
+  // forward=1 for ftn: opens again each subgroup that is still arriving. The relay's
+  // forwarder skips subscribers that cancelled it.
+  void reopenIngress(const moxygen::FullTrackName& ftn);
 
   std::shared_ptr<FabricAnnouncer> announcer() const { return announcer_.lock(); }
 
@@ -196,27 +186,13 @@ private:
   std::shared_ptr<SubscribeTracksHandle> tracksSub_;
 
   std::map<moxygen::TrackNamespace, PeerNamespace> peerNamespaces_;
-  std::map<moxygen::FullTrackName, std::shared_ptr<moxygen::TrackConsumer>> ingress_;
-  // Local subscribers the relay routed here.
-  std::map<moxygen::FullTrackName, std::vector<std::shared_ptr<moxygen::TrackConsumer>>>
-      pullConsumers_;
-  // group, subgroup, and header options stay after the consumers are reset.
-  // A subscriber that returns mid-subgroup needs them to open the stream again.
-  struct IngressSubgroup {
-    uint64_t group{0};
-    uint64_t subgroup{0};
-    uint8_t priority{0};
-    // Header order for this group and subgroup. A newer stream of a different
-    // subgroup does not retire this one.
-    uint64_t generation{0};
-    // An object arrived on this stream, whether or not a consumer accepted it.
-    bool sawObject{false};
-    bool delivered{false};
-    moxygen::BeginSubgroupOptions options{};
-    std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> consumers;
-    // Pull acquire that opened this stream. An older reset does not close a later one.
-    uint64_t pullGeneration{0};
+  // The relay's consumer for a track that arrives from moq-fabric. The relay allows one.
+  struct IngressTarget {
+    std::shared_ptr<moxygen::TrackConsumer> consumer;
+    // Our PUBLISH of a peer's track, rather than a SUBSCRIBE the relay routed here.
+    bool injectedPublish{false};
   };
+  std::map<moxygen::FullTrackName, IngressTarget> ingress_;
   // QUIC stream ids are reused across peering sessions, so the session is part of the key.
   struct IngressStreamKey {
     uint64_t sessionId{0};
@@ -227,19 +203,17 @@ private:
              std::tie(other.sessionId, other.name, other.streamId);
     }
   };
-  std::map<IngressStreamKey, IngressSubgroup> ingressStreams_;
-  // A new stream for one subgroup must not retire a different subgroup.
-  struct IngressGenKey {
-    moxygen::FullTrackName ftn;
+  struct IngressStream {
     uint64_t group{0};
     uint64_t subgroup{0};
-    bool operator<(const IngressGenKey& other) const {
-      return std::tie(ftn, group, subgroup) < std::tie(other.ftn, other.group, other.subgroup);
-    }
+    uint8_t priority{0};
+    moxygen::BeginSubgroupOptions options{};
+    bool sawObject{false};
+    // Null while the relay is not taking the subgroup.
+    std::shared_ptr<moxygen::SubgroupConsumer> consumer;
   };
-  std::map<IngressGenKey, uint64_t> ingressGeneration_;
-  // Highest pull generation whose streams were reset, per track.
-  std::map<moxygen::FullTrackName, uint64_t> retiredPullGeneration_;
+  std::map<IngressStreamKey, IngressStream> ingressStreams_;
+  void openIngressSubgroup(const moxygen::FullTrackName& ftn, IngressStream& stream);
   // Peer announces still in force. A withdraw removes the inject only at zero,
   // so an announce-before-withdraw replacement stays up.
   std::map<moxygen::TrackNamespace, uint32_t> namespaceSources_;
