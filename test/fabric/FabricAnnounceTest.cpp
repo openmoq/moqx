@@ -253,6 +253,25 @@ TEST_P(MoQRelayTest, FabricInjectsNamespaceAndTrack) {
   }));
 }
 
+// Publishing one track does not claim the rest of its namespace.
+TEST_P(MoQRelayTest, FabricPeerTrackDoesNotPublishNamespace) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onTrack(kTestTrackName, false);
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] {
+      auto track = relay_->findPublishState(kTestTrackName);
+      published = track.publisher && *track.publisher == announcer->sessionId();
+    });
+    return published;
+  }));
+  verifyOnRelayExec([&] {
+    EXPECT_FALSE(relay_->findNamespacePublisher(kTestNamespace).has_value());
+  });
+}
+
 // The new publish is announced before the old one is withdrawn. The withdraw
 // must not remove the namespace or the track the new publish is using.
 TEST_P(MoQRelayTest, FabricAnnounceBeforeWithdrawKeepsTrack) {

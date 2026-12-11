@@ -589,13 +589,12 @@ void FabricParticipant::releaseState() {
         peer->withdrawTrack(ftn);
       }
     }
-    for (auto& [ns, state] : announcedNamespaces_) {
-      if (state.announced) {
+    for (const auto& [ns, state] : namespaces_) {
+      if (state.announce != NamespaceState::AnnounceState::None) {
         peer->withdrawNamespace(ns);
       }
     }
   }
-  announcedNamespaces_.clear();
   if (namespaceSub_) {
     namespaceSub_->unsubscribeNamespace(moxygen::ResetStreamErrorCode::CANCELLED);
     namespaceSub_.reset();
@@ -610,31 +609,7 @@ void FabricParticipant::releaseState() {
     }
   }
   // These handles release on the relay executor, so drop them while it is alive.
-  peerNamespaces_.clear();
-}
-
-void FabricParticipant::onNamespace(moxygen::TrackNamespace ns, bool withdrawn) {
-  if (withdrawn) {
-    auto it = namespaceSources_.find(ns);
-    if (it == namespaceSources_.end() || it->second == 0) {
-      return;
-    }
-    // An announce that arrived first still owns the namespace. Remove it only
-    // when no peer source remains.
-    if (--it->second > 0) {
-      return;
-    }
-    namespaceSources_.erase(it);
-    withdrawPeerNamespace(ns);
-    return;
-  }
-  ++namespaceSources_[ns];
-  if (auto pending = peerNamespaces_.find(ns);
-      pending != peerNamespaces_.end() && pending->second.cancel && !pending->second.handle) {
-    // The previous attempt was withdrawn before it published. Start a new one.
-    peerNamespaces_.erase(pending);
-  }
-  spawn(publishPeerNamespace(std::move(ns)));
+  namespaces_.clear();
 }
 
 void FabricParticipant::onTrack(moxygen::FullTrackName ftn, bool withdrawn) {
@@ -659,48 +634,66 @@ void FabricParticipant::onTrack(moxygen::FullTrackName ftn, bool withdrawn) {
   spawn(publishPeerTrack(std::move(ftn)));
 }
 
+void FabricParticipant::onNamespace(moxygen::TrackNamespace ns, bool withdrawn) {
+  using PublishState = NamespaceState::PublishState;
+  if (withdrawn) {
+    auto* state = findNamespace(ns);
+    if (!state || state->peerSources == 0 || --state->peerSources > 0) {
+      return;
+    }
+    if (state->publish == PublishState::Pending) {
+      state->publish = PublishState::Canceled;
+      return;
+    }
+    auto handle = std::move(state->publishHandle);
+    state->publish = PublishState::None;
+    eraseIfIdle(ns);
+    if (handle) {
+      handle->publishNamespaceDone();
+    }
+    return;
+  }
+  auto& state = namespaces_[ns];
+  if (state.peerSources++ > 0) {
+    return;
+  }
+  if (state.publish == PublishState::Canceled) {
+    // The attempt still in flight keeps the namespace now.
+    state.publish = PublishState::Pending;
+  } else if (state.publish == PublishState::None) {
+    state.publish = PublishState::Pending;
+    spawn(publishPeerNamespace(ns));
+  }
+}
+
 folly::coro::Task<void> FabricParticipant::publishPeerNamespace(moxygen::TrackNamespace ns) {
-  if (auto existing = peerNamespaces_.find(ns); existing != peerNamespaces_.end()) {
-    if (existing->second.cancel && !existing->second.handle) {
-      peerNamespaces_.erase(existing);
+  using PublishState = NamespaceState::PublishState;
+  auto relaySub = relaySubscriber();
+  if (relaySub && info_ && !released_) {
+    ParticipantScope scope(asParticipant());
+    moxygen::PublishNamespace pub;
+    pub.requestID = moxygen::RequestID(nextId_++);
+    pub.trackNamespace = ns;
+    auto result = co_await relaySub->publishNamespace(std::move(pub), nullptr);
+    auto* state = findNamespace(ns);
+    if (!state) {
       co_return;
     }
-    while (existing->second.handle == nullptr && !existing->second.cancel) {
-      co_await folly::coro::co_reschedule_on_current_executor;
-      existing = peerNamespaces_.find(ns);
-      if (existing == peerNamespaces_.end()) {
-        co_return;
-      }
+    if (result.hasError()) {
+      XLOG(WARNING) << "moq-fabric namespace rejected ns=" << safeName(ns)
+                    << " reason=" << result.error().reasonPhrase;
+    } else if (state->publish == PublishState::Pending) {
+      state->publish = PublishState::Published;
+      state->publishHandle = std::move(result.value());
+      co_return;
+    } else {
+      result.value()->publishNamespaceDone();
     }
-    co_return;
   }
-  peerNamespaces_.emplace(ns, PeerNamespace{});
-  auto relaySub = relaySubscriber();
-  if (!info_ || !relaySub || released_) {
-    peerNamespaces_.erase(ns);
-    co_return;
+  if (auto* state = findNamespace(ns)) {
+    state->publish = PublishState::None;
+    eraseIfIdle(ns);
   }
-  ParticipantScope scope(asParticipant());
-  moxygen::PublishNamespace pub;
-  pub.requestID = moxygen::RequestID(nextId_++);
-  pub.trackNamespace = ns;
-  auto result = co_await relaySub->publishNamespace(std::move(pub), nullptr);
-  auto it = peerNamespaces_.find(ns);
-  if (it == peerNamespaces_.end()) {
-    co_return;
-  }
-  if (result.hasError()) {
-    XLOG(WARNING) << "moq-fabric namespace rejected ns=" << safeName(ns)
-                  << " reason=" << result.error().reasonPhrase;
-    peerNamespaces_.erase(it);
-    co_return;
-  }
-  if (it->second.cancel) {
-    result.value()->publishNamespaceDone();
-    peerNamespaces_.erase(it);
-    co_return;
-  }
-  it->second.handle = std::move(result.value());
 }
 
 folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackName ftn) {
@@ -721,7 +714,6 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
       eraseIfIdle(ftn);
     }
   };
-  co_await publishPeerNamespace(ftn.trackNamespace);
   auto relaySub = relaySubscriber();
   if (!info_ || !relaySub || released_ || currentAttempt() != attempt ||
       findTrack(ftn)->peerSources == 0) {
@@ -804,22 +796,6 @@ void FabricParticipant::endInjectedPublish(const moxygen::FullTrackName& ftn, st
         std::move(reason)
     });
   }
-}
-
-void FabricParticipant::withdrawPeerNamespace(const moxygen::TrackNamespace& ns) {
-  auto it = peerNamespaces_.find(ns);
-  if (it == peerNamespaces_.end()) {
-    // publishPeerNamespace has not inserted the entry yet. Leave a cancel so
-    // that attempt does not publish after the source is gone.
-    peerNamespaces_[ns].cancel = true;
-    return;
-  }
-  if (!it->second.handle) {
-    it->second.cancel = true;
-    return;
-  }
-  it->second.handle->publishNamespaceDone();
-  peerNamespaces_.erase(it);
 }
 
 void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
@@ -1030,8 +1006,9 @@ std::optional<uint8_t> FabricParticipant::announcedEncoding(const moxygen::Track
 ) const {
   std::optional<uint8_t> found;
   size_t best = 0;
-  for (const auto& [announced, state] : announcedNamespaces_) {
-    if (!state.announced || !ns.startsWith(announced) || announced.trackNamespace.size() < best) {
+  for (const auto& [announced, state] : namespaces_) {
+    if (state.announce == NamespaceState::AnnounceState::None || !ns.startsWith(announced) ||
+        announced.trackNamespace.size() < best) {
       continue;
     }
     best = announced.trackNamespace.size();
@@ -1048,19 +1025,16 @@ std::optional<uint8_t> FabricParticipant::requesterEncoding() const {
   return encodingOf(requester->info->version);
 }
 
-void FabricParticipant::announceNamespaceOnce(
+void FabricParticipant::announceNamespace(
     const moxygen::TrackNamespace& ns,
-    bool fromSubscription,
+    NamespaceState::AnnounceState reason,
     uint8_t encoding
 ) {
-  auto& state = announcedNamespaces_[ns];
-  if (fromSubscription) {
-    state.subscription = true;
-  }
-  if (state.announced) {
+  auto& state = namespaces_[ns];
+  const auto previous = std::exchange(state.announce, std::max(state.announce, reason));
+  if (previous != NamespaceState::AnnounceState::None) {
     return;
   }
-  state.announced = true;
   state.encoding = encoding;
   XLOG(INFO) << "moq-fabric announce namespace ns=" << safeName(ns)
              << " encoding=" << int(encoding);
@@ -1070,12 +1044,15 @@ void FabricParticipant::announceNamespaceOnce(
 }
 
 void FabricParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns) {
-  auto it = announcedNamespaces_.find(ns);
-  if (it == announcedNamespaces_.end() || !it->second.announced) {
+  auto* state = findNamespace(ns);
+  if (!state) {
     return;
   }
-  it->second.announced = false;
-  it->second.subscription = false;
+  const auto previous = std::exchange(state->announce, NamespaceState::AnnounceState::None);
+  eraseIfIdle(ns);
+  if (previous == NamespaceState::AnnounceState::None) {
+    return;
+  }
   XLOG(INFO) << "moq-fabric withdraw namespace ns=" << safeName(ns);
   if (auto announcer = this->announcer()) {
     announcer->withdrawNamespace(ns);
@@ -1083,13 +1060,20 @@ void FabricParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNamespace
 }
 
 void FabricParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) {
-  pendingNamespaceDone_.erase(trackNamespaceSuffix);
+  if (auto* state = findNamespace(trackNamespaceSuffix)) {
+    state->donePending = false;
+    eraseIfIdle(trackNamespaceSuffix);
+  }
   auto encoding = requesterEncoding();
   if (!encoding) {
     encoding = announcedEncoding(trackNamespaceSuffix);
   }
   if (encoding) {
-    announceNamespaceOnce(trackNamespaceSuffix, true, *encoding);
+    announceNamespace(
+        trackNamespaceSuffix,
+        NamespaceState::AnnounceState::ForSubscription,
+        *encoding
+    );
   } else {
     XLOG(WARNING) << "moq-fabric did not announce namespace ns=" << safeName(trackNamespaceSuffix)
                   << "; publisher draft is not 16, 18, or 22";
@@ -1108,12 +1092,13 @@ void FabricParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespa
 void FabricParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) {
   // The relay ends one publisher's advertisement before it sends the next
   // publisher's. Withdraw only when no replacement arrives in the same turn.
-  if (!pendingNamespaceDone_.insert(trackNamespaceSuffix).second) {
+  if (std::exchange(namespaces_[trackNamespaceSuffix].donePending, true)) {
     return;
   }
   post([self = weak_from_this(), ns = trackNamespaceSuffix] {
     auto owner = self.lock();
-    if (!owner || owner->pendingNamespaceDone_.erase(ns) == 0) {
+    auto* state = owner ? owner->findNamespace(ns) : nullptr;
+    if (!state || !std::exchange(state->donePending, false)) {
       return;
     }
     owner->withdrawAnnouncedNamespace(ns);
@@ -1152,8 +1137,8 @@ void FabricParticipant::onLocalTrackDone(const moxygen::FullTrackName& ftn, uint
       return;
     }
   }
-  auto ns = announcedNamespaces_.find(ftn.trackNamespace);
-  if (ns != announcedNamespaces_.end() && ns->second.subscription) {
+  auto* ns = findNamespace(ftn.trackNamespace);
+  if (ns && ns->announce == NamespaceState::AnnounceState::ForSubscription) {
     return;
   }
   withdrawAnnouncedNamespace(ftn.trackNamespace);
@@ -1225,7 +1210,7 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
         announcer->announceTrack(ftn, *encoding);
       }
     }
-    announceNamespaceOnce(ftn.trackNamespace, false, *encoding);
+    announceNamespace(ftn.trackNamespace, NamespaceState::AnnounceState::ForTrack, *encoding);
   } else {
     XLOG(WARNING) << "moq-fabric did not announce track ftn=" << safeName(ftn)
                   << "; publisher draft is not 16, 18, or 22";
@@ -1251,6 +1236,18 @@ FabricParticipant::TrackState* FabricParticipant::findTrack(const moxygen::FullT
 void FabricParticipant::eraseIfIdle(const moxygen::FullTrackName& ftn) {
   if (auto it = tracks_.find(ftn); it != tracks_.end() && it->second.idle()) {
     tracks_.erase(it);
+  }
+}
+
+FabricParticipant::NamespaceState*
+FabricParticipant::findNamespace(const moxygen::TrackNamespace& ns) {
+  auto it = namespaces_.find(ns);
+  return it == namespaces_.end() ? nullptr : &it->second;
+}
+
+void FabricParticipant::eraseIfIdle(const moxygen::TrackNamespace& ns) {
+  if (auto it = namespaces_.find(ns); it != namespaces_.end() && it->second.idle()) {
+    namespaces_.erase(it);
   }
 }
 
