@@ -133,6 +133,12 @@ public:
     });
   }
 
+  bool hasStreamStartingAfter(uint64_t group, uint64_t objectId) const {
+    return anyStream([&](const Stream& s) {
+      return s.group == group && !s.ids.empty() && s.ids.front() > objectId;
+    });
+  }
+
   // One stream carried exactly these object ids.
   bool hasStream(const std::vector<uint64_t>& ids) const {
     return anyStream([&](const Stream& s) { return s.ids == ids; });
@@ -338,6 +344,31 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
   };
   EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 2); }));
   EXPECT_FALSE(recorder_.received(group, 1));
+  EXPECT_FALSE(recorder_.undecodable());
+  stop();
+}
+
+// A peer that subscribes again after the last one left gets a new stream mid-subgroup.
+TEST_F(FabricSessionTest, ResubscribeMidSubgroupStartsNewStream) {
+  ASSERT_NO_FATAL_FAILURE(start());
+  const uint64_t group = sendUntilDelivered();
+  onWorker([&] { send(ftn_, group, 0, 3, false); });
+  ASSERT_TRUE(waitFor([&] { return recorder_.received(group, 0); }));
+
+  moq::fabric::TrackName name;
+  name.name_space = {{'n', 's'}};
+  name.name = {'t', 'r', 'a', 'c', 'k'};
+  subscriber_->Unsubscribe(moq::fabric::PeerManager::HashTrack(name));
+  moq::fabric::SubscribeParams params;
+  params.priority = moxygen::kDefaultPriority;
+  params.forward = 1;
+  subscriber_->Subscribe(name, params);
+
+  uint64_t id = 1;
+  EXPECT_TRUE(waitFor([&] {
+    onWorker([&] { send(ftn_, group, id++, 3, false); });
+    return recorder_.hasStreamStartingAfter(group, 0);
+  }));
   EXPECT_FALSE(recorder_.undecodable());
   stop();
 }
