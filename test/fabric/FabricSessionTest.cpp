@@ -297,11 +297,9 @@ TEST_F(FabricSessionTest, CancelledStatusWaitLeavesTheCoreUsable) {
   ASSERT_NO_FATAL_FAILURE(start());
   folly::CancellationSource cancel;
   cancel.requestCancellation();
-  EXPECT_FALSE(
-      folly::coro::blockingWait(
-          folly::coro::co_withCancellation(cancel.getToken(), core_->status())
-      )
-  );
+  EXPECT_FALSE(folly::coro::blockingWait(
+      folly::coro::co_withCancellation(cancel.getToken(), core_->status())
+  ));
   auto status = folly::coro::blockingWait(core_->status());
   ASSERT_TRUE(status);
   EXPECT_FALSE(status->nodeId.empty());

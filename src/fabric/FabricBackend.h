@@ -135,8 +135,8 @@ private:
   // can be gone before it runs. nullopt when moq-fabric is not running or the
   // wait was cancelled.
   template <typename T>
-  folly::coro::Task<std::optional<T>>
-  runAsync(folly::Function<T(moq::fabric::PeerManager&)> call) const {
+  folly::coro::Task<std::optional<T>> runAsync(folly::Function<T(moq::fabric::PeerManager&)> call
+  ) const {
     auto [promise, future] = folly::coro::makePromiseContract<T>();
     if (!post([call = std::move(call),
                promise = std::move(promise)](moq::fabric::PeerManager& manager) mutable {
