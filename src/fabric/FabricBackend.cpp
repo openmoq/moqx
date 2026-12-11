@@ -998,6 +998,11 @@ void FabricCore::onSubscribe(
   // peer subscribe. Dropping forward=0 left PUBLISH_OK forward=false in place,
   // so the publisher never wrote the objects the peering session would send.
   moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
+  // A subgroup left open before the track's first peer subscribed has no stream at that
+  // peer, so its next object starts a new one.
+  if (!peerSubs_.contains(trackHash)) {
+    resetWriters(trackHash);
+  }
   peerSubs_[trackHash] = ftn;
   dispatch([ftn](FabricParticipant& participant) { participant.onSubscribe(ftn); });
 }
