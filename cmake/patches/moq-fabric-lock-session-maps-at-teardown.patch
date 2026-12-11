@@ -1,0 +1,38 @@
+--- a/src/fabric/engine.cc
++++ b/src/fabric/engine.cc
+@@ -1518,19 +1518,27 @@
+         // Callbacks keep a session alive and can run after the map releases it. Disconnect joins
+         // outbound packet loops first, while this engine is still intact for those callbacks.
+         std::vector<std::shared_ptr<PeerSession>> sessions;
+-        sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
+-        for (const auto& [_, sess] : client_peer_sessions_) {
+-            sessions.push_back(sess);
+-        }
+-        for (const auto& [_, sess] : server_peer_sessions_) {
+-            sessions.push_back(sess);
++        {
++            // The server's packet loop runs until the endpoint shuts down below, and it erases a closed
++            // session under mutex_.
++            std::lock_guard lock(mutex_);
++            sessions.reserve(client_peer_sessions_.size() + server_peer_sessions_.size());
++            for (const auto& [_, sess] : client_peer_sessions_) {
++                sessions.push_back(sess);
++            }
++            for (const auto& [_, sess] : server_peer_sessions_) {
++                sessions.push_back(sess);
++            }
+         }
+         for (const auto& sess : sessions) {
+             sess->Disconnect();
+         }
+ 
+-        client_peer_sessions_.clear();
+-        server_peer_sessions_.clear();
++        {
++            std::lock_guard lock(mutex_);
++            client_peer_sessions_.clear();
++            server_peer_sessions_.clear();
++        }
+         sessions.clear();
+ 
+         if (server_endpoint_ != nullptr) {

@@ -362,6 +362,12 @@ CPMAddPackage(
   NAME moq-fabric
   GITHUB_REPOSITORY ${MOQ_FABRIC_REPOSITORY}
   GIT_TAG ${MOQ_FABRIC_REV}
+  # Fixes for Quicr/moq-fabric#37 (from #39), #14 (from #23) and #30 (the session maps read at
+  # teardown without the engine mutex). Drop each with a release that has it.
+  PATCHES
+    ${PROJECT_SOURCE_DIR}/cmake/patches/moq-fabric-clear-callback-on-close.patch
+    ${PROJECT_SOURCE_DIR}/cmake/patches/moq-fabric-weak-session-handlers.patch
+    ${PROJECT_SOURCE_DIR}/cmake/patches/moq-fabric-lock-session-maps-at-teardown.patch
   EXCLUDE_FROM_ALL YES
   OPTIONS
     "MOQ_FABRIC_BUILD_TESTS OFF"
