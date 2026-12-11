@@ -22,6 +22,8 @@ inline constexpr uint64_t kFabricDefaultNodeMetric = 100;
 inline constexpr uint32_t kFabricDefaultObjectTtlMs = 5000;
 inline constexpr uint64_t kFabricDefaultCheckIntervalMs = 5000;
 inline constexpr uint64_t kFabricMinCheckIntervalMs = 2000;
+// moq-fabric's shutdown waits up to half an interval, inside the 10 s shutdown watchdog.
+inline constexpr uint64_t kFabricMaxCheckIntervalMs = 10000;
 inline constexpr uint32_t kFabricDefaultInitQueueSize = 5000;
 inline constexpr size_t kFabricMaxPeers = 128;
 
