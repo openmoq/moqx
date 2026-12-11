@@ -45,6 +45,10 @@ namespace openmoq::moqx {
 
 class CrossExecFilter;
 
+// PUBLISH_DONE reason phrase when a PUBLISH replaces a subscription's track. The fabric
+// participant reads it to tell a replacement from an ended track.
+inline constexpr char kPublisherReplacedReason[] = "publisher replaced";
+
 // Visitor interface for relay state inspection.
 // MoqxRelay::dumpState() calls these methods while walking internal state.
 // Implement this to serialize state into any format without adding format
@@ -177,6 +181,10 @@ public:
     }
   }
 
+  // Peering publishes bind their handle to this relay's executor. That executor
+  // is destroyed before the subscription registry, so drop those handles first.
+  ~MoqxRelay() override;
+
   folly::Executor* getRelayExec() const { return relayExec_; }
   const std::string& getRelayID() const { return relayID_; }
 
@@ -222,6 +230,9 @@ public:
   // already being asked to forward. Relay executor only.
   void setPeeringFallback(Participant participant) { peeringFallback_ = std::move(participant); }
   void clearPeeringFallback() { peeringFallback_.reset(); }
+  // Drops fabric publications while the executor their handles are bound to is
+  // still alive. Registry destruction runs after that executor.
+  void releaseFabricPublications();
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.
@@ -549,6 +560,11 @@ private:
   ) const;
   // Erases subscriptions under ns whose upstream is sessionId.
   void dropSubscriptionsFrom(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId);
+  // Ends each matching subscription. Its subscribers get PUBLISH_DONE and subscribe again.
+  void endSubscriptions(folly::FunctionRef<bool(const SubscriptionRegistry::EntryView&)> matches);
+  // Ends the subscriptions under ns that the peering fallback serves without a route of
+  // its own. A local publisher is not reached through the fallback.
+  void endFallbackSubscriptions(const moxygen::TrackNamespace& ns);
   // Sends NAMESPACE, an update, or NAMESPACE_DONE so the subscription matches advertisableRoute.
   void reconcileAdvertisement(
       NamespaceNode& node,
@@ -689,6 +705,12 @@ private:
       const Participant& publisher,
       ForwarderRef publisherRef
   );
+
+  // True when this session must leave the track alone: a subscribe to it is still
+  // in flight, or this session already holds it. Consulted only for the fabric
+  // participant. A client or cluster publish still replaces the forwarder.
+  // Relay executor only.
+  bool trackServedBy(const moxygen::FullTrackName& ftn, moxygen::SessionId session) const;
 
   std::shared_ptr<folly::Executor> ownedRelayExec_;
   std::unique_ptr<folly::EventBaseThreadTimekeeper> timekeeper_;

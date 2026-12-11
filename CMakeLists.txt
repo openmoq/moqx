@@ -467,6 +467,7 @@ add_library(moqx_core STATIC
   src/admin/StateHandler.cpp
   src/admin/StateResponse.cpp
   src/admin/ReloadHandler.cpp
+  src/fabric/FabricParticipant.cpp
   src/fabric/FabricObject.cpp
   src/stats/StatsRegistry.cpp
   src/stats/TrackStatsRegistry.cpp
