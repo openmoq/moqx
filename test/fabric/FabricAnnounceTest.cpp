@@ -10,6 +10,7 @@
 #include "fabric/FabricObject.h"
 #include "fabric/FabricParticipant.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/IOBuf.h>
 #include <gmock/gmock.h>
@@ -202,6 +203,12 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   core->setWorker(sessionWorker(exec_));
   core->addRelay(relay_);
   core->arm();
+  std::shared_ptr<MoqxRelay> added;
+  // The participants detach on the worker before their relays go, even after a failed assertion.
+  SCOPE_EXIT {
+    core->disarm();
+    exec_->drive();
+  };
 
   const TrackNamespace withdrawn{{"test", "withdrawn"}};
   const TrackNamespace addedLater{{"test", "later"}};
@@ -221,7 +228,7 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   if (relayEvb_) {
     relayExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(relayEvb_);
   }
-  auto added = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "added", std::move(relayExec));
+  added = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "added", std::move(relayExec));
   added->setAllowedNamespacePrefix(kAllowedPrefix);
   core->addRelay(added);
   // The added relay gets the active name, and not the withdrawn one, from the replay.
@@ -249,9 +256,38 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
     EXPECT_TRUE(relay_->findNamespacePublisher(kTestNamespace).has_value());
     EXPECT_FALSE(relay_->findNamespacePublisher(withdrawn).has_value());
   });
-  // The participants detach on the worker before their relays go.
-  core->disarm();
-  exec_->drive();
+}
+
+// A peer namespace whose fields each fit 4,096 bytes but together exceed MoQT's limit on a
+// name is dropped.
+TEST_P(MoQRelayTest, FabricDropsPeerNamespaceOverTheTotalNameLimit) {
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
+  core->addRelay(relay_);
+  core->arm();
+  SCOPE_EXIT {
+    core->disarm();
+    exec_->drive();
+  };
+  const std::string half(2048, 'a');
+  auto bytes = [](const std::string& field) {
+    return std::vector<uint8_t>(field.begin(), field.end());
+  };
+  core->OnPeerNamespace(
+      {bytes("test"), bytes(half), bytes(half)},
+      moq::fabric::Encoding::kMoqt18,
+      false
+  );
+  core->OnPeerNamespace({bytes("test"), bytes("fits")}, moq::fabric::Encoding::kMoqt18, false);
+
+  const TrackNamespace fits{{"test", "fits"}};
+  const TrackNamespace tooLong{{"test", half, half}};
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] { published = relay_->findNamespacePublisher(fits).has_value(); });
+    return published;
+  }));
+  verifyOnRelayExec([&] { EXPECT_FALSE(relay_->findNamespacePublisher(tooLong).has_value()); });
 }
 
 // A replaced publication's late objects and done do not reach moq-fabric under the

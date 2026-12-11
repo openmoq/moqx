@@ -24,6 +24,7 @@ namespace {
 
 // A peer name that is larger than this is dropped rather than copied into relay state.
 constexpr size_t kMaxNameElements = 64;
+// MoQT's limit on the total length of a full track name: the namespace fields and the track name.
 constexpr size_t kMaxNameBytes = 4096;
 // Version-1 object header is 32 bytes. The payload cap is 1MiB.
 constexpr size_t kMaxObjectBytes = (1u << 20) + 4096;
@@ -124,17 +125,22 @@ moq::fabric::Config libraryConfig(const config::FabricConfig& config) {
   return library;
 }
 
+// trackBytes is the length of the track name that follows the namespace, or 0 for a namespace.
 std::optional<std::vector<std::string>>
-namespaceFromBytes(const std::vector<std::vector<uint8_t>>& raw) {
+namespaceFromBytes(const std::vector<std::vector<uint8_t>>& raw, size_t trackBytes = 0) {
   if (raw.size() > kMaxNameElements) {
+    return std::nullopt;
+  }
+  size_t total = trackBytes;
+  for (const auto& part : raw) {
+    total += part.size();
+  }
+  if (total > kMaxNameBytes) {
     return std::nullopt;
   }
   std::vector<std::string> out;
   out.reserve(raw.size());
   for (const auto& part : raw) {
-    if (part.size() > kMaxNameBytes) {
-      return std::nullopt;
-    }
     out.emplace_back(reinterpret_cast<const char*>(part.data()), part.size());
   }
   return out;
@@ -143,15 +149,19 @@ namespaceFromBytes(const std::vector<std::vector<uint8_t>>& raw) {
 // Empty when the name exceeds the peering limits.
 std::optional<moq::fabric::TrackName>
 fabricName(const std::vector<std::string>& nameSpace, const std::string& track) {
-  if (nameSpace.size() > kMaxNameElements || track.size() > kMaxNameBytes) {
+  if (nameSpace.size() > kMaxNameElements) {
+    return std::nullopt;
+  }
+  size_t total = track.size();
+  for (const auto& part : nameSpace) {
+    total += part.size();
+  }
+  if (total > kMaxNameBytes) {
     return std::nullopt;
   }
   moq::fabric::TrackName name;
   name.name_space.reserve(nameSpace.size());
   for (const auto& part : nameSpace) {
-    if (part.size() > kMaxNameBytes) {
-      return std::nullopt;
-    }
     name.name_space.emplace_back(part.begin(), part.end());
   }
   name.name.assign(track.begin(), track.end());
@@ -497,12 +507,13 @@ void FabricCore::disarm() {
   onWorker(controlExecutor(), [](FabricCore& core) {
     auto participants = std::move(core.participants_);
     core.participants_.clear();
+    // Detaching releases each participant's pulls, which needs them still in pulls_.
+    for (const auto& participant : participants) {
+      participant->detach();
+    }
     if (core.armed_) {
       core.resetPeerState();
       core.post([](moq::fabric::PeerManager& manager) { manager.SetDelegate(nullptr); });
-    }
-    for (const auto& participant : participants) {
-      participant->detach();
     }
   });
 }
@@ -905,8 +916,8 @@ void FabricCore::OnPeerTrack(
     moq::fabric::Encoding encoding,
     bool withdrawn
 ) {
-  auto parsed = namespaceFromBytes(name.name_space);
-  if (!parsed || name.name.size() > kMaxNameBytes) {
+  auto parsed = namespaceFromBytes(name.name_space, name.name.size());
+  if (!parsed) {
     XLOG(WARNING) << "moq-fabric dropped a track that exceeds name limits";
     return;
   }
@@ -930,8 +941,8 @@ void FabricCore::OnPeerSubscribe(
     std::uint64_t trackHash,
     const moq::fabric::SubscribeParams& /*params*/
 ) {
-  auto parsed = namespaceFromBytes(name.name_space);
-  if (!parsed || name.name.size() > kMaxNameBytes) {
+  auto parsed = namespaceFromBytes(name.name_space, name.name.size());
+  if (!parsed) {
     XLOG(WARNING) << "moq-fabric dropped a subscribe that exceeds name limits";
     return;
   }
