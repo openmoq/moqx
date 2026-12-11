@@ -1,13 +1,10 @@
 # moq-fabric
 
 moqx can peer through a [moq-fabric](https://github.com/Quicr/moq-fabric) node
-instead of MoQ Cluster. This guide is the configuration reference. The field
-names follow `moq::fabric::Config`.
-
-> [!NOTE]
-> This release loads and validates the `fabric` block but does not start a
-> moq-fabric node yet. A relay with `fabric` set runs without peering: it binds
-> no fabric port, dials no peers, and does not negotiate MoQ Cluster.
+instead of MoQ Cluster. The node binds a UDP port, dials the configured peers
+when the process starts, and exchanges namespace and track announcements with
+them. This guide is the configuration reference. The field names follow
+`moq::fabric::Config`.
 
 ## Cluster or fabric
 
@@ -138,3 +135,37 @@ moq-fabric does not validate the peer's certificate. Treat the peering network
 as trusted, or terminate it where the packets are already authenticated.
 
 `fabric` is read once at startup. Changing it requires a restart.
+
+## Announcements and objects
+
+moq-fabric does not make a client request wait for a peer connection or for
+its announcements. A request can arrive before a route from a peer is known.
+When a peer connects or reconnects, moq-fabric refreshes the announcement and
+subscription information for that session. Routes and objects become available
+as that information is exchanged.
+
+A client's `PUBLISH_NAMESPACE` is announced to peers as a namespace, and a
+client's `PUBLISH` is announced as a track. The announcement carries that
+client's MoQT draft (`moqt-16`, `moqt-18`, or `moqt-22`). A publish keeps the
+first draft. Objects sent to peers and objects received from peers use that
+draft. An announcement encoded as `moqt-23` is ignored. The relay that
+received `PUBLISH_NAMESPACE` subscribes matching tracks from that client when
+a local subscribe or a peered subscribe covers the namespace, and does not
+forward the `PUBLISH_NAMESPACE`. Withdrawing either message withdraws the
+announcement. A peer's namespace announcement is published into every service
+relay, so a local `SUBSCRIBE_NAMESPACE` receives it. A peer's track
+announcement is published the same way, so a local `SUBSCRIBE_TRACKS` receives
+the `PUBLISH`. Names learned from a peer are not announced back.
+
+Objects use that same split. When a peer subscribes to a locally published
+track, each object the publisher writes is sent on the peering session with
+the same MoQT framing a client session uses. A new subgroup stream starts with
+the subgroup header, and each following object on that stream is a MoQT
+object. A datagram is a MoQT datagram. When a local subscriber wants a track a
+peer announced, moqx subscribes on the peering session, parses those bytes
+with the client stream parser, and writes them into that publish, so the local
+subscriber gets them. A QUIC stream id is unique only on the peering session
+that carries it. Closing one session resets the subgroups that session was
+delivering. A later session that reuses the same stream id starts a new
+subgroup. Objects that arrived from a peer are not sent back out. The payload
+cap is 1MiB. `FETCH` stays on MoQT sessions.

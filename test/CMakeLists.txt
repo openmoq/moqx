@@ -164,6 +164,7 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/RouteCodecTest.cpp
     relay/SessionParticipantTest.cpp
     fabric/FabricObjectTest.cpp
+    fabric/FabricSessionTest.cpp
   LIBS
     moqx_core
     moqx_cache
@@ -179,6 +180,9 @@ moqx_add_gtest(moqx_relay_unit_test
     Folly::folly_io_async_scoped_event_base_thread
 )
 target_include_directories(moqx_relay_unit_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+set_source_files_properties(fabric/FabricSessionTest.cpp PROPERTIES
+  COMPILE_DEFINITIONS "TEST_CERT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
+)
 
 moqx_add_gtest(moqx_admin_stats_test
   SRCS
