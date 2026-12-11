@@ -13,6 +13,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/WithCancellation.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
@@ -295,11 +296,19 @@ TEST_F(FabricSessionTest, SubgroupKeepsOneHeader) {
 // gone, and the next status still answers.
 TEST_F(FabricSessionTest, CancelledStatusWaitLeavesTheCoreUsable) {
   ASSERT_NO_FATAL_FAILURE(start());
-  folly::CancellationSource cancel;
-  cancel.requestCancellation();
-  EXPECT_FALSE(folly::coro::blockingWait(
-      folly::coro::co_withCancellation(cancel.getToken(), core_->status())
-  ));
+  folly::Baton<> release;
+  ASSERT_TRUE(core_->postForTesting([&] { release.wait(); }));
+  {
+    // The status call queues behind the barrier, so only the cancel can end this wait.
+    SCOPE_EXIT {
+      release.post();
+    };
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    EXPECT_FALSE(folly::coro::blockingWait(
+        folly::coro::co_withCancellation(cancel.getToken(), core_->status())
+    ));
+  }
   auto status = folly::coro::blockingWait(core_->status());
   ASSERT_TRUE(status);
   EXPECT_FALSE(status->nodeId.empty());

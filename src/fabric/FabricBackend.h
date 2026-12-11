@@ -73,6 +73,10 @@ public:
   folly::coro::Task<std::optional<fabric::FabricStatus>> status() const;
   folly::coro::Task<PeerAdminResult> execute(PeerAdminOp op);
   folly::coro::Task<std::vector<PeerLink>> links() const;
+  // Queues call behind the library calls. False when moq-fabric is not running.
+  bool postForTesting(folly::Function<void()> call) const {
+    return post([call = std::move(call)](moq::fabric::PeerManager&) mutable { call(); });
+  }
 
   void announceNamespace(const moxygen::TrackNamespace& ns) override;
   void withdrawNamespace(const moxygen::TrackNamespace& ns) override;
