@@ -505,6 +505,31 @@ TEST_P(MoQRelayTest, FabricDetachEndsInjectedTrack) {
   EXPECT_TRUE(driveUntil([&] { return !injected(); }));
 }
 
+// Detaching from a running relay removes the namespace routes the participant published, and
+// the released participant refuses a subscribe.
+TEST_P(MoQRelayTest, FabricDetachEndsNamespaceRoutes) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onNamespace(kTestNamespace, false);
+  auto routed = [&] {
+    bool found = false;
+    verifyOnRelayExec([&] {
+      auto publisher = relay_->findNamespacePublisher(kTestNamespace);
+      found = publisher && *publisher == announcer->sessionId();
+    });
+    return found;
+  };
+  ASSERT_TRUE(driveUntil(routed));
+
+  peering->detach();
+  EXPECT_TRUE(driveUntil([&] { return !routed(); }));
+  auto refused = folly::coro::blockingWait(
+      peering->subscribe(makeSubscribeRequest(RequestID(1)), createMockConsumer())
+  );
+  EXPECT_TRUE(refused.hasError());
+}
+
 TEST_P(MoQRelayTest, FabricReplacementPublishKeepsTrackAnnouncement) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
   auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);

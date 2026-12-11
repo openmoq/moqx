@@ -603,6 +603,12 @@ void FabricParticipant::releaseState() {
         });
       }
     }
+    // It also ends each namespace route that the participant published.
+    for (auto& [_, state] : namespaces_) {
+      if (state.publishHandle) {
+        state.publishHandle->publishNamespaceDone();
+      }
+    }
     relay->deferOnRelay([weak = relay_] {
       if (auto relay = weak.lock()) {
         relay->clearPeeringFallback();
@@ -708,6 +714,9 @@ folly::coro::Task<void> FabricParticipant::publishPeerNamespace(moxygen::TrackNa
     auto result = co_await relaySub->publishNamespace(std::move(pub), nullptr);
     auto* state = findNamespace(ns);
     if (!state) {
+      if (result.hasValue()) {
+        result.value()->publishNamespaceDone();
+      }
       co_return;
     }
     if (result.hasError()) {
@@ -1163,6 +1172,13 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> FabricParticipant::subscr
     moxygen::SubscribeRequest sub,
     std::shared_ptr<moxygen::TrackConsumer> callback
 ) {
+  if (released_) {
+    co_return folly::makeUnexpected(moxygen::SubscribeError{
+        sub.requestID,
+        moxygen::SubscribeErrorCode::INTERNAL_ERROR,
+        "moq-fabric participant detached"
+    });
+  }
   // A peered namespace is published before its track. A local subscribe in that
   // window is asking us for the track, including one we are about to inject.
   if (callback) {
