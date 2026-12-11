@@ -229,9 +229,6 @@ public:
   // Drops fabric publications while the executor their handles are bound to is
   // still alive. Registry destruction runs after that executor.
   void releaseFabricPublications();
-  // Drops this thread's local forwarders. Their callbacks still need the relay
-  // and delivery executors, so call this before those executors stop.
-  void clearLocalForwarders() { tlForwarders_.reset(); }
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.
@@ -559,6 +556,11 @@ private:
   ) const;
   // Erases subscriptions under ns whose upstream is sessionId.
   void dropSubscriptionsFrom(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId);
+  // Ends each matching subscription. Its subscribers get PUBLISH_DONE and subscribe again.
+  void endSubscriptions(folly::FunctionRef<bool(const SubscriptionRegistry::EntryView&)> matches);
+  // Ends the subscriptions under ns that the peering fallback serves without a route of
+  // its own. A local publisher is not reached through the fallback.
+  void endFallbackSubscriptions(const moxygen::TrackNamespace& ns);
   // Sends NAMESPACE, an update, or NAMESPACE_DONE so the subscription matches advertisableRoute.
   void reconcileAdvertisement(
       NamespaceNode& node,

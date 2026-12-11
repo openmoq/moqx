@@ -302,13 +302,6 @@ void SubscriptionRegistry::removeIf(folly::FunctionRef<bool(const EntryView&)> p
   }
 }
 
-void SubscriptionRegistry::forEachName(folly::FunctionRef<void(const moxygen::FullTrackName&)> fn
-) const {
-  for (const auto& [ftn, rsub] : subscriptions_) {
-    fn(ftn);
-  }
-}
-
 void SubscriptionRegistry::forEach(folly::FunctionRef<void(const EntryView&)> fn) const {
   for (const auto& [ftn, rsub] : subscriptions_) {
     fn(EntryView{
