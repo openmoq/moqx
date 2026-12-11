@@ -3305,7 +3305,8 @@ void MoqxRelay::forwardChangedImpl(
   XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;
 
   // A forward=0 OK's Largest Object is ignored.
-  LargestCallback onLargest = forward ? cacheUpstreamLargestCallback(ftn, source) : nullptr;
+  LargestCallback onLargest =
+      forward ? cacheUpstreamLargestCallback(ftn, upstreamView->forwarder.id()) : nullptr;
   registry_.launchOnHandle(
       ftn,
       [forward, largest = std::move(largest), onLargest = std::move(onLargest)](const auto& handle
@@ -3376,10 +3377,12 @@ void MoqxRelay::newGroupRequestedImpl(
 }
 
 LargestCallback
-MoqxRelay::cacheUpstreamLargestCallback(const FullTrackName& ftn, const MoQForwarder* source) {
+MoqxRelay::cacheUpstreamLargestCallback(const FullTrackName& ftn, ForwarderId source) {
   // Runs on publisherExec before the resume's LargestPromise completes. A FETCH for the
   // gap can only follow the subscriber's OK, so it reaches relayExec after this update.
-  return [relay = weak_from_this(), relayExec = relayExec_, ftn, source](AbsoluteLocation value) {
+  return [relay = weak_from_this(), relayExec = relayExec_, ftn, source = std::move(source)](
+             AbsoluteLocation value
+         ) {
     runOnExec(relayExec, [relay, ftn, source, value] {
       if (auto strong = relay.lock()) {
         strong->cacheUpstreamLargest(ftn, source, value);
@@ -3390,7 +3393,7 @@ MoqxRelay::cacheUpstreamLargestCallback(const FullTrackName& ftn, const MoQForwa
 
 void MoqxRelay::cacheUpstreamLargest(
     const FullTrackName& ftn,
-    const MoQForwarder* source,
+    const ForwarderId& source,
     AbsoluteLocation value
 ) {
   auto upstreamView = registry_.getUpstreamView(ftn);
