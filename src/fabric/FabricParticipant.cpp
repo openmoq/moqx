@@ -169,16 +169,16 @@ public:
   ) override {
     auto bytes = copyPayload(payload);
     if (!bytes) {
-      XLOG(WARNING) << "moq-fabric dropped an object larger than 1MiB";
-    } else {
-      send(
-          objectID,
-          static_cast<uint8_t>(moxygen::ObjectStatus::NORMAL),
-          finSubgroup,
-          std::move(*bytes),
-          extensions
-      );
+      dropOversized();
+      return folly::unit;
     }
+    send(
+        objectID,
+        static_cast<uint8_t>(moxygen::ObjectStatus::NORMAL),
+        finSubgroup,
+        std::move(*bytes),
+        extensions
+    );
     if (finSubgroup) {
       end(false);
     }
@@ -193,12 +193,12 @@ public:
   ) override {
     pending_ = {};
     if (length > kMaxFabricPayload) {
-      XLOG(WARNING) << "moq-fabric dropped an object larger than 1MiB";
+      dropOversized();
       return folly::unit;
     }
     pending_.bytes.reserve(length);
     if (!appendPayload(pending_.bytes, initialPayload, length)) {
-      pending_ = {};
+      dropOversized();
       return folly::unit;
     }
     pending_.active = true;
@@ -217,7 +217,7 @@ public:
       return moxygen::ObjectPublishStatus::DONE;
     }
     if (!appendPayload(pending_.bytes, payload, pending_.expected)) {
-      pending_ = {};
+      dropOversized();
       return moxygen::ObjectPublishStatus::DONE;
     }
     if (pending_.bytes.size() == pending_.expected || finSubgroup) {
@@ -259,6 +259,13 @@ private:
       const moxygen::Extensions& extensions
   );
   void end(bool resetStream);
+
+  // A peer cannot get the object whole, so the subgroup ends with a reset rather than a gap.
+  void dropOversized() {
+    XLOG(WARNING) << "moq-fabric reset a subgroup with an object larger than 1MiB";
+    pending_ = {};
+    end(true);
+  }
 
   void emit(bool lastInGroup) {
     send(
@@ -418,7 +425,15 @@ void FabricEgressSubgroup::end(bool resetStream) {
 }
 
 template <typename T> void FabricParticipant::spawn(folly::coro::Task<T> task) {
-  folly::coro::co_withExecutor(folly::getKeepAliveToken(worker_.get()), std::move(task)).start();
+  // The task is a member coroutine, so it keeps the participant until it finishes.
+  folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(worker_.get()),
+      folly::coro::co_invoke(
+          [self = shared_from_this(), task = std::move(task)]() mutable -> folly::coro::Task<T> {
+            co_return co_await std::move(task);
+          }
+      )
+  ).start();
 }
 
 namespace {
@@ -740,14 +755,12 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
   auto handle = std::make_shared<FabricPullHandle>(weak_from_this(), ftn, pub.requestID, false);
   auto published = relaySub->publish(std::move(pub), handle);
   if (published.hasError()) {
-    if (published.error().reasonPhrase == kTrackAlreadyServed) {
-      // A local subscribe already pulled this track. Keep that subscription.
-      XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
-    } else {
+    // Already served: a local subscribe pulled this track first and keeps it.
+    if (published.error().reasonPhrase != kTrackAlreadyServed) {
       XLOG(WARNING) << "moq-fabric track rejected ftn=" << safeName(ftn)
                     << " reason=" << published.error().reasonPhrase;
-      releaseAttempt();
     }
+    releaseAttempt();
     co_return;
   }
   // A local subscribe routed here first keeps its consumer. The relay answers this
@@ -774,8 +787,8 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     if (reply.error().reasonPhrase == kTrackAlreadyServed) {
       if (auto* track = findTrack(ftn); track && track->injectedPublish) {
         track->clearIngress();
-        eraseIfIdle(ftn);
       }
+      releaseAttempt();
       co_return;
     }
     endInjectedPublish(ftn, "moq-fabric track registration failed");

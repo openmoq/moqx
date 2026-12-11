@@ -44,6 +44,10 @@ public:
     std::lock_guard<std::mutex> lock(mu);
     sent.push_back(SentObject{ftn, std::move(object)});
   }
+  void endSubgroup(const FullTrackName&, uint64_t, uint64_t, bool reset) override {
+    std::lock_guard<std::mutex> lock(mu);
+    endedResets.push_back(reset);
+  }
   void subscribeTrack(const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     subscribed.push_back(ftn);
@@ -66,6 +70,8 @@ public:
     FabricObject object;
   };
   std::vector<SentObject> sent;
+  // One entry per endSubgroup, true for a reset.
+  std::vector<bool> endedResets;
   std::vector<FullTrackName> subscribed;
   std::vector<FullTrackName> unsubscribed;
 };
@@ -205,6 +211,70 @@ TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
   ASSERT_EQ(announcer->sent.size(), 1u);
   EXPECT_EQ(announcer->sent[0].object.objectId, 2u);
   EXPECT_TRUE(announcer->withdrawnTracks.empty());
+}
+
+// An object too large for moq-fabric resets its subgroup, whole or in fragments, rather than
+// leaving a gap that ends with FIN.
+TEST_P(MoQRelayTest, FabricOversizedObjectResetsItsSubgroup) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  PublishRequest pub;
+  pub.fullTrackName = kTestTrackName;
+  pub.requestID = RequestID(1);
+  auto published = peering->publish(pub, createMockSubscriptionHandle());
+  ASSERT_TRUE(published.hasValue());
+  auto oversized = folly::IOBuf::create(kMaxFabricPayload + 1);
+  oversized->append(kMaxFabricPayload + 1);
+
+  auto whole = published->consumer->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(whole.hasValue());
+  EXPECT_TRUE(whole.value()->object(1, folly::IOBuf::copyBuffer("x")).hasValue());
+  EXPECT_TRUE(whole.value()->object(2, oversized->clone(), noExtensions(), true).hasValue());
+
+  auto fragmented = published->consumer->beginSubgroup(0, 1, kDefaultPriority);
+  ASSERT_TRUE(fragmented.hasValue());
+  EXPECT_TRUE(fragmented.value()->beginObject(1, kMaxFabricPayload + 1, nullptr).hasValue());
+
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->sent.size(), 1u);
+  EXPECT_EQ(announcer->endedResets, (std::vector<bool>{true, true}));
+}
+
+// A local subscribe routed here before the peer announced the track keeps it. The rejected
+// injection does not block a local publisher that later publishes the track.
+TEST_P(MoQRelayTest, FabricLocalPublishAfterRejectedInjection) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onNamespace(kTestNamespace, false);
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] {
+      auto publisher = relay_->findNamespacePublisher(kTestNamespace);
+      published = publisher && *publisher == announcer->sessionId();
+    });
+    return published;
+  }));
+  auto subscriber = createMockSession();
+  ASSERT_NE(
+      subscribeToTrack(subscriber, kTestTrackName, createMockConsumer(), RequestID(1)),
+      nullptr
+  );
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->subscribed.size() == 1u;
+  }));
+  peering->onTrack(kTestTrackName, false);
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+
+  PublishRequest pub;
+  pub.fullTrackName = kTestTrackName;
+  pub.requestID = RequestID(2);
+  EXPECT_TRUE(peering->publish(pub, createMockSubscriptionHandle()).hasValue());
+  removeSession(subscriber);
+  exec_->drive();
 }
 
 TEST_P(MoQRelayTest, FabricReplacementPublishKeepsTrackAnnouncement) {
