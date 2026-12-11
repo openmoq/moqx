@@ -220,11 +220,8 @@ private:
   struct TrackPull {
     moxygen::FullTrackName ftn;
     uint32_t holders{0};
-    // Identifies this acquire. A reset for an older acquire must not close the next one.
-    uint64_t generation{0};
   };
   std::map<uint64_t, TrackPull> pulls_;
-  uint64_t nextPullGeneration_{0};
   // First encoding for a local publish. SendData uses it. A later announce does not replace it.
   std::map<moxygen::FullTrackName, uint8_t> localTracks_;
   // Local publications that have announced this track and not yet withdrawn it.
@@ -254,10 +251,16 @@ private:
   };
   struct IngressReader {
     std::unique_ptr<FabricStreamReader> parser;
-    uint64_t pullGeneration{0};
     moxygen::FullTrackName ftn;
   };
   std::map<ReaderKey, IngressReader> readers_;
+  // Parses data on an open stream and passes its events to the participants.
+  void ingestStream(
+      std::map<ReaderKey, IngressReader>::iterator reader,
+      uint64_t sessionId,
+      uint64_t streamId,
+      std::shared_ptr<const std::vector<uint8_t>> data
+  );
   bool armed_{false};
   // Session ids that have reached connected. Empty means the next subgroup
   // object has to open a new stream: the previous one died with the session.
