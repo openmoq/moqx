@@ -48,6 +48,10 @@ public:
     std::lock_guard<std::mutex> lock(mu);
     endedResets.push_back(reset);
   }
+  void resetSubgroups(const FullTrackName& ftn) override {
+    std::lock_guard<std::mutex> lock(mu);
+    resetTracks.push_back({ftn, sent.size()});
+  }
   void subscribeTrack(const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     subscribed.push_back(ftn);
@@ -72,6 +76,8 @@ public:
   std::vector<SentObject> sent;
   // One entry per endSubgroup, true for a reset.
   std::vector<bool> endedResets;
+  // Each track reset, with the number of objects sent before it.
+  std::vector<std::pair<FullTrackName, size_t>> resetTracks;
   std::vector<FullTrackName> subscribed;
   std::vector<FullTrackName> unsubscribed;
 };
@@ -213,6 +219,36 @@ TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
   EXPECT_TRUE(announcer->withdrawnTracks.empty());
 }
 
+// A replacement publish resets the subgroups that the old one left open, before it sends.
+TEST_P(MoQRelayTest, FabricReplacementResetsOpenSubgroups) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publish = [&](RequestID id) {
+    PublishRequest pub;
+    pub.fullTrackName = kTestTrackName;
+    pub.requestID = id;
+    auto result = peering->publish(pub, createMockSubscriptionHandle());
+    EXPECT_TRUE(result.hasValue());
+    return result->consumer;
+  };
+  auto first = publish(RequestID(1));
+  auto open = first->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(open.hasValue());
+  EXPECT_TRUE(open.value()->object(1, folly::IOBuf::copyBuffer("x")).hasValue());
+
+  auto second = publish(RequestID(2));
+  auto reopened = second->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(reopened.hasValue());
+  EXPECT_TRUE(reopened.value()->object(2, folly::IOBuf::copyBuffer("y")).hasValue());
+
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  ASSERT_EQ(announcer->sent.size(), 2u);
+  ASSERT_EQ(announcer->resetTracks.size(), 1u);
+  EXPECT_EQ(announcer->resetTracks[0].first, kTestTrackName);
+  EXPECT_EQ(announcer->resetTracks[0].second, 1u);
+}
+
 // An object too large for moq-fabric resets its subgroup, whole or in fragments, rather than
 // leaving a gap that ends with FIN.
 TEST_P(MoQRelayTest, FabricOversizedObjectResetsItsSubgroup) {
@@ -292,14 +328,15 @@ TEST_P(MoQRelayTest, FabricLaterSubscriberJoinsAPulledTrack) {
     });
     return published;
   }));
-  // A consumer that accepts every subgroup and object, and records that a subgroup began.
-  auto accepting = [&](std::atomic<bool>& began) {
+  // A consumer that accepts every subgroup and object, and records that an object arrived.
+  auto accepting = [&](std::atomic<bool>& received) {
     auto consumer = createMockConsumer();
     ON_CALL(*consumer, beginSubgroup(_, _, _, _)).WillByDefault([&](auto, auto, auto, auto) {
-      began = true;
       auto subgroup = createMockSubgroupConsumer();
-      ON_CALL(*subgroup, object(_, _, _, _))
-          .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+      ON_CALL(*subgroup, object(_, _, _, _)).WillByDefault([&](auto, auto, auto, auto) {
+        received = true;
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      });
       return folly::makeExpected<MoQPublishError>(
           std::static_pointer_cast<SubgroupConsumer>(subgroup)
       );
@@ -329,7 +366,9 @@ TEST_P(MoQRelayTest, FabricLaterSubscriberJoinsAPulledTrack) {
   object.priority = 4;
   object.payload = {'p'};
   deliverPeerObject(*peering, kTestTrackName, 11, std::move(object));
-  EXPECT_TRUE(driveUntil([&] { return got.load(); }));
+  driveUntil([&] { return firstGot && got; });
+  EXPECT_TRUE(firstGot);
+  EXPECT_TRUE(got);
   removeSession(first);
   removeSession(second);
   exec_->drive();
@@ -414,6 +453,15 @@ TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
   begins = 0;
   update(true);
   EXPECT_EQ(begins, 1);
+
+  // After the newer stream ends, the older one stays retired.
+  FabricStreamReader::Event end;
+  end.kind = FabricStreamReader::Event::Kind::End;
+  peering->acceptEvent(kTestTrackName, 1, 12, end);
+  update(false);
+  begins = 0;
+  update(true);
+  EXPECT_EQ(begins, 0);
 }
 
 // Detaching from a running relay ends the injected track there.

@@ -123,8 +123,6 @@ private:
   };
 
   struct IngressStream {
-    // Creation order. A later stream for the same subgroup supersedes this one.
-    uint64_t seq{0};
     moxygen::FullTrackName ftn;
     uint64_t group{0};
     uint64_t subgroup{0};
@@ -238,7 +236,7 @@ private:
   bool crossExec_{false};
   bool ready_{false};
   bool released_{false};
-  // Request ids, injection attempts, and ingress stream order.
+  // Request ids and injection attempts.
   uint64_t nextId_{1};
 
   std::shared_ptr<SubscribeNamespaceHandle> namespaceSub_;

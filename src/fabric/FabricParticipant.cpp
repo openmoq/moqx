@@ -1187,12 +1187,19 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
 ) {
   const auto ftn = pub.fullTrackName;
   const auto requestID = pub.requestID;
-  if (const auto* existing = findTrack(ftn); released_ || (existing && existing->injectAttempt)) {
+  const auto* existing = findTrack(ftn);
+  if (released_ || (existing && existing->injectAttempt)) {
     return folly::makeUnexpected(moxygen::PublishError{
         requestID,
         moxygen::PublishErrorCode::INTERNAL_ERROR,
         "moq-fabric track is published by a peer"
     });
+  }
+  // The new egress must not continue a stream that the old egress left open.
+  if (existing && existing->egressConsumer) {
+    if (auto announcer = this->announcer()) {
+      announcer->resetSubgroups(ftn);
+    }
   }
   cancelRelaySubscribe(ftn);
   // A replacement publish takes over before the old one's publishDone, so that done finds
@@ -1284,8 +1291,21 @@ void FabricParticipant::acceptEvent(
   if (event.kind == FabricStreamReader::Event::Kind::Subgroup) {
     // A new header on a stream id still open replaces that subgroup.
     finishIngress(ftn, sessionId, streamId, true);
+    // This header supersedes an older stream for the same subgroup. That stream's subgroup is
+    // reset before the new one begins, and its later data is ignored.
+    for (auto it = ingressStreams_.begin(); it != ingressStreams_.end();) {
+      auto& old = it->second;
+      if (old.ftn != ftn || old.group != event.object.group ||
+          old.subgroup != event.object.subgroup) {
+        ++it;
+        continue;
+      }
+      if (old.consumer) {
+        old.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+      }
+      it = ingressStreams_.erase(it);
+    }
     IngressStream stream;
-    stream.seq = nextId_++;
     stream.ftn = ftn;
     stream.group = event.object.group;
     stream.subgroup = event.object.subgroup;
@@ -1360,18 +1380,8 @@ void FabricParticipant::pauseIngress(const moxygen::FullTrackName& ftn) {
 }
 
 void FabricParticipant::reopenIngress(const moxygen::FullTrackName& ftn) {
-  // Two streams can carry the same subgroup, the second after a restart. The relay keeps one
-  // consumer per subgroup, so only the newer stream opens again.
-  folly::F14FastMap<std::pair<uint64_t, uint64_t>, uint64_t> newest;
-  for (const auto& [_, stream] : ingressStreams_) {
-    if (stream.ftn == ftn) {
-      auto& seq = newest[{stream.group, stream.subgroup}];
-      seq = std::max(seq, stream.seq);
-    }
-  }
   for (auto& [_, stream] : ingressStreams_) {
-    if (stream.ftn == ftn && !stream.consumer &&
-        newest[{stream.group, stream.subgroup}] == stream.seq) {
+    if (stream.ftn == ftn && !stream.consumer) {
       openIngressSubgroup(stream);
     }
   }
