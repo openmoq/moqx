@@ -129,7 +129,7 @@ public:
 
   // The local moq-fabric node, when this process selected that method and it
   // has not shut down.
-  std::optional<fabric::FabricStatus> fabricStatus() const;
+  folly::coro::Task<std::optional<fabric::FabricStatus>> fabricStatus() const;
 
   // Runs the op on the moq-fabric backend. Cluster peering answers Unsupported.
   folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op);

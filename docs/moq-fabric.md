@@ -293,10 +293,17 @@ moq-fabric returned for that call.
 }
 ```
 
+### Which sessions a command reaches
+
+`host` and `port` match a dialed peer exactly. An accepted peer connects from a
+port it chose, so moq-fabric matches accepted sessions by `host` alone and
+ignores `port`. When several accepted sessions come from one address,
+`remove-peer`, `restart-peer`, and `set-peer-metric` act on all of them.
+
 ### Remove a peer
 
-`POST /fabric/remove-peer` disconnects `host` and `port` and drops that
-peer's forwarding state. `metric` is not accepted.
+`POST /fabric/remove-peer` disconnects the matching sessions and drops their
+forwarding state. A dialed peer is not dialed again. `metric` is not accepted.
 
 ```bash
 curl --fail -X POST 'http://[::1]:8080/fabric/remove-peer' \
@@ -304,7 +311,8 @@ curl --fail -X POST 'http://[::1]:8080/fabric/remove-peer' \
   -d '{"host":"192.0.2.10","port":33434}'
 ```
 
-A peer that is not connected answers `409`.
+A dialed peer that is disconnected and waiting to redial is still removed and
+answers `200`. A host and port that match no session answer `409`.
 
 ### Restart a peer
 
@@ -319,8 +327,8 @@ curl --fail -X POST 'http://[::1]:8080/fabric/restart-peer' \
 
 ### Set a session metric
 
-`POST /fabric/set-peer-metric` sets the metric advertised on one session when
-it is greater than the node metric. `metric` is required and must be zero or
+`POST /fabric/set-peer-metric` sets the metric advertised on the matching
+sessions when it is greater than the node metric. `metric` is required and must be zero or
 greater.
 
 ```bash
@@ -348,5 +356,5 @@ curl -i -X POST 'http://[::1]:8080/fabric/add-peer' \
 That request answers `400` because `host` is a URL:
 
 ```json
-{"error": "peer host contains a character that is not allowed"}
+{"error": "peer host is not an IP address or a hostname"}
 ```

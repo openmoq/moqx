@@ -25,13 +25,10 @@ namespace openmoq::moqx::admin {
 // finalization is needed here.
 class JsonRelayStateVisitor : public RelayStateVisitor {
 public:
-  explicit JsonRelayStateVisitor(ChunkedJsonWriter& c, bool includeClusterDetails = true)
-      : c_(c), w_(c.json()), includeClusterDetails_(includeClusterDetails) {}
+  explicit JsonRelayStateVisitor(ChunkedJsonWriter& c, bool includeHopDetails = true)
+      : c_(c), w_(c.json()), includeHopDetails_(includeHopDetails) {}
 
   void onPeersBegin() override {
-    if (!includeClusterDetails_) {
-      return;
-    }
     w_.key("downstream_peers");
     w_.beginArray();
   }
@@ -41,9 +38,6 @@ public:
       std::string_view relayID,
       std::string_view listener
   ) override {
-    if (!includeClusterDetails_) {
-      return;
-    }
     w_.beginObject();
     w_.field("address", address);
     w_.field("authority", authority);
@@ -56,11 +50,7 @@ public:
     w_.endObject();
     c_.maybeFlush();
   }
-  void onPeersEnd() override {
-    if (includeClusterDetails_) {
-      w_.endArray();
-    }
-  }
+  void onPeersEnd() override { w_.endArray(); }
 
   void onSubscriptionsBegin() override {
     w_.key("subscriptions");
@@ -128,7 +118,7 @@ public:
         if (!route.peerID.empty()) {
           w_.field("peer_id", route.peerID);
         }
-        if (includeClusterDetails_) {
+        if (includeHopDetails_) {
           w_.key("hop_path");
           w_.beginArray();
           for (auto hop : route.path) {
@@ -203,7 +193,7 @@ private:
   ChunkedJsonWriter& c_;
   JsonWriter& w_;
   MoqxCache::TimePoint now_{};
-  bool includeClusterDetails_{true};
+  bool includeHopDetails_{true};
 };
 
 // Builds the top-level envelope around the per-service walks. Shares one
@@ -211,8 +201,8 @@ private:
 // across the two layers and a chunk can be cut anywhere.
 class JsonRelayContextVisitor : public RelayContextVisitor {
 public:
-  explicit JsonRelayContextVisitor(ChunkedJsonWriter& c, bool includeClusterDetails = true)
-      : c_(c), w_(c.json()), relayVisitor_(c, includeClusterDetails) {}
+  explicit JsonRelayContextVisitor(ChunkedJsonWriter& c, bool includeHopDetails = true)
+      : c_(c), w_(c.json()), relayVisitor_(c, includeHopDetails) {}
 
   void onRelayBegin(std::string_view relayID, int64_t activeSessions) override {
     w_.beginObject();
@@ -231,7 +221,7 @@ public:
     w_.field("method", std::string_view("cluster"));
     w_.field("enabled", enabled);
     if (hopID) {
-      w_.field("hop_id", *hopID);
+      writeUint("hop_id", *hopID);
     }
     w_.endObject();
   }

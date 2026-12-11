@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace openmoq::moqx {
 class MoqxRelayContext;
@@ -39,5 +40,8 @@ void registerFabricRoutes(
     std::optional<uint64_t> clusterHopId,
     std::shared_ptr<MoqxRelayContext> context
 );
+
+// Whether a Content-Type value is application/json, ignoring parameters and case.
+bool isJsonMediaType(std::string_view contentType);
 
 } // namespace openmoq::moqx::admin

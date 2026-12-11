@@ -1,0 +1,1 @@
+- The admin server reports moq-fabric peer sessions at `GET /fabric` and adds, removes, restarts, and sets the metric of peers through [`/fabric` POST routes](/docs/moq-fabric.md#admin-api).
