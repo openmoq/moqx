@@ -355,6 +355,15 @@ moqx_add_dual_stack_test(fabric_fanout
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+# Fabric keeps routing to a node through a neighbor that lost it (Quicr/moq-fabric#38).
+moqx_add_dual_stack_test(fabric_metric_failover
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_metric_failover.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING fabric
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 moqx_add_dual_stack_test(relay_upstreams
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_upstreams.py $<TARGET_FILE:moqx>
   PORT_SLOTS
