@@ -49,6 +49,9 @@ class RelayContextVisitor {
 public:
   virtual ~RelayContextVisitor() = default;
   virtual void onRelayBegin(std::string_view relayID, int64_t activeSessions) = 0;
+  virtual void onServicesBegin() = 0;
+  virtual void onClusterPeering(bool enabled, std::optional<uint64_t> hopID) = 0;
+  virtual void onFabric(const std::optional<fabric::FabricStatus>& status) = 0;
   // Called before relay->dumpState(). Returns the visitor to pass into dumpState.
   virtual RelayStateVisitor& onServiceBegin(std::string_view name) = 0;
   struct UpstreamState {
@@ -123,6 +126,13 @@ public:
   ListenerMatcher listenerMatcher(std::string_view listenerName) const;
 
   void setStatsRegistry(std::shared_ptr<stats::StatsRegistry> registry);
+
+  // The local moq-fabric node, when this process selected that method and the
+  // runtime is still alive.
+  std::optional<fabric::FabricStatus> fabricStatus() const;
+
+  // Runs the op on the moq-fabric backend. Cluster peering answers Unsupported.
+  folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op);
 
   // The HOP_ID to declare in SETUP. Unset when MoQ Cluster is disabled.
   std::optional<uint64_t> getRelayHopID() const {
