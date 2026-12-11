@@ -985,9 +985,9 @@ folly::coro::Task<void> FabricParticipant::runRelaySubscribe(
   }
   if (!handle) {
     if (tried.hasException()) {
-      XLOG(DBG1) << "moq-fabric local subscribe failed ftn=" << safeName(ftn);
+      XLOG(INFO) << "moq-fabric local subscribe failed ftn=" << safeName(ftn);
     } else if (tried.value().hasError()) {
-      XLOG(DBG1) << "moq-fabric local subscribe failed ftn=" << safeName(ftn)
+      XLOG(INFO) << "moq-fabric local subscribe failed ftn=" << safeName(ftn)
                  << " reason=" << tried.value().error().reasonPhrase;
     }
     cancelRelaySubscribe(ftn);
