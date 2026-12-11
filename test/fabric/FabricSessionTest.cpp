@@ -191,7 +191,7 @@ TEST_F(FabricSessionTest, SessionUpBeforeArmKeepsOneHeaderPerSubgroup) {
   core->arm();
 
   const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"ns"}}, "track"};
-  onWorker([&] { core->announceTrack(ftn, 18); });
+  onWorker([&] { core->announceTrack(ftn); });
   moq::fabric::TrackName name;
   name.name_space = {{'n', 's'}};
   name.name = {'t', 'r', 'a', 'c', 'k'};
