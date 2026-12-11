@@ -648,13 +648,23 @@ void FabricCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
   }
   localTrackPublications_.erase(it);
   sendHashes_.erase(ftn);
-  // The replacement publish can reuse this group before the old subgroup
-  // closes. Drop the writer so the next object is a new stream, then withdraw.
   auto name = fabricName(ftn);
   if (!name) {
     return;
   }
-  const auto hash = moq::fabric::PeerManager::HashTrack(*name);
+  resetWriters(moq::fabric::PeerManager::HashTrack(*name));
+  post([name = std::move(*name)](moq::fabric::PeerManager& manager) {
+    manager.Withdraw(name, moq::fabric::Announcement::kTrack);
+  });
+}
+
+void FabricCore::resetSubgroups(const moxygen::FullTrackName& ftn) {
+  if (auto hash = hashTrack(ftn)) {
+    resetWriters(*hash);
+  }
+}
+
+void FabricCore::resetWriters(uint64_t hash) {
   for (auto writer = writers_.begin(); writer != writers_.end();) {
     if (writer->first.hash != hash) {
       ++writer;
@@ -663,9 +673,6 @@ void FabricCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
     postEndSubgroup(hash, writer->first.group, writer->first.subgroup, true);
     writer = writers_.erase(writer);
   }
-  post([name = std::move(*name)](moq::fabric::PeerManager& manager) {
-    manager.Withdraw(name, moq::fabric::Announcement::kTrack);
-  });
 }
 
 void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject object) {

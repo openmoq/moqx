@@ -76,6 +76,7 @@ public:
   void sendObject(const moxygen::FullTrackName& ftn, FabricObject object) override;
   void endSubgroup(const moxygen::FullTrackName& ftn, uint64_t group, uint64_t subgroup, bool reset)
       override;
+  void resetSubgroups(const moxygen::FullTrackName& ftn) override;
   void subscribeTrack(const moxygen::FullTrackName& ftn) override;
   void unsubscribeTrack(const moxygen::FullTrackName& ftn) override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
@@ -137,6 +138,8 @@ private:
       std::shared_ptr<const std::vector<uint8_t>> bytes
   );
   void postEndSubgroup(uint64_t hash, uint64_t group, uint64_t subgroup, bool reset);
+  // Resets and drops every writer of the track, so its next object starts a new stream.
+  void resetWriters(uint64_t hash);
 
   // Where a track's events run. Every track maps to the one worker today.
   folly::Executor* executorFor(uint64_t trackHash) const;
