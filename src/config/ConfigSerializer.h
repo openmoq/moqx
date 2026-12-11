@@ -380,6 +380,47 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
   s.endObject();
 }
 
+inline std::string_view fabricNodeTypeName(FabricNodeType type) {
+  switch (type) {
+  case FabricNodeType::Via:
+    return "via";
+  case FabricNodeType::Edge:
+    return "edge";
+  case FabricNodeType::Stub:
+    return "stub";
+  }
+  return "edge";
+}
+
+inline void serializeFabric(ConfigSink& s, const FabricConfig& cfg) {
+  s.stringField("node_id", cfg.nodeId);
+  s.stringField("node_type", fabricNodeTypeName(cfg.nodeType));
+  s.uintField("node_metric", cfg.nodeMetric);
+  s.uintField("listen_port", cfg.listenPort);
+  s.beginArray("peers");
+  for (const auto& peer : cfg.peers) {
+    s.beginObject("");
+    s.stringField("host", peer.host);
+    s.uintField("port", peer.port);
+    if (peer.metric) {
+      s.uintField("metric", *peer.metric);
+    } else {
+      s.nullField("metric");
+    }
+    s.endObject();
+  }
+  s.endArray();
+  s.beginObject("tls");
+  s.stringField("cert_file", cfg.tls.certFile);
+  // Path only. The private key bytes are not part of the resolved config.
+  s.stringField("key_file", cfg.tls.keyFile);
+  s.endObject();
+  s.uintField("object_ttl_ms", cfg.objectTtlMs);
+  s.uintField("check_interval_ms", cfg.checkIntervalMs);
+  s.uintField("init_queue_size", cfg.initQueueSize);
+  s.boolField("debug", cfg.debug);
+}
+
 inline void serializeUpstream(ConfigSink& s, const UpstreamConfig& u, std::string_view key) {
   s.beginObject(key);
   s.stringField("url", u.url);
@@ -414,6 +455,13 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.uintField("hop_id", cfg.cluster->hopID);
   }
   s.endObject();
+  if (cfg.fabric) {
+    s.beginObject("fabric");
+    serializeFabric(s, *cfg.fabric);
+    s.endObject();
+  } else {
+    s.nullField("fabric");
+  }
 
   if (cfg.admin) {
     s.beginObject("admin");

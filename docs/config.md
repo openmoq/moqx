@@ -30,8 +30,11 @@ A config outside the repo may use the following form:
 relay_id: "my-relay"       # optional; auto-generated if absent
 threads: 1                 # optional; IO worker threads, default 1 (see Threading)
 
-cluster:                   # optional; MoQ Cluster negotiation and Hop ID
+cluster:                   # optional; MoQ Cluster (on unless fabric is set)
   { ... }
+
+fabric:                    # optional; moq-fabric instead of MoQ Cluster (not with cluster)
+  { ... }                  # see moq-fabric.md
 
 listener_defaults:         # optional; QUIC defaults inherited by all listeners
   quic: { ... }
@@ -775,6 +778,18 @@ Loop prevention is only end-to-end across links that negotiated MoQ Cluster.
 Keep any graph segment containing a relay without MoQ Cluster acyclic, because
 that relay cannot preserve the path needed to recognize a returning
 advertisement.
+
+### Cluster or fabric
+
+Define either a [`cluster`](#cluster) block or a [`fabric`](moq-fabric.md)
+block, not both. The block you define is the interconnect the process uses;
+with neither, MoQ Cluster is on. A config that sets both is rejected at load,
+even with `cluster.enabled: false`. A config that sets `fabric` and gives any
+service an upstream is also rejected.
+
+The `fabric` block is loaded and validated, but this release does not start a
+moq-fabric node yet, so a relay with `fabric` set runs without peering. Its
+fields are in [moq-fabric.md](moq-fabric.md).
 
 ### Cluster
 
