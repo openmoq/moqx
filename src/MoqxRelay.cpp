@@ -3244,7 +3244,7 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source
   }
 
   if (!upstreamView->upstreamLive) {
-    XLOG(INFO) << "Publisher terminated for " << ftn;
+    XLOG(DBG1) << "Publisher terminated for " << ftn;
     registry_.remove(ftn);
     return;
   }
@@ -3256,7 +3256,7 @@ void MoqxRelay::onEmptyImpl(const FullTrackName& ftn, const MoQForwarder* source
 
   // Upstream live - just last subscriber left. requestUpdate/unsubscribe mutate
   // the upstream session inline (no self-hop), so they must run on publisherExec.
-  XLOG(INFO) << "Last subscriber removed for " << ftn;
+  XLOG(DBG1) << "Last subscriber removed for " << ftn;
   if (upstreamView->isPublish) {
     // if it's publish, don't unsubscribe, just subscribeUpdate forward=false
     XLOG(DBG1) << "Updating upstream subscription forward=false";
@@ -3302,7 +3302,7 @@ void MoqxRelay::forwardChangedImpl(
   if (!forward && upstreamView->active) {
     return;
   }
-  XLOG(INFO) << "Updating forward for " << ftn << " forward=" << forward;
+  XLOG(DBG1) << "Updating forward for " << ftn << " forward=" << forward;
 
   // A forward=0 OK's Largest Object is ignored.
   LargestCallback onLargest =
@@ -3369,7 +3369,7 @@ void MoqxRelay::newGroupRequestedImpl(
     XLOG(DBG4) << "Ignoring NEW_GROUP_REQUEST for " << ftn << " - publisher terminated";
     return;
   }
-  XLOG(INFO) << "New group request detected for " << ftn;
+  XLOG(DBG1) << "New group request detected for " << ftn;
 
   registry_.launchOnHandle(ftn, [group](const auto& handle) {
     return doNewGroupRequestUpdate(handle, group);
