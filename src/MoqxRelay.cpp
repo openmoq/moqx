@@ -8,6 +8,7 @@
 
 #include "MoqxRelay.h"
 #include "config/MatchRule.h"
+#include "fabric/FabricParticipant.h"
 #include "relay/ChannelSubscriber.h"
 #include "relay/ClusterPath.h"
 #include "relay/CrossExecFilter.h"
@@ -27,7 +28,9 @@
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
 
+#include "SafeTrackName.h"
 #include "relay/SessionConfined.h"
+#include <moxygen/MoQVersions.h>
 #include <thread>
 
 namespace {
@@ -639,6 +642,131 @@ void MoqxRelay::doPublishNamespaceDone(
   }
 }
 
+namespace {
+
+// Run callbacks already queued on evb. A session evb in tests is driven by the
+// caller and is not looping; a background evb is.
+void drainEvb(folly::EventBase* evb) {
+  if (!evb) {
+    return;
+  }
+  if (evb->inRunningEventBaseThread()) {
+    evb->loopOnce();
+    return;
+  }
+  if (evb->isRunning()) {
+    evb->runInEventBaseThreadAndWait([] {});
+    return;
+  }
+  const auto loopThread = evb->getLoopThreadId();
+  if (loopThread == std::this_thread::get_id() || loopThread == std::thread::id{}) {
+    evb->loopOnce();
+    return;
+  }
+  evb->runInEventBaseThreadAndWait([] {});
+}
+
+} // namespace
+
+MoqxRelay::~MoqxRelay() {
+  releaseFabricPublications();
+  // The namespace tree, the tracks tree, and the peering fallback keep the
+  // fabric participant alive. Dropping its ingress filters posts deletes and
+  // subscriber resets onto other executors, and those resets hop back here.
+  // Drain them before this executor, and the delivery thread, are destroyed.
+  std::vector<std::shared_ptr<FabricParticipant>> held;
+  auto collect = [&](const Participant& participant) {
+    auto peering = std::dynamic_pointer_cast<FabricParticipant>(participant.subscriber);
+    if (!peering) {
+      return;
+    }
+    for (const auto& existing : held) {
+      if (existing == peering) {
+        return;
+      }
+    }
+    held.push_back(std::move(peering));
+  };
+  auto gather = [&] {
+    namespaceTree_.walkTree(
+        [&](std::string_view, const NamespaceNode& node) {
+          node.forEachSubscriber([&](const Participant& participant, const auto&) {
+            collect(participant);
+          });
+          node.forEachPublish([&](const std::string&, const Participant& participant) {
+            collect(participant);
+          });
+        },
+        [] {}
+    );
+    tracksTree_.forEachSubscriber(collect);
+    if (peeringFallback_) {
+      collect(*peeringFallback_);
+    }
+    for (auto& peering : held) {
+      peering->releaseState(/*stopDelivery=*/false);
+    }
+    registry_.removeIf([](const SubscriptionRegistry::EntryView&) { return true; });
+    peeringFallback_.reset();
+    tracksTree_.clear();
+    namespaceTree_.clear();
+    // This thread's local forwarders. Dropping one can queue a reset on the
+    // subscriber's executor; that reset is drained below, while relayExec_ lives.
+    tlForwarders_.reset();
+  };
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(gather));
+  } else {
+    gather();
+  }
+  tlForwarders_.reset();
+  if (relayEvb_) {
+    drainEvb(relayEvb_);
+  }
+  auto stopDelivery = [&] {
+    for (auto& peering : held) {
+      // relay_.lock() fails during ~MoqxRelay, so drop this thread's forwarders
+      // here, while the delivery event base and this executor are both alive.
+      if (auto* evb = peering->publisherEvb()) {
+        evb->runInEventBaseThreadAndWait([this] { clearLocalForwarders(); });
+        evb->runInEventBaseThreadAndWait([] {});
+      }
+      peering->stopDeliveryThread();
+    }
+  };
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(stopDelivery));
+    relayEvb_->runInEventBaseThreadAndWait([] {});
+  } else {
+    stopDelivery();
+  }
+  held.clear();
+  if (relayEvb_) {
+    drainEvb(relayEvb_);
+  }
+}
+
+void MoqxRelay::releaseFabricPublications() {
+  auto drop = [this] {
+    registry_.removeIf([](const SubscriptionRegistry::EntryView& entry) {
+      if (!entry.upstream) {
+        return false;
+      }
+      // Cluster peers also set fromPeering, and they carry relay hops. Fabric
+      // publications are the ones whose handle is bound to this relay.
+      const auto& routing = entry.upstream->routing;
+      return routing.fromPeering && !routing.relayHops;
+    });
+  };
+  // Run the drop on the relay executor when there is one, so an ExecBound
+  // release posts while that executor can still drain it.
+  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
+    relayEvb_->runInEventBaseThreadAndWait(std::move(drop));
+    return;
+  }
+  drop();
+}
+
 void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
   XDCHECK(onRelayExec());
   XLOG(DBG1) << __func__ << " ftn=" << ftn;
@@ -737,11 +865,36 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
 
 // Called from LocalPublishFilter::publish() on publisherExec. Creates the publisher's
 // local forwarder and sets up the publisher forwarder on relayExec_.
+bool MoqxRelay::trackServedBy(const FullTrackName& ftn, SessionId session) const {
+  XDCHECK(onRelayExec());
+  if (!registry_.exists(ftn)) {
+    return false;
+  }
+  // No upstream yet: the first subscribe is in flight and is the one that will
+  // pull this track. A different session is a publisher we still replace.
+  // Callers apply this only to the fabric participant. A client or cluster
+  // publish in that window replaces the forwarder and moves the subscribers over.
+  auto upstream = registry_.upstreamSessionId(ftn);
+  return !upstream || *upstream == session;
+}
+
 Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
     PublishRequest pub,
     std::shared_ptr<Publisher::SubscriptionHandle> handle,
     const Participant& publisher
 ) {
+  // Only the fabric participant. Cluster peers also set fromPeering, and they
+  // negotiate relay hops; their PUBLISH still replaces. The fabric participant's
+  // injected PUBLISH must not evict the pull it just started.
+  const auto& routing = publisher.info->routing;
+  if (routing.fromPeering && !routing.relayHops && onRelayExec() &&
+      trackServedBy(pub.fullTrackName, publisher.info->sessionId)) {
+    return folly::makeUnexpected(PublishError{
+        pub.requestID,
+        PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric track already served"
+    });
+  }
   if (auto err = validatePublishNamespace(
           pub.fullTrackName,
           pub.requestID,
@@ -868,6 +1021,17 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     ForwarderRef publisherRef
 ) {
   const auto publisherId = publisher.info->sessionId;
+  // Only the fabric participant. Cluster peers also set fromPeering, and they
+  // negotiate relay hops; their PUBLISH still replaces. The fabric participant's
+  // injected PUBLISH must not evict the pull it just started.
+  const auto& routing = publisher.info->routing;
+  if (routing.fromPeering && !routing.relayHops && trackServedBy(pub.fullTrackName, publisherId)) {
+    return folly::makeUnexpected(PublishError{
+        pub.requestID,
+        PublishErrorCode::INTERNAL_ERROR,
+        "moq-fabric track already served"
+    });
+  }
   std::shared_ptr<MoQForwarder> chainForwarder;
   if (mode() != Mode::LocalForwarder) {
     // Strong ref to forwarder is allowed in non-LF modes
