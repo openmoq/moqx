@@ -166,6 +166,7 @@ moqx_add_gtest(moqx_relay_unit_test
     fabric/FabricJsonTest.cpp
     fabric/FabricObjectTest.cpp
     fabric/FabricSessionTest.cpp
+    fabric/FabricLogTest.cpp
   LIBS
     moqx_core
     moqx_cache
