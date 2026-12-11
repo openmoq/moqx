@@ -44,7 +44,7 @@ void diffGlobals(
   const Config& candidateConfig = candidate.config;
   // A new Config field fails to compile here: decide whether reload can apply it, then compare
   // it below. Services are diffed separately.
-  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster] =
+  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric] =
       currentResolved.config;
   (void)services;
 
@@ -75,6 +75,15 @@ void diffGlobals(
     candidateCluster->hopID = cluster->hopID;
   }
   compareGlobal(ignored, "cluster", cluster, candidateCluster);
+
+  // Peering starts with the process. A generated node id follows relay_id, so it is not a
+  // separate change when both sides generated that id.
+  auto candidateFabric = candidateConfig.fabric;
+  if (candidateFabric && fabric && currentResolved.relayIdGenerated && candidate.relayIdGenerated &&
+      candidateFabric->nodeId == candidateConfig.relayID && fabric->nodeId == relayID) {
+    candidateFabric->nodeId = fabric->nodeId;
+  }
+  compareGlobal(ignored, "fabric", fabric, candidateFabric);
 }
 
 std::vector<std::string>

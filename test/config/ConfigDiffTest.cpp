@@ -193,6 +193,33 @@ TEST(PlanReload, GlobalChangeIsIgnored) {
   EXPECT_THAT(paths(planReload(makeCandidate(baseConfig()), candidate)), ElementsAre("threads"));
 }
 
+TEST(PlanReload, SwitchingClusterToFabricRequiresRestart) {
+  auto candidate = makeCandidate(baseConfig());
+  candidate.config.cluster.reset();
+  candidate.config.fabric = FabricConfig{};
+
+  EXPECT_THAT(
+      paths(planReload(makeCandidate(baseConfig()), candidate)),
+      ElementsAre("cluster", "fabric")
+  );
+}
+
+TEST(PlanReload, GeneratedFabricNodeIdIsNotReported) {
+  auto current = makeCandidate(baseConfig());
+  current.relayIdGenerated = true;
+  FabricConfig fabric{};
+  fabric.nodeId = current.config.relayID;
+  current.config.fabric = fabric;
+
+  auto candidate = makeCandidate(baseConfig());
+  candidate.relayIdGenerated = true;
+  candidate.config.relayID = "other-generated";
+  fabric.nodeId = candidate.config.relayID;
+  candidate.config.fabric = fabric;
+
+  EXPECT_THAT(planReload(current, candidate).ignored, IsEmpty());
+}
+
 // --- Existing services ---
 
 TEST(PlanReload, RemovedServicesAreReportedInNameOrder) {

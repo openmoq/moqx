@@ -772,6 +772,39 @@ TEST(ConfigLoader, ExampleYamlValid) {
 }
 #endif
 
+TEST(ConfigLoader, FabricBlockParses) {
+  TempYamlFile yaml(R"(
+listeners:
+  - name: main
+    udp:
+      socket:
+        address: "::"
+        port: 9668
+    tls:
+      insecure: true
+    endpoint: "/moq-relay"
+services:
+  default:
+    match:
+      - authority: {any: true}
+        path: {prefix: "/"}
+fabric:
+  node_type: via
+  listen_port: 33434
+  tls:
+    cert_file: /tmp/moqx-cert.pem
+    key_file: /tmp/moqx-key.pem
+  peers:
+    - host: 192.0.2.10
+      port: 33440
+      metric: 150
+)");
+
+  auto cfg = loadConfig(yaml.path(), /*strict=*/true);
+  ASSERT_TRUE(cfg.fabric.value());
+  EXPECT_EQ(cfg.fabric.value()->node_type.value()->str(), "via");
+}
+
 #ifdef CONFIG_SCHEMA_PATH
 TEST(ConfigSchema, CommittedSchemaIsCurrent) {
   std::ifstream file(CONFIG_SCHEMA_PATH);

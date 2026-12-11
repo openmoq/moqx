@@ -1144,10 +1144,21 @@
                     ]
                 },
                 "cluster": {
-                    "description": "MoQ Cluster settings",
+                    "description": "MoQ Cluster settings. MoQ Cluster is on unless fabric is set. Cannot be combined with fabric.",
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedClusterConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "fabric": {
+                    "description": "moq-fabric settings. Setting this block uses moq-fabric instead of MoQ Cluster. Cannot be combined with cluster or with service upstreams.",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricConfig"
                         },
                         {
                             "type": "null"
@@ -1243,6 +1254,170 @@
                 "name",
                 "udp",
                 "tls"
+            ]
+        },
+        "openmoq__moqx__config__ParsedFabricConfig": {
+            "type": "object",
+            "properties": {
+                "node_id": {
+                    "description": "Contact label. The numeric node id is the hash of this string. Defaults to relay_id.",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "node_type": {
+                    "description": "Relay role: edge, via, or stub (default: edge)",
+                    "anyOf": [
+                        {
+                            "type": "string",
+                            "enum": [
+                                "edge",
+                                "via",
+                                "stub"
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "node_metric": {
+                    "description": "Cost advertised for this node. Lower path sums are preferred (default: 100).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "listen_port": {
+                    "description": "UDP port for inbound peering (default: 33434)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "peers": {
+                    "description": "Peers dialed when the process starts",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricPeerConfig"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "tls": {
+                    "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricTlsConfig",
+                    "description": "Certificate and key this node presents"
+                },
+                "object_ttl_ms": {
+                    "description": "TTL in milliseconds attached when a subgroup stream finishes (default: 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "check_interval_ms": {
+                    "description": "How often a disconnected outbound peer is dialed again. Values below 2000 are rejected (default: 5000).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "init_queue_size": {
+                    "description": "Accepted by moq-fabric and not read by the current library (default: 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "debug": {
+                    "description": "Log extra subscriber-node-set detail (default: false)",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "tls"
+            ]
+        },
+        "openmoq__moqx__config__ParsedFabricPeerConfig": {
+            "type": "object",
+            "properties": {
+                "host": {
+                    "type": "string",
+                    "description": "Peer hostname or IP. Brackets around an IPv6 address are optional."
+                },
+                "port": {
+                    "type": "integer",
+                    "description": "Peer UDP port, 1-65535"
+                },
+                "metric": {
+                    "description": "Session metric used when it is greater than node_metric. Omit to use node_metric.",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "host",
+                "port"
+            ]
+        },
+        "openmoq__moqx__config__ParsedFabricTlsConfig": {
+            "type": "object",
+            "properties": {
+                "cert_file": {
+                    "type": "string",
+                    "description": "PEM certificate chain this node presents"
+                },
+                "key_file": {
+                    "type": "string",
+                    "description": "Matching unencrypted PEM private key"
+                }
+            },
+            "required": [
+                "cert_file",
+                "key_file"
             ]
         },
         "openmoq__moqx__config__ParsedListenerDefaultsConfig": {
