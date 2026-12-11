@@ -206,8 +206,8 @@ void registerFabricRoutes(
             cancelToken,
             folly::coro::co_withExecutor(
                 folly::EventBaseManager::get()->getEventBase(),
-                [](auto locked, proxygen::ResponseHandler* ds, folly::CancellationToken token)
-                    -> folly::coro::Task<void> {
+                [](auto locked, proxygen::ResponseHandler* ds, folly::CancellationToken token
+                ) -> folly::coro::Task<void> {
                   auto status = co_await locked->fabricStatus();
                   if (token.isCancellationRequested()) {
                     co_return;
