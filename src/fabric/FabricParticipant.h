@@ -200,6 +200,8 @@ private:
 
   void announceNamespace(const moxygen::TrackNamespace& ns, NamespaceState::AnnounceState reason);
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
+  // A local PUBLISH_NAMESPACE still covers ns.
+  bool coveredByLocalNamespace(const moxygen::TrackNamespace& ns) const;
   // generation is the publication that is ending. A newer one keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn, uint64_t generation);
   void sendLocalObject(const moxygen::FullTrackName& ftn, FabricObject object);
