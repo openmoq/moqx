@@ -25,7 +25,6 @@ use mvfstr_io::HostOptions;
 use mvfstr_io::IoHost;
 use mvfstr_io::MmsgOptions;
 use mvfstr_io::ReleaseSupport;
-use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::SUPPORTED_VERSIONS;
 use mvfstr_proto::ServerConfig;
 use roxygen_runtime::worker::WorkerContext;
@@ -143,11 +142,14 @@ impl<H: IoHost + Clone + 'static> Worker<H> {
             .versions(SUPPORTED_VERSIONS.to_vec())
             .build()
             .map_err(|error| invalid("server config", &error))?;
-        let mut reset_key = [0; 32];
+        // Drawn even when the listener has a secret: the first draw sets up the TLS library's
+        // random source, which takes tens of milliseconds, and it belongs here rather than in the
+        // first handshake after a restart.
+        let mut random_key = [0; 32];
         server
             .tls()
             .secure_random()
-            .fill(&mut reset_key)
+            .fill(&mut random_key)
             .map_err(|_| Error::Io(std::io::Error::other("no random source")))?;
         let mut warnings = Vec::new();
         let release = match settings.txtime {
@@ -161,10 +163,9 @@ impl<H: IoHost + Clone + 'static> Worker<H> {
                 }
             },
         };
-        let endpoint = EndpointConfig::builder(reset_key)
-            .build_horizon(settings.build_horizon())
-            .build()
-            .map_err(|error| invalid("endpoint config", &error))?;
+        let endpoint = settings
+            .endpoint_config(random_key)
+            .map_err(Error::Settings)?;
         let mut mmsg = MmsgOptions {
             txtime: release,
             ..settings.mmsg_options().map_err(Error::Settings)?

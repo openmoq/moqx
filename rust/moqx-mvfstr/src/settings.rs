@@ -15,6 +15,7 @@ use mvfstr_io::SocketOptions;
 use mvfstr_proto::AckPolicy;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::DatagramSize;
+use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::TransportConfig;
 
 use crate::ffi::MOQX_MVFSTR_CC_BBR3;
@@ -160,7 +161,8 @@ impl TryFrom<u8> for SteeringMode {
     }
 }
 
-/// A worker's settings, owned: everything [`WorkerConfig`] carries, decoded.
+/// A worker's settings, owned: everything [`WorkerConfig`] carries, decoded. Its derived `Debug`
+/// prints the private key and the stateless reset secret, so a `Settings` is never logged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// PEM certificate chain.
@@ -224,6 +226,9 @@ pub struct Settings {
     pub gso: bool,
     /// UDP GRO on.
     pub gro: bool,
+    /// The listener's stateless reset secret, which
+    /// [`endpoint_config`](Self::endpoint_config) makes the endpoint's reset key.
+    pub stateless_reset_secret: Option<[u8; 32]>,
 }
 
 // `Settings::from_ffi`, which reads the record's byte ranges, is in `ffi.rs`.
@@ -284,6 +289,20 @@ impl Settings {
     /// without kernel release, so it is harmless under userspace pacing.
     pub fn build_horizon(&self) -> Duration {
         Duration::from_micros(u64::from(self.build_horizon_us))
+    }
+
+    /// The worker's endpoint config: the build horizon, and as the stateless reset key the
+    /// listener's secret when C++ passed one, so the workers of the listener derive the same reset
+    /// tokens, and so do those of the next process that serves the listener with the same secret.
+    /// Without one, the key is `random_key`.
+    pub fn endpoint_config(
+        &self,
+        random_key: [u8; 32],
+    ) -> Result<Arc<EndpointConfig>, SettingsError> {
+        EndpointConfig::builder(self.stateless_reset_secret.unwrap_or(random_key))
+            .build_horizon(self.build_horizon())
+            .build()
+            .map_err(|error| SettingsError::Invalid(format!("endpoint config: {error}")))
     }
 
     /// The release hold the worker gives mvfstr's `EndpointDriverBuilder::release_hold`: `None`

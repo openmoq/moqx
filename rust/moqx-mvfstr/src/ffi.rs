@@ -28,7 +28,7 @@ use crate::host::{EvbHost, HostedWorker};
 use crate::settings::{CcAlgo, Settings, SettingsError, SteeringMode, Txtime};
 
 /// The ABI revision this library implements; `MOQX_MVFSTR_ABI_VERSION` in the header.
-pub const MOQX_MVFSTR_ABI_VERSION: u32 = 1;
+pub const MOQX_MVFSTR_ABI_VERSION: u32 = 2;
 
 /// Number of buckets in [`Counters::pump_duration_hist`]
 /// (`MOQX_MVFSTR_PUMP_HIST_BUCKETS` in the header).
@@ -389,8 +389,13 @@ pub struct WorkerConfig {
     pub gso: u8,
     /// UDP GRO on (1) or off (0).
     pub gro: u8,
+    /// `stateless_reset_secret` is set (1) or not (0).
+    pub has_stateless_reset_secret: u8,
+    /// The listener's stateless reset secret, the worker's reset key, when
+    /// `has_stateless_reset_secret` is 1.
+    pub stateless_reset_secret: [u8; 32],
     /// Zero.
-    pub _pad: [u8; 5],
+    pub _pad: [u8; 4],
 }
 
 /// The per-worker counter block. Rust writes it at the end of each pump; C++ reads it on the
@@ -725,6 +730,11 @@ impl Settings {
             ignore_path_mtu: flag("ignore_path_mtu", config.ignore_path_mtu)?,
             gso: flag("gso", config.gso)?,
             gro: flag("gro", config.gro)?,
+            stateless_reset_secret: flag(
+                "has_stateless_reset_secret",
+                config.has_stateless_reset_secret,
+            )?
+            .then_some(config.stateless_reset_secret),
         })
     }
 }
@@ -939,7 +949,7 @@ const _: () = {
     field!(Segment, len, 8, 8);
     field!(Segment, token, 16, 8);
 
-    record!(WorkerConfig, 168, 8);
+    record!(WorkerConfig, 200, 8);
     field!(WorkerConfig, cert_chain_pem, 0, 8);
     field!(WorkerConfig, cert_chain_pem_len, 8, 8);
     field!(WorkerConfig, private_key_pem, 16, 8);
@@ -971,7 +981,9 @@ const _: () = {
     field!(WorkerConfig, ignore_path_mtu, 160, 1);
     field!(WorkerConfig, gso, 161, 1);
     field!(WorkerConfig, gro, 162, 1);
-    field!(WorkerConfig, _pad, 163, 5);
+    field!(WorkerConfig, has_stateless_reset_secret, 163, 1);
+    field!(WorkerConfig, stateless_reset_secret, 164, 32);
+    field!(WorkerConfig, _pad, 196, 4);
 
     record!(Counters, 904, 8);
     field!(Counters, size, 0, 4);

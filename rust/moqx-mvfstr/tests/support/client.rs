@@ -25,6 +25,7 @@ use mvfstr_proto::CloseReason;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::Dir;
+use mvfstr_proto::Initiator;
 use mvfstr_proto::SendOrder;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
@@ -142,6 +143,8 @@ pub struct ClientState {
     pub closed: bool,
     /// Why the connection closed.
     pub close_reason: Option<CloseReason>,
+    /// Who or what closed the connection.
+    pub close_initiator: Option<Initiator>,
     /// The connection drained.
     pub drained: bool,
     /// Streams, by ID.
@@ -334,10 +337,11 @@ impl QuicSession for ClientSession {
                 self.state.borrow_mut().connected = true;
                 self.run_commands(conn);
             }
-            ConnEvent::Closed { reason, .. } => {
+            ConnEvent::Closed { reason, initiator } => {
                 let mut st = self.state.borrow_mut();
                 st.closed = true;
                 st.close_reason = Some(reason);
+                st.close_initiator = Some(initiator);
             }
             ConnEvent::Drained => self.state.borrow_mut().drained = true,
             ConnEvent::DatagramsReadable => {

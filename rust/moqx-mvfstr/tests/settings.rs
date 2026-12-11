@@ -6,8 +6,8 @@
 //! sizes and advertised max_udp_payload_size of moqx's mvfst listeners, in the config and end to
 //! end through a capturing relay on the loopback path. The rest of the settings translation
 //! (windows, stream limits, idle timeout, `max_ack_delay`, the congestion controller, the window
-//! cap, steering and the backend options) is checked field by field after them, and
-//! `release_hold_us` (settings parsing and bounds) last.
+//! cap, steering and the backend options) is checked field by field after them, then
+//! `release_hold_us` (settings parsing and bounds), and the stateless reset secret last.
 
 mod support;
 
@@ -24,7 +24,10 @@ use moqx_mvfstr::settings::Txtime;
 use mvfstr_io::MmsgOptions;
 use mvfstr_proto::CongestionControl;
 use mvfstr_proto::DatagramSize;
+use mvfstr_proto::Dir;
+use mvfstr_proto::Initiator;
 use mvfstr_proto::TransportConfig;
+use support::client::Cmd;
 use support::lab::Lab;
 use support::lab::LabOptions;
 use support::lab::base_settings;
@@ -87,7 +90,9 @@ fn record(settings: &Settings, alpn: &mut Vec<u8>) -> WorkerConfig {
         ignore_path_mtu: u8::from(settings.ignore_path_mtu),
         gso: u8::from(settings.gso),
         gro: u8::from(settings.gro),
-        _pad: [0; 5],
+        has_stateless_reset_secret: u8::from(settings.stateless_reset_secret.is_some()),
+        stateless_reset_secret: settings.stateless_reset_secret.unwrap_or_default(),
+        _pad: [0; 4],
     }
 }
 
@@ -437,4 +442,102 @@ fn the_release_hold_crosses_the_abi_and_is_none_at_0_and_refused_past_1_s() {
         matches!(&refused, Err(SettingsError::Invalid(why)) if why.contains("release_hold_us")),
         "a release hold past 1 s is refused, naming the field: {refused:?}"
     );
+}
+
+/// The listener's stateless reset secret crosses the C ABI and is the reset key of the endpoint
+/// config the worker builds, in place of the worker's random key. Without one, the endpoint takes
+/// the random key. A presence byte other than 0 or 1 is refused.
+#[test]
+fn the_stateless_reset_secret_crosses_the_abi_and_is_the_endpoints_reset_key() {
+    let secret: [u8; 32] = std::array::from_fn(|i| 0xa0 + i as u8);
+    let mut settings = base_settings();
+    settings.stateless_reset_secret = Some(secret);
+    let decoded = decode(&settings);
+    assert_eq!(decoded.stateless_reset_secret, Some(secret));
+    let endpoint = decoded
+        .endpoint_config([7; 32])
+        .expect("the settings translate");
+    assert_eq!(
+        endpoint.reset_key(),
+        &secret,
+        "the secret, not the random key"
+    );
+    assert_eq!(
+        endpoint.build_horizon(),
+        Duration::from_micros(u64::from(settings.build_horizon_us)),
+        "the endpoint keeps the build horizon"
+    );
+
+    let decoded = decode(&base_settings());
+    assert_eq!(decoded.stateless_reset_secret, None);
+    let endpoint = decoded
+        .endpoint_config([7; 32])
+        .expect("the settings translate");
+    assert_eq!(endpoint.reset_key(), &[7; 32]);
+
+    let settings = base_settings();
+    let mut alpn = Vec::new();
+    let mut config = record(&settings, &mut alpn);
+    config.has_stateless_reset_secret = 2;
+    // SAFETY: the record's byte ranges view `settings` and `alpn`, which outlive the call.
+    let refused = unsafe { Settings::from_ffi(&config) };
+    assert_eq!(
+        refused,
+        Err(SettingsError::Enum {
+            field: "has_stateless_reset_secret",
+            value: 2
+        })
+    );
+}
+
+/// A worker restarted on its address with the listener's stateless reset secret, as a relay
+/// restarted with the same `stateless_reset_secret_file` is, answers the next packet of a
+/// connection its predecessor served with a stateless reset that the client verifies, and the
+/// client closes. Without a secret each worker draws its own key, so the client drops the restarted
+/// worker's reset and keeps its connection.
+#[test]
+fn a_worker_restarted_with_the_secret_resets_old_connections_and_one_without_it_does_not() {
+    for secret in [Some([0x5a; 32]), None] {
+        let with = if secret.is_some() { "with" } else { "without" };
+        let settings = Settings {
+            stateless_reset_secret: secret,
+            ..base_settings()
+        };
+        let mut lab = Lab::with(LabOptions {
+            settings: settings.clone(),
+            relay: true,
+            ..LabOptions::default()
+        });
+        lab.connect(1);
+        lab.restart_worker(&settings);
+        let worker_datagrams = |lab: &Lab| lab.relay.as_ref().expect("a relay").down_sizes.len();
+        let before = worker_datagrams(&lab);
+        lab.clients[0].command(Cmd::Open {
+            dir: Dir::Uni,
+            len: 1_000,
+            fin: true,
+        });
+        assert!(
+            lab.run_until(LONG, |lab| worker_datagrams(lab) > before),
+            "the worker restarted {with} a secret answers the client's packet"
+        );
+        let closed = |lab: &Lab| lab.clients[0].state.borrow().closed;
+        if secret.is_some() {
+            assert!(
+                lab.run_until(LONG, closed),
+                "the client closes on the reset"
+            );
+            assert_eq!(
+                lab.clients[0].state.borrow().close_initiator,
+                Some(Initiator::StatelessReset)
+            );
+        } else {
+            lab.run_for(Duration::from_millis(200));
+            assert!(
+                !closed(&lab),
+                "the client drops a reset made with another key: {:?}",
+                lab.clients[0].state.borrow().close_initiator
+            );
+        }
+    }
 }

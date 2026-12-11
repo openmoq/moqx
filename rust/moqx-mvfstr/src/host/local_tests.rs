@@ -1255,7 +1255,8 @@ impl WorkerConfigBytes {
 }
 
 /// A `WorkerConfig` as C++ passes one, viewing `bytes`: moqx-like windows and limits, cubic,
-/// no kernel release, tuple steering, userspace pacing off, no GSO or GRO.
+/// no kernel release, tuple steering, userspace pacing off, no GSO or GRO, no stateless reset
+/// secret.
 fn worker_config(bytes: &WorkerConfigBytes) -> WorkerConfig {
     WorkerConfig {
         cert_chain_pem: bytes.cert.as_ptr(),
@@ -1289,7 +1290,9 @@ fn worker_config(bytes: &WorkerConfigBytes) -> WorkerConfig {
         ignore_path_mtu: 1,
         gso: 0,
         gro: 0,
-        _pad: [0; 5],
+        has_stateless_reset_secret: 0,
+        stateless_reset_secret: [0; 32],
+        _pad: [0; 4],
     }
 }
 

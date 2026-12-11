@@ -44,6 +44,7 @@ use mvfstr_proto::EndpointConfig;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::config::TransportConfigBuilder;
 use mvfstr_tls::ServerVerification;
+use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 use rustls::pki_types::ServerName;
 
@@ -89,7 +90,7 @@ pub fn test_dir() -> PathBuf {
 }
 
 /// The worker settings of the tests unless a test changes them: moqx-like windows and limits,
-/// userspace pacing off, no GSO or GRO, the peer's packet size.
+/// userspace pacing off, no GSO or GRO, the peer's packet size, no stateless reset secret.
 pub fn base_settings() -> Settings {
     Settings {
         cert_chain_pem: fs::read(test_dir().join("test_cert.pem")).expect("test_cert.pem"),
@@ -120,6 +121,7 @@ pub fn base_settings() -> Settings {
         ignore_path_mtu: true,
         gso: false,
         gro: false,
+        stateless_reset_secret: None,
     }
 }
 
@@ -248,6 +250,8 @@ pub struct Lab {
     pub worker_fd: RawFd,
     /// Runs before client connections open their sockets.
     client_socket_hook: Option<SocketHook>,
+    /// The context the worker's driver runs on.
+    worker_context: WorkerContext,
     _workers: (WorkerHandle, WorkerHandle),
 }
 
@@ -280,6 +284,34 @@ fn size_buffers(socket: &UdpSocket, bytes: usize) {
         };
         assert_eq!(rc, 0, "socket buffer: {}", std::io::Error::last_os_error());
     }
+}
+
+/// Starts a worker with `settings` on `worker_loop`, serving `socket`: the lab's only worker.
+fn spawn_worker(
+    worker_loop: &LoopHost,
+    context: &WorkerContext,
+    settings: &Settings,
+    socket: UdpSocket,
+) -> Worker<ManualHost> {
+    let worker = Worker::spawn(
+        context,
+        HostParts {
+            io: worker_loop.io(),
+            timers: HostTimers::new(WHEEL_TICK, None),
+            budget: None,
+            iobuf_release: Some(record_release),
+        },
+        settings,
+        socket,
+        Placement {
+            index: 0,
+            workers: 1,
+            steering: None,
+        },
+    )
+    .expect("the worker starts");
+    worker_loop.run_ready();
+    worker
 }
 
 fn reset_key() -> [u8; 32] {
@@ -315,24 +347,7 @@ impl Lab {
             size_buffers(&socket, bytes);
         }
         let worker_fd = socket.as_raw_fd();
-        let worker = Worker::spawn(
-            &worker_context,
-            HostParts {
-                io: worker_loop.io(),
-                timers: HostTimers::new(WHEEL_TICK, None),
-                budget: None,
-                iobuf_release: Some(record_release),
-            },
-            &options.settings,
-            socket,
-            Placement {
-                index: 0,
-                workers: 1,
-                steering: None,
-            },
-        )
-        .expect("the worker starts");
-        worker_loop.run_ready();
+        let worker = spawn_worker(&worker_loop, &worker_context, &options.settings, socket);
 
         let hooked = run_hook(rig.client_socket_hook.as_ref());
         let client_loop = LoopHost::new();
@@ -386,8 +401,26 @@ impl Lab {
             datagrams: Vec::new(),
             worker_fd,
             client_socket_hook: rig.client_socket_hook,
+            worker_context,
             _workers: (worker_handle, client_handle),
         }
+    }
+
+    /// Replaces the worker with one started with `settings` on the same address, as a restarted
+    /// relay serves its listener: the old worker's connections end without a packet, as at a
+    /// crash, and the clients keep theirs.
+    #[allow(dead_code)]
+    pub fn restart_worker(&mut self, settings: &Settings) {
+        let addr = self.worker.local_addr();
+        // The address is free only once the old worker's driver has ended, and the field always
+        // holds a worker, so one on another port stands in meanwhile.
+        let stand_in = UdpSocket::bind("127.0.0.1:0").expect("the stand-in's socket binds");
+        let stand_in = spawn_worker(&self.worker_loop, &self.worker_context, settings, stand_in);
+        drop(std::mem::replace(&mut self.worker, stand_in));
+        self.worker_loop.run_ready();
+        let socket = UdpSocket::bind(addr).expect("the new worker's socket binds the old address");
+        self.worker_fd = socket.as_raw_fd();
+        self.worker = spawn_worker(&self.worker_loop, &self.worker_context, settings, socket);
     }
 
     /// One pump of the worker: stage `stage`, run the worker's host, collect. Returns the range of

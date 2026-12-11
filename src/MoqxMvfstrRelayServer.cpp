@@ -7,6 +7,7 @@
 #include "MoqxMvfstrRelayServer.h"
 #include "MoqxRelaySession.h"
 
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -80,7 +81,8 @@ uint8_t txtime(config::MvfstrTxtime mode) {
   return MOQX_MVFSTR_TXTIME_AUTO;
 }
 
-// The worker settings of a resolved listener; the server fills in the cert, key and ALPNs.
+} // namespace
+
 moqx_mvfstr_worker_config mvfstrWorkerConfig(const config::ListenerConfig& cfg) {
   const auto& quic = cfg.quic;
   const auto& settings = cfg.mvfstr;
@@ -111,8 +113,19 @@ moqx_mvfstr_worker_config mvfstrWorkerConfig(const config::ListenerConfig& cfg) 
   out.ignore_path_mtu = settings.ignorePathMtu ? 1 : 0;
   out.gso = settings.gso ? 1 : 0;
   out.gro = settings.gro ? 1 : 0;
+  if (quic.statelessResetSecret) {
+    static_assert(sizeof(out.stateless_reset_secret) == config::kStatelessResetSecretBytes);
+    std::copy(
+        quic.statelessResetSecret->begin(),
+        quic.statelessResetSecret->end(),
+        out.stateless_reset_secret
+    );
+    out.has_stateless_reset_secret = 1;
+  }
   return out;
 }
+
+namespace {
 
 // The collector as the mvfstr statistics of one IO EventBase: it counts every pump of the
 // EventBase's host, and each worker's harvest, every harvestPeriod, reads the worker's counter

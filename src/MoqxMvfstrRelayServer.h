@@ -20,6 +20,10 @@
 
 namespace openmoq::moqx {
 
+// The worker settings of a resolved mvfstr listener, which every worker of the listener starts
+// with; the server fills in the cert, key and ALPNs. Throws for a cc_algo mvfstr does not have.
+moqx_mvfstr_worker_config mvfstrWorkerConfig(const config::ListenerConfig& cfg);
+
 // MoQ relay server on the mvfstr stack (quic_stack: mvfstr).
 //
 // One mvfstr worker per EventBase of the supplied IOThreadPoolExecutor (see

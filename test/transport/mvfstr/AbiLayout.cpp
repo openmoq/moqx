@@ -100,9 +100,10 @@ ABI_FIELD(moqx_mvfstr_segment, data, 0, 8);   // const uint8_t*
 ABI_FIELD(moqx_mvfstr_segment, len, 8, 8);    // uint64_t
 ABI_FIELD(moqx_mvfstr_segment, token, 16, 8); // uint64_t
 
-// Layout: byte ranges first, then the moqx QuicConfig values, then MvfstrConfig widest first, enum
-// and flag bytes last. release_hold_us is the last 32-bit field, after inline_copy_threshold.
-ABI_RECORD(moqx_mvfstr_worker_config, 168, 8);
+// Layout: byte ranges first, then the moqx QuicConfig values, then MvfstrConfig widest first, then
+// the enum and flag bytes, then the listener's stateless reset secret. release_hold_us is the last
+// 32-bit field, after inline_copy_threshold.
+ABI_RECORD(moqx_mvfstr_worker_config, 200, 8);
 ABI_FIELD(moqx_mvfstr_worker_config, cert_chain_pem, 0, 8);                       // const uint8_t*
 ABI_FIELD(moqx_mvfstr_worker_config, cert_chain_pem_len, 8, 8);                   // size_t
 ABI_FIELD(moqx_mvfstr_worker_config, private_key_pem, 16, 8);                     // const uint8_t*
@@ -134,7 +135,9 @@ ABI_FIELD(moqx_mvfstr_worker_config, pacing, 159, 1);                           
 ABI_FIELD(moqx_mvfstr_worker_config, ignore_path_mtu, 160, 1);                    // uint8_t 0/1
 ABI_FIELD(moqx_mvfstr_worker_config, gso, 161, 1);                                // uint8_t 0/1
 ABI_FIELD(moqx_mvfstr_worker_config, gro, 162, 1);                                // uint8_t 0/1
-ABI_FIELD(moqx_mvfstr_worker_config, _pad, 163, 5);                               // uint8_t[5]
+ABI_FIELD(moqx_mvfstr_worker_config, has_stateless_reset_secret, 163, 1);         // uint8_t 0/1
+ABI_FIELD(moqx_mvfstr_worker_config, stateless_reset_secret, 164, 32);            // uint8_t[32]
+ABI_FIELD(moqx_mvfstr_worker_config, _pad, 196, 4);                               // uint8_t[4]
 
 // Layout: the leading size word, the send, steering, datagram and staging counters, the harvest's
 // traffic sums, then 64 pump-duration buckets. New fields go at the end only: malformed_ops, then

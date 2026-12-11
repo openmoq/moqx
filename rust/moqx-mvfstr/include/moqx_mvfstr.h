@@ -26,7 +26,7 @@ extern "C" {
 
 /* The ABI revision this header describes; moqx_mvfstr_version() returns the one the library was
  * built with. */
-#define MOQX_MVFSTR_ABI_VERSION 1u
+#define MOQX_MVFSTR_ABI_VERSION 2u
 
 /* Buckets in moqx_mvfstr_counters.pump_duration_hist. */
 #define MOQX_MVFSTR_PUMP_HIST_BUCKETS 64
@@ -222,9 +222,10 @@ typedef struct moqx_mvfstr_segment { /* 24 bytes; token = Box<Bytes>, freed by b
   uint64_t token;
 } moqx_mvfstr_segment;
 
-/* 168 bytes; read only inside moqx_mvfstr_worker_new, which copies what it keeps, so no pointer
+/* 200 bytes; read only inside moqx_mvfstr_worker_new, which copies what it keeps, so no pointer
  * needs to outlive that call. Byte ranges first, then the moqx QuicConfig values, then the
- * MvfstrConfig fields widest first, enum and flag bytes last. */
+ * MvfstrConfig fields widest first, then the enum and flag bytes, then the listener's stateless
+ * reset secret. */
 typedef struct moqx_mvfstr_worker_config {
   const uint8_t* cert_chain_pem; /* PEM */
   size_t cert_chain_pem_len;
@@ -254,7 +255,13 @@ typedef struct moqx_mvfstr_worker_config {
   uint8_t txtime;                            /* enum */
   uint8_t steering;                          /* enum */
   uint8_t pacing, ignore_path_mtu, gso, gro; /* 0 or 1 */
-  uint8_t _pad[5];
+  uint8_t has_stateless_reset_secret;        /* 0 or 1 */
+  /* With has_stateless_reset_secret 1, the listener's stateless reset secret (moqx derives one per
+   * listener from quic.stateless_reset_secret_file): the worker's reset key, so the workers of the
+   * listener, and those of a later process given the same secret, derive the same reset tokens.
+   * With 0, each worker draws a random key at its start. */
+  uint8_t stateless_reset_secret[32];
+  uint8_t _pad[4];
 } moqx_mvfstr_worker_config;
 
 /* 904 bytes; the per-worker counter block. Rust writes it at the end of each pump on the owner
@@ -540,7 +547,7 @@ MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_segment, data, 0, 8);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_segment, len, 8, 8);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_segment, token, 16, 8);
 
-MOQX_MVFSTR_ASSERT_RECORD(moqx_mvfstr_worker_config, 168, 8);
+MOQX_MVFSTR_ASSERT_RECORD(moqx_mvfstr_worker_config, 200, 8);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, cert_chain_pem, 0, 8);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, cert_chain_pem_len, 8, 8);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, private_key_pem, 16, 8);
@@ -572,7 +579,9 @@ MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, pacing, 159, 1);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, ignore_path_mtu, 160, 1);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, gso, 161, 1);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, gro, 162, 1);
-MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, _pad, 163, 5);
+MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, has_stateless_reset_secret, 163, 1);
+MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, stateless_reset_secret, 164, 32);
+MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_worker_config, _pad, 196, 4);
 
 MOQX_MVFSTR_ASSERT_RECORD(moqx_mvfstr_counters, 904, 8);
 MOQX_MVFSTR_ASSERT_FIELD(moqx_mvfstr_counters, size, 0, 4);

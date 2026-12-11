@@ -1060,6 +1060,29 @@ TEST(MvfstrShardedServerTest, AStartThatFailsAfterTheWorkerStartedClosesItsSocke
 
 // --- The relay's mvfstr listener ---
 
+// The listener's stateless reset secret goes into the worker config that every worker of the
+// listener starts with, with its presence byte set; a listener without a secret file passes none.
+TEST(MvfstrRelayServerConfigTest, WorkerConfigCarriesTheListenersStatelessResetSecret) {
+  config::ListenerConfig listener;
+  listener.quic.ccAlgo = "bbr3";
+  const auto without = mvfstrWorkerConfig(listener);
+  EXPECT_EQ(int{without.has_stateless_reset_secret}, 0);
+  for (const uint8_t byte : without.stateless_reset_secret) {
+    EXPECT_EQ(int{byte}, 0);
+  }
+
+  auto& secret = listener.quic.statelessResetSecret.emplace();
+  for (size_t i = 0; i < secret.size(); ++i) {
+    secret[i] = static_cast<uint8_t>(0xa0 + i);
+  }
+  const auto with = mvfstrWorkerConfig(listener);
+  EXPECT_EQ(int{with.has_stateless_reset_secret}, 1);
+  static_assert(sizeof(with.stateless_reset_secret) == config::kStatelessResetSecretBytes);
+  for (size_t i = 0; i < secret.size(); ++i) {
+    EXPECT_EQ(int{with.stateless_reset_secret[i]}, int{secret[i]}) << "byte " << i;
+  }
+}
+
 class MvfstrRelayServerTest : public ::testing::Test {
 protected:
   void SetUp() override {

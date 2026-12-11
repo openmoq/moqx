@@ -196,12 +196,12 @@ fn segment_layout() {
 }
 
 /// Layout: the borrowed byte ranges first, then the moqx `QuicConfig` values, then the
-/// `MvfstrConfig` fields widest first, with the enum and flag bytes last. `release_hold_us` is the
-/// last 32-bit field, after `inline_copy_threshold`.
+/// `MvfstrConfig` fields widest first, then the enum and flag bytes, then the listener's stateless
+/// reset secret. `release_hold_us` is the last 32-bit field, after `inline_copy_threshold`.
 #[test]
 fn worker_config_layout() {
     type W = WorkerConfig;
-    let mut l = Layout::of::<W>("WorkerConfig", 168, 8);
+    let mut l = Layout::of::<W>("WorkerConfig", 200, 8);
     field!(l, W, cert_chain_pem, 0, 8); // const uint8_t*
     field!(l, W, cert_chain_pem_len, 8, 8); // size_t
     field!(l, W, private_key_pem, 16, 8); // const uint8_t*
@@ -233,7 +233,9 @@ fn worker_config_layout() {
     field!(l, W, ignore_path_mtu, 160, 1); // uint8_t 0/1
     field!(l, W, gso, 161, 1); // uint8_t 0/1
     field!(l, W, gro, 162, 1); // uint8_t 0/1
-    field!(l, W, _pad, 163, 5); // uint8_t[5]
+    field!(l, W, has_stateless_reset_secret, 163, 1); // uint8_t 0/1
+    field!(l, W, stateless_reset_secret, 164, 32); // uint8_t[32]
+    field!(l, W, _pad, 196, 4); // uint8_t[4]
     l.check();
 }
 

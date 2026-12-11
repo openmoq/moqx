@@ -1594,7 +1594,7 @@ void validateQuicConfig(
 }
 
 // Sets quic.statelessResetSecret to HMAC-SHA256(file secret, listenerAddr).
-// Neither stack mixes the port into its tokens, so listeners sharing one file
+// No stack mixes the port into its tokens, so listeners sharing one file
 // would otherwise issue identical tokens. qmux runs over TCP and has no
 // stateless reset.
 void resolveStatelessResetSecret(

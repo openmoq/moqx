@@ -3923,6 +3923,43 @@ TEST(ResolveConfig, MvfstrOnlyConfigWarnsOnceForEachIgnoredMvfstSetting) {
   }
 }
 
+// An mvfstr listener derives its stateless reset secret from the file as an mvfst listener on the
+// same address and port does, with no warning, whether listener_defaults or the listener's own
+// quic: block names the file. A missing file fails the load, as on the other stacks.
+TEST(ResolveConfig, MvfstrStatelessResetSecretDerivedAsOnMvfst) {
+  test::TempFile file(kResetSecretHex, ".key");
+  const std::string defaults =
+      "listener_defaults:\n  quic:\n    stateless_reset_secret_file: " + file.path() + "\n";
+  auto mvfst = resolveYaml(listenersConfigYaml(listenerYaml("main", 9668, ""), defaults));
+  auto mvfstr = resolveYaml(listenersConfigYaml(listenerYaml("main", 9668, "mvfstr"), defaults));
+  ASSERT_TRUE(mvfst.hasValue()) << mvfst.error();
+  ASSERT_TRUE(mvfstr.hasValue()) << mvfstr.error();
+  const auto& listener = mvfstr.value().config.listeners.at(0);
+  ASSERT_EQ(listener.quicStack, QuicStack::Mvfstr);
+  EXPECT_EQ(secretHex(listener.quic), secretHex(mvfst.value().config.listeners.at(0).quic));
+  EXPECT_EQ(secretHex(listener.quic), kDerivedSecretHex9668);
+  EXPECT_THAT(
+      mvfstr.value().warnings,
+      Not(::testing::Contains(HasSubstr("stateless_reset_secret_file")))
+  );
+
+  const std::string ownBlock =
+      "    quic:\n      stateless_reset_secret_file: " + file.path() + "\n";
+  auto own = resolveYaml(listenersConfigYaml(listenerYaml("main", 9668, "mvfstr", ownBlock)));
+  ASSERT_TRUE(own.hasValue()) << own.error();
+  EXPECT_EQ(secretHex(own.value().config.listeners.at(0).quic), kDerivedSecretHex9668);
+  EXPECT_THAT(own.value().warnings, IsEmpty());
+
+  auto missing = resolveYaml(listenersConfigYaml(listenerYaml(
+      "main",
+      9668,
+      "mvfstr",
+      "    quic:\n      stateless_reset_secret_file: /nonexistent/moqx-reset.key\n"
+  )));
+  ASSERT_TRUE(missing.hasError());
+  EXPECT_THAT(missing.error(), HasSubstr("failed to read stateless_reset_secret_file"));
+}
+
 // A process serves at most 61 mvfstr listeners: each puts one socket on the host of every IO
 // thread, and a host's ready mask has 61 socket bits. The resolver refuses a 62nd mvfstr listener
 // and names the limit; listeners of the other stacks do not count against it.
