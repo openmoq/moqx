@@ -7,11 +7,12 @@
 #include "fabric/FabricBackend.h"
 
 #include "MoqxRelay.h"
+#include "config/PeerEndpoint.h"
 #include "relay/PlainRouteCodec.h"
 
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
+#include <folly/lang/Assume.h>
 #include <folly/logging/xlog.h>
-#include <folly/synchronization/Baton.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 namespace openmoq::moqx {
 namespace {
 
+constexpr size_t kMaxPeerTokenBytes = 300;
 // A peer name that is larger than this is dropped rather than copied into relay state.
 constexpr size_t kMaxNameElements = 64;
 // MoQT's limit on the total length of a full track name: the namespace fields and the track name.
@@ -104,6 +106,17 @@ fabric::PeerInfo toPeerInfo(const moq::fabric::PeerSnapshot& peer) {
   info.publishes = peer.publishes;
   info.activeStreams = peer.active_streams;
   return info;
+}
+
+fabric::PeerCommandResult toCommand(const moq::fabric::PeerAdminResult& result) {
+  return fabric::PeerCommandResult{
+      .ok = result.ok,
+      .host = result.host,
+      .port = result.port,
+      .metric = result.metric,
+      .action = result.action,
+      .message = result.message
+  };
 }
 
 moq::fabric::Config libraryConfig(const config::FabricConfig& config) {
@@ -195,6 +208,26 @@ std::optional<uint64_t> moqtVersion(uint8_t encoding) {
   default:
     return std::nullopt;
   }
+}
+
+folly::Expected<config::PeerEndpoint, std::string> parsePeerToken(std::string_view peer) {
+  if (peer.size() > kMaxPeerTokenBytes) {
+    return folly::makeUnexpected(std::string("peer is too long"));
+  }
+  return config::parsePeerEndpoint(peer);
+}
+
+PeerAdminResult::Error errorFor(const fabric::PeerCommandResult& result) {
+  if (result.ok) {
+    return PeerAdminResult::Error::None;
+  }
+  if (result.message.find("does not exist") != std::string::npos) {
+    return PeerAdminResult::Error::NotFound;
+  }
+  if (result.message.find("duplicate") != std::string::npos) {
+    return PeerAdminResult::Error::Duplicate;
+  }
+  return PeerAdminResult::Error::Invalid;
 }
 
 PeerLink::State linkState(std::string_view status) {
@@ -290,19 +323,6 @@ bool FabricCore::post(Call call) const {
     return false;
   }
   callExec_->add([this, call = std::move(call)]() mutable { call(*manager_); });
-  return true;
-}
-
-bool FabricCore::runAndWait(Call call) const {
-  folly::Baton<> done;
-  if (!post([&](moq::fabric::PeerManager& manager) {
-        call(manager);
-        done.post();
-      })) {
-    return false;
-  }
-  // shutdown() runs queued calls before it stops, so this is posted.
-  done.wait();
   return true;
 }
 
@@ -529,27 +549,80 @@ void FabricCore::resetPeerState() {
   restartStreams_ = false;
 }
 
-std::optional<fabric::FabricStatus> FabricCore::status() const {
-  fabric::FabricStatus out;
-  out.contact = config_.nodeId;
-  out.nodeType = nodeTypeName(toLibrary(config_.nodeType));
-  out.nodeMetric = config_.nodeMetric;
-  out.listenPort = config_.listenPort;
-  if (!runAndWait([&](moq::fabric::PeerManager& manager) {
-        out.nodeId = moq::fabric::FormatNodeId(manager.LocalNodeId());
-        for (const auto& peer : manager.Peers()) {
-          out.peers.push_back(toPeerInfo(peer));
-        }
-      })) {
-    return std::nullopt;
-  }
-  return out;
+folly::coro::Task<std::optional<fabric::FabricStatus>> FabricCore::status() const {
+  fabric::FabricStatus local;
+  local.contact = config_.nodeId;
+  local.nodeType = nodeTypeName(toLibrary(config_.nodeType));
+  local.nodeMetric = config_.nodeMetric;
+  local.listenPort = config_.listenPort;
+  auto call = [out = std::move(local)](moq::fabric::PeerManager& manager) mutable {
+    out.nodeId = moq::fabric::FormatNodeId(manager.LocalNodeId());
+    for (const auto& peer : manager.Peers()) {
+      out.peers.push_back(toPeerInfo(peer));
+    }
+    return std::move(out);
+  };
+  co_return co_await runAsync<fabric::FabricStatus>(std::move(call));
 }
 
-std::vector<PeerLink> FabricCore::links() const {
-  auto current = status();
+folly::coro::Task<PeerAdminResult> FabricCore::execute(PeerAdminOp op) {
+  auto parsed = parsePeerToken(op.peer);
+  if (!parsed) {
+    co_return PeerAdminResult{
+        .error = PeerAdminResult::Error::Invalid,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "peer must be host:port: " + parsed.error()
+    };
+  }
+  if (op.kind == PeerAdminOp::Kind::SetMetric && !op.metric) {
+    co_return PeerAdminResult{
+        .error = PeerAdminResult::Error::Invalid,
+        .peer = std::move(op.peer),
+        .message = "metric is required"
+    };
+  }
+  // GCC 12 frees a captured string twice when this lambda is a temporary in the co_await.
+  auto call =
+      [kind = op.kind, metric = op.metric, target = *parsed](moq::fabric::PeerManager& manager) {
+        const auto& [host, port] = target;
+        switch (kind) {
+        case PeerAdminOp::Kind::Add:
+          return toCommand(manager.AddPeer(host, port, metric));
+        case PeerAdminOp::Kind::Remove:
+          return toCommand(manager.RemovePeer(host, port));
+        case PeerAdminOp::Kind::Restart:
+          return toCommand(manager.RestartPeer(host, port));
+        case PeerAdminOp::Kind::SetMetric:
+          return toCommand(manager.SetPeerMetric(host, port, *metric));
+        }
+        folly::assume_unreachable();
+      };
+  auto ran = co_await runAsync<fabric::PeerCommandResult>(std::move(call));
+  if (!ran) {
+    co_return PeerAdminResult{
+        .error = PeerAdminResult::Error::Invalid,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "moq-fabric is not running"
+    };
+  }
+  auto& result = *ran;
+  const auto& host = result.host.empty() ? parsed->host : result.host;
+  const auto port = result.port == 0 ? parsed->port : result.port;
+  co_return PeerAdminResult{
+      .error = errorFor(result),
+      .peer = moqPeerToken(host, port),
+      .metric = result.metric ? result.metric : op.metric,
+      .message = std::move(result.message),
+      .action = std::move(result.action)
+  };
+}
+
+folly::coro::Task<std::vector<PeerLink>> FabricCore::links() const {
+  auto current = co_await status();
   if (!current) {
-    return {};
+    co_return {};
   }
   std::vector<PeerLink> out;
   out.reserve(current->peers.size());
@@ -572,7 +645,7 @@ std::vector<PeerLink> FabricCore::links() const {
     };
     out.push_back(std::move(link));
   }
-  return out;
+  co_return out;
 }
 
 std::optional<uint8_t> FabricCore::encodingForPeer(const moxygen::FullTrackName& ftn) const {
@@ -1219,19 +1292,13 @@ ParticipantRouting FabricBackend::routingFor(const ParticipantInfo& info) const 
 }
 
 folly::coro::Task<void> FabricBackend::visitPeers(PeerVisitor& visitor) const {
-  for (const auto& link : core_->links()) {
+  for (const auto& link : co_await core_->links()) {
     visitor.onPeer(link);
   }
-  co_return;
 }
 
 folly::coro::Task<PeerAdminResult> FabricBackend::executePeerAdminOp(PeerAdminOp op) {
-  co_return PeerAdminResult{
-      .error = PeerAdminResult::Error::Unsupported,
-      .peer = std::move(op.peer),
-      .metric = op.metric,
-      .message = "moq-fabric peer commands are not available"
-  };
+  co_return co_await core_->execute(std::move(op));
 }
 
 } // namespace openmoq::moqx

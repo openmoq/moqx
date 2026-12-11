@@ -16,6 +16,8 @@
 #include <folly/Synchronized.h>
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
+#include <folly/coro/Promise.h>
+#include <folly/coro/Task.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/hash/Hash.h>
 #include <moq/fabric/peer_manager.h>
@@ -67,8 +69,14 @@ public:
   // Drops every relay and clears the moq-fabric delegate. Idempotent.
   void disarm();
 
-  std::optional<fabric::FabricStatus> status() const;
-  std::vector<PeerLink> links() const;
+  // nullopt when moq-fabric is not running.
+  folly::coro::Task<std::optional<fabric::FabricStatus>> status() const;
+  folly::coro::Task<PeerAdminResult> execute(PeerAdminOp op);
+  folly::coro::Task<std::vector<PeerLink>> links() const;
+  // Queues call behind the library calls. False when moq-fabric is not running.
+  bool postForTesting(folly::Function<void()> call) const {
+    return post([call = std::move(call)](moq::fabric::PeerManager&) mutable { call(); });
+  }
 
   void announceNamespace(const moxygen::TrackNamespace& ns) override;
   void withdrawNamespace(const moxygen::TrackNamespace& ns) override;
@@ -126,8 +134,26 @@ private:
   // sequence file, so it and everything queued behind it stay off relay threads.
   // False when moq-fabric is not running.
   bool post(Call call) const;
-  // Runs call on callExec_ and waits for it. Not from callExec_ or a peering thread.
-  bool runAndWait(Call call) const;
+  // Runs call on callExec_. The awaiter resumes on its own executor, so no thread
+  // blocks behind queued calls. call must own what it uses: a cancelled awaiter
+  // can be gone before it runs. nullopt when moq-fabric is not running or the
+  // wait was cancelled.
+  template <typename T>
+  folly::coro::Task<std::optional<T>> runAsync(folly::Function<T(moq::fabric::PeerManager&)> call
+  ) const {
+    auto [promise, future] = folly::coro::makePromiseContract<T>();
+    if (!post([call = std::move(call),
+               promise = std::move(promise)](moq::fabric::PeerManager& manager) mutable {
+          promise.setValue(call(manager));
+        })) {
+      co_return std::nullopt;
+    }
+    auto result = co_await folly::coro::co_awaitTry(std::move(future));
+    if (result.hasException()) {
+      co_return std::nullopt;
+    }
+    co_return std::move(*result);
+  }
   // An object waits in the queue only up to the byte budget. Dropping a continuation
   // resets its stream. False when the object was dropped.
   bool postSend(
