@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,15 @@ struct FabricStatus {
   uint64_t nodeMetric{0};
   uint16_t listenPort{0};
   std::vector<PeerInfo> peers;
+};
+
+struct PeerCommandResult {
+  bool ok{false};
+  std::string host;
+  uint16_t port{0};
+  std::optional<uint64_t> metric;
+  std::string action;
+  std::string message;
 };
 
 } // namespace openmoq::moqx::fabric

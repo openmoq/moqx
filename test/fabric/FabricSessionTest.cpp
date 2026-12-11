@@ -8,8 +8,12 @@
 #include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 
+#include <folly/CancellationToken.h>
 #include <folly/ScopeGuard.h>
+#include <folly/coro/BlockingWait.h>
+#include <folly/coro/WithCancellation.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
@@ -73,7 +77,7 @@ bool connected(moq::fabric::PeerManager& manager) {
 }
 
 bool connected(const FabricCore& core) {
-  auto status = core.status();
+  auto status = folly::coro::blockingWait(core.status());
   if (!status) {
     return false;
   }
@@ -285,6 +289,29 @@ TEST_F(FabricSessionTest, SubgroupKeepsOneHeader) {
   ASSERT_NO_FATAL_FAILURE(start());
   sendUntilDelivered();
   EXPECT_FALSE(recorder_.undecodable());
+  stop();
+}
+
+// A cancelled status wait returns at once. Its call stays queued, runs after the waiter is
+// gone, and the next status still answers.
+TEST_F(FabricSessionTest, CancelledStatusWaitLeavesTheCoreUsable) {
+  ASSERT_NO_FATAL_FAILURE(start());
+  folly::Baton<> release;
+  ASSERT_TRUE(core_->postForTesting([&] { release.wait(); }));
+  {
+    // The status call queues behind the barrier, so only the cancel can end this wait.
+    SCOPE_EXIT {
+      release.post();
+    };
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    EXPECT_FALSE(folly::coro::blockingWait(
+        folly::coro::co_withCancellation(cancel.getToken(), core_->status())
+    ));
+  }
+  auto status = folly::coro::blockingWait(core_->status());
+  ASSERT_TRUE(status);
+  EXPECT_FALSE(status->nodeId.empty());
   stop();
 }
 
