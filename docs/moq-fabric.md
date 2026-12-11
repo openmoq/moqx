@@ -148,10 +148,10 @@ A client's `PUBLISH_NAMESPACE` is announced to peers as a namespace, and a
 client's `PUBLISH` is announced as a track. The announcement carries that
 client's MoQT draft (`moqt-16`, `moqt-18`, or `moqt-22`). A publish keeps the
 first draft. Objects sent to peers and objects received from peers use that
-draft. An announcement encoded as `moqt-23` is ignored. The relay that
-received `PUBLISH_NAMESPACE` subscribes matching tracks from that client when
-a local subscribe or a peered subscribe covers the namespace, and does not
-forward the `PUBLISH_NAMESPACE`. Withdrawing either message withdraws the
+draft. An announcement encoded as `moqt-23` is ignored. When a peer subscribes
+to a track under a `PUBLISH_NAMESPACE`, the relay that received it subscribes
+that track from the client, and does not forward the `PUBLISH_NAMESPACE`.
+Withdrawing either message withdraws the
 announcement. A peer's namespace announcement is published into every service
 relay, so a local `SUBSCRIBE_NAMESPACE` receives it. A peer's track
 announcement is published the same way, so a local `SUBSCRIBE_TRACKS` receives

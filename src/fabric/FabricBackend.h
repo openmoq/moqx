@@ -58,11 +58,13 @@ public:
   FabricCore(const FabricCore&) = delete;
   FabricCore& operator=(const FabricCore&) = delete;
 
+  // Participants run on worker. Set it before arm(). The first one set is kept.
+  void setWorker(std::shared_ptr<folly::Executor> worker);
   void addRelay(const std::shared_ptr<MoqxRelay>& relay);
   // Accepts peer callbacks. Relays must already be added.
   void arm();
   void detach(MoqxRelay& relay);
-  // Drops every relay and clears the runtime callback. Idempotent.
+  // Drops every relay and clears the moq-fabric delegate. Idempotent.
   void disarm();
 
   std::optional<fabric::FabricStatus> status() const;
@@ -139,19 +141,17 @@ private:
   void postEndSubgroup(uint64_t hash, uint64_t group, uint64_t subgroup, bool reset);
   std::unordered_set<uint64_t> connectedSessions() const;
 
-  // delivery posts object writes to the publisher executor. Control stays on relayExec_.
-  void dispatch(std::function<void(FabricParticipant&)> fn, bool delivery = false);
+  // Runs fn on every participant's worker executor.
+  void dispatch(std::function<void(FabricParticipant&)> fn);
   struct PeerReplay {
     std::vector<moxygen::TrackNamespace> namespaces;
     std::vector<moxygen::FullTrackName> tracks;
     std::vector<moxygen::FullTrackName> subscriptions;
   };
   // Queues the snapshot on relay ahead of any later live event for participant.
-  void replayPeerState(
-      const std::shared_ptr<MoqxRelay>& relay,
-      const std::shared_ptr<FabricParticipant>& participant,
-      PeerReplay replay
-  );
+  void replayPeerState(const std::shared_ptr<FabricParticipant>& participant, PeerReplay replay);
+  // Caller holds mu_.
+  std::shared_ptr<FabricParticipant> makeParticipant(const std::shared_ptr<MoqxRelay>& relay);
   // Caller holds mu_. One onNamespace/onTrack per source still announced.
   PeerReplay peerReplay() const;
   // Caller holds mu_. The longest matching namespace is used when the track has none.
@@ -185,6 +185,9 @@ private:
   std::unique_ptr<moq::fabric::PeerManager> manager_;
   moxygen::SessionId sessionId_{makeSessionId()};
   std::mutex mu_;
+  std::shared_ptr<folly::Executor> worker_;
+  // Relays added before arm(). Their participants are made once the worker is known.
+  std::vector<std::weak_ptr<MoqxRelay>> pendingRelays_;
   std::vector<std::shared_ptr<FabricParticipant>> participants_;
   std::map<uint64_t, moxygen::FullTrackName> peerSubs_;
   // One fabric subscribe for a track, shared by every service that pulls it.
