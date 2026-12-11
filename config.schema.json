@@ -1338,7 +1338,7 @@
                     ]
                 },
                 "check_interval_ms": {
-                    "description": "How often a disconnected outbound peer is dialed again. Values below 2000 are rejected (default: 5000).",
+                    "description": "How often a disconnected outbound peer is dialed again, from 2000 to 10000 (default: 5000).",
                     "anyOf": [
                         {
                             "type": "integer"

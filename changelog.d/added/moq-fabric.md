@@ -1,0 +1,1 @@
+- moqx can peer over [moq-fabric](https://github.com/Quicr/moq-fabric) instead of MoQ Cluster when the top-level [`fabric`](/docs/moq-fabric.md) block is set.

@@ -6,9 +6,11 @@
 
 #include "MoqxRelayTestFixture.h"
 #include "fabric/FabricAnnouncer.h"
+#include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 #include "fabric/FabricParticipant.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/IOBuf.h>
 #include <gmock/gmock.h>
@@ -194,6 +196,98 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
 
   removeSession(first);
   removeSession(second);
+}
+
+TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
+  core->addRelay(relay_);
+  core->arm();
+  std::shared_ptr<MoqxRelay> added;
+  // The participants detach on the worker before their relays go, even after a failed assertion.
+  SCOPE_EXIT {
+    core->disarm();
+    exec_->drive();
+  };
+
+  const TrackNamespace withdrawn{{"test", "withdrawn"}};
+  const TrackNamespace addedLater{{"test", "later"}};
+  core->onNamespace(std::vector<std::string>(kTestNamespace.trackNamespace), 18, false);
+  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, false);
+  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, true);
+
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] {
+      published = relay_->findNamespacePublisher(kTestNamespace).has_value();
+    });
+    return published;
+  }));
+
+  std::shared_ptr<folly::Executor> relayExec;
+  if (relayEvb_) {
+    relayExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(relayEvb_);
+  }
+  added = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "added", std::move(relayExec));
+  added->setAllowedNamespacePrefix(kAllowedPrefix);
+  core->addRelay(added);
+  // The added relay gets the active name, and not the withdrawn one, from the replay.
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    bool stale = true;
+    verifyOnRelayExec([&] {
+      published = added->findNamespacePublisher(kTestNamespace).has_value();
+      stale = added->findNamespacePublisher(withdrawn).has_value();
+    });
+    return published && !stale;
+  }));
+
+  // A name announced after the replay reaches both relays live.
+  core->onNamespace(std::vector<std::string>(addedLater.trackNamespace), 18, false);
+  ASSERT_TRUE(driveUntil([&] {
+    bool both = false;
+    verifyOnRelayExec([&] {
+      both = added->findNamespacePublisher(addedLater).has_value() &&
+             relay_->findNamespacePublisher(addedLater).has_value();
+    });
+    return both;
+  }));
+  verifyOnRelayExec([&] {
+    EXPECT_TRUE(relay_->findNamespacePublisher(kTestNamespace).has_value());
+    EXPECT_FALSE(relay_->findNamespacePublisher(withdrawn).has_value());
+  });
+}
+
+// A peer namespace whose fields each fit 4,096 bytes but together exceed MoQT's limit on a
+// name is dropped.
+TEST_P(MoQRelayTest, FabricDropsPeerNamespaceOverTheTotalNameLimit) {
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
+  core->addRelay(relay_);
+  core->arm();
+  SCOPE_EXIT {
+    core->disarm();
+    exec_->drive();
+  };
+  const std::string half(2048, 'a');
+  auto bytes = [](const std::string& field) {
+    return std::vector<uint8_t>(field.begin(), field.end());
+  };
+  core->OnPeerNamespace(
+      {bytes("test"), bytes(half), bytes(half)},
+      moq::fabric::Encoding::kMoqt18,
+      false
+  );
+  core->OnPeerNamespace({bytes("test"), bytes("fits")}, moq::fabric::Encoding::kMoqt18, false);
+
+  const TrackNamespace fits{{"test", "fits"}};
+  const TrackNamespace tooLong{{"test", half, half}};
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] { published = relay_->findNamespacePublisher(fits).has_value(); });
+    return published;
+  }));
+  verifyOnRelayExec([&] { EXPECT_FALSE(relay_->findNamespacePublisher(tooLong).has_value()); });
 }
 
 // A replaced publication's late objects and done do not reach moq-fabric under the
@@ -1104,6 +1198,28 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeMovesToTheNextPublisher) {
   EXPECT_TRUE(driveUntil([&] { return secondProbe->subscribed.load(); }));
   removeSession(first);
   removeSession(second);
+}
+
+// A peer subscribe that arrives before the core is armed reaches the relay once it is.
+TEST_P(MoQRelayTest, FabricPeerSubscribeBeforeArmReachesRelay) {
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
+  core->addRelay(relay_);
+  auto publisher = createMockSession();
+  auto probe = expectRelaySubscribe(*publisher);
+  doPublishNamespace(publisher, kTestNamespace);
+
+  core->onSubscribe(
+      std::vector<std::string>(kTestTrackName.trackNamespace.trackNamespace),
+      kTestTrackName.trackName,
+      1
+  );
+  core->arm();
+  EXPECT_TRUE(driveUntil([&] { return probe->subscribed.load(); }));
+  // The participants detach on the worker before their relays go.
+  core->disarm();
+  exec_->drive();
+  removeSession(publisher);
 }
 
 // Names published before the participant attaches are announced when the relay

@@ -2991,6 +2991,18 @@ TEST(ResolveConfig, FabricRejectsBadHostAndShortInterval) {
   EXPECT_THAT(result.error(), HasSubstr("check_interval_ms"));
 }
 
+TEST(ResolveConfig, FabricRejectsLongInterval) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.fabric.value()->check_interval_ms = kFabricMaxCheckIntervalMs + 1;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("check_interval_ms must be between"));
+
+  cfg.fabric.value()->check_interval_ms = kFabricMaxCheckIntervalMs;
+  EXPECT_TRUE(resolveConfig(cfg).hasValue());
+}
+
 TEST(ResolveConfig, FabricRejectsTwoSpellingsOfOnePeer) {
   FabricTlsFiles files;
   auto cfg = makeFabricConfig(files);

@@ -478,7 +478,7 @@ struct ParsedFabricConfig {
       std::optional<uint32_t>>
       object_ttl_ms;
   rfl::Description<
-      "How often a disconnected outbound peer is dialed again. Values below 2000 are rejected "
+      "How often a disconnected outbound peer is dialed again, from 2000 to 10000 "
       "(default: 5000).",
       std::optional<uint64_t>>
       check_interval_ms;
