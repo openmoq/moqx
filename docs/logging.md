@@ -101,6 +101,12 @@ Until the cross-project category derivation is normalized (tracked as a follow-u
 
 Coarse subtree mutes like `quic=WARN` work whenever the actual category starts with that prefix — they're the safest per-layer knob today.
 
+moq-fabric's own log lines go to the `moq-fabric` category, with the library's file and line. A `name=LEVEL` spec can make a category more verbose than its parent but not quieter, so quiet it with `:=`, which stops it inheriting the root's level:
+
+```bash
+--logging=moq-fabric:=WARN   # only moq-fabric's warnings and errors
+```
+
 **Discovering the actual category for a log line:** moqx's default handler uses folly's `GlogStyleFormatter`, which shows `file:line` but not the category name. A follow-up issue tracks adding a category-aware formatter option so operators can see categories at runtime.
 
 ## Severity ladder

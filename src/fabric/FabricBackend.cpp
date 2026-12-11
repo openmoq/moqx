@@ -8,6 +8,7 @@
 
 #include "MoqxRelay.h"
 #include "config/PeerEndpoint.h"
+#include "fabric/FabricLog.h"
 #include "relay/PlainRouteCodec.h"
 
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
@@ -135,6 +136,7 @@ moq::fabric::Config libraryConfig(const config::FabricConfig& config) {
   library.check_interval_ms = config.checkIntervalMs;
   library.init_queue_size = config.initQueueSize;
   library.debug = config.debug;
+  library.logger = makeFabricLibraryLogger();
   return library;
 }
 
