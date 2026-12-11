@@ -369,6 +369,10 @@ private:
     auto bytes = copyPayload(payload);
     if (!bytes) {
       XLOG(WARNING) << "moq-fabric dropped an object larger than 1MiB";
+      // A peer cannot get the object whole, so its subgroup ends with a reset rather than a gap.
+      if (!datagramObject) {
+        endSubgroup(header.group, header.subgroup, true);
+      }
       return folly::unit;
     }
     FabricObject object;
@@ -641,7 +645,7 @@ void FabricParticipant::releaseState() {
     tracksSub_.reset();
   }
   for (auto& [_, track] : tracks) {
-    if (!track.egressFromPublish && track.egress) {
+    if (track.egress) {
       track.egress->unsubscribe();
     }
   }
@@ -738,7 +742,9 @@ folly::coro::Task<void> FabricParticipant::publishPeerNamespace(moxygen::TrackNa
 
 folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackName ftn) {
   // A withdraw queued ahead of this task has already dropped the source.
-  if (auto* track = findTrack(ftn); !track || track->peerSources == 0 || track->injectAttempt) {
+  // A local PUBLISH holds the track. The relay would let this injection replace it.
+  if (auto* track = findTrack(ftn);
+      !track || track->peerSources == 0 || track->injectAttempt || track->egressFromPublish) {
     co_return;
   }
   const uint64_t attempt = nextId_++;
@@ -1213,13 +1219,18 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
 ) {
   const auto ftn = pub.fullTrackName;
   const auto requestID = pub.requestID;
-  const auto* existing = findTrack(ftn);
-  if (released_ || (existing && existing->injectAttempt)) {
+  auto* existing = findTrack(ftn);
+  if (released_) {
     return folly::makeUnexpected(moxygen::PublishError{
         requestID,
         moxygen::PublishErrorCode::INTERNAL_ERROR,
-        "moq-fabric track is published by a peer"
+        "moq-fabric participant detached"
     });
+  }
+  // The relay does not send the participant its own injection, so this PUBLISH replaced it.
+  // A stale injection result is still told apart by its attempt id.
+  if (existing && existing->injectAttempt) {
+    existing->injectAttempt = 0;
   }
   // The new egress must not continue a stream that the old egress left open.
   if (existing && existing->egressConsumer) {
@@ -1382,10 +1393,12 @@ void FabricParticipant::acceptEvent(
 }
 
 void FabricParticipant::openIngressSubgroup(IngressStream& stream) {
-  auto consumer = ingressConsumer(stream.ftn);
-  if (!consumer) {
+  // A paused track keeps the header, and reopenIngress opens it on resume.
+  const auto* track = findTrack(stream.ftn);
+  if (!track || !track->ingress || !track->pulled) {
     return;
   }
+  auto consumer = track->ingress;
   auto options = stream.options;
   if (stream.sawObject) {
     // The reopened stream starts mid-subgroup, so it names the subgroup itself.
