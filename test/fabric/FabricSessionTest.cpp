@@ -1,0 +1,220 @@
+/*
+ * Copyright (c) OpenMOQ contributors.
+ * This source code is licensed under the Apache 2.0 license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#include "fabric/FabricBackend.h"
+#include "fabric/FabricObject.h"
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace openmoq::moqx {
+namespace {
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+uint16_t ephemeralUdpPort() {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  EXPECT_GE(fd, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  EXPECT_EQ(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  socklen_t len = sizeof(addr);
+  EXPECT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  ::close(fd);
+  return ntohs(addr.sin_port);
+}
+
+bool waitFor(const std::function<bool()>& done) {
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (done()) {
+      return true;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  return false;
+}
+
+bool connected(moq::fabric::PeerManager& manager) {
+  for (const auto& peer : manager.Peers()) {
+    if (peer.status == moq::fabric::PeerLinkStatus::kConnected) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool connected(const FabricCore& core) {
+  auto status = core.status();
+  if (!status) {
+    return false;
+  }
+  for (const auto& peer : status->peers) {
+    if (peer.status == "connected") {
+      return true;
+    }
+  }
+  return false;
+}
+
+moq::fabric::Config libraryConfig(const config::FabricConfig& config) {
+  moq::fabric::Config library;
+  library.node_id = config.nodeId;
+  library.listen_port = config.listenPort;
+  library.tls_cert_filename = config.tls.certFile;
+  library.tls_key_filename = config.tls.keyFile;
+  return library;
+}
+
+// Decodes each peer stream and records the object ids it carries.
+class StreamRecorder : public moq::fabric::Delegate {
+public:
+  void OnPeerData(
+      uint64_t,
+      uint64_t,
+      bool isNewStream,
+      std::optional<uint64_t> streamId,
+      std::shared_ptr<const std::vector<uint8_t>> data
+  ) override {
+    const auto& bytes = *data;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!streamId) {
+      return;
+    }
+    if (isNewStream) {
+      readers_[*streamId] = std::make_unique<FabricStreamReader>(moxygen::kVersionDraft18);
+    }
+    auto it = readers_.find(*streamId);
+    if (it == readers_.end() || !it->second->ingest(bytes.data(), bytes.size(), false)) {
+      undecodable_ = true;
+      return;
+    }
+    for (const auto& event : it->second->take()) {
+      if (event.kind == FabricStreamReader::Event::Kind::Object) {
+        objects_[event.object.group].push_back(event.object.objectId);
+      }
+    }
+  }
+
+  bool undecodable() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return undecodable_;
+  }
+
+  bool hasGroup(const std::vector<uint64_t>& ids) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& [group, got] : objects_) {
+      if (got == ids) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+private:
+  mutable std::mutex mu_;
+  std::map<uint64_t, std::unique_ptr<FabricStreamReader>> readers_;
+  std::map<uint64_t, std::vector<uint64_t>> objects_;
+  bool undecodable_{false};
+};
+
+class FabricSessionTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    std::string tmpl = (fs::path(::testing::TempDir()) / "fabric-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(tmpl.data()), nullptr);
+    dir_ = tmpl;
+  }
+
+  void TearDown() override { fs::remove_all(dir_); }
+
+  // moq-fabric saves subscribe sequences next to the certificate, so each node
+  // has its own copy.
+  config::FabricConfig makeConfig(const std::string& nodeId, uint16_t port) const {
+    const auto dir = dir_ / nodeId;
+    fs::create_directory(dir);
+    fs::copy_file(fs::path(TEST_CERT_DIR) / "test_cert.pem", dir / "cert.pem");
+    fs::copy_file(fs::path(TEST_CERT_DIR) / "test_key.pem", dir / "key.pem");
+    config::FabricConfig config;
+    config.nodeId = nodeId;
+    config.listenPort = port;
+    config.tls.certFile = (dir / "cert.pem").string();
+    config.tls.keyFile = (dir / "key.pem").string();
+    return config;
+  }
+
+  fs::path dir_;
+};
+
+TEST_F(FabricSessionTest, SessionUpBeforeArmKeepsOneHeaderPerSubgroup) {
+  const uint16_t port = ephemeralUdpPort();
+  StreamRecorder recorder;
+  auto subscriber =
+      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
+  subscriber->SetDelegate(&recorder);
+
+  auto config = makeConfig("publisher", ephemeralUdpPort());
+  config.peers = {{"127.0.0.1", port, std::nullopt}};
+  auto core = std::make_shared<FabricCore>(config);
+  ASSERT_TRUE(waitFor([&] { return connected(*core) && connected(*subscriber); }));
+
+  core->arm();
+
+  const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"ns"}}, "track"};
+  core->announceTrack(ftn, 18);
+  moq::fabric::TrackName name;
+  name.name_space = {{'n', 's'}};
+  name.name = {'t', 'r', 'a', 'c', 'k'};
+  moq::fabric::SubscribeParams params;
+  params.priority = moxygen::kDefaultPriority;
+  params.forward = 1;
+  subscriber->Subscribe(name, params);
+
+  // Objects sent before the subscribe arrives are not delivered, so keep
+  // sending groups until one gets through.
+  uint64_t group = 0;
+  EXPECT_TRUE(waitFor([&] {
+    for (uint64_t id = 0; id < 3; ++id) {
+      FabricObject object;
+      object.group = group;
+      object.objectId = id;
+      object.priority = moxygen::kDefaultPriority;
+      object.lastInGroup = id == 2;
+      object.payload = {1, 2, 3};
+      core->sendObject(ftn, std::move(object));
+    }
+    ++group;
+    return recorder.undecodable() || recorder.hasGroup({0, 1, 2});
+  }));
+  EXPECT_FALSE(recorder.undecodable());
+
+  core->disarm();
+  subscriber->SetDelegate(nullptr);
+  // The listener closes first: moq-fabric 0.1.3 leaks an accepted session that
+  // its peer closes.
+  subscriber.reset();
+}
+
+} // namespace
+} // namespace openmoq::moqx
