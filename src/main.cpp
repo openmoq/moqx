@@ -19,6 +19,7 @@
 #include "admin/TrackMetricsHandler.h"
 #include "bpf/QuicReuseportSteering.h"
 #include "config/loader/ConfigInit.h"
+#include "fabric/FabricBackend.h"
 #include "logging/LogSetup.h"
 #include "logging/access/AccessLogSetup.h"
 #include "moqx/Version.h"
@@ -195,6 +196,13 @@ int main(int argc, char* argv[]) {
   SignalHandler signalHandler(&evb, accessLog);
 
   // === 4. Initialize resources ===
+  // Cluster or fabric, never both. moq-fabric starts with the peering backends, before the
+  // servers accept, so a failure to bind its UDP port exits without accepting MoQT sessions.
+  std::shared_ptr<FabricCore> fabricCore;
+  if (config.fabric) {
+    fabricCore = std::make_shared<FabricCore>(*config.fabric);
+  }
+
   quicReuseportSetEnabled(config.mvfstBpfSteering);
 
   // waitForAll: workers loop at exit until the EVB is idle, so a closing QUIC
@@ -219,7 +227,8 @@ int main(int argc, char* argv[]) {
         config.relayID,
         config.useRelayThread,
         config.useLocalForwarders,
-        config.cluster
+        config.cluster,
+        fabricCore
     );
   } catch (const std::exception& e) {
     // An unreadable upstream CA throws here, before any thread starts.
@@ -374,6 +383,12 @@ int main(int argc, char* argv[]) {
   // === 13. Clean up resources ===
   // Stop admin last — allows a final metrics scrape during drain.
   adminServer.stop();
+  // stop() already cleared the moq-fabric callback. Stop moq-fabric while the
+  // context still holds the backend, so a callback that already entered can finish
+  // and the peering threads join before the IO pool drains.
+  if (fabricCore) {
+    fabricCore->shutdown();
+  }
   reloader.reset();
 
   // Stop servers before joining the IO pool — stop() needs worker EVBs alive,
