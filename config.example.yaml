@@ -180,7 +180,7 @@ logging:                    # Logging configuration (optional)
 #       port: 33440
 #       metric: 150           # optional; used when greater than node_metric
 #   object_ttl_ms: 5000       # TTL attached when a subgroup stream finishes (default: 5000)
-#   check_interval_ms: 5000   # Redial interval for a lost peer, at least 2000 (default: 5000)
+#   check_interval_ms: 5000   # Redial interval for a lost peer, 2000 to 10000 (default: 5000)
 #   init_queue_size: 5000     # Not read by the current moq-fabric library (default: 5000)
 #   debug: false              # Log extra subscriber-node-set detail (default: false)
 
