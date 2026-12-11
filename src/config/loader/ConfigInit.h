@@ -37,10 +37,11 @@ folly::Expected<ResolvedConfig, int> handleConfigSubcommand(
 /// factory's words. Empty when every listener's stack is built.
 std::optional<std::string> checkListenerStacks(const Config& config, bool withMvfstr);
 
-/// Load, resolve, and (when strict) reject warnings. No printing, no exit.
-/// On failure returns the error lines: a single message for load/resolve
-/// failures, or a header followed by one entry per warning for the
-/// strict-warnings rule.
+/// Load, resolve, check that this build serves every listener's quic_stack
+/// (checkListenerStacks), and (when strict) reject warnings. No printing, no exit.
+/// On failure returns the error lines: a single message for load, resolve or
+/// listener stack failures, or a header followed by one entry per warning for
+/// the strict-warnings rule.
 folly::Expected<ResolvedConfig, std::vector<std::string>>
 loadAndResolveConfig(std::string_view configPath, bool strictConfig);
 

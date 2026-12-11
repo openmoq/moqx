@@ -658,7 +658,7 @@ target_link_libraries(moqx_config_loader PRIVATE
 target_link_libraries(moqx_config_loader PRIVATE moqx_warnings)
 
 if(MOQX_WITH_MVFSTR)
-  # The config subcommands refuse mvfstr listeners only in builds without the mvfstr stack.
+  # The config loader refuses mvfstr listeners only in builds without the mvfstr stack.
   target_compile_definitions(moqx_config_loader PRIVATE MOQX_WITH_MVFSTR=1)
 endif()
 

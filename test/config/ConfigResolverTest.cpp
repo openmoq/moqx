@@ -3538,7 +3538,6 @@ std::string mvfstrConfigYaml(
       socket:
         address: "::"
         port: 9668
-    endpoint: "/moq-relay"
     quic_stack: mvfstr
 )";
   yaml += tls;
@@ -3828,8 +3827,7 @@ std::string listenerYaml(
 ) {
   std::string yaml = "  " + std::string(name) +
                      ":\n    udp:\n      socket:\n        address: \"::\"\n" +
-                     "        port: " + std::to_string(port) + "\n" + std::string(kMvfstrRealTls) +
-                     "    endpoint: \"/moq-relay\"\n";
+                     "        port: " + std::to_string(port) + "\n" + std::string(kMvfstrRealTls);
   if (!stack.empty()) {
     yaml += "    quic_stack: " + std::string(stack) + "\n";
   }
@@ -3983,7 +3981,7 @@ TEST(ResolveConfig, MvfstrListenersWithDifferentWorkBudgetsWarn) {
   );
 }
 
-// The listener check of the config subcommands: in a build without the mvfstr stack, a listener
+// The config loader's listener check: in a build without the mvfstr stack, a listener
 // whose resolved quic_stack is mvfstr is refused with the server factory's message; in a build with
 // it, nothing is refused. mvfst, picoquic and proxygen_qmux listeners pass in both builds.
 TEST(ResolveConfig, CheckListenerStacksRefusesMvfstrOnlyWithoutTheMvfstrStack) {

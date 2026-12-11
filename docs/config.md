@@ -116,8 +116,8 @@ verification. This is incompatible with `quic_stack: picoquic` and
 **quic_stack: mvfstr** runs the listener on mvfstr (see
 [mvfstr Settings](#mvfstr-settings)) and needs a moqx built with
 `-DMOQX_WITH_MVFSTR=ON` ([BUILD.md](/BUILD.md#mvfstr-stack-optional)); a build
-without it rejects such a listener, at startup and in `validate-config`. The
-listener serves MOQT over native QUIC only, with the `moqt-*` ALPNs of its
+without it rejects the listener at startup, in `validate-config` and on reload.
+The listener serves MOQT over native QUIC only, with the `moqt-*` ALPNs of its
 `moqt_versions`: it has no HTTP/3 WebTransport, so WebTransport clients cannot
 connect to it. Its start line in the log says so. Its TLS needs a certificate
 and key, from `cert_file` and `key_file`; `insecure: true` and `pkcs12_file` are
@@ -135,7 +135,7 @@ including the Location Filter and fill fetch.
 **Duplicate listeners** (same address+port combination) are rejected.
 
 **WebTransport paths:** a listener accepts a WebTransport session on any path,
-on every QUIC stack. The services' [match rules](#matching-rules) route it.
+on mvfst and picoquic. The services' [match rules](#matching-rules) route it.
 The `endpoint` field is deprecated and ignored. Setting it is a warning.
 
 **WebTransport idle timeout (mvfst):** `mvfst.h3_txn_timeout_ms` (per listener
@@ -1275,15 +1275,15 @@ Tickets issued before the reload still resume while the certificate's subject na
 A PEM certificate that does not load, or a key that does not match it, leaves that listener on its
 current certificate, and the other listeners still reload. A PKCS#12 bundle is opened while the
 config file loads, so one that cannot be opened fails the whole reload: no listener gets a new
-certificate, and `POST` answers `400`. Picoquic listeners keep their startup certificate. Turning
-TLS on or off for a listener needs a restart.
+certificate, and `POST` answers `400`. Picoquic and mvfstr listeners keep their startup certificate.
+Turning TLS on or off for a listener needs a restart.
 
 When the file loads, the response lists each listener that started with TLS under `certificates`:
 
 | Field | Meaning |
 |---|---|
 | `listener` | Listener name. |
-| `status` | `applied`; `rejected`, when the listener keeps its current certificate; or `unsupported` for picoquic. |
+| `status` | `applied`; `rejected`, when the listener keeps its current certificate; or `unsupported` for picoquic and mvfstr. |
 | `fingerprint_sha256`, `expires_at` | The certificate the listener now serves: lowercase SHA-256 of the leaf DER, and its expiry in UTC. `null` when `unsupported`. |
 | `error` | Why the certificate was not applied, or `null`. It names no file path or key material. |
 

@@ -15,7 +15,7 @@ listeners:                    # Map keyed by listener name
       # --- PKCS#12 bundle (alternative to cert_file/key_file) ---
       # A single .p12/.pfx carrying the cert chain + private key. Decrypted in
       # memory; the key is never written to disk. Mutually exclusive with
-      # cert_file/key_file. Not yet supported on quic_stack: picoquic.
+      # cert_file/key_file. Not yet supported on quic_stack: picoquic or mvfstr.
       # pkcs12_file: /path/to/bundle.p12
       # pkcs12_password_file: /path/to/password.txt  # Preferred: keep the secret off the YAML
       # pkcs12_password_env: MOQX_PKCS12_PASSWORD    # Cloud-vault friendly: read the password from this env var
@@ -26,7 +26,7 @@ listeners:                    # Map keyed by listener name
       cc_algo: bbr2           # Congestion control (default: bbr); names differ per stack, see docs/config.md
       # max_data: 33554432    # Override connection flow control window for this listener
       # stateless_reset_secret_file: /etc/moqx/reset.key  # 64 hex digits (openssl rand -hex 32); clients notice a restart at their next packet
-    # mvfst:                  # mvfst transport tunables (optional; picoquic listeners ignore them)
+    # mvfst:                  # mvfst transport tunables (optional; picoquic listeners ignore them, mvfstr listeners warn and ignore them)
     #   adaptive_loss_time_threshold: true  # Raise the loss time threshold after spurious losses (default: false)
 
 service_defaults:

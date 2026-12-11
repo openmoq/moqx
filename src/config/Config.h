@@ -258,6 +258,7 @@ struct MvfstrConfig {
   // Unshared write segments shorter than this are copied into the pump's inline arena; at most
   // kMvfstrMaxInlineCopyThreshold.
   uint32_t inlineCopyThreshold{256};
+  bool operator==(const MvfstrConfig&) const = default;
 };
 
 struct ListenerConfig {

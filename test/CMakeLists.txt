@@ -243,17 +243,18 @@ moqx_add_gtest(moqx_logging_test
 # plain name; the picoquic run gets a _picoquic suffix and selects the stack
 # through MOQ_HARNESS_QUIC_STACK, which the Python harness and the shell tests
 # both read, and builds with the mvfstr stack (MOQX_WITH_MVFSTR) add an _mvfstr run the same
-# way. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
+# way, unless NO_MVFSTR is given: mvfstr listeners serve raw QUIC only, so a test of WebTransport
+# itself has no mvfstr run. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
 # that pins the clients through MOQ_HARNESS_MOQT_VERSION. All variants claim
 # the same ports from test/test_ports.sh, so a RESOURCE_LOCK keeps ctest from
 # running them at the same time.
 function(moqx_add_dual_stack_test name)
-  cmake_parse_arguments(ARG "" "" "COMMAND;ENVIRONMENT;MOQT_VERSIONS" ${ARGN})
+  cmake_parse_arguments(ARG "NO_MVFSTR" "" "COMMAND;ENVIRONMENT;MOQT_VERSIONS" ${ARGN})
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
   endif()
   set(stacks mvfst picoquic)
-  if(MOQX_WITH_MVFSTR)
+  if(MOQX_WITH_MVFSTR AND NOT ARG_NO_MVFSTR)
     list(APPEND stacks mvfstr)
   endif()
   foreach(version ${ARG_MOQT_VERSIONS})
@@ -325,9 +326,11 @@ moqx_add_dual_stack_test(listener_services
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+# WebTransport sessions route by authority and path.
 moqx_add_dual_stack_test(service_routing
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_service_routing.py $<TARGET_FILE:moqx>
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+  NO_MVFSTR
 )
 
 # QMUX is a TCP transport, not a QUIC stack, so this one sweeps drafts only.
@@ -371,7 +374,9 @@ add_test(
           $<BOOL:${MOQX_WITH_MVFSTR}>
 )
 # The script exits 77 when envsubst, which moqx-run.sh renders with, is not installed.
-set_tests_properties(moqx_run_mvfstr_knobs PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(
+  moqx_run_mvfstr_knobs PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT ${MOQX_TEST_TIMEOUT}
+)
 
 # The scenarios scripts/pgo/train.sh trains, mvfstr's only for a build with the stack: dry runs
 # on stand-in build directories, which start nothing.
@@ -379,6 +384,7 @@ add_test(
   NAME pgo_train_scenarios
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_pgo_train.sh
 )
+set_tests_properties(pgo_train_scenarios PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 moqx_add_dual_stack_test(admin_info_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_info.sh $<TARGET_FILE:moqx>
@@ -419,7 +425,6 @@ moqx_add_dual_stack_test(admin_cache_purge_concurrency_test
 # stack exports moqx_mvfstr_* series.
 moqx_add_dual_stack_test(relay_session_metrics
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_session_metrics.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 

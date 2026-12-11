@@ -194,7 +194,7 @@ MoqxMvfstrRelayServer::MoqxMvfstrRelayServer(
     : MoQMvfstrShardedServer(
           resolveCertPem(listenerCfg),
           resolveKeyPem(listenerCfg),
-          listenerCfg.endpoint,
+          std::string(kAnyEndpoint),
           listenerCfg.moqtVersions,
           mvfstrWorkerConfig(listenerCfg)
       ),
@@ -260,7 +260,7 @@ void MoqxMvfstrRelayServer::onNewSession(std::shared_ptr<MoQSession> clientSessi
 }
 
 void MoqxMvfstrRelayServer::terminateClientSession(std::shared_ptr<MoQSession> session) {
-  context_->onSessionEnd(listenerMatcher_, session);
+  context_->onSessionEnd(session);
   MoQMvfstrShardedServer::terminateClientSession(std::move(session));
 }
 

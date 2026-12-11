@@ -28,7 +28,7 @@ namespace openmoq::moqx {
 
 struct RelayServer {
   std::shared_ptr<moxygen::MoQServerBase> server;
-  // Null for picoquic and insecure listeners.
+  // Null for picoquic, mvfstr and insecure listeners.
   std::shared_ptr<tls::ReloadableCertManager> certificateManager;
 };
 
@@ -61,7 +61,7 @@ inline RelayServer makeRelayServer(
     if (mlogFactory) {
       server->setMLoggerFactory(std::move(mlogFactory));
     }
-    return server;
+    return {std::move(server), nullptr};
 #else
     throw std::runtime_error(
         "listener '" + listenerCfg.name +

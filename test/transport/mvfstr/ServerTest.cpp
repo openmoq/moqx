@@ -1120,7 +1120,7 @@ protected:
       yaml += "    tls:\n      insecure: false\n";
       yaml += "      cert_file: " + testFile("test_cert.pem") + "\n";
       yaml += "      key_file: " + testFile("test_key.pem") + "\n";
-      yaml += "    endpoint: \"/moq-relay\"\n    quic_stack: mvfstr\n";
+      yaml += "    quic_stack: mvfstr\n";
       yaml += "    mvfstr:\n      steering: cid\n" + mvfstrExtra;
     }
     yaml += R"(services:
@@ -1160,13 +1160,17 @@ protected:
         cfg.useLocalForwarders,
         cfg.cluster
     );
+    context_->installServiceViews(io_->getAllEventBases());
     registry_ = std::make_shared<stats::StatsRegistry>();
     if (harvestPeriod) {
       auto relay = std::make_shared<MoqxMvfstrRelayServer>(listener, context_, io_.get());
       relay->setStatsRegistry(registry_, *harvestPeriod);
       server_ = relay;
     } else {
-      server_ = makeRelayServer(listener, context_, io_.get(), registry_);
+      auto built = makeRelayServer(listener, context_, io_.get(), registry_);
+      // mvfstr listeners have no certificate reload.
+      EXPECT_EQ(built.certificateManager, nullptr);
+      server_ = std::move(built.server);
     }
     sharded_ = std::dynamic_pointer_cast<MoQMvfstrShardedServer>(server_);
     ASSERT_NE(sharded_, nullptr) << "makeRelayServer built no mvfstr server for quic_stack: mvfstr";
@@ -1179,7 +1183,7 @@ protected:
       ASSERT_EQ(other.quicStack, config::QuicStack::Mvfstr);
       other.address = folly::SocketAddress("::", 0);
       OtherListener o;
-      o.server = makeRelayServer(other, context_, io_.get(), registry_);
+      o.server = makeRelayServer(other, context_, io_.get(), registry_).server;
       o.sharded = std::dynamic_pointer_cast<MoQMvfstrShardedServer>(o.server);
       ASSERT_NE(o.sharded, nullptr) << "makeRelayServer built no mvfstr server for " << other.name;
       o.server->start(folly::SocketAddress{});

@@ -42,6 +42,7 @@ add_executable(mvfstr_link LinkTest.cpp)
 target_include_directories(mvfstr_link PRIVATE "${_crate}/include")
 target_link_libraries(mvfstr_link PRIVATE moqx_mvfstr moqx_warnings)
 add_test(NAME mvfstr_link COMMAND mvfstr_link)
+set_tests_properties(mvfstr_abi_drift_header mvfstr_link PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 # Cargo graph and lock checks. The ctest is the one that guards the build: the graph links a single
 # Roxygen runtime. mvfstr_lock_sync, a build target that neither `all` nor ctest runs, checks that
@@ -104,6 +105,10 @@ add_test(
     --crate "${_crate}" --cxx "${CMAKE_CXX_COMPILER}" --cc "${CMAKE_C_COMPILER}" --work
     "${CMAKE_CURRENT_BINARY_DIR}/abi-drift-work"
 )
+set_tests_properties(
+  mvfstr_single_roxygen mvfstr_abi_drift_rust_names mvfstr_abi_drift_work
+  PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT}
+)
 # On the Rust side, every swap of two adjacent fields of a record's mirror in src/ffi.rs fails the
 # crate's cargo check. That takes about a minute of cargo checks in a target directory of its own,
 # so it carries the ctest label mvfstr_timing, which a run on a shared machine can leave out
@@ -116,6 +121,7 @@ add_test(
     ${_cargo_args}
   WORKING_DIRECTORY "${_crate}"
 )
+# The minute of cargo checks is past moqx's usual 30 s limit.
 set_tests_properties(
   mvfstr_abi_drift_rust PROPERTIES RUN_SERIAL TRUE TIMEOUT 900 LABELS mvfstr_timing
 )
@@ -131,7 +137,7 @@ add_test(
     --cxx "${CMAKE_CXX_COMPILER}" --source "${PROJECT_SOURCE_DIR}" --rustc "${RUSTC}" --ar
     "${CMAKE_AR}" --nm "${CMAKE_NM}" --work "${CMAKE_CURRENT_BINARY_DIR}/pgo-cargo-env"
 )
-set_tests_properties(mvfstr_pgo_cargo_env PROPERTIES TIMEOUT 300)
+set_tests_properties(mvfstr_pgo_cargo_env PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 add_custom_target(
   mvfstr_lock_sync
   COMMAND ${_checks} roxygen-pin --lock "${_crate}/Cargo.lock" ${_roxygen_arg}
@@ -162,7 +168,7 @@ add_test(
     --target-dir "${MOQX_MVFSTR_CARGO_TARGET_DIR}" ${_cargo_args}
   WORKING_DIRECTORY "${_crate}"
 )
-set_tests_properties(mvfstr_cargo_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+set_tests_properties(mvfstr_cargo_test PROPERTIES RUN_SERIAL TRUE TIMEOUT ${MOQX_TEST_TIMEOUT})
 # The host's wall-clock test, which `cargo test` ignores: a wake from another thread must end the
 # host's blocked epoll wait within 1 s. It carries the ctest label mvfstr_timing.
 add_test(
@@ -174,7 +180,8 @@ add_test(
   WORKING_DIRECTORY "${_crate}"
 )
 set_tests_properties(
-  mvfstr_cargo_host_timing_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 600 LABELS mvfstr_timing
+  mvfstr_cargo_host_timing_test
+  PROPERTIES RUN_SERIAL TRUE TIMEOUT ${MOQX_TEST_TIMEOUT} LABELS mvfstr_timing
 )
 # The integration tests' wall-clock test, which `cargo test` ignores: the release hold must batch
 # connections within a real 1 ms hold. It carries the ctest label mvfstr_timing too.
@@ -187,7 +194,8 @@ add_test(
   WORKING_DIRECTORY "${_crate}"
 )
 set_tests_properties(
-  mvfstr_cargo_timing_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 600 LABELS mvfstr_timing
+  mvfstr_cargo_timing_test
+  PROPERTIES RUN_SERIAL TRUE TIMEOUT ${MOQX_TEST_TIMEOUT} LABELS mvfstr_timing
 )
 
 # Symbol checks of the archives: cargo's carries no unprefixed SSL_/EVP_/CRYPTO_ symbol, which would
@@ -219,6 +227,10 @@ add_test(
   NAME mvfstr_moqx_has_no_probes
   COMMAND ${_symbols} probes --nm "${CMAKE_NM}" --binary "$<TARGET_FILE:moqx>"
 )
+set_tests_properties(
+  mvfstr_symbols mvfstr_exports mvfstr_probe_exports mvfstr_moqx_has_no_probes
+  PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT}
+)
 
 # EventBase host: gtest on a real folly::EventBase, with the crate's test-only host probes
 # (HostProbe.h; the archive built with the cargo feature host-probe). The tests run one
@@ -235,18 +247,25 @@ set_target_properties(mvfstr_evb_host_test PROPERTIES MOQX_MVFSTR_HOST_PROBE ON)
 # The p99 lateness test bounds wall-clock timer lateness, and the wake test bounds how long a wake
 # from another thread takes to end the blocked epoll wait, so they carry the ctest label
 # mvfstr_timing, which a run on a shared machine can leave out (-LE mvfstr_timing).
-set(_evb_timing_tests MvfstrEvbHost.SleepUntilNeverFiresEarlyAndItsP99LatenessIsAtMost50us
-                      MvfstrEvbHost.WakeFromAnotherThreadEndsTheBlockedEpollWaitWithin1s
-)
-string(JOIN ":" _evb_timing ${_evb_timing_tests})
-set(_evb_props RUN_SERIAL TRUE TIMEOUT 600)
+set(_evb_lateness MvfstrEvbHost.SleepUntilNeverFiresEarlyAndItsP99LatenessIsAtMost50us)
+set(_evb_wake MvfstrEvbHost.WakeFromAnotherThreadEndsTheBlockedEpollWaitWithin1s)
+set(_evb_props RUN_SERIAL TRUE TIMEOUT ${MOQX_TEST_TIMEOUT})
+# The lateness test arms 100,000 timers of 300 us one after another, so it takes over 30 s.
 gtest_discover_tests(
   mvfstr_evb_host_test
-  TEST_FILTER ${_evb_timing}
+  TEST_FILTER ${_evb_lateness}
+  TEST_LIST mvfstr_evb_host_lateness_tests
+  PROPERTIES RUN_SERIAL TRUE TIMEOUT 600 LABELS mvfstr_timing
+)
+gtest_discover_tests(
+  mvfstr_evb_host_test
+  TEST_FILTER ${_evb_wake}
   TEST_LIST mvfstr_evb_host_timing_tests
   PROPERTIES ${_evb_props} LABELS mvfstr_timing
 )
-gtest_discover_tests(mvfstr_evb_host_test TEST_FILTER -${_evb_timing} PROPERTIES ${_evb_props})
+gtest_discover_tests(
+  mvfstr_evb_host_test TEST_FILTER -${_evb_lateness}:${_evb_wake} PROPERTIES ${_evb_props}
+)
 
 # WebTransport contract and byte-event diff: each case runs on QuicWtSession over an mvfst loopback
 # pair (the mvfst reference) and on MvfstrWtSession over mvfstr, with an mvfst client as the peer.
@@ -269,7 +288,7 @@ foreach(_wt_test IN ITEMS WtContractTest ByteEventDiffTest)
             moqx_warnings
   )
   set_target_properties(${_wt_target} PROPERTIES MOQX_MVFSTR_HOST_PROBE ON)
-  gtest_discover_tests(${_wt_target} PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+  gtest_discover_tests(${_wt_target} PROPERTIES RUN_SERIAL TRUE TIMEOUT ${MOQX_TEST_TIMEOUT})
 endforeach()
 
 # The sharded server and the relay's mvfstr listener. The relay tests start moxygen's moqtest_server
@@ -303,7 +322,7 @@ set(_server_timing_tests
     MvfstrRelayServerTest.WaitingPeaksStartEachHarvestWindowAfresh
 )
 string(JOIN ":" _server_timing ${_server_timing_tests})
-set(_server_props RUN_SERIAL TRUE TIMEOUT 300)
+set(_server_props RUN_SERIAL TRUE TIMEOUT ${MOQX_TEST_TIMEOUT})
 gtest_discover_tests(
   mvfstr_server_test
   TEST_FILTER ${_server_timing}
