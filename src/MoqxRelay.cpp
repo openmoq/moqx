@@ -28,7 +28,6 @@
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
 #include <moxygen/MoQVersions.h>
-#include <thread>
 
 #include "SafeTrackName.h"
 #include "relay/SessionConfined.h"
@@ -684,91 +683,15 @@ void MoqxRelay::doPublishNamespaceDone(
   }
 }
 
-namespace {
-
-// Run callbacks already queued on evb. A session evb in tests is driven by the
-// caller and is not looping; a background evb is.
-void drainEvb(folly::EventBase* evb) {
-  if (!evb) {
-    return;
-  }
-  if (evb->inRunningEventBaseThread()) {
-    evb->loopOnce();
-    return;
-  }
-  if (evb->isRunning()) {
-    evb->runInEventBaseThreadAndWait([] {});
-    return;
-  }
-  const auto loopThread = evb->getLoopThreadId();
-  if (loopThread == std::this_thread::get_id() || loopThread == std::thread::id{}) {
-    evb->loopOnce();
-    return;
-  }
-  evb->runInEventBaseThreadAndWait([] {});
-}
-
-} // namespace
-
 MoqxRelay::~MoqxRelay() {
+  // A fabric participant is detached on its worker before its relay is destroyed:
+  // FabricBackend::stop queues the detach, and shutdown drains the IO executors.
+  if (peeringFallback_) {
+    auto peering = FabricParticipant::fromSubscriber(peeringFallback_->subscriber);
+    XCHECK(!peering || peering->released())
+        << "MoqxRelay destroyed with an attached moq-fabric participant";
+  }
   releaseFabricPublications();
-  // The namespace tree, the tracks tree, and the peering fallback keep the
-  // fabric participant alive. Dropping its ingress filters posts deletes and
-  // subscriber resets onto other executors, and those resets hop back here.
-  // Drain them before this executor is destroyed.
-  std::vector<std::shared_ptr<FabricParticipant>> held;
-  auto collect = [&](const Participant& participant) {
-    auto peering = FabricParticipant::fromSubscriber(participant.subscriber);
-    if (!peering) {
-      return;
-    }
-    for (const auto& existing : held) {
-      if (existing == peering) {
-        return;
-      }
-    }
-    held.push_back(std::move(peering));
-  };
-  auto gather = [&] {
-    namespaceTree_.walkTree(
-        [&](std::string_view, const NamespaceNode& node) {
-          node.forEachSubscriber([&](const Participant& participant, const auto&) {
-            collect(participant);
-          });
-          node.forEachPublish([&](const std::string&, const Participant& participant) {
-            collect(participant);
-          });
-        },
-        [] {}
-    );
-    tracksTree_.forEachSubscriber(collect);
-    if (peeringFallback_) {
-      collect(*peeringFallback_);
-    }
-    for (auto& peering : held) {
-      peering->releaseState();
-    }
-    registry_.removeIf([](const SubscriptionRegistry::EntryView&) { return true; });
-    peeringFallback_.reset();
-    tracksTree_.clear();
-    namespaceTree_.clear();
-    // This thread's local forwarders. Dropping one can queue a reset on the
-    // subscriber's executor; that reset is drained below, while relayExec_ lives.
-    tlForwarders_.reset();
-  };
-  if (relayEvb_ && !relayEvb_->isInEventBaseThread()) {
-    relayEvb_->runInEventBaseThreadAndWait(std::move(gather));
-  } else {
-    gather();
-  }
-  tlForwarders_.reset();
-  if (relayEvb_) {
-    drainEvb(relayEvb_);
-  }
-  held.clear();
-  if (relayEvb_) {
-    drainEvb(relayEvb_);
-  }
 }
 
 void MoqxRelay::releaseFabricPublications() {

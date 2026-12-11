@@ -145,6 +145,10 @@ void MoQRelayTest::drainExecs(int rounds) {
 }
 
 void MoQRelayTest::TearDown() {
+  for (auto& teardown : teardowns_) {
+    teardown();
+  }
+  teardowns_.clear();
   // CrossExecFilter posts `delete this` to targetExec_, so an exec must outlive
   // the filters aimed at it. Drain before freeing relay state, and again after
   // the last release; ~fixture frees auxExecs_ then exec_ after that.
