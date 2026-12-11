@@ -127,8 +127,8 @@ public:
 
   void setStatsRegistry(std::shared_ptr<stats::StatsRegistry> registry);
 
-  // The local moq-fabric node, when this process selected that method and the
-  // runtime is still alive.
+  // The local moq-fabric node, when this process selected that method and it
+  // has not shut down.
   std::optional<fabric::FabricStatus> fabricStatus() const;
 
   // Runs the op on the moq-fabric backend. Cluster peering answers Unsupported.
