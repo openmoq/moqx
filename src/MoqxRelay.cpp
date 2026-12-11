@@ -453,10 +453,13 @@ std::vector<SessionId> MoqxRelay::findNamespacePublishers(const TrackNamespace& 
 
 namespace {
 // Ends a track whose publisher was replaced, for the subscribers it still has.
-void endReplacedTrack(const ForwarderRef& forwarder) {
+void endReplacedTrack(
+    const ForwarderRef& forwarder,
+    PublishDoneStatusCode code = PublishDoneStatusCode::SUBSCRIPTION_ENDED
+) {
   PublishDone done{
       RequestID(0),
-      PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+      code,
       0, // filled in by session
       "upstream disconnect"
   };
@@ -1008,7 +1011,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     // Null handle => previous publisher already terminated and onPublishDone() tore it down; skip.
     if (evicted.handle) {
       evicted.handle.post([](const auto& handle) { handle->unsubscribe(); });
-      endReplacedTrack(evicted.forwarder);
+      endReplacedTrack(evicted.forwarder, kPublisherReplaced);
     }
   }
 
@@ -1228,7 +1231,8 @@ void teardownLocalForwarderOnFailure(
     SessionId subscriberChannelId,
     std::optional<SessionId> relayChannelId,
     const std::shared_ptr<MoQForwarder>& subscriberLocalFwd = nullptr,
-    std::string publishDoneReason = {}
+    std::string publishDoneReason = {},
+    PublishDoneStatusCode publishDoneCode = PublishDoneStatusCode::INTERNAL_ERROR
 ) {
   if (publisherRef) {
     publisherRef.post([subscriberChannelId, relayChannelId](MoQForwarder& pf) {
@@ -1239,12 +1243,9 @@ void teardownLocalForwarderOnFailure(
     });
   }
   if (subscriberLocalFwd) {
-    subscriberLocalFwd->publishDone(PublishDone{
-        RequestID(0),
-        PublishDoneStatusCode::INTERNAL_ERROR,
-        0,
-        std::move(publishDoneReason)
-    });
+    subscriberLocalFwd->publishDone(
+        PublishDone{RequestID(0), publishDoneCode, 0, std::move(publishDoneReason)}
+    );
   }
 }
 
@@ -2401,6 +2402,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
         // A PUBLISH here raced a SUBSCRIBE from another thread.
         // TODO: join the publisher forwarder instead of failing the SUBSCRIBE.
         failure = "publisher forwarder already installed";
+        attach.doneCode = kPublisherReplaced;
       } else {
         publisherFwd = std::move(sr.firstSetup->publisherForwarder);
       }
@@ -2783,7 +2785,8 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
         localReg->channelId(),
         attach.ownsRelayChain ? std::optional(relayChannelId_) : std::nullopt,
         localFwd,
-        attach.error->error().reasonPhrase
+        attach.error->error().reasonPhrase,
+        attach.doneCode
     );
     // An active track's forwarder outlives its subscribers, so a failed pull has to end it.
     if (attach.active) {

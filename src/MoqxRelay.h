@@ -45,6 +45,10 @@ namespace openmoq::moqx {
 
 class CrossExecFilter;
 
+// PUBLISH_DONE status when a PUBLISH replaces a subscription's track. MoQT does not
+// register it, so clients treat it as INTERNAL_ERROR.
+inline constexpr auto kPublisherReplaced = static_cast<moxygen::PublishDoneStatusCode>(0x1EB014F3);
+
 // Visitor interface for relay state inspection.
 // MoqxRelay::dumpState() calls these methods while walking internal state.
 // Implement this to serialize state into any format without adding format
@@ -634,6 +638,8 @@ private:
     // Set when the subscriber shares publisherExec and joined the publisher forwarder.
     std::shared_ptr<moxygen::MoQForwarder::Subscriber> directPublisherSub;
     std::optional<SubscribeResult> error; // set => bail
+    // PUBLISH_DONE status for the subscriber's local forwarder when error is set.
+    moxygen::PublishDoneStatusCode doneCode{moxygen::PublishDoneStatusCode::INTERNAL_ERROR};
   };
 
   folly::coro::Task<PublisherAttachment> attachNewLocalForwarderOnRelayExec(

@@ -857,47 +857,78 @@ TEST_P(MoQRelayTest, FabricDetachUnpulls) {
   EXPECT_EQ(announcer->unsubscribed[0], kTestTrackName);
 }
 
-// A shorter local namespace ending leaves a subscribe that a longer one still serves.
-TEST_P(MoQRelayTest, FabricNamespaceDoneKeepsSubscribeUnderLongerNamespace) {
-  auto announcer = std::make_shared<RecordingAnnouncer>();
-  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
-  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
-  TrackNamespace inner = kTestNamespace;
-  inner.trackNamespace.push_back("inner");
-  const FullTrackName ftn{inner, "track"};
+namespace {
+// Shared, not stack: the relay can call the mocks during teardown, after the test body.
+struct RelaySubscribeProbe {
+  std::atomic<bool> subscribed{false};
+  std::atomic<bool> unsubscribed{false};
+  std::shared_ptr<TrackConsumer> consumer;
+};
 
-  auto outerSession = createMockSession();
-  auto innerSession = createMockSession();
-  // The relay can unsubscribe during teardown, after this body returns.
-  auto subscribed = std::make_shared<std::atomic<bool>>(false);
-  auto unsubscribed = std::make_shared<std::atomic<bool>>(false);
-  EXPECT_CALL(*innerSession, subscribe(_, _))
-      .WillOnce([subscribed, unsubscribed](SubscribeRequest sub, std::shared_ptr<TrackConsumer>) {
+std::shared_ptr<RelaySubscribeProbe> expectRelaySubscribe(MockMoQSession& session) {
+  auto probe = std::make_shared<RelaySubscribeProbe>();
+  EXPECT_CALL(session, subscribe(_, _))
+      .WillOnce([probe](SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) {
         SubscribeOk ok;
         ok.requestID = sub.requestID;
         ok.trackAlias = TrackAlias(0);
         ok.expires = std::chrono::milliseconds(0);
         ok.groupOrder = GroupOrder::OldestFirst;
         auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
-        ON_CALL(*handle, unsubscribe(_)).WillByDefault([unsubscribed](auto) {
-          *unsubscribed = true;
+        ON_CALL(*handle, unsubscribe(_)).WillByDefault([probe](auto) {
+          probe->unsubscribed = true;
         });
-        *subscribed = true;
+        probe->consumer = std::move(consumer);
+        probe->subscribed = true;
         return folly::coro::makeTask<Publisher::SubscribeResult>(
             std::static_pointer_cast<Publisher::SubscriptionHandle>(handle)
         );
       });
-  auto outerHandle = doPublishNamespace(outerSession, kTestNamespace);
-  doPublishNamespace(innerSession, inner);
-  peering->onSubscribe(ftn);
-  ASSERT_TRUE(driveUntil([&] { return subscribed->load(); }));
+  return probe;
+}
+} // namespace
 
-  outerHandle->publishNamespaceDone();
+// The participant keeps a relay subscribe through PUBLISH_NAMESPACE_DONE, as a session does.
+TEST_P(MoQRelayTest, FabricNamespaceDoneKeepsRelaySubscribe) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publisher = createMockSession();
+  auto probe = expectRelaySubscribe(*publisher);
+  auto nsHandle = doPublishNamespace(publisher, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return probe->subscribed.load(); }));
+
+  nsHandle->publishNamespaceDone();
   int turns = 0;
   driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
-  EXPECT_FALSE(unsubscribed->load());
-  removeSession(outerSession);
-  removeSession(innerSession);
+  EXPECT_FALSE(probe->unsubscribed.load());
+  removeSession(publisher);
+}
+
+// When the publisher ends the track, the participant subscribes again for its peers,
+// and the relay routes that to the publisher announced since.
+TEST_P(MoQRelayTest, FabricRelaySubscribeMovesToTheNextPublisher) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto first = createMockSession();
+  auto second = createMockSession();
+  auto firstProbe = expectRelaySubscribe(*first);
+  auto secondProbe = expectRelaySubscribe(*second);
+  auto firstNs = doPublishNamespace(first, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return firstProbe->subscribed.load(); }));
+
+  firstNs->publishNamespaceDone();
+  doPublishNamespace(second, kTestNamespace);
+  driveIfMultiThread();
+  firstProbe->consumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "done"}
+  );
+  EXPECT_TRUE(driveUntil([&] { return secondProbe->subscribed.load(); }));
+  removeSession(first);
+  removeSession(second);
 }
 
 // Names published before the participant attaches are announced when the relay

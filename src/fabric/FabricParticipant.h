@@ -217,8 +217,6 @@ private:
 
   void announceNamespace(const moxygen::TrackNamespace& ns, NamespaceState::AnnounceState reason);
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
-  // A local PUBLISH_NAMESPACE still covers ns.
-  bool coveredByLocalNamespace(const moxygen::TrackNamespace& ns) const;
   // Callbacks from an egress consumer. Each acts only while consumer is the track's current one.
   TrackState* currentEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
   void egressObject(
@@ -233,7 +231,11 @@ private:
       uint64_t subgroup,
       bool reset
   );
-  void egressDone(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
+  void egressDone(
+      const moxygen::FullTrackName& ftn,
+      const FabricEgressTrack* consumer,
+      moxygen::PublishDoneStatusCode code
+  );
   // The local PUBLISH of ftn ended. A replacement publish keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn);
   void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);
