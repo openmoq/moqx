@@ -544,15 +544,14 @@ folly::coro::Task<std::optional<fabric::FabricStatus>> FabricCore::status() cons
   local.nodeType = nodeTypeName(toLibrary(config_.nodeType));
   local.nodeMetric = config_.nodeMetric;
   local.listenPort = config_.listenPort;
-  co_return co_await runAsync<fabric::FabricStatus>(
-      [out = std::move(local)](moq::fabric::PeerManager& manager) mutable {
-        out.nodeId = moq::fabric::FormatNodeId(manager.LocalNodeId());
-        for (const auto& peer : manager.Peers()) {
-          out.peers.push_back(toPeerInfo(peer));
-        }
-        return std::move(out);
-      }
-  );
+  auto call = [out = std::move(local)](moq::fabric::PeerManager& manager) mutable {
+    out.nodeId = moq::fabric::FormatNodeId(manager.LocalNodeId());
+    for (const auto& peer : manager.Peers()) {
+      out.peers.push_back(toPeerInfo(peer));
+    }
+    return std::move(out);
+  };
+  co_return co_await runAsync<fabric::FabricStatus>(std::move(call));
 }
 
 folly::coro::Task<PeerAdminResult> FabricCore::execute(PeerAdminOp op) {
