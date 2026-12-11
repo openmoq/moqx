@@ -6,6 +6,7 @@
 
 #include "MoqxRelayContext.h"
 #include "MoqxRelaySession.h"
+#include "fabric/FabricBackend.h"
 #include "logging/access/MoQSessionAccessLog.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/AuthFilters.h"
@@ -39,10 +40,11 @@ MoqxRelayContext::MoqxRelayContext(
     const std::string& relayID,
     bool useRelayThread,
     bool useLocalForwarders,
-    std::optional<config::ClusterConfig> cluster
+    std::optional<config::ClusterConfig> cluster,
+    std::shared_ptr<FabricCore> fabric
 )
     : relayID_(relayID), cluster_(cluster), useRelayThread_(useRelayThread),
-      useLocalForwarders_(useLocalForwarders) {
+      useLocalForwarders_(useLocalForwarders), fabric_(std::move(fabric)) {
   for (const auto& [name, svc] : services) {
     // A throw here unwinds the services built so far; none has been started.
     try {
@@ -53,9 +55,19 @@ MoqxRelayContext::MoqxRelayContext(
     }
   }
 
+  if (fabric_) {
+    fabric_->arm();
+  }
+
   // Lets tests route on the constructing thread; the I/O threads get theirs from
   // installServiceViews().
   *tlServiceView_ = buildView(*services_.rlock());
+}
+
+MoqxRelayContext::~MoqxRelayContext() {
+  if (fabric_) {
+    fabric_->disarm();
+  }
 }
 
 std::vector<std::shared_ptr<MoQExtension>> MoqxRelayContext::makeServerExtensions() const {
@@ -180,9 +192,17 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
       MoqxRelay::kDefaultIdleTimeout,
       MoqxRelay::kDefaultActivityThreshold
   );
-  auto peering = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
-  relay->setPeering(peering.get());
-  relay->setReciprocalPeerHandler(peering->reciprocalMoqtPeerHandler());
+  std::unique_ptr<PeeringBackend> peering;
+  if (fabric_) {
+    fabric_->addRelay(relay);
+    peering = std::make_unique<FabricBackend>(relay, fabric_);
+    relay->setPeering(peering.get());
+  } else {
+    auto moqt = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
+    relay->setPeering(moqt.get());
+    relay->setReciprocalPeerHandler(moqt->reciprocalMoqtPeerHandler());
+    peering = std::move(moqt);
+  }
   return std::make_unique<ServiceEntry>(
       name,
       svc,
@@ -711,7 +731,9 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
         exec ? exec : static_cast<folly::Executor*>(workerEvb_),
         dumpOnOwner(service.relay, &rv)
     );
-    co_await reportPeers(*service.peering, service.upstreamList, visitor, rv);
+    if (!fabric_) {
+      co_await reportPeers(*service.peering, service.upstreamList, visitor, rv);
+    }
     visitor.onServiceEnd();
   }
   visitor.onRelayEnd();

@@ -1,1 +1,1 @@
-- A top-level [`fabric`](/docs/moq-fabric.md) block selects moq-fabric instead of MoQ Cluster. The block is loaded and validated, but no moq-fabric node starts yet. A config that sets `fabric` together with `cluster` or with a service upstream fails to load.
+- A top-level [`fabric`](/docs/moq-fabric.md) block selects moq-fabric instead of MoQ Cluster. A config that sets `fabric` together with `cluster` or with a service upstream fails to load.
