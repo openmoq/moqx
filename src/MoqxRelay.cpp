@@ -453,12 +453,12 @@ std::vector<SessionId> MoqxRelay::findNamespacePublishers(const TrackNamespace& 
 
 namespace {
 // Ends a track whose publisher was replaced, for the subscribers it still has.
-void endReplacedTrack(const ForwarderRef& forwarder) {
+void endReplacedTrack(const ForwarderRef& forwarder, std::string reason = "upstream disconnect") {
   PublishDone done{
       RequestID(0),
       PublishDoneStatusCode::SUBSCRIPTION_ENDED,
       0, // filled in by session
-      "upstream disconnect"
+      std::move(reason)
   };
   forwarder.post([done = std::move(done)](MoQForwarder& f) mutable {
     f.publishDone(std::move(done));
@@ -1008,7 +1008,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     // Null handle => previous publisher already terminated and onPublishDone() tore it down; skip.
     if (evicted.handle) {
       evicted.handle.post([](const auto& handle) { handle->unsubscribe(); });
-      endReplacedTrack(evicted.forwarder);
+      endReplacedTrack(evicted.forwarder, kPublisherReplacedReason);
     }
   }
 
@@ -2400,7 +2400,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       if (localRegistry().getIfReady(ftn)) {
         // A PUBLISH here raced a SUBSCRIBE from another thread.
         // TODO: join the publisher forwarder instead of failing the SUBSCRIBE.
-        failure = "publisher forwarder already installed";
+        failure = kPublisherReplacedReason;
       } else {
         publisherFwd = std::move(sr.firstSetup->publisherForwarder);
       }

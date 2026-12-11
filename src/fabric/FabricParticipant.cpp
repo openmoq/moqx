@@ -351,10 +351,10 @@ public:
     return send(header, std::move(payload), lastInGroup, true);
   }
 
-  folly::Expected<folly::Unit, moxygen::MoQPublishError> publishDone(moxygen::PublishDone
+  folly::Expected<folly::Unit, moxygen::MoQPublishError> publishDone(moxygen::PublishDone done
   ) override {
     if (auto owner = owner_.lock()) {
-      owner->egressDone(ftn_, this);
+      owner->egressDone(ftn_, this, done.reasonPhrase == kPublisherReplacedReason);
     }
     return folly::unit;
   }
@@ -1048,7 +1048,8 @@ void FabricParticipant::egressEnd(
 
 void FabricParticipant::egressDone(
     const moxygen::FullTrackName& ftn,
-    const FabricEgressTrack* consumer
+    const FabricEgressTrack* consumer,
+    bool replaced
 ) {
   auto* track = currentEgress(ftn, consumer);
   if (!track) {
@@ -1061,6 +1062,10 @@ void FabricParticipant::egressDone(
   // The local publisher ended the subscription, so there is nothing to unsubscribe.
   track->clearEgress();
   eraseIfIdle(ftn);
+  // The replacing PUBLISH travels the fabric instead.
+  if (!replaced) {
+    subscribeThroughRelay(ftn);
+  }
 }
 
 void FabricParticipant::announceNamespace(
@@ -1130,17 +1135,8 @@ void FabricParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trackNam
     if (!state || !std::exchange(state->donePending, false)) {
       return;
     }
+    // Relay subscribes stay until PUBLISH_DONE, as a session's do.
     owner->withdrawAnnouncedNamespace(ns);
-    std::vector<moxygen::FullTrackName> drop;
-    for (const auto& [ftn, track] : owner->tracks_) {
-      if (!track.egressFromPublish && track.egressConsumer && ftn.trackNamespace.startsWith(ns) &&
-          !owner->coveredByLocalNamespace(ftn.trackNamespace)) {
-        drop.push_back(ftn);
-      }
-    }
-    for (const auto& ftn : drop) {
-      owner->cancelRelaySubscribe(ftn);
-    }
   });
 }
 
@@ -1166,13 +1162,6 @@ void FabricParticipant::onLocalTrackDone(const moxygen::FullTrackName& ftn) {
     return;
   }
   withdrawAnnouncedNamespace(ftn.trackNamespace);
-}
-
-bool FabricParticipant::coveredByLocalNamespace(const moxygen::TrackNamespace& ns) const {
-  return std::any_of(namespaces_.begin(), namespaces_.end(), [&](const auto& entry) {
-    return entry.second.announce == NamespaceState::AnnounceState::ForSubscription &&
-           ns.startsWith(entry.first);
-  });
 }
 
 folly::coro::Task<moxygen::Publisher::SubscribeResult> FabricParticipant::subscribe(

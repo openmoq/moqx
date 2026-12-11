@@ -45,6 +45,10 @@ namespace openmoq::moqx {
 
 class CrossExecFilter;
 
+// PUBLISH_DONE reason phrase when a PUBLISH replaces a subscription's track. The fabric
+// participant reads it to tell a replacement from an ended track.
+inline constexpr char kPublisherReplacedReason[] = "publisher replaced";
+
 // Visitor interface for relay state inspection.
 // MoqxRelay::dumpState() calls these methods while walking internal state.
 // Implement this to serialize state into any format without adding format
