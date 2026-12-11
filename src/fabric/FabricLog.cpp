@@ -9,10 +9,10 @@
 #include <folly/logging/LogCategory.h>
 #include <folly/logging/LogMessage.h>
 #include <folly/logging/LoggerDB.h>
+#include <spdlog/details/null_mutex.h>
 #include <spdlog/sinks/base_sink.h>
 #include <spdlog/spdlog.h>
 
-#include <mutex>
 #include <string>
 
 namespace openmoq::moqx {
@@ -58,7 +58,9 @@ spdlog::level::level_enum toSpdlog(folly::LogLevel level) {
   return spdlog::level::critical;
 }
 
-class FollySink : public spdlog::sinks::base_sink<std::mutex> {
+// Lock-free: sink_it_ touches only the message and a fixed category, and folly
+// synchronizes its own handlers.
+class FollySink : public spdlog::sinks::base_sink<spdlog::details::null_mutex> {
 public:
   explicit FollySink(folly::LogCategory* category) : category_(category) {}
 
