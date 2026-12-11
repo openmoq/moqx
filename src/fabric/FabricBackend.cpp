@@ -16,7 +16,6 @@
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
 #include <algorithm>
-#include <unordered_set>
 #include <utility>
 
 namespace openmoq::moqx {
@@ -362,33 +361,6 @@ void FabricCore::postEndSubgroup(uint64_t hash, uint64_t group, uint64_t subgrou
   });
 }
 
-uint32_t encodingHolders(const std::map<uint8_t, uint32_t>& counts) {
-  uint32_t total = 0;
-  for (const auto& [encoding, count] : counts) {
-    (void)encoding;
-    total += count;
-  }
-  return total;
-}
-
-void retainEncoding(std::map<uint8_t, uint32_t>& counts, uint8_t encoding) {
-  if (!knownEncoding(encoding)) {
-    return;
-  }
-  ++counts[encoding];
-}
-
-bool releaseEncoding(std::map<uint8_t, uint32_t>& counts, uint8_t encoding) {
-  auto it = counts.find(encoding);
-  if (it == counts.end()) {
-    return counts.empty();
-  }
-  if (--it->second == 0) {
-    counts.erase(it);
-  }
-  return counts.empty();
-}
-
 void FabricCore::replayPeerState(
     const std::shared_ptr<FabricParticipant>& participant,
     PeerReplay replay
@@ -410,18 +382,10 @@ void FabricCore::replayPeerState(
 FabricCore::PeerReplay FabricCore::peerReplay() const {
   PeerReplay replay;
   for (const auto& ns : activePeerNamespaces_) {
-    auto held = peerNamespaceEncodings_.find(ns);
-    const uint32_t count =
-        held == peerNamespaceEncodings_.end() ? 0 : encodingHolders(held->second.counts);
-    for (uint32_t i = 0; i < count; ++i) {
-      replay.namespaces.push_back(ns);
-    }
+    replay.namespaces.insert(replay.namespaces.end(), peerNamespaces_.at(ns).count, ns);
   }
-  for (const auto& [ftn, hold] : peerTrackEncodings_) {
-    const uint32_t count = encodingHolders(hold.counts);
-    for (uint32_t i = 0; i < count; ++i) {
-      replay.tracks.push_back(ftn);
-    }
+  for (const auto& [ftn, source] : peerTracks_) {
+    replay.tracks.insert(replay.tracks.end(), source.count, ftn);
   }
   for (const auto& [hash, ftn] : peerSubs_) {
     (void)hash;
@@ -514,23 +478,11 @@ void FabricCore::armOnWorker() {
       return;
     }
     manager.SetDelegate(core.get());
-    // A session that connected before SetDelegate() raised no OnPeerUp. One that
-    // closed in between has already raised its OnPeerDown, so it is skipped.
-    auto connected = [&] {
-      std::unordered_set<uint64_t> sessions;
-      for (const auto& peer : manager.Peers()) {
-        if (peer.status == moq::fabric::PeerLinkStatus::kConnected && peer.session_id != 0) {
-          sessions.insert(peer.session_id);
-        }
-      }
-      return sessions;
-    };
-    const auto found = connected();
-    const auto open = connected();
+    // A session that connected before SetDelegate() raised no OnPeerUp.
     std::vector<uint64_t> up;
-    for (const auto sessionId : found) {
-      if (open.contains(sessionId)) {
-        up.push_back(sessionId);
+    for (const auto& peer : manager.Peers()) {
+      if (peer.status == moq::fabric::PeerLinkStatus::kConnected && peer.session_id != 0) {
+        up.push_back(peer.session_id);
       }
     }
     core->onWorker(core->controlExecutor(), [up = std::move(up)](FabricCore& core) {
@@ -707,25 +659,17 @@ std::vector<PeerLink> FabricCore::links() const {
 }
 
 std::optional<uint8_t> FabricCore::encodingForPeer(const moxygen::FullTrackName& ftn) const {
-  if (auto it = peerTrackEncodings_.find(ftn); it != peerTrackEncodings_.end()) {
-    if (it->second.counts.size() == 1) {
-      return it->second.counts.begin()->first;
+  if (auto it = peerTracks_.find(ftn); it != peerTracks_.end()) {
+    return it->second.encoding;
+  }
+  for (auto ns = ftn.trackNamespace;; ns.trackNamespace.pop_back()) {
+    if (auto it = peerNamespaces_.find(ns); it != peerNamespaces_.end()) {
+      return it->second.encoding;
     }
-    if (!it->second.counts.empty()) {
+    if (ns.trackNamespace.empty()) {
       return std::nullopt;
     }
   }
-  std::optional<uint8_t> found;
-  size_t best = 0;
-  for (const auto& [ns, hold] : peerNamespaceEncodings_) {
-    if (hold.counts.size() != 1 || !ftn.trackNamespace.startsWith(ns) ||
-        ns.trackNamespace.size() < best) {
-      continue;
-    }
-    best = ns.trackNamespace.size();
-    found = hold.counts.begin()->first;
-  }
-  return found;
 }
 
 void FabricCore::announceNamespace(const moxygen::TrackNamespace& ns) {
@@ -808,58 +752,53 @@ void FabricCore::withdrawTrack(const moxygen::FullTrackName& ftn) {
 
 void FabricCore::sendObject(const moxygen::FullTrackName& ftn, FabricObject object) {
   auto hash = hashTrack(ftn);
-  if (!hash) {
+  if (!hash || !armed_) {
     return;
   }
   std::optional<std::vector<uint8_t>> encoded;
   auto kind = moq::fabric::DataType::kDatagram;
   bool finish = false;
   bool resetStream = false;
-  {
-    if (!armed_) {
-      return;
+  if (object.datagram) {
+    encoded = encodeFabricDatagram(moqtTrackAlias(*hash, kFabricVersion), object, kFabricVersion);
+  } else {
+    StreamKey key{*hash, object.group, object.subgroup};
+    // No live session owns the previous stream. Keep encoding this subgroup
+    // as a new stream until one is actually open again.
+    if (restartStreams_ || peerSessions_.empty()) {
+      writers_.erase(key);
     }
-    if (object.datagram) {
-      encoded = encodeFabricDatagram(moqtTrackAlias(*hash, kFabricVersion), object, kFabricVersion);
+    auto it = writers_.find(key);
+    const bool start = it == writers_.end();
+    if (start) {
+      it = writers_
+               .emplace(
+                   key,
+                   std::make_unique<FabricSubgroupWriter>(
+                       moqtTrackAlias(*hash, kFabricVersion),
+                       kFabricVersion
+                   )
+               )
+               .first;
+    }
+    encoded = it->second->write(object, start);
+    if (!encoded) {
+      writers_.erase(it);
+      resetStream = !start;
+      if (!resetStream) {
+        XLOG(WARNING) << "moq-fabric dropped an object that could not be encoded";
+        return;
+      }
     } else {
-      StreamKey key{*hash, object.group, object.subgroup};
-      // No live session owns the previous stream. Keep encoding this subgroup
-      // as a new stream until one is actually open again.
-      if (restartStreams_ || peerSessions_.empty()) {
+      kind = start ? moq::fabric::DataType::kNewStream : moq::fabric::DataType::kExistingStream;
+      if (start && peerSessions_.empty()) {
         writers_.erase(key);
+      } else if (start) {
+        restartStreams_ = false;
       }
-      auto it = writers_.find(key);
-      const bool start = it == writers_.end();
-      if (start) {
-        it = writers_
-                 .emplace(
-                     key,
-                     std::make_unique<FabricSubgroupWriter>(
-                         moqtTrackAlias(*hash, kFabricVersion),
-                         kFabricVersion
-                     )
-                 )
-                 .first;
-      }
-      encoded = it->second->write(object, start);
-      if (!encoded) {
-        writers_.erase(it);
-        resetStream = !start;
-        if (!resetStream) {
-          XLOG(WARNING) << "moq-fabric dropped an object that could not be encoded";
-          return;
-        }
-      } else {
-        kind = start ? moq::fabric::DataType::kNewStream : moq::fabric::DataType::kExistingStream;
-        if (start && peerSessions_.empty()) {
-          writers_.erase(key);
-        } else if (start) {
-          restartStreams_ = false;
-        }
-        if (object.lastInGroup) {
-          writers_.erase(key);
-          finish = true;
-        }
+      if (object.lastInGroup) {
+        writers_.erase(key);
+        finish = true;
       }
     }
   }
@@ -899,14 +838,9 @@ void FabricCore::endSubgroup(
   if (!hash) {
     return;
   }
-  bool open = false;
-  {
-    open = writers_.erase(StreamKey{*hash, group, subgroup}) > 0;
+  if (writers_.erase(StreamKey{*hash, group, subgroup}) > 0) {
+    postEndSubgroup(*hash, group, subgroup, reset);
   }
-  if (!open) {
-    return;
-  }
-  postEndSubgroup(*hash, group, subgroup, reset);
 }
 
 void FabricCore::subscribeTrack(const moxygen::FullTrackName& ftn) {
@@ -915,29 +849,22 @@ void FabricCore::subscribeTrack(const moxygen::FullTrackName& ftn) {
     XLOG(WARNING) << "moq-fabric dropped a subscribe that exceeds name limits";
     return;
   }
-  const auto hash = moq::fabric::PeerManager::HashTrack(*name);
-  {
-    if (!armed_) {
-      return;
-    }
-    auto& pull = pulls_[hash];
-    const bool first = pull.holders == 0;
-    if (first) {
-      pull.ftn = ftn;
-    }
-    ++pull.holders;
-    if (!first) {
-      return;
-    }
-    moq::fabric::SubscribeParams params;
-    params.priority = moxygen::kDefaultPriority;
-    params.forward = 1;
-    params.delivery_timeout_ms = config_.objectTtlMs;
-    params.expires_ms = config_.objectTtlMs;
-    post([name = std::move(*name), params](moq::fabric::PeerManager& manager) {
-      manager.Subscribe(name, params);
-    });
+  if (!armed_) {
+    return;
   }
+  auto& pull = pulls_[moq::fabric::PeerManager::HashTrack(*name)];
+  if (pull.holders++ > 0) {
+    return;
+  }
+  pull.ftn = ftn;
+  moq::fabric::SubscribeParams params;
+  params.priority = moxygen::kDefaultPriority;
+  params.forward = 1;
+  params.delivery_timeout_ms = config_.objectTtlMs;
+  params.expires_ms = config_.objectTtlMs;
+  post([name = std::move(*name), params](moq::fabric::PeerManager& manager) {
+    manager.Subscribe(name, params);
+  });
 }
 
 void FabricCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
@@ -982,37 +909,34 @@ void FabricCore::handlePeerDown(std::uint64_t sessionId) {
     uint64_t streamId{0};
   };
   std::vector<OpenStream> open;
-  bool last = false;
-  {
-    if (sessionId == 0) {
-      // The dialer drops the connection before the id can be read. With one
-      // session, that was the only peer. With several, the other sessions are
-      // still named and keep their streams.
-      if (peerSessions_.size() <= 1) {
-        peerSessions_.clear();
-      }
-    } else {
-      peerSessions_.erase(sessionId);
+  if (sessionId == 0) {
+    // The dialer drops the connection before the id can be read. With one
+    // session, that was the only peer. With several, the other sessions are
+    // still named and keep their streams.
+    if (peerSessions_.size() <= 1) {
+      peerSessions_.clear();
     }
-    last = peerSessions_.empty();
-    if (last) {
-      // Every remaining subgroup belonged to a session that is gone. The next
-      // object on each one has to carry the subgroup header on a new stream.
-      restartStreams_ = true;
-      writers_.clear();
+  } else {
+    peerSessions_.erase(sessionId);
+  }
+  const bool last = peerSessions_.empty();
+  if (last) {
+    // Every remaining subgroup belonged to a session that is gone. The next
+    // object on each one has to carry the subgroup header on a new stream.
+    restartStreams_ = true;
+    writers_.clear();
+  }
+  for (auto it = readers_.begin(); it != readers_.end();) {
+    // A named session closes only its own streams. Stream ids are reused by
+    // the sessions that are still up. Session id 0 cannot be matched, so
+    // those streams stay until this node has no session left.
+    const bool drop = last || (sessionId != 0 && it->first.sessionId == sessionId);
+    if (!drop) {
+      ++it;
+      continue;
     }
-    for (auto it = readers_.begin(); it != readers_.end();) {
-      // A named session closes only its own streams. Stream ids are reused by
-      // the sessions that are still up. Session id 0 cannot be matched, so
-      // those streams stay until this node has no session left.
-      const bool drop = last || (sessionId != 0 && it->first.sessionId == sessionId);
-      if (!drop) {
-        ++it;
-        continue;
-      }
-      open.push_back(OpenStream{it->second.ftn, it->first.sessionId, it->first.streamId});
-      it = readers_.erase(it);
-    }
+    open.push_back(OpenStream{it->second.ftn, it->first.sessionId, it->first.streamId});
+    it = readers_.erase(it);
   }
   if (!open.empty()) {
     XLOG(INFO) << "moq-fabric closed " << open.size()
@@ -1093,24 +1017,18 @@ void FabricCore::OnPeerSubscribe(
 
 void FabricCore::onNamespace(std::vector<std::string> nameSpace, uint8_t encoding, bool withdrawn) {
   moxygen::TrackNamespace ns{std::move(nameSpace)};
-  {
-    if (withdrawn) {
-      auto held = peerNamespaceEncodings_.find(ns);
-      const bool gone =
-          held == peerNamespaceEncodings_.end() || releaseEncoding(held->second.counts, encoding);
-      if (held != peerNamespaceEncodings_.end() && gone) {
-        peerNamespaceEncodings_.erase(held);
-      }
-      if (gone) {
-        std::erase(activePeerNamespaces_, ns);
-      }
-    } else {
-      retainEncoding(peerNamespaceEncodings_[ns].counts, encoding);
-      if (std::find(activePeerNamespaces_.begin(), activePeerNamespaces_.end(), ns) ==
-          activePeerNamespaces_.end()) {
-        activePeerNamespaces_.push_back(ns);
-      }
+  if (withdrawn) {
+    auto it = peerNamespaces_.find(ns);
+    if (it != peerNamespaces_.end() && --it->second.count == 0) {
+      peerNamespaces_.erase(it);
+      std::erase(activePeerNamespaces_, ns);
     }
+  } else {
+    auto& source = peerNamespaces_[ns];
+    if (source.count++ == 0) {
+      activePeerNamespaces_.push_back(ns);
+    }
+    source.encoding = encoding;
   }
   dispatch([ns = std::move(ns), withdrawn](FabricParticipant& participant) {
     participant.onNamespace(ns, withdrawn);
@@ -1124,15 +1042,15 @@ void FabricCore::onTrack(
     bool withdrawn
 ) {
   moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
-  {
-    if (withdrawn) {
-      auto held = peerTrackEncodings_.find(ftn);
-      if (held != peerTrackEncodings_.end() && releaseEncoding(held->second.counts, encoding)) {
-        peerTrackEncodings_.erase(held);
-      }
-    } else {
-      retainEncoding(peerTrackEncodings_[ftn].counts, encoding);
+  if (withdrawn) {
+    auto it = peerTracks_.find(ftn);
+    if (it != peerTracks_.end() && --it->second.count == 0) {
+      peerTracks_.erase(it);
     }
+  } else {
+    auto& source = peerTracks_[ftn];
+    ++source.count;
+    source.encoding = encoding;
   }
   dispatch([ftn = std::move(ftn), withdrawn](FabricParticipant& participant) {
     participant.onTrack(ftn, withdrawn);
@@ -1147,13 +1065,11 @@ void FabricCore::onSubscribe(
   // forward=0 is still a subscriber. LAPS resumes a paused publisher for every
   // peer subscribe. Dropping forward=0 left PUBLISH_OK forward=false in place,
   // so the publisher never wrote the objects the peering session would send.
-  moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
-  {
-    if (!armed_) {
-      return;
-    }
-    peerSubs_[trackHash] = ftn;
+  if (!armed_) {
+    return;
   }
+  moxygen::FullTrackName ftn{moxygen::TrackNamespace{std::move(nameSpace)}, std::move(track)};
+  peerSubs_[trackHash] = ftn;
   dispatch([ftn](FabricParticipant& participant) { participant.onSubscribe(ftn); });
 }
 
@@ -1167,16 +1083,13 @@ void FabricCore::OnPeerUnsubscribe(std::uint64_t trackHash, bool subscribersRema
 }
 
 void FabricCore::handlePeerUnsubscribe(std::uint64_t trackHash) {
-  moxygen::FullTrackName ftn;
-  {
-    auto it = peerSubs_.find(trackHash);
-    if (it == peerSubs_.end()) {
-      return;
-    }
-    ftn = it->second;
-    peerSubs_.erase(it);
+  auto it = peerSubs_.find(trackHash);
+  if (it == peerSubs_.end()) {
+    return;
   }
-  dispatch([ftn](FabricParticipant& participant) { participant.onUnsubscribe(ftn); });
+  auto ftn = std::move(it->second);
+  peerSubs_.erase(it);
+  dispatch([&](FabricParticipant& participant) { participant.onUnsubscribe(ftn); });
 }
 
 void FabricCore::OnPeerData(
@@ -1251,7 +1164,7 @@ void FabricCore::handlePeerData(
 }
 
 void FabricCore::ingestStream(
-    std::map<ReaderKey, IngressReader>::iterator reader,
+    Readers::iterator reader,
     uint64_t sessionId,
     uint64_t streamId,
     std::shared_ptr<const std::vector<uint8_t>> data
