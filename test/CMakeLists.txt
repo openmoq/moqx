@@ -163,6 +163,7 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/ExecBoundTest.cpp
     relay/RouteCodecTest.cpp
     relay/SessionParticipantTest.cpp
+    fabric/FabricJsonTest.cpp
     fabric/FabricObjectTest.cpp
     fabric/FabricSessionTest.cpp
   LIBS
