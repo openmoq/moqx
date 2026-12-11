@@ -23,6 +23,7 @@
 #include <proxygen/lib/http/coro/client/HTTPCoroSessionPool.h>
 
 #include "admin/JsonWriter.h"
+#include "config/PeerEndpoint.h"
 
 #include "relay/SessionConfined.h"
 
@@ -177,11 +178,7 @@ proxygen::coro::HTTPClient::RequestHeaderMap jsonHeaders() {
 
 // The URL's host without the brackets of an IPv6 literal.
 std::string hostName(const proxygen::URL& url) {
-  auto host = url.getHost();
-  if (host.size() > 1 && host.front() == '[' && host.back() == ']') {
-    return host.substr(1, host.size() - 2);
-  }
-  return host;
+  return std::string(config::stripIpv6Brackets(url.getHost()));
 }
 
 bool retryable(uint16_t status) {

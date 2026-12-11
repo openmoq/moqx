@@ -252,8 +252,6 @@ public:
 
   void forEach(folly::FunctionRef<void(const EntryView&)> fn) const;
 
-  void forEachName(folly::FunctionRef<void(const moxygen::FullTrackName&)> fn) const;
-
 private:
   struct RelaySubscription {
     RelaySubscription(ForwarderRef f, std::shared_ptr<const ParticipantInfo> u, EntryEpoch e)

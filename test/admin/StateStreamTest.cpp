@@ -8,7 +8,10 @@
 
 #include <folly/json.h>
 
+#include <limits>
+
 #include "admin/JsonStateVisitors.h"
+#include "fabric/FabricJson.h"
 
 namespace openmoq::moqx::admin {
 
@@ -42,6 +45,8 @@ moxygen::FullTrackName ftn(std::vector<std::string> ns, std::string name) {
 // One walk, exercising every section and both nesting levels of the tree.
 void walk(RelayContextVisitor& v) {
   v.onRelayBegin("relay-1", 3);
+  v.onClusterPeering(true, 123);
+  v.onServicesBegin();
   RelayStateVisitor& rv = v.onServiceBegin("default");
 
   rv.onPeersBegin();
@@ -104,6 +109,8 @@ TEST(StateStreamTest, ReportsEveryUpstreamInAList) {
   ChunkedJsonWriter writer(sinkInto(out), 1);
   JsonRelayContextVisitor visitor(writer);
   visitor.onRelayBegin("mesh", 0);
+  visitor.onClusterPeering(true, 55);
+  visitor.onServicesBegin();
   visitor.onServiceBegin("live");
   visitor.onServiceUpstreams({{"moqt://a/", "connected"}, {"moqt://b/", "disconnected"}});
   visitor.onServiceEnd();
@@ -285,6 +292,39 @@ TEST(StateStreamTest, DeadSinkStopsReportingAlive) {
   EXPECT_TRUE(visitor.alive());
   walk(visitor);
   EXPECT_FALSE(visitor.alive());
+}
+
+// Without a hop ID, a cluster relay still lists its downstream peers. Only the
+// hop details of each namespace route are left out.
+TEST(StateStreamTest, NoHopIdKeepsPeersAndOmitsHopDetails) {
+  Collected out;
+  ChunkedJsonWriter w(sinkInto(out), 1);
+  JsonRelayContextVisitor visitor(w, /*includeHopDetails=*/false);
+  walk(visitor);
+  w.flush();
+  auto service = folly::parseJson(out.body())["services"]["default"];
+  EXPECT_EQ(service["downstream_peers"].size(), 2);
+  const auto& route = service["namespace_tree"]["children"]["test"]["routes"][0];
+  EXPECT_EQ(route["address"].asString(), "10.0.0.1:1");
+  EXPECT_EQ(route.count("hop_path"), 0);
+  EXPECT_EQ(route.count("cost"), 0);
+}
+
+// /state encodes a hop ID the way /fabric does, so the two peering objects match.
+TEST(StateStreamTest, HopIdAboveInt64MaxIsADecimalString) {
+  for (uint64_t hopID : {uint64_t{1001}, std::numeric_limits<uint64_t>::max()}) {
+    Collected out;
+    ChunkedJsonWriter w(sinkInto(out), 1);
+    JsonRelayContextVisitor visitor(w);
+    visitor.onRelayBegin("relay", 0);
+    visitor.onClusterPeering(true, hopID);
+    visitor.onServicesBegin();
+    visitor.onRelayEnd();
+    w.flush();
+    const auto stateHop = folly::parseJson(out.body())["peering"]["hop_id"];
+    const auto fabricHop = folly::parseJson(fabric::clusterPeeringJson(true, hopID))["hop_id"];
+    EXPECT_EQ(stateHop, fabricHop) << hopID;
+  }
 }
 
 } // namespace openmoq::moqx::admin

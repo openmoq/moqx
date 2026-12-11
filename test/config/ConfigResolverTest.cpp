@@ -14,9 +14,11 @@
 
 #include <folly/String.h>
 
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <variant>
 
 namespace openmoq::moqx::config {
@@ -1688,6 +1690,7 @@ TEST(ResolveConfig, ClusterAbsentEnablesWithRandomHopID) {
   ASSERT_TRUE(r1.hasValue());
   ASSERT_TRUE(r2.hasValue());
   ASSERT_TRUE(r1.value().config.cluster && r2.value().config.cluster);
+  EXPECT_FALSE(r1.value().config.fabric);
   EXPECT_NE(r1.value().config.cluster->hopID, 0);
   EXPECT_NE(r1.value().config.cluster->hopID, r2.value().config.cluster->hopID);
 }
@@ -2813,6 +2816,237 @@ TEST(ResolveConfig, ListFormListenersWarnDeprecated) {
       result.value().warnings,
       ::testing::Contains(HasSubstr("listeners: the list form is deprecated"))
   );
+}
+
+// Copies a checked-in fabric identity from test/config/fabric into a temp directory,
+// because git does not keep the key's 0600 mode.
+struct FabricTlsFiles {
+  std::filesystem::path dir;
+  std::string cert;
+  std::string key;
+
+  explicit FabricTlsFiles(std::string_view keyName = "key.pem") {
+    static int seq = 0;
+    dir = std::filesystem::temp_directory_path() /
+          ("moqx-fabric-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+           std::to_string(++seq));
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path source(FABRIC_TEST_DATA_DIR);
+    cert = (dir / "cert.pem").string();
+    key = (dir / "key.pem").string();
+    std::filesystem::copy_file(source / "cert.pem", cert);
+    std::filesystem::copy_file(source / keyName, key);
+    std::filesystem::permissions(
+        key,
+        std::filesystem::perms::owner_read,
+        std::filesystem::perm_options::replace
+    );
+  }
+
+  ~FabricTlsFiles() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  FabricTlsFiles(const FabricTlsFiles&) = delete;
+  FabricTlsFiles& operator=(const FabricTlsFiles&) = delete;
+};
+
+ParsedFabricPeerConfig makeFabricPeer(std::string host, uint16_t port) {
+  ParsedFabricPeerConfig peer;
+  peer.host = std::move(host);
+  peer.port = port;
+  return peer;
+}
+
+ParsedFabricConfig makeFabric(const FabricTlsFiles& files) {
+  ParsedFabricConfig fabric;
+  fabric.node_id = std::optional<std::string>{"edge-sea-1"};
+  fabric.node_type = ParsedFabricNodeType::make<"edge">();
+  fabric.node_metric = uint64_t{100};
+  fabric.listen_port = uint16_t{33434};
+  ParsedFabricTlsConfig tls;
+  tls.cert_file = files.cert;
+  tls.key_file = files.key;
+  fabric.tls = std::move(tls);
+  auto peer = makeFabricPeer("[2001:db8::10]", 33440);
+  peer.metric = std::optional<uint64_t>{150};
+  fabric.peers = std::optional<std::vector<ParsedFabricPeerConfig>>{
+      std::vector<ParsedFabricPeerConfig>{std::move(peer)}
+  };
+  return fabric;
+}
+
+ParsedConfig makeFabricConfig(const FabricTlsFiles& files) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.fabric = makeFabric(files);
+  return cfg;
+}
+
+void setFabricPeers(ParsedConfig& cfg, std::vector<ParsedFabricPeerConfig> peers) {
+  cfg.fabric.value()->peers = std::optional<std::vector<ParsedFabricPeerConfig>>{std::move(peers)};
+}
+
+TEST(ResolveConfig, FabricResolvesAndStripsIpv6Brackets) {
+  FabricTlsFiles files;
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.cluster);
+  ASSERT_TRUE(result.value().config.fabric);
+  const auto& fabric = *result.value().config.fabric;
+  EXPECT_EQ(fabric.nodeId, "edge-sea-1");
+  EXPECT_EQ(fabric.nodeType, FabricNodeType::Edge);
+  EXPECT_EQ(fabric.nodeMetric, 100u);
+  EXPECT_EQ(fabric.listenPort, 33434);
+  EXPECT_EQ(fabric.tls.certFile, files.cert);
+  EXPECT_EQ(fabric.tls.keyFile, files.key);
+  ASSERT_EQ(fabric.peers.size(), 1u);
+  EXPECT_EQ(fabric.peers[0].host, "2001:db8::10");
+  EXPECT_EQ(fabric.peers[0].port, 33440);
+  ASSERT_TRUE(fabric.peers[0].metric);
+  EXPECT_EQ(*fabric.peers[0].metric, 150u);
+  EXPECT_THAT(result.value().warnings, IsEmpty());
+}
+
+TEST(ResolveConfig, FabricDefaultsNodeIdToRelayId) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.relay_id = std::optional<std::string>{"relay-a"};
+  cfg.fabric.value()->node_id = std::nullopt;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.fabric->nodeId, "relay-a");
+}
+
+TEST(ResolveConfig, FabricRejectsClusterBlock) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.cluster = ParsedClusterConfig{};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("cluster and fabric are both set"));
+}
+
+TEST(ResolveConfig, FabricRejectsDisabledClusterBlock) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  ParsedClusterConfig cluster;
+  cluster.enabled = false;
+  cfg.cluster = cluster;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("cluster and fabric are both set"));
+}
+
+TEST(ResolveConfig, ClusterBlockSelectsCluster) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.cluster = ParsedClusterConfig{};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.cluster);
+  EXPECT_FALSE(result.value().config.fabric);
+}
+
+TEST(ResolveConfig, FabricRejectsServiceUpstream) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setServiceUpstream(cfg, makeUpstreamConfig());
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric cannot be combined with service upstreams"));
+  EXPECT_THAT(result.error(), HasSubstr("default"));
+}
+
+TEST(ResolveConfig, FabricRejectsEncryptedKey) {
+  FabricTlsFiles files("key-encrypted.pem");
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.tls: invalid certificate or private key"));
+}
+
+TEST(ResolveConfig, FabricRejectsKeyThatDoesNotMatchCertificate) {
+  FabricTlsFiles files("other-key.pem");
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.tls: invalid certificate or private key"));
+}
+
+TEST(ResolveConfig, FabricRejectsMissingCertificateFile) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.fabric.value()->tls.value().cert_file = (files.dir / "absent.pem").string();
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.tls.cert_file: failed to read"));
+}
+
+TEST(ResolveConfig, FabricRejectsBadHostAndShortInterval) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setFabricPeers(cfg, {makeFabricPeer("http://192.0.2.10/path", 33440)});
+  cfg.fabric.value()->check_interval_ms = uint64_t{1000};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("not an IP address or a hostname"));
+  EXPECT_THAT(result.error(), HasSubstr("check_interval_ms"));
+}
+
+TEST(ResolveConfig, FabricRejectsLongInterval) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.fabric.value()->check_interval_ms = kFabricMaxCheckIntervalMs + 1;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("check_interval_ms must be between"));
+
+  cfg.fabric.value()->check_interval_ms = kFabricMaxCheckIntervalMs;
+  EXPECT_TRUE(resolveConfig(cfg).hasValue());
+}
+
+TEST(ResolveConfig, FabricRejectsTwoSpellingsOfOnePeer) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setFabricPeers(
+      cfg,
+      {makeFabricPeer("2001:db8::10", 33440),
+       makeFabricPeer("[2001:DB8:0::10]", 33440),
+       makeFabricPeer("Relay-A.example.com", 33440),
+       makeFabricPeer("relay-a.example.com", 33440)}
+  );
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[1] duplicates 2001:db8::10:33440"));
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[3] duplicates relay-a.example.com:33440"));
+}
+
+TEST(ResolveConfig, FabricRejectsPeerThatIsThisNode) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setFabricPeers(
+      cfg,
+      {makeFabricPeer("127.0.0.2", 33434),
+       makeFabricPeer("::ffff:127.0.0.1", 33434),
+       makeFabricPeer("LOCALHOST", 33434),
+       makeFabricPeer("127.0.0.1", 33435)}
+  );
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[0] dials this node's own listen port"));
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[1] dials this node's own listen port"));
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[2] dials this node's own listen port"));
+  EXPECT_THAT(result.error(), Not(HasSubstr("fabric.peers[3]")));
+}
+
+TEST(ResolveConfig, FabricWarnsWhenKeyIsGroupReadable) {
+  FabricTlsFiles files;
+  std::filesystem::permissions(
+      files.key,
+      std::filesystem::perms::owner_read | std::filesystem::perms::group_read,
+      std::filesystem::perm_options::replace
+  );
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, ::testing::Contains(HasSubstr("0600")));
 }
 
 size_t countOccurrences(std::string_view haystack, std::string_view needle) {

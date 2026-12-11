@@ -102,6 +102,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelayActiveTrackTests.cpp
     MoqxRelayRendezvousTests.cpp
     MoqxRelayTestModes.cpp
+    fabric/FabricAnnounceTest.cpp
     MoqxTrackFilterTest.cpp
     MoqxNamespaceTooLargeTest.cpp
     MoqxRelayContextTest.cpp
@@ -163,6 +164,10 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/RouteCodecTest.cpp
     relay/ServiceDrainTest.cpp
     relay/SessionParticipantTest.cpp
+    fabric/FabricJsonTest.cpp
+    fabric/FabricObjectTest.cpp
+    fabric/FabricSessionTest.cpp
+    fabric/FabricLogTest.cpp
   LIBS
     moqx_core
     moqx_cache
@@ -178,6 +183,9 @@ moqx_add_gtest(moqx_relay_unit_test
     Folly::folly_io_async_scoped_event_base_thread
 )
 target_include_directories(moqx_relay_unit_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+set_source_files_properties(fabric/FabricSessionTest.cpp PROPERTIES
+  COMPILE_DEFINITIONS "TEST_CERT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
+)
 
 moqx_add_gtest(moqx_admin_stats_test
   SRCS
@@ -208,11 +216,15 @@ moqx_add_gtest(moqx_config_test
     config/ConfigResolverTest.cpp
     config/ConfigSerializerTest.cpp
     config/LoaderTest.cpp
+    config/PeerEndpointTest.cpp
     config/Pkcs12Test.cpp
   LIBS moqx_config_loader OpenSSL::Crypto moqx_test_main GTest::gmock
 )
 set_source_files_properties(config/LoaderTest.cpp PROPERTIES COMPILE_DEFINITIONS
   "CONFIG_EXAMPLE_PATH=\"${PROJECT_SOURCE_DIR}/config.example.yaml\";CONFIG_SCHEMA_PATH=\"${PROJECT_SOURCE_DIR}/config.schema.json\""
+)
+set_source_files_properties(config/ConfigResolverTest.cpp PROPERTIES COMPILE_DEFINITIONS
+  "FABRIC_TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/config/fabric\""
 )
 
 moqx_add_gtest(moqx_logging_test
@@ -230,91 +242,158 @@ moqx_add_gtest(moqx_logging_test
 # plain name; the picoquic run gets a _picoquic suffix and selects the stack
 # through MOQ_HARNESS_QUIC_STACK, which the Python harness and the shell tests
 # both read. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
-# that pins the clients through MOQ_HARNESS_MOQT_VERSION. All variants claim
-# the same ports from test/test_ports.sh, so a RESOURCE_LOCK keeps ctest from
-# running them at the same time.
+# that pins the clients through MOQ_HARNESS_MOQT_VERSION. PEERING lists the
+# interconnects to run the topology over: cluster (the default), fabric. Each
+# one after the first adds a _<peering> suffix.
+#
+# Without PORT_SLOTS, all variants claim the same ports from test/test_ports.sh,
+# so a RESOURCE_LOCK keeps ctest from running them at the same time. With it,
+# each variant gets its own block of the test's ports through
+# MOQ_HARNESS_PORT_SLOT, so the variants run in parallel.
 function(moqx_add_dual_stack_test name)
-  cmake_parse_arguments(ARG "" "" "COMMAND;ENVIRONMENT;MOQT_VERSIONS" ${ARGN})
+  cmake_parse_arguments(ARG "PORT_SLOTS" "TIMEOUT" "COMMAND;ENVIRONMENT;MOQT_VERSIONS;PEERING" ${ARGN})
+  if(NOT ARG_TIMEOUT)
+    set(ARG_TIMEOUT ${MOQX_TEST_TIMEOUT})
+  endif()
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
   endif()
-  foreach(version ${ARG_MOQT_VERSIONS})
-    foreach(stack mvfst picoquic)
-      set(test_name "${name}")
-      if(NOT version STREQUAL "16")
-        string(APPEND test_name "_d${version}")
-      endif()
-      if(NOT stack STREQUAL "mvfst")
-        string(APPEND test_name "_${stack}")
-      endif()
-      add_test(NAME ${test_name} COMMAND ${ARG_COMMAND})
-      set(test_env "MOQ_HARNESS_QUIC_STACK=${stack}" "MOQ_HARNESS_MOQT_VERSION=${version}")
-      if(ARG_ENVIRONMENT)
-        list(APPEND test_env ${ARG_ENVIRONMENT})
-      endif()
-      set_tests_properties(${test_name} PROPERTIES
-        ENVIRONMENT "${test_env}"
-        RESOURCE_LOCK "${name}_ports"
-        TIMEOUT ${MOQX_TEST_TIMEOUT}
-      )
+  if(NOT ARG_PEERING)
+    set(ARG_PEERING cluster)
+  endif()
+  list(GET ARG_PEERING 0 first_peering)
+  set(slot 0)
+  foreach(peering ${ARG_PEERING})
+    foreach(version ${ARG_MOQT_VERSIONS})
+      foreach(stack mvfst picoquic)
+        set(test_name "${name}")
+        if(NOT version STREQUAL "16")
+          string(APPEND test_name "_d${version}")
+        endif()
+        if(NOT stack STREQUAL "mvfst")
+          string(APPEND test_name "_${stack}")
+        endif()
+        if(NOT peering STREQUAL first_peering)
+          string(APPEND test_name "_${peering}")
+        endif()
+        add_test(NAME ${test_name} COMMAND ${ARG_COMMAND})
+        set(test_env
+          "MOQ_HARNESS_QUIC_STACK=${stack}"
+          "MOQ_HARNESS_MOQT_VERSION=${version}"
+          "MOQ_HARNESS_PEERING=${peering}"
+        )
+        if(ARG_ENVIRONMENT)
+          list(APPEND test_env ${ARG_ENVIRONMENT})
+        endif()
+        set(lock "${name}_ports")
+        if(ARG_PORT_SLOTS)
+          list(APPEND test_env "MOQ_HARNESS_PORT_SLOT=${slot}")
+          string(APPEND lock "_${slot}")
+          math(EXPR slot "${slot} + 1")
+        endif()
+        set_tests_properties(${test_name} PROPERTIES
+          ENVIRONMENT "${test_env}"
+          RESOURCE_LOCK "${lock}"
+          TIMEOUT ${ARG_TIMEOUT}
+        )
+      endforeach()
     endforeach()
   endforeach()
 endfunction()
 
 moqx_add_dual_stack_test(relay_chain
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_chain.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_hops_cycle
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_hops_cycle.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_pyramid
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_pyramid.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_goaway
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_goaway.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_cluster_diamond
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_cluster_diamond.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+# C notices that B died only after moq-fabric's 20s idle timeout.
+moqx_add_dual_stack_test(fabric_restart
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_restart.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 60
+  MOQT_VERSIONS 16 18 22
+  PEERING fabric
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(fabric_publisher_moves
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_publisher_moves.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING fabric
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(fabric_fanout
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_fanout.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING fabric
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_upstreams
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_upstreams.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_sighup
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_sighup.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_reopen_logs
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_reopen_logs.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(listener_services
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_listener_services.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(service_routing
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_service_routing.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -376,6 +455,7 @@ moqx_add_dual_stack_test(admin_config_reload_endpoint
 )
 moqx_add_dual_stack_test(admin_drain_endpoint
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_admin_drain.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )

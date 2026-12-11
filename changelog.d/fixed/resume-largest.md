@@ -1,0 +1,1 @@
+- A subscriber that resumes a paused subscription now gets the publisher's current Largest Object in its REQUEST_UPDATE_OK, so it can FETCH the objects published while it was paused.

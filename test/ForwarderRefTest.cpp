@@ -206,4 +206,22 @@ TEST(ForwarderRefTest, OwnedTrackHasNoExec) {
   EXPECT_EQ(ref.track().exec, nullptr);
 }
 
+// An id taken before the forwarder dies does not match a forwarder created after, even one that
+// the allocator would place at the same address.
+TEST(ForwarderRefTest, IdOutlivesItsForwarder) {
+  QueueExecutor owner;
+  auto fwd = makeForwarder();
+  auto ref = ForwarderRef::remote(fwd, folly::getKeepAliveToken(&owner));
+  auto id = ref.id();
+  EXPECT_TRUE(ref.refersTo(id));
+
+  fwd.reset();
+  ref = ForwarderRef();
+  std::vector<ForwarderRef> replacements;
+  for (int i = 0; i < 16; ++i) {
+    replacements.push_back(ForwarderRef::owned(makeForwarder()));
+    EXPECT_FALSE(replacements.back().refersTo(id));
+  }
+}
+
 } // namespace

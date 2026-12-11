@@ -350,6 +350,24 @@ add_library(moqx_warnings INTERFACE)
 target_compile_options(moqx_warnings INTERFACE
   -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 
+# --- moq-fabric ---
+# moq-fabric fetches its own picoquic unless a picoquic-core target exists, and
+# builds spdlog on an external fmt when fmt::fmt exists. Both come from the
+# moxygen install, so the binary carries one picoquic and one fmt.
+find_package(fmt CONFIG REQUIRED)
+find_package(picoquic CONFIG REQUIRED)
+add_library(picoquic-core ALIAS picoquic::picoquic-core)
+message(STATUS "moq-fabric: fmt ${fmt_VERSION} from ${fmt_DIR}, picoquic from ${picoquic_DIR}")
+CPMAddPackage(
+  NAME moq-fabric
+  GITHUB_REPOSITORY ${MOQ_FABRIC_REPOSITORY}
+  GIT_TAG ${MOQ_FABRIC_REV}
+  EXCLUDE_FROM_ALL YES
+  OPTIONS
+    "MOQ_FABRIC_BUILD_TESTS OFF"
+    "MOQ_FABRIC_BUILD_EXAMPLES OFF"
+)
+
 # --- Cache library (forked from moxygen) ---
 
 add_library(moqx_cache STATIC
@@ -444,12 +462,18 @@ add_library(moqx_core STATIC
   src/admin/ConnectionLogsHandler.cpp
   src/admin/DrainHandler.cpp
   src/admin/MetricsHandler.cpp
+  src/admin/FabricHandler.cpp
   src/admin/QLogCaptureHandler.cpp
   src/admin/ReopenLogsHandler.cpp
   src/admin/TrackMetricsHandler.cpp
   src/admin/StateHandler.cpp
   src/admin/StateResponse.cpp
   src/admin/ReloadHandler.cpp
+  src/fabric/FabricJson.cpp
+  src/fabric/FabricBackend.cpp
+  src/fabric/FabricLog.cpp
+  src/fabric/FabricParticipant.cpp
+  src/fabric/FabricObject.cpp
   src/stats/StatsRegistry.cpp
   src/stats/TrackStatsRegistry.cpp
   src/stats/MoQStatsCollector.cpp
@@ -501,6 +525,7 @@ target_link_libraries(moqx_core PUBLIC
   moqx_access_log_format
   moqx_cache
   moqx_hmac_key
+  moq::fabric
   moqx_config
   moxygen::moxygen_relay_moq_forwarder
   moxygen::moxygen_moq_relay_session
@@ -519,6 +544,7 @@ target_link_libraries(moqx_core PUBLIC
   # Workaround: wangle::wangle_acceptor_acceptor_core uses AsyncFdSocket from
   # FizzAcceptorHandshakeHelper but omits this dep from its cmake config.
   Folly::folly_io_async_fdsock_async_fd_socket
+  Folly::folly_synchronization_rcu
   moxygen::moxygen_moqclient
   OpenSSL::Crypto
   moqx_c4m
@@ -538,6 +564,7 @@ target_link_libraries(moqx_core PUBLIC moqx_version)
 
 add_library(moqx_config STATIC
   src/config/ConfigDiff.cpp
+  src/config/PeerEndpoint.cpp
 )
 
 target_include_directories(moqx_config
@@ -548,6 +575,8 @@ target_include_directories(moqx_config
 target_link_libraries(moqx_config PUBLIC
   Folly::folly_network_address
   Folly::folly_container_detail_f14_hash_detail
+  Folly::folly_conv
+  Folly::folly_string
 )
 
 target_link_libraries(moqx_config PRIVATE moqx_warnings)
@@ -578,11 +607,13 @@ target_link_libraries(moqx_config_loader PUBLIC
 
 # PKCS#12 transcode (Pkcs12.cpp) + OPENSSL_cleanse in ConfigResolver.cpp;
 # folly cert utils supplies OpenSSLCertUtils::pemEncode.
+# fizz loads the fabric certificate and key the way listeners do.
 # proxygen's URL parser checks OTLP endpoints.
 target_link_libraries(moqx_config_loader PRIVATE
   moqx_access_log_format
   OpenSSL::Crypto
   Folly::folly_ssl_openssl_cert_utils
+  fizz::fizz
   proxygen::proxygen_utils_parse_url
 )
 

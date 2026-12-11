@@ -22,7 +22,8 @@ public:
   virtual void forwardChanged(
       const moxygen::FullTrackName& ftn,
       const moxygen::MoQForwarder* source,
-      bool forward
+      bool forward,
+      moxygen::MoQForwarder::LargestPromise largest
   ) = 0;
   virtual void newGroupRequested(
       const moxygen::FullTrackName& ftn,

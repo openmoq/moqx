@@ -25,6 +25,15 @@ struct TrackRef {
   folly::Executor* exec{nullptr};
 };
 
+// Identifies a forwarder for a later refersTo(). Its allocation stays reserved, so another
+// forwarder cannot take the address, and the forwarder itself cannot be reached through it.
+class ForwarderId {
+private:
+  friend class ForwarderRef;
+  const moxygen::MoQForwarder* source_{nullptr};
+  std::weak_ptr<const void> pin_; // never locked
+};
+
 // A reference to a MoQForwarder that may be held on any thread.  Two modes, fixed
 // at construction:
 //
@@ -106,6 +115,17 @@ public:
   // forwarder is never touched. An event that is queued must hold a weak_ptr to its forwarder, so
   // that no other can have the address by the time it is compared.
   bool refersTo(const moxygen::MoQForwarder* forwarder) const { return source_ == forwarder; }
+  bool refersTo(const ForwarderId& other) const { return source_ == other.source_; }
+  ForwarderId id() const {
+    ForwarderId result;
+    result.source_ = source_;
+    if (strong_) {
+      result.pin_ = strong_;
+    } else {
+      result.pin_ = weak_;
+    }
+    return result;
+  }
 
   // Null unless this is an owned ref, where the caller owns the forwarder by
   // construction.  Refuses in remote mode so a relay-exec caller cannot reach a

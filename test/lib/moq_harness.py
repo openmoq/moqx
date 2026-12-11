@@ -71,8 +71,9 @@ STARTUP_TIMEOUT = 5.0
 # a hang it already diagnosed. The watchdog starts only after the drain, so a
 # relay's own wait is this plus its drain timeout (see _term_timeout).
 RELAY_TERM_TIMEOUT = 15.0
-# The block each test claims in test_ports.sh.
+# The block each ctest variant takes from its test's span in test_ports.sh.
 PORTS_PER_TEST = 10
+PORT_SLOTS = 20
 
 # urllib honours $http_proxy and does not exempt loopback, so a proxied dev box
 # or CI runner would send every admin call to the proxy and see it time out.
@@ -279,9 +280,11 @@ DEFAULT_DRAIN_TIMEOUT_MS = 1000 if _QUIC_STACK != "picoquic" else 0
 _DEFAULT_MATCH = '      - authority: {any: true}\n        path: {prefix: "/"}\n'
 
 
-def _tls_config(tmpdir: Path) -> tuple[str, str]:
-    if _QUIC_STACK != "picoquic":
-        return "", "    tls:\n      insecure: true\n"
+# MOQ_HARNESS_PEERING=fabric makes each upstream link a fabric peer that the downstream relay dials.
+_PEERING = os.environ.get("MOQ_HARNESS_PEERING", "cluster")
+
+
+def _harness_cert(tmpdir: Path) -> tuple[Path, Path]:
     cert = tmpdir / "harness-cert.pem"
     key = tmpdir / "harness-key.pem"
     if not cert.exists():
@@ -308,6 +311,13 @@ def _tls_config(tmpdir: Path) -> tuple[str, str]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+    return cert, key
+
+
+def _tls_config(tmpdir: Path) -> tuple[str, str]:
+    if _QUIC_STACK != "picoquic":
+        return "", "    tls:\n      insecure: true\n"
+    cert, key = _harness_cert(tmpdir)
     return (
         "    quic_stack: picoquic\n",
         f'    tls:\n      insecure: false\n      cert_file: "{cert}"\n      key_file: "{key}"\n',
@@ -332,6 +342,25 @@ _CONFIG_UPSTREAMS_ENTRY = Template(
         idle_timeout_ms: 60000
         relay_cost: $relay_cost
 """
+)
+
+# Fabric binds the admin port number on UDP. The admin server holds it only on TCP.
+_CONFIG_FABRIC = Template(
+    """\
+fabric:
+  listen_port: $port
+  check_interval_ms: 2000
+  tls:
+    cert_file: "$cert"
+    key_file: "$key"
+"""
+)
+
+_CONFIG_FABRIC_PEER = Template(
+    """\
+    - host: "127.0.0.1"
+      port: $port
+$metric_line"""
 )
 
 _CONFIG_ADMIN = Template(
@@ -514,7 +543,7 @@ class Actor:
 
 
 class Harness:
-    def __init__(self, binary, moqbin, base_port, tmpdir, relay_log_args):
+    def __init__(self, binary, moqbin, base_port, tmpdir, relay_log_args, peering):
         self.binary = binary
         self.moqbin = moqbin
         self.base_port = base_port
@@ -534,6 +563,9 @@ class Harness:
                 "MOQT_CLIENT_VERSION is not declared in test/test_versions.sh"
             )
         self.quic_stack = _QUIC_STACK
+        if peering not in ("cluster", "fabric"):
+            raise HarnessError(f"MOQ_HARNESS_PEERING={peering}: want cluster or fabric")
+        self.fabric = peering == "fabric"
         # picoquic does not report acks, so a relay closes a session with no open
         # requests without waiting for the client to receive its GOAWAY.
         self.goaway_reaches_idle = self.quic_stack != "picoquic"
@@ -594,7 +626,8 @@ class Harness:
         """Declare a relay.
 
         - upstream: writes the single-upstream form; upstreams: writes a list.
-          An `upstreams` entry is a relay name, or (name, relay_cost).
+          An `upstreams` entry is a relay name, or (name, relay_cost). Under
+          fabric the number is the peer's session metric.
         - listeners: listener names. Default: one, named after the relay.
         - Peers, and actors without a listener, connect to the first listener.
         - Extra listeners take the ports after the admin port.
@@ -762,10 +795,10 @@ class Harness:
 
         parts.append("services:\n")
         parts.append(service("default", relay.service_listeners))
-        if relay.upstream:
+        if relay.upstream and not self.fabric:
             upstream = self.relay_of(f"relay {relay.name}", relay.upstream)
             parts.append(_CONFIG_UPSTREAM.substitute(port=upstream.listen))
-        elif relay.upstreams:
+        elif relay.upstreams and not self.fabric:
             parts.append("    upstreams:\n")
             for link in relay.upstreams:
                 name, cost = link if isinstance(link, tuple) else (link, 1)
@@ -777,6 +810,23 @@ class Harness:
                 )
         for name, listeners in relay.extra_services.items():
             parts.append(service(name, listeners))
+        if self.fabric:
+            cert, key = _harness_cert(self.tmpdir)
+            parts.append(
+                _CONFIG_FABRIC.substitute(port=relay.admin, cert=cert, key=key)
+            )
+            links = self._links(relay)
+            if links:
+                parts.append("  peers:\n")
+            for link in relay.upstreams or links:
+                name, metric = link if isinstance(link, tuple) else (link, None)
+                peer = self.relay_of(f"relay {relay.name}", name)
+                metric_line = f"      metric: {metric}\n" if metric else ""
+                parts.append(
+                    _CONFIG_FABRIC_PEER.substitute(
+                        port=peer.admin, metric_line=metric_line
+                    )
+                )
         parts.append(_CONFIG_ADMIN.substitute(port=relay.admin))
         parts.append(
             _CONFIG_ACCESS_LOG.substitute(
@@ -796,6 +846,8 @@ class Harness:
                 (port, socket.SOCK_DGRAM, "udp") for port in relay.listeners.values()
             ]
             checks.append((relay.admin, socket.SOCK_STREAM, "tcp"))
+            if self.fabric:
+                checks.append((relay.admin, socket.SOCK_DGRAM, "udp"))
             for port, socktype, kind in checks:
                 if not _port_free(port, socktype):
                     print(
@@ -861,7 +913,10 @@ class Harness:
 
         for relay in self.relays.values():
             expected = self._expected_peers(relay.name)
-            if expected:
+            if self.fabric:
+                self.wait_fabric_peers(relay.name, "dialed", len(self._links(relay)))
+                self.wait_fabric_peers(relay.name, "accepted", expected)
+            elif expected:
                 self.wait_sessions_atleast(relay.name, expected)
                 # A peer's session counts at connect; it joins downstream_peers
                 # only once its namespace subscription completes.
@@ -1172,6 +1227,18 @@ class Harness:
                 self._dump_relay_log(name)
         return elapsed
 
+    def relay_restart(self, name):
+        """Start a killed or stopped relay again with its config, and wait until it is ready."""
+        relay = self.relay_of("relay_restart", name)
+        if not (relay.killed or relay.stopped):
+            raise HarnessError(f"relay_restart: relay {name} is still running")
+        argv = [str(self.binary), f"--config={relay.config_path}"]
+        argv += self.relay_log_args
+        with open(relay.log_path, "ab") as log:
+            relay.proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
+        relay.killed = relay.stopped = False
+        self.wait_relay_ready(name)
+
     def relay_signal(self, name, signum):
         """Send a running relay <signum>. Asserts nothing: assert on what follows."""
         relay = self.relay_of("relay_signal", name)
@@ -1183,12 +1250,16 @@ class Harness:
             raise HarnessError(f"relay_signal: relay {name} is not running")
         relay.proc.send_signal(signum)
 
-    def expect_admin_post(self, name, path, want=200):
-        """POST an empty body to an admin endpoint and expect HTTP status <want>."""
+    def expect_admin_post(self, name, path, want=200, body=None):
+        """POST `body` as JSON (default: empty) to an admin endpoint and expect HTTP status <want>."""
         relay = self.relay_of("expect_admin_post", name)
         request = urllib.request.Request(
-            f"http://localhost:{relay.admin}/{path}", data=b"", method="POST"
+            f"http://localhost:{relay.admin}/{path}",
+            data=b"" if body is None else json.dumps(body).encode("utf-8"),
+            method="POST",
         )
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
         try:
             with _OPENER.open(request, timeout=ADMIN_TIMEOUT) as response:
                 got = response.status
@@ -1305,6 +1376,21 @@ class Harness:
         else:
             self._pass(f"[{actor.name}] received nothing")
 
+    def received_count(self, actor):
+        return len(_data_lines(_lines(actor.out_path)))
+
+    def wait_received(self, actor, want):
+        """Wait until `actor` has received at least `want` data lines."""
+        got = 0
+        for _ in _until(READY_TIMEOUT):
+            got = self.received_count(actor)
+            if got >= want:
+                self._pass(f"[{actor.name}] received {got} (want {want})")
+                return
+        self._fail(f"[{actor.name}] received {got}, want {want}")
+        self._dump_publishers(actor.ns)
+        self._dump_relay_log(actor.relay)
+
     def expect_exited(self, actor):
         if actor.exited is None:
             raise HarnessError(f"expect_exited: '{actor.name}' was not waited on")
@@ -1401,6 +1487,72 @@ class Harness:
         self._dump_relay_log(name)
         raise HarnessError(f"relay {name}: downstream_peers={got}, want {want}")
 
+    def _fabric_peers(self, name, origin):
+        """Connected fabric sessions of that origin, or None if /fabric failed."""
+        body = self._admin(name, "fabric")
+        try:
+            peers = json.loads(body).get("peers") if body is not None else None
+        except ValueError:
+            return None
+        if not isinstance(peers, list):
+            return None
+        return [
+            p
+            for p in peers
+            if p.get("origin") == origin and p.get("status") == "connected"
+        ]
+
+    def wait_fabric_peers(self, name, origin, want, timeout=READY_TIMEOUT):
+        self.relay_of("wait_fabric_peers", name)
+        got = None
+        for _ in _until(timeout):
+            peers = self._fabric_peers(name, origin)
+            got = None if peers is None else len(peers)
+            if got == want:
+                return
+        self._dump_relay_log(name)
+        raise HarnessError(
+            f"relay {name}: {origin} fabric peers={got}, want {want} after {timeout:g}s"
+        )
+
+    def _fabric_peer_field(self, name, contact, field):
+        """`field` of relay `name`'s connected session with `contact`, or None."""
+        body = self._admin(name, "fabric")
+        try:
+            peers = json.loads(body).get("peers") if body is not None else None
+        except ValueError:
+            return None
+        for peer in peers if isinstance(peers, list) else []:
+            if peer.get("contact") == contact and peer.get("status") == "connected":
+                return peer.get(field)
+        return None
+
+    def expect_fabric_peer_field(self, name, contact, field, op, want):
+        self.relay_of("expect_fabric_peer_field", name)
+        got = self._fabric_peer_field(name, contact, field)
+        label = f"[{name} /fabric] peer {contact} {field}={got}"
+        if got is not None and _cmp(got, op, want):
+            self._pass(f"{label} ({op} {want})")
+        else:
+            self._fail(f"{label}, want {op} {want}")
+
+    def wait_fabric_peer_field(self, name, contact, field, op, want):
+        self.relay_of("wait_fabric_peer_field", name)
+        got = None
+        for _ in _until(READY_TIMEOUT):
+            got = self._fabric_peer_field(name, contact, field)
+            if got is not None and _cmp(got, op, want):
+                self._pass(
+                    f"[{name} /fabric] peer {contact} {field}={got} ({op} {want})"
+                )
+                return
+        self._fail(f"[{name} /fabric] peer {contact} {field}={got}, want {op} {want}")
+        self._dump_relay_log(name)
+
+    def peer_sessions(self, count):
+        """Fabric peers are not MoQ sessions, so they add none."""
+        return 0 if self.fabric else count
+
     def expect_no_subscription(self, name, ns, track):
         state, service = self._fetch_state("expect_no_subscription", name)
         if state is None:
@@ -1411,6 +1563,20 @@ class Harness:
             self._pass(f"[{name} /state] no subscription to {ns}/{track}")
 
     def expect_peer_count(self, name, op, want):
+        if self.fabric:
+            self.relay_of("expect_peer_count", name)
+            peers = self._fabric_peers(name, "accepted")
+            if peers is None:
+                self._fail(f"[{name} /fabric] peers missing or malformed")
+            elif _cmp(len(peers), op, want):
+                self._pass(
+                    f"[{name} /fabric] accepted peers={len(peers)} ({op} {want})"
+                )
+            else:
+                self._fail(
+                    f"[{name} /fabric] accepted peers={len(peers)}, want {op} {want}"
+                )
+            return
         state, service = self._fetch_state("expect_peer_count", name)
         if state is None:
             return
@@ -1466,6 +1632,17 @@ class Harness:
 
     def expect_upstream_state(self, name, want, index=None):
         """`index` selects an entry of an `upstreams` list."""
+        if self.fabric:
+            relay = self.relay_of("expect_upstream_state", name)
+            links = self._links(relay)
+            want_up = len(links) if index is None else 1
+            peers = self._fabric_peers(name, "dialed")
+            got = "connected" if peers is not None and len(peers) >= want_up else "none"
+            if got == want:
+                self._pass(f"[{name} /fabric] dialed peers {got}")
+            else:
+                self._fail(f"[{name} /fabric] dialed peers {got}, want {want}")
+            return
         state, service = self._fetch_state("expect_upstream_state", name)
         if state is None:
             return
@@ -1618,7 +1795,9 @@ class Harness:
         path = self.access_log_path(relay.name)
         lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
         if not lines:
-            self._fail(f"[{relay.name}] access log is empty or missing")
+            # A fabric peer is not a MoQ session, so a relay without clients logs none.
+            if not self.fabric:
+                self._fail(f"[{relay.name}] access log is empty or missing")
             return
         expected = f"pop={relay.name}"
         wrong = [line for line in lines if line.split(" ")[2:3] != [expected]]
@@ -1663,9 +1842,13 @@ def _resolve_base_port(key):
             )
         raw, source = ports[name], f"{name} in test/test_ports.sh"
     try:
-        return int(raw)
+        base = int(raw)
     except ValueError:
         raise HarnessError(f"{source} is not a number: {raw!r}") from None
+    slot = int(os.environ.get("MOQ_HARNESS_PORT_SLOT", "0"))
+    if not 0 <= slot < PORT_SLOTS:
+        raise HarnessError(f"MOQ_HARNESS_PORT_SLOT={slot}: want 0 to {PORT_SLOTS - 1}")
+    return base + slot * PORTS_PER_TEST
 
 
 def _parse_args(argv):
@@ -1686,15 +1869,22 @@ def _parse_args(argv):
     return parser.parse_args([a for a in argv if a != ""])
 
 
-def main(run, base_port_key):
+def main(run, base_port_key, peering=None):
+    """`peering` fixes the interconnect for a test that runs over only one."""
+    peering = peering or _PEERING
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
     args = _parse_args(sys.argv[1:])
     script_stem = Path(sys.argv[0]).stem
-    # Per-test and per-stack, like the ctest names: concurrent tests all
+    # Per-test, per-draft, per-stack and per-peering, like the ctest names: concurrent tests all
     # produce relay-A.log and A.yaml, and would otherwise clobber each other.
-    stack_suffix = "" if _QUIC_STACK == "mvfst" else f"_{_QUIC_STACK}"
+    draft = os.environ.get("MOQ_HARNESS_MOQT_VERSION", "16")
+    stack_suffix = "" if draft in ("", "16") else f"_d{draft}"
+    if _QUIC_STACK != "mvfst":
+        stack_suffix += f"_{_QUIC_STACK}"
+    if peering != "cluster":
+        stack_suffix += f"_{peering}"
     default_log_dir = _REPO / ".scratch/moq_harness_logs" / (script_stem + stack_suffix)
 
     # ctest's TIMEOUT sends SIGTERM, and Python's default handler exits without
@@ -1743,7 +1933,7 @@ def main(run, base_port_key):
             )
         )
 
-        harness = Harness(binary, moqbin, base_port, tmpdir, relay_log_args)
+        harness = Harness(binary, moqbin, base_port, tmpdir, relay_log_args, peering)
         run(harness)
     except HarnessError as error:
         print(f"HARNESS ERROR: {error}", file=sys.stderr)

@@ -107,6 +107,9 @@ protected:
   void SetUp() override;
   void TearDown() override;
 
+  // Run first in TearDown, before the relay is released.
+  std::vector<folly::Function<void()>> teardowns_;
+
   std::shared_ptr<MockMoQSession> createMockSession(uint64_t version = kVersionDraft16);
   // A session whose executor is some other iothread, for tests that split publisher and
   // subscriber across threads.
@@ -200,17 +203,25 @@ protected:
   // with relayEvb_ via runInEventBaseThreadAndWait, so this deterministically
   // advances the relay's async cascades (e.g. forwardChanged/NGR requestUpdate)
   // instead of guessing a fixed drive count. Returns done() — false means it
-  // timed out. In SingleThread mode drive() degrades to a single loopOnce.
+  // timed out.
   template <typename Pred> bool driveUntil(Pred&& done, int maxIters = 500) {
-    // SingleThread mode is fully synchronous: there is no relay thread to await,
-    // so at most one loopOnce can make new progress. Cap iterations at 1 to
-    // avoid spinning loopOnce maxIters times when a predicate stays false.
-    int iters = relayEvb_ ? maxIters : 1;
-    for (int i = 0; i < iters && !done(); ++i) {
-      exec_->drive();
-      for (auto& aux : auxExecs_) {
-        aux->evb->runInEventBaseThreadAndWait([]() {});
+    if (!relayEvb_) {
+      // SingleThread: drive()'s loopOnce blocks until a timer when nothing is queued, so
+      // drain queued work without blocking, then allow one blocking turn for timers.
+      auto* evb = exec_->getBackingEventBase();
+      for (int i = 0; i < maxIters && !done(); ++i) {
+        evb->loopOnce(EVLOOP_NONBLOCK);
+        flushAuxExecs();
       }
+      if (!done()) {
+        exec_->drive();
+        flushAuxExecs();
+      }
+      return done();
+    }
+    for (int i = 0; i < maxIters && !done(); ++i) {
+      exec_->drive();
+      flushAuxExecs();
     }
     return done();
   }
@@ -240,6 +251,12 @@ protected:
   ) const {
     auto it = depTracker_.find(session.get());
     return it == depTracker_.end() ? nullptr : it->second;
+  }
+
+  void flushAuxExecs() {
+    for (auto& aux : auxExecs_) {
+      aux->evb->runInEventBaseThreadAndWait([]() {});
+    }
   }
 
   template <typename Func>

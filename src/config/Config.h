@@ -7,6 +7,7 @@
 #pragma once
 
 #include "auth/Action.h"
+#include "config/FabricConfig.h"
 
 #include <array>
 #include <chrono>
@@ -412,6 +413,7 @@ struct Config {
   bool mvfstBpfSteering{true};
   std::optional<LoggingConfig> logging;
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
+  std::optional<FabricConfig> fabric;   // set when the fabric block selects moq-fabric
   DrainConfig drain;
 };
 

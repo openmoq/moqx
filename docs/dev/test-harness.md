@@ -72,19 +72,21 @@ sockets — badly enough that one relay's readiness check can pass against
 another test's relay:
 
 ```bash
-TEST_HARNESS_TEST_NAME_BASE=19870
+TEST_HARNESS_TEST_NAME_BASE=22600
 ```
 
 The variable name is derived from `base_port_key`: `test_name` becomes
 `TEST_HARNESS_TEST_NAME_BASE`. The harness raises a `HarnessError` naming the
 missing variable if you forget.
 
-Ten ports are reserved per test. `h.relay()` hands out one port per listener
-plus one for admin, counting up from the base, so five one-listener relays fill
-the block. A topology that needs more raises a `HarnessError`. The block from
-`19800` is reserved for harness tests through `19909`. Do not write literal
-port numbers in comments in that file — the duplicate check greps every number
-in it.
+Each base starts a span of 200 ports: twenty ten-port slots, one per ctest
+variant. `moqx_add_dual_stack_test(... PORT_SLOTS)` numbers the variants and
+passes the slot in `MOQ_HARNESS_PORT_SLOT`, so the draft, stack and peering
+variants of one test run in parallel. Space a new base 200 above the last one.
+`h.relay()` hands out one port per listener plus one for admin, counting up
+from the slot's base, so five one-listener relays fill a slot. A topology that
+needs more raises a `HarnessError`. Do not write literal port numbers in
+comments in that file — the duplicate check greps every number in it.
 
 ### 2. Write the test file
 
@@ -111,6 +113,13 @@ set_tests_properties(relay_test_name PROPERTIES
 harness falls back to the `moqx-tools.env` written next to the binary at
 configure time, which is what makes a direct `python3 test/...` run work.
 
+To run a topology over moq-fabric as well as MoQ Cluster, register it with
+`moqx_add_dual_stack_test(... PEERING cluster fabric)`. The fabric run sets
+`MOQ_HARNESS_PEERING=fabric`: each upstream link becomes a fabric peer that the
+downstream relay dials, on UDP at the peer's admin port number. Peer and
+upstream assertions read `/fabric` instead of `/state`, and `h.fabric` lets a
+test skip a case that fabric does not support.
+
 Pick the `TIMEOUT` from the wall-clock cost under a sanitizer, not from a clean
 build: the topology startup alone can take several seconds per relay.
 
@@ -128,10 +137,13 @@ python3 test/test_relay_test_name.py build/san/moqx --save-logs
 ```
 
 `--save-logs` runs the relays at `DBG4` and copies their logs, the generated
-configs and every actor's output to `.scratch/moq_harness_logs/<test name>/`
-(or to a directory you name). A picoquic run appends `_picoquic` to the test
-name. A failed run saves the same files there without `--save-logs`, at the
-default log level. Otherwise the scratch directory is deleted on exit. A relay
+configs and every actor's output to `.scratch/moq_harness_logs/<script name>/`.
+That directory name takes suffixes in ctest's order: `_d<N>` for another
+draft, `_picoquic`, and `_fabric`. A fabric-only test such as `fabric_fanout`
+has the `_fabric` suffix on its log directory but not on its ctest name.
+`--save-logs DIR` uses `DIR` as given, without a suffix, and a later run with
+the same `DIR` overwrites files of the same name. A failed run saves the same
+files to the default directory without `--save-logs`, at the default log level. Otherwise the scratch directory is deleted on exit. A relay
 that exits non-zero also prints its sanitizer report, or its log tail if it
 has none. The debug logging is deliberately *not* applied to actors —
 `expect_received` looks for a leading digit, and a `DBG4` line starting with

@@ -47,6 +47,10 @@ namespace openmoq::moqx {
 class CrossExecFilter;
 class ServiceDrain;
 
+// PUBLISH_DONE reason phrase when a PUBLISH replaces a subscription's track. The fabric
+// participant reads it to tell a replacement from an ended track.
+inline constexpr char kPublisherReplacedReason[] = "publisher replaced";
+
 // Visitor interface for relay state inspection.
 // MoqxRelay::dumpState() calls these methods while walking internal state.
 // Implement this to serialize state into any format without adding format
@@ -179,6 +183,10 @@ public:
     }
   }
 
+  // Peering publishes bind their handle to this relay's executor. That executor
+  // is destroyed before the subscription registry, so drop those handles first.
+  ~MoqxRelay() override;
+
   folly::Executor* getRelayExec() const { return relayExec_; }
   const std::string& getRelayID() const { return relayID_; }
 
@@ -218,6 +226,15 @@ public:
 
   // Set before the relay serves requests.
   void setPeering(PeeringBackend* peering) { peering_ = peering; }
+
+  // Serves a SUBSCRIBE that arrives before any publisher has announced the track.
+  // The peering participant pulls the track so a publisher that starts later is
+  // already being asked to forward. Relay executor only.
+  void setPeeringFallback(Participant participant) { peeringFallback_ = std::move(participant); }
+  void clearPeeringFallback() { peeringFallback_.reset(); }
+  // Drops fabric publications while the executor their handles are bound to is
+  // still alive. Registry destruction runs after that executor.
+  void releaseFabricPublications();
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
   void setDrain(std::shared_ptr<ServiceDrain> drain) { drain_ = std::move(drain); }
   // The service's drain, or null for a relay without a service.
@@ -314,6 +331,11 @@ public:
   // single io thread when there is none.
   void dumpState(RelayStateVisitor& visitor) const;
 
+  // Runs fn on the relay executor, or inline in single-thread mode, where the
+  // caller is on the one I/O thread. The fabric participant sets and clears the
+  // peering fallback through this.
+  void deferOnRelay(folly::Function<void()> fn);
+
   // Test accessor: check if a publish exists and return node/publish state
   struct PublishState {
     bool nodeExists{false};                      // true if tree node exists
@@ -370,7 +392,11 @@ private:
   // RelayIngestFilter calls onPublishDone(ftn). This callback stays empty so a
   // publish is not torn down twice.
   void onPublishDone(moxygen::MoQForwarder* /*forwarder*/) override {}
-  void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
+  void forwardChanged(
+      moxygen::MoQForwarder* forwarder,
+      bool forward,
+      moxygen::MoQForwarder::LargestPromise largest
+  ) override;
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override;
   void fillRequested(
       moxygen::MoQForwarder* forwarder,
@@ -390,12 +416,22 @@ private:
   void forwardChangedImpl(
       const moxygen::FullTrackName& ftn,
       const moxygen::MoQForwarder* source,
-      bool forward
+      bool forward,
+      moxygen::MoQForwarder::LargestPromise largest
   );
   void newGroupRequestedImpl(
       const moxygen::FullTrackName& ftn,
       const moxygen::MoQForwarder* source,
       uint64_t group
+  );
+
+  // Posts the Largest from a resume's REQUEST_UPDATE_OK to the cache on relayExec_.
+  folly::Function<void(moxygen::AbsoluteLocation)>
+  cacheUpstreamLargestCallback(const moxygen::FullTrackName& ftn, ForwarderId source);
+  void cacheUpstreamLargest(
+      const moxygen::FullTrackName& ftn,
+      const ForwarderId& source,
+      moxygen::AbsoluteLocation value
   );
 
   struct PreparedPublish {
@@ -525,6 +561,7 @@ private:
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
   PeeringBackend* peering_{nullptr};
+  std::optional<Participant> peeringFallback_;
   // Part of *peering_, or null.
   ReciprocalMoqtPeerHandler* reciprocal_{nullptr};
   std::shared_ptr<ServiceDrain> drain_;
@@ -543,6 +580,11 @@ private:
   ) const;
   // Erases subscriptions under ns whose upstream is sessionId.
   void dropSubscriptionsFrom(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId);
+  // Ends each matching subscription. Its subscribers get PUBLISH_DONE and subscribe again.
+  void endSubscriptions(folly::FunctionRef<bool(const SubscriptionRegistry::EntryView&)> matches);
+  // Ends the subscriptions under ns that the peering fallback serves without a route of
+  // its own. A local publisher is not reached through the fallback.
+  void endFallbackSubscriptions(const moxygen::TrackNamespace& ns);
   // Sends NAMESPACE, an update, or NAMESPACE_DONE so the subscription matches advertisableRoute.
   void reconcileAdvertisement(
       NamespaceNode& node,
@@ -684,6 +726,12 @@ private:
       ForwarderRef publisherRef
   );
 
+  // True when this session must leave the track alone: a subscribe to it is still
+  // in flight, or this session already holds it. Consulted only for the fabric
+  // participant. A client or cluster publish still replaces the forwarder.
+  // Relay executor only.
+  bool trackServedBy(const moxygen::FullTrackName& ftn, moxygen::SessionId session) const;
+
   std::shared_ptr<folly::Executor> ownedRelayExec_;
   std::unique_ptr<folly::EventBaseThreadTimekeeper> timekeeper_;
   folly::Executor* relayExec_{nullptr};
@@ -738,6 +786,11 @@ private:
     co_return !namespaceTree_.findPublisher(ftn.trackNamespace, exclusion) &&
         namespaceTree_.findPublisher(ftn.trackNamespace);
   }
+
+  // A published namespace wins. Otherwise the peering fallback, unless this
+  // requester is that participant.
+  std::optional<Participant>
+  resolvePublisher(const moxygen::TrackNamespace& ns, const RouteExclusion& exclusion);
 
   std::shared_ptr<moxygen::Publisher> findUpstreamPublisher(
       const moxygen::TrackNamespace& ns,

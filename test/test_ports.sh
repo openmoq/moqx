@@ -85,20 +85,23 @@ TEST_CONFORMANCE_PORT_MAX=19799
 # same ports, and a relay can even pass its readiness check against another
 # test's relay listening on the same admin port.
 #
-# Placed above the conformance span, not inside it. Ten ports per test, e.g.
-# five one-listener relays; h.relay() rejects a topology that needs more. Set
-# HARNESS_BASE_PORT to override.
+# Placed above the conformance span, not inside it. Each base starts a span of
+# twenty ten-port slots, one per ctest variant (MOQ_HARNESS_PORT_SLOT), so the
+# variants run in parallel. A slot fits five one-listener relays; h.relay()
+# rejects a topology that needs more. Set HARNESS_BASE_PORT to override.
 # Do not write literal port numbers in comments here: the duplicate check
 # greps every number in this file and cannot tell a comment from an assignment.
-TEST_HARNESS_CHAIN_BASE=19800
-TEST_HARNESS_HOPS_BASE=19810
-TEST_HARNESS_PYRAMID_BASE=19820
-TEST_HARNESS_UPSTREAMS_BASE=19830
-TEST_HARNESS_SIGHUP_BASE=19840
-TEST_HARNESS_CLUSTER_BASE=19850
-TEST_HARNESS_LISTENER_SERVICES_BASE=19860
-TEST_HARNESS_SERVICE_ROUTING_BASE=19870
-TEST_HARNESS_REOPEN_LOGS_BASE=19880
-TEST_HARNESS_GOAWAY_BASE=19890
-TEST_HARNESS_ADMIN_DRAIN_BASE=19900
-# Reserved for future harness tests through: 19909
+TEST_HARNESS_CHAIN_BASE=20000
+TEST_HARNESS_HOPS_BASE=20200
+TEST_HARNESS_PYRAMID_BASE=20400
+TEST_HARNESS_UPSTREAMS_BASE=20600
+TEST_HARNESS_SIGHUP_BASE=20800
+TEST_HARNESS_CLUSTER_BASE=21000
+TEST_HARNESS_LISTENER_SERVICES_BASE=21200
+TEST_HARNESS_SERVICE_ROUTING_BASE=21400
+TEST_HARNESS_REOPEN_LOGS_BASE=21600
+TEST_HARNESS_FABRIC_RESTART_BASE=21800
+TEST_HARNESS_FABRIC_PUBLISHER_MOVES_BASE=22000
+TEST_HARNESS_FABRIC_FANOUT_BASE=22200
+TEST_HARNESS_GOAWAY_BASE=22400
+TEST_HARNESS_ADMIN_DRAIN_BASE=22600
