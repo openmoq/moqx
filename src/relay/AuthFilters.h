@@ -7,9 +7,12 @@
 #pragma once
 
 #include "auth/Auth.h"
+#include "relay/DependentRequestTracker.h"
 
+#include <moxygen/MoQVersions.h>
 #include <moxygen/Publisher.h>
 #include <moxygen/Subscriber.h>
+#include <moxygen/events/MoQExecutor.h>
 
 #include <folly/coro/Task.h>
 #include <memory>
@@ -26,10 +29,14 @@ public:
       std::shared_ptr<moxygen::Publisher> downstream,
       std::shared_ptr<const auth::AuthTokenVerifier> verifier,
       std::shared_ptr<const std::vector<auth::Grants>> grants,
-      const ReciprocalMoqtPeerHandler* reciprocal
+      const ReciprocalMoqtPeerHandler* reciprocal,
+      moxygen::MoQExecutor* exec,
+      uint64_t draftVersion = moxygen::kVersionDraft18,
+      std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   )
       : downstream_(std::move(downstream)), verifier_(std::move(verifier)),
-        grants_(std::move(grants)), reciprocal_(reciprocal) {}
+        grants_(std::move(grants)), reciprocal_(reciprocal), exec_(exec),
+        draftVersion_(draftVersion), depTracker_(std::move(depTracker)) {}
 
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,
@@ -46,7 +53,7 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle = nullptr
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle = nullptr
   ) override;
 
   folly::coro::Task<TrackStatusResult> trackStatus(const moxygen::TrackStatus req) override;
@@ -59,6 +66,11 @@ private:
   std::shared_ptr<const std::vector<auth::Grants>> grants_;
   // Owned by the peering backend, which outlives every session. Null without reciprocal peering.
   const ReciprocalMoqtPeerHandler* reciprocal_;
+  // The session's executor, which runs revalidation timers.
+  moxygen::MoQExecutor* exec_;
+  // The session's negotiated version, which decides the reset codes it can carry.
+  uint64_t draftVersion_;
+  std::shared_ptr<DependentRequestTracker> depTracker_;
 };
 
 // Per-session subscriber-side auth gate: authorizes PUBLISH/PUBLISH_NAMESPACE,
@@ -68,10 +80,12 @@ public:
   AuthSubscriberFilter(
       std::shared_ptr<moxygen::Subscriber> downstream,
       std::shared_ptr<const auth::AuthTokenVerifier> verifier,
-      std::shared_ptr<const std::vector<auth::Grants>> grants
+      std::shared_ptr<const std::vector<auth::Grants>> grants,
+      moxygen::MoQExecutor* exec,
+      std::shared_ptr<DependentRequestTracker> depTracker = nullptr
   )
       : downstream_(std::move(downstream)), verifier_(std::move(verifier)),
-        grants_(std::move(grants)) {}
+        grants_(std::move(grants)), exec_(exec), depTracker_(std::move(depTracker)) {}
 
   PublishResult publish(
       moxygen::PublishRequest pub,
@@ -89,6 +103,9 @@ private:
   std::shared_ptr<moxygen::Subscriber> downstream_;
   std::shared_ptr<const auth::AuthTokenVerifier> verifier_;
   std::shared_ptr<const std::vector<auth::Grants>> grants_;
+  // The session's executor, which runs revalidation timers.
+  moxygen::MoQExecutor* exec_;
+  std::shared_ptr<DependentRequestTracker> depTracker_;
 };
 
 } // namespace openmoq::moqx

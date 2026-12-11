@@ -621,6 +621,8 @@ CO_TEST_F(MoqxCacheTest, TestFetchAllHit) {
 
   // Verify cache stat APIs: 10 objects × 100 bytes each in 1 group
   EXPECT_EQ(cache_.totalCachedBytes(), 1000u);
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 1000u);
+  EXPECT_EQ(cache_.cachedBytes(FullTrackName{kTestTrackName.trackNamespace, "other"}), 0u);
   auto stats = cache_.getTrackStats();
   EXPECT_EQ(stats.size(), 1u);
   if (!stats.empty()) {
@@ -642,6 +644,177 @@ CO_TEST_F(MoqxCacheTest, TestFetchAllHitEOG) {
   // An end object of 0 asks for all of group 0, which the cache covers as far
   // as the end of group marker at {0,10}.
   EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{1, 0}));
+}
+
+// A flagged subgroup ends its group at its final object, whether the FIN comes with that
+// object or after it. A FETCH across the group boundary is then served from the cache.
+CO_TEST_F(MoqxCacheTest, LastInGroupSubgroupEndsGroup) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto group0 = writeback->beginSubgroup(0, 0, 0, {.containsLastInGroup = true});
+  CO_ASSERT_TRUE(group0.hasValue());
+  (*group0)->object(0, makeBuf(100), noExtensions(), false);
+  (*group0)->object(1, makeBuf(100), noExtensions(), true);
+  auto group1 = writeback->beginSubgroup(1, 0, 0, {.containsLastInGroup = true});
+  CO_ASSERT_TRUE(group1.hasValue());
+  (*group1)->object(0, makeBuf(100), noExtensions(), false);
+  (*group1)->object(1, makeBuf(100), noExtensions(), false);
+  (*group1)->endOfSubgroup();
+
+  expectFetchObjects({0, 0}, {2, 0}, false, /*objectsPerGroup=*/2);
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {2, 0}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+}
+
+// A datagram marked as last in its group ends the group the same way.
+CO_TEST_F(MoqxCacheTest, LastInGroupDatagramEndsGroup) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  for (uint64_t group = 0; group < 2; group++) {
+    writeback->datagram(ObjectHeader(group, 0, 0, 0, 100), makeBuf(100));
+    writeback->datagram(ObjectHeader(group, 0, 1, 0, 100), makeBuf(100), /*lastInGroup=*/true);
+  }
+
+  expectFetchObjects({0, 0}, {2, 0}, false, /*objectsPerGroup=*/2);
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {2, 0}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+}
+
+// A flagged subgroup that ends below a cached object is malformed. Downstream gets a reset
+// instead of the FIN, and the cache keeps the earlier end.
+CO_TEST_F(MoqxCacheTest, LastInGroupBeforeCachedObjectResets) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  for (uint64_t group = 0; group < 2; group++) {
+    auto last = writeback->beginSubgroup(group, 1, 0, {.containsLastInGroup = true});
+    CO_ASSERT_TRUE(last.hasValue());
+    (*last)->object(1, makeBuf(100), noExtensions(), true);
+  }
+
+  // The FIN comes with the final object, which is not forwarded.
+  auto downstream0 = makeSubgroupConsumer();
+  EXPECT_CALL(*trackConsumer_, beginSubgroup(0, 0, _, _)).WillOnce(Return(downstream0));
+  EXPECT_CALL(*downstream0, object(_, _, _, _)).Times(0);
+  EXPECT_CALL(*downstream0, reset(ResetStreamErrorCode::MALFORMED_TRACK));
+  auto early0 = writeback->beginSubgroup(0, 0, 0, {.containsLastInGroup = true});
+  CO_ASSERT_TRUE(early0.hasValue());
+  auto res0 = (*early0)->object(0, makeBuf(100), noExtensions(), true);
+  CO_ASSERT_TRUE(res0.hasError());
+  EXPECT_EQ(res0.error().code, MoQPublishError::MALFORMED_TRACK);
+
+  // The FIN comes after the final object, which is already forwarded.
+  auto downstream1 = makeSubgroupConsumer();
+  EXPECT_CALL(*trackConsumer_, beginSubgroup(1, 0, _, _)).WillOnce(Return(downstream1));
+  EXPECT_CALL(*downstream1, object(0, _, _, false));
+  EXPECT_CALL(*downstream1, endOfSubgroup()).Times(0);
+  EXPECT_CALL(*downstream1, reset(ResetStreamErrorCode::MALFORMED_TRACK));
+  auto early1 = writeback->beginSubgroup(1, 0, 0, {.containsLastInGroup = true});
+  CO_ASSERT_TRUE(early1.hasValue());
+  (*early1)->object(0, makeBuf(100), noExtensions(), false);
+  auto res1 = (*early1)->endOfSubgroup();
+  CO_ASSERT_TRUE(res1.hasError());
+  EXPECT_EQ(res1.error().code, MoQPublishError::MALFORMED_TRACK);
+
+  expectFetchObjects({0, 0}, {2, 0}, false, /*objectsPerGroup=*/2);
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {2, 0}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+}
+
+TEST_F(MoqxCacheTest, EndOfGroupBeforeCachedObjectIsMalformed) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto later = writeback->beginSubgroup(0, 1, 0);
+  ASSERT_TRUE(later.hasValue());
+  (*later)->object(3, makeBuf(100), noExtensions(), false);
+  auto earlier = writeback->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(earlier.hasValue());
+  auto res = (*earlier)->endOfGroup(2);
+  ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().code, MoQPublishError::MALFORMED_TRACK);
+}
+
+// A new PUBLISH or SUBSCRIBE_OK can pause and resume caching partway through a
+// flagged subgroup. The group still ends at the subgroup's final object.
+CO_TEST_F(MoqxCacheTest, LastInGroupEndsAtFinalObjectAfterCachingPause) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto sg = writeback->beginSubgroup(0, 0, 0, {.containsLastInGroup = true});
+  CO_ASSERT_TRUE(sg.hasValue());
+  (*sg)->object(0, makeBuf(100), noExtensions(), false);
+  cache_.setTrackState(kTestTrackName, std::nullopt, makeCacheDurationExt(0));
+  (*sg)->object(1, makeBuf(100), noExtensions(), false);
+  cache_.setTrackState(kTestTrackName, AbsoluteLocation{1, 0}, noExtensions());
+  CO_ASSERT_TRUE((*sg)->endOfSubgroup().hasValue());
+
+  // The uncached object 1 is still part of group 0, so a FETCH asks upstream for it.
+  expectFetchObjects({0, 0}, {0, 1}, false);
+  std::vector<AbsoluteLocation> upstreamStarts;
+  std::vector<std::shared_ptr<FetchConsumer>> upstreamConsumers;
+  std::vector<std::shared_ptr<moxygen::MockFetchHandle>> upstreamHandles;
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillRepeatedly([&](Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+        auto [standalone, joining] = fetchType(fetch);
+        upstreamStarts.push_back(standalone->start);
+        upstreamConsumers.push_back(std::move(consumer));
+        upstreamHandles.push_back(std::make_shared<moxygen::MockFetchHandle>(
+            FetchOk{0, GroupOrder::OldestFirst, false, standalone->start, {}}
+        ));
+        return folly::coro::makeTask<Publisher::FetchResult>(upstreamHandles.back());
+      });
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {2, 0}), consumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+  CO_ASSERT_FALSE(upstreamStarts.empty());
+  EXPECT_EQ(upstreamStarts.front(), (AbsoluteLocation{0, 1}));
+
+  EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+  for (size_t i = 0; i < upstreamConsumers.size(); i++) {
+    upstreamConsumers[i]->endOfFetch();
+    co_await folly::coro::co_reschedule_on_current_executor;
+  }
+}
+
+// Caching can also pause at beginObject() and resume before the final payload's FIN.
+TEST_F(MoqxCacheTest, LastInGroupEndsAtFinalPayloadAfterCachingPause) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto sg = writeback->beginSubgroup(0, 0, 0, {.containsLastInGroup = true});
+  ASSERT_TRUE(sg.hasValue());
+  (*sg)->object(0, makeBuf(100), noExtensions(), false);
+  cache_.setTrackState(kTestTrackName, std::nullopt, makeCacheDurationExt(0));
+  ASSERT_TRUE((*sg)->beginObject(1, 200, makeBuf(100), noExtensions()).hasValue());
+  cache_.setTrackState(kTestTrackName, std::nullopt, noExtensions());
+  ASSERT_TRUE((*sg)->objectPayload(makeBuf(100), /*finSubgroup=*/true).hasValue());
+
+  // The group ended at object 1, so object 2 is in a known gap.
+  auto copy = writeback->beginSubgroup(0, 1, 0);
+  ASSERT_TRUE(copy.hasValue());
+  auto res = (*copy)->object(2, makeBuf(100), noExtensions(), false);
+  ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().code, MoQPublishError::MALFORMED_TRACK);
+}
+
+// A second flagged subgroup that ends in the gap after the group's end is malformed,
+// even when caching was paused for its final object.
+TEST_F(MoqxCacheTest, LastInGroupInKnownGapAfterCachingPauseIsMalformed) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto first = writeback->beginSubgroup(0, 0, 0, {.containsLastInGroup = true});
+  ASSERT_TRUE(first.hasValue());
+  (*first)->object(1, makeBuf(100), noExtensions(), true);
+
+  auto second = writeback->beginSubgroup(0, 1, 0, {.containsLastInGroup = true});
+  ASSERT_TRUE(second.hasValue());
+  cache_.setTrackState(kTestTrackName, std::nullopt, makeCacheDurationExt(0));
+  ASSERT_TRUE((*second)->beginObject(3, 200, makeBuf(100), noExtensions()).hasValue());
+  cache_.setTrackState(kTestTrackName, std::nullopt, noExtensions());
+  auto res = (*second)->objectPayload(makeBuf(100), /*finSubgroup=*/true);
+  ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().code, MoQPublishError::MALFORMED_TRACK);
+}
+
+// A datagram that ends its group below a cached object is malformed, and the
+// cache does not forward it.
+TEST_F(MoqxCacheTest, LastInGroupDatagramBeforeCachedObjectIsMalformed) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(0, 0, 3, 0, 100), makeBuf(100));
+  EXPECT_CALL(*trackConsumer_, datagram(_, _, _)).Times(0);
+  auto res = writeback->datagram(ObjectHeader(0, 0, 1, 0, 100), makeBuf(100), /*lastInGroup=*/true);
+  ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().code, MoQPublishError::MALFORMED_TRACK);
 }
 
 // A zero-length object arrives from the codec with a null payload. Draft 16+
@@ -940,6 +1113,19 @@ CO_TEST_F(MoqxCacheTest, TestFetchEndBeyondEndOfTrack) {
   EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 6}));
 }
 
+// A fetch that starts after the end of track is refused without serving
+// anything or going upstream.
+CO_TEST_F(MoqxCacheTest, TestFetchStartsAfterEndOfTrack) {
+  populateCacheRange({0, 0}, {0, 5});
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(0, 0, 5, 0, ObjectStatus::END_OF_TRACK), nullptr);
+  writeback.reset();
+
+  auto res = co_await cache_.fetch(getFetch({1, 0}, {2, 0}), trackingConsumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().errorCode, FetchErrorCode::INVALID_RANGE);
+}
+
 // An end object of 0 asks for all of the end group, and End Location is an
 // exclusive range end, so it stays at the group boundary. Everything is
 // cached here, so FETCH_OK goes out before any object is served.
@@ -1163,7 +1349,7 @@ CO_TEST_F(MoqxCacheTest, TestFetchCancel) {
       .via(exec)
       .thenTry([this, exec](const auto&) {
         // Simulate a delay before serving the range
-        EXPECT_CALL(*upstreamFetchHandle_, fetchCancel()).WillOnce([this] {
+        EXPECT_CALL(*upstreamFetchHandle_, fetchCancel(_)).WillOnce([this] {
           upstreamFetchConsumer_->reset(ResetStreamErrorCode::CANCELLED);
           upstreamFetchConsumer_.reset();
         });
@@ -2934,7 +3120,7 @@ CO_TEST_F(MoqxCacheTest, TestFetchInProgressKeyAdvancesOnGroupBoundary) {
         .via(exec)
         .thenTry([this, exec](const auto&) {
           // Deliver groups 0-4 synchronously. Group 0 is evicted when
-          // group 4 is created (4 > limit 3). The second fetch's waiter
+          // group 3 is created (limit 3). The second fetch's waiter
           // can't run until thenTry completes (single thread).
           serveCacheRangeFromUpstream({0, 0}, {5, 0}, 10, 1, 1, true, /*endOfFetch=*/false);
           // Capture first consumer before second upstream overwrites it
@@ -3203,18 +3389,16 @@ CO_TEST_F(MoqxCacheTest, TestSkipUncachedAfterGroupEviction) {
   // skipGaps() would not advance).
   cache_.setMaxCachedGroupsPerTrack(2);
 
-  // Cache 3 groups under one writeback — no eviction triggered yet because
-  // evictOldestGroupsIfNeeded runs *before* the new group is emplaced.
+  // Fill the cache to its limit under one writeback.
   auto wb = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
   wb->datagram(ObjectHeader(10, 0, 0, 0, 100), makeBuf(100));
   wb->datagram(ObjectHeader(20, 0, 0, 0, 100), makeBuf(100));
-  wb->datagram(ObjectHeader(30, 0, 0, 0, 100), makeBuf(100));
   wb.reset();
 
   // A new group in a second writeback triggers eviction of group 10
   // (oldest in LRU).
   wb = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
-  wb->datagram(ObjectHeader(40, 0, 0, 0, 100), makeBuf(100));
+  wb->datagram(ObjectHeader(30, 0, 0, 0, 100), makeBuf(100));
   wb.reset();
 
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {10, 0}));
@@ -3744,32 +3928,79 @@ CO_TEST_F(MoqxCacheTest, TestGroupEviction) {
   // Set cache to max 100 tracks and 2 groups per track
   cache_.setMaxCachedGroupsPerTrack(2);
 
-  // Populate cache with 3 groups
+  // Populate cache with 2 groups
   auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
 
   writeback->datagram(ObjectHeader(0, 0, 0, 0, 100), makeBuf(100));
   writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
-  writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
 
   // End subscription to make track evictable
   writeback.reset();
 
-  // Verify 3 groups are cached
+  // Verify 2 groups are cached
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {1, 0}));
-  EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {2, 0}));
 
-  // Subscribe again and add a 4th group - should evict group 0 (oldest)
+  // Subscribe again and add a 3rd group - should evict group 0 (oldest)
   writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
-  writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
+  writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
   writeback.reset();
 
-  // Verify group 0 evicted, groups 1, 2, 3 remain
+  // Verify group 0 evicted, groups 1, 2 remain
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {1, 0}));
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {2, 0}));
-  EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {3, 0}));
   co_return;
+}
+
+// A track holds at most the configured number of groups, whether subgroups or an upstream FETCH
+// write them.
+CO_TEST_F(MoqxCacheTest, TestGroupLimitIsExact) {
+  auto cachedGroups = [&] {
+    std::vector<uint64_t> ids;
+    for (const auto& track : cache_.getTrackStats()) {
+      for (const auto& group : track.groups) {
+        ids.push_back(group.groupId);
+      }
+    }
+    return ids;
+  };
+  auto downstream = std::make_shared<NiceMock<moxygen::MockFetchConsumer>>();
+  ON_CALL(*downstream, object(_, _, _, _, _, _, _)).WillByDefault(Return(folly::unit));
+  ON_CALL(*downstream, endOfGroup(_, _, _, _)).WillByDefault(Return(folly::unit));
+  ON_CALL(*downstream, endOfFetch()).WillByDefault(Return(folly::unit));
+
+  for (size_t limit = 1; limit <= 3; ++limit) {
+    SCOPED_TRACE(limit);
+    cache_.clear();
+    cache_.setMaxCachedGroupsPerTrack(limit);
+    auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+    for (uint64_t g = 10; g < 16; ++g) {
+      auto subgroup = writeback->beginSubgroup(g, 0, 0).value();
+      EXPECT_TRUE(subgroup->object(0, makeBuf(100), noExtensions(), true).hasValue());
+      subgroup.reset();
+      EXPECT_EQ(cachedGroups().size(), std::min<size_t>(g - 9, limit));
+    }
+    writeback.reset();
+    EXPECT_EQ(cachedGroups().back(), 15);
+
+    auto upstreamFetch = expectUpstreamFetch({0, 0}, {5, 1}, false, AbsoluteLocation{5, 1});
+    auto res = co_await cache_.fetch(getFetch({0, 0}, {5, 1}), downstream, upstream_);
+    EXPECT_TRUE(res.hasValue());
+    co_await std::move(upstreamFetch);
+    for (uint64_t g = 0; g < 6; ++g) {
+      upstreamFetchConsumer_->object(g, 0, 0, makeBuf(100));
+      EXPECT_LE(cachedGroups().size(), limit);
+      if (g < 5) {
+        upstreamFetchConsumer_->endOfGroup(g, 0, 1);
+        EXPECT_LE(cachedGroups().size(), limit);
+      }
+    }
+    upstreamFetchConsumer_->endOfFetch();
+    co_await folly::coro::co_reschedule_on_current_executor;
+    EXPECT_EQ(cachedGroups().size(), limit);
+    EXPECT_EQ(cachedGroups().back(), 5);
+  }
 }
 
 // The cache serves a FETCH of a stale gap locally, so an upstream FETCH shows
@@ -3892,9 +4123,9 @@ CO_TEST_F(MoqxCacheTest, TestGroupNotEvictedDuringActiveWrite) {
   auto res = sub0.value()->beginObject(0, 200, makeBuf(100), {});
   EXPECT_TRUE(res.hasValue());
 
-  // Write groups 1, 2, 3 via datagrams. With limit=2, creating group 3
-  // triggers eviction. Without the fix, group 0 is in the LRU and gets
-  // evicted while sub0 still holds a reference to it.
+  // Write groups 1, 2, 3 via datagrams. With limit=2, creating groups 2
+  // and 3 triggers eviction. Without the fix, group 0 is in the LRU and
+  // gets evicted while sub0 still holds a reference to it.
   writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
   writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
   writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
@@ -3929,9 +4160,9 @@ CO_TEST_F(MoqxCacheTest, TestGroupNotEvictedDuringActiveFetch) {
   expectUpstreamFetch({0, 1}, {0, 2}, false, AbsoluteLocation{0, 2})
       .via(exec)
       .thenTry([this, &writeback, &fetchDone](const auto&) {
-        // Add groups 1, 2, 3. With limit=2, creating group 3 triggers
-        // eviction. Without the fix, group 0 is in the LRU and gets
-        // evicted while the fetch is actively writing into it.
+        // Add groups 1, 2, 3. With limit=2, creating groups 2 and 3
+        // triggers eviction. Without the fix, group 0 is in the LRU and
+        // gets evicted while the fetch is actively writing into it.
         writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
@@ -3978,7 +4209,7 @@ CO_TEST_F(MoqxCacheTest, TestFreshlyCreatedGroupNotEvictedDuringFetch) {
         upstreamFetchConsumer_->object(0, 0, 0, makeBuf(100));
 
         // Concurrent writeback adds groups 1, 2, 3. With limit=2, the
-        // third insert (group 3) triggers eviction. Group 0 is the
+        // second insert (group 2) triggers eviction. Group 0 is the
         // oldest LRU entry; without pinning it gets evicted while the
         // fetch is still actively writing into it.
         writeback->datagram(ObjectHeader(1, 0, 0, 0, 100), makeBuf(100));
@@ -4024,12 +4255,9 @@ CO_TEST_F(MoqxCacheTest, TestGroupNotEvictedAfterCrossingGroupBoundary) {
         upstreamFetchConsumer_->endOfGroup(0, 0, 1);
         upstreamFetchConsumer_->object(1, 0, 0, makeBuf(100));
 
-        // Concurrent writeback adds groups 2, 3, 4. With limit=2, the
-        // third insert (group 4) triggers eviction. groupLRU at this
-        // point contains [3, 2, 1, 0] (front=newest); evicting back
-        // removes group 0, then if size still > limit, group 1 — which
-        // is being actively written by the fetch — also gets evicted
-        // unless pinned.
+        // Concurrent writeback adds groups 2, 3, 4. With limit=2, group 2
+        // evicts group 0, the oldest. Group 3 would then evict group 1,
+        // which the fetch is actively writing, unless it is pinned.
         writeback->datagram(ObjectHeader(2, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(3, 0, 0, 0, 100), makeBuf(100));
         writeback->datagram(ObjectHeader(4, 0, 0, 0, 100), makeBuf(100));
@@ -4364,6 +4592,7 @@ TEST_F(MoqxCacheTest, TestMaxCacheDurationExpiration) {
 
   populateCacheRange({0, 0}, {0, 5});
   EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 500u);
 
   cache_.setTrackState(kTestTrackName, std::nullopt, makeCacheDurationExt(1000));
 
@@ -4372,6 +4601,39 @@ TEST_F(MoqxCacheTest, TestMaxCacheDurationExpiration) {
 
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
   EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 4}));
+  // The lookups dropped the two expired objects they found.
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 300u);
+  EXPECT_EQ(cache_.totalCachedBytes(), 300u);
+}
+
+// A track's cached bytes follow its writes, group evictions and purge, apart from other tracks'.
+TEST_F(MoqxCacheTest, TestCachedBytesPerTrack) {
+  const FullTrackName other{kTestTrackName.trackNamespace, "other"};
+  cache_.setMaxCachedGroupsPerTrack(3);
+  auto write = [&](const FullTrackName& ftn, uint64_t group, const std::string& payload) {
+    auto writeback = cache_.getSubscribeWriteback(ftn, trackConsumer_);
+    EXPECT_FALSE(writeback
+                     ->objectStream(
+                         ObjectHeader(group, 0, 0, 0, payload.size()),
+                         folly::IOBuf::copyBuffer(payload)
+                     )
+                     .hasError());
+  };
+  write(kTestTrackName, 0, "aaa");
+  write(kTestTrackName, 1, "bbbb");
+  write(other, 0, "cc");
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 7u);
+  EXPECT_EQ(cache_.cachedBytes(other), 2u);
+
+  // A one-group limit evicts the track's oldest group.
+  cache_.setMaxCachedGroupsPerTrack(1);
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 4u);
+  EXPECT_EQ(cache_.cachedBytes(other), 2u);
+
+  cache_.purge(kTestTrackName);
+  EXPECT_EQ(cache_.cachedBytes(kTestTrackName), 0u);
+  EXPECT_EQ(cache_.cachedBytes(other), 2u);
+  EXPECT_EQ(cache_.totalCachedBytes(), 2u);
 }
 
 TEST_F(MoqxCacheTest, TestMaxCacheDurationNotExpired) {

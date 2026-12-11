@@ -152,8 +152,7 @@ listeners:
       socket:
         address: "${BIND_ADDRESS}"
         port: ${RELAY_PORT}
-${LISTENER_STACK_BLOCK}
-    endpoint: "/moq-relay"${VERSIONS_BLOCK}
+${LISTENER_STACK_BLOCK}${VERSIONS_BLOCK}
 services:
   default:
     match:

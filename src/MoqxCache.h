@@ -156,6 +156,9 @@ public:
   // Returns total payload bytes currently held in the cache.
   size_t totalCachedBytes() const { return totalCachedBytes_; }
 
+  // Payload bytes held for `ftn`; 0 when it is not cached.
+  size_t cachedBytes(const moxygen::FullTrackName& ftn) const;
+
   // Per-group stats for getTrackStats().
   struct GroupStats {
     uint64_t groupId;
@@ -257,6 +260,11 @@ private:
         TimePoint now,
         uint64_t offset = 0
     );
+
+    // Ends the group at lastObjectID, so later objects in it are gaps. Fails
+    // if the group already holds an object past lastObjectID.
+    folly::Expected<folly::Unit, moxygen::MoQPublishError>
+    markEndOfGroup(CacheTrack& track, uint64_t groupID, uint64_t lastObjectID);
   };
 
   // The key is the fetch range start, then the first location the fetch writes
@@ -277,6 +285,8 @@ private:
 
   struct CacheTrack {
     folly::F14FastMap<uint64_t, std::shared_ptr<CacheGroup>> groups;
+    // Payload bytes across groups, kept in step with totalCachedBytes_.
+    size_t totalBytes{0};
     moxygen::LocationIntervalSet gaps;
     moxygen::LocationIntervalSet cachedContent;
     size_t liveWritebackCount{0};
@@ -509,7 +519,8 @@ private:
   // Eviction methods
   bool evictOldestTrackIfNeeded();
   size_t evictTrack(const moxygen::FullTrackName& ftn);
-  void evictOldestGroupsIfNeeded(CacheTrack& track);
+  // Leaves room for `incoming` new groups within the limit.
+  void evictOldestGroupsIfNeeded(CacheTrack& track, size_t incoming = 0);
   void evictGroup(CacheTrack& track, uint64_t groupID);
   bool evictForByteLimitIfNeeded();
 

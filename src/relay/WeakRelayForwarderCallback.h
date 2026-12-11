@@ -28,6 +28,10 @@ public:
   explicit WeakRelayForwarderCallback(std::weak_ptr<MoqxRelay> relay) : relay_(std::move(relay)) {}
 
   void onEmpty(moxygen::MoQForwarder* forwarder) override;
+  void onPublishDone(moxygen::MoQForwarder* forwarder) override;
+  // The two-argument override handles the change. This one stays empty so the
+  // track-name overload does not hide it.
+  void forwardChanged(moxygen::MoQForwarder* /*forwarder*/) override {}
   void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override;
   void fillRequested(
@@ -36,9 +40,17 @@ public:
       moxygen::Fetch fetch
   ) override;
 
-  void onEmpty(const moxygen::FullTrackName& ftn) override;
-  void forwardChanged(const moxygen::FullTrackName& ftn, bool forward) override;
-  void newGroupRequested(const moxygen::FullTrackName& ftn, uint64_t group) override;
+  void onEmpty(const moxygen::FullTrackName& ftn, const moxygen::MoQForwarder* source) override;
+  void forwardChanged(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      bool forward
+  ) override;
+  void newGroupRequested(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      uint64_t group
+  ) override;
   void onPublishDone(const moxygen::FullTrackName& ftn) override;
 
 private:

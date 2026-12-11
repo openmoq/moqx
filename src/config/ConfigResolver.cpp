@@ -14,17 +14,24 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
+#include <fizz/backend/openssl/certificate/CertUtils.h>
 #include <folly/FileUtil.h>
+#include <folly/ScopeGuard.h>
 #include <folly/SocketAddress.h>
 #include <folly/String.h>
 
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
+#include "config/PeerEndpoint.h"
 #include "config/Pkcs12.h"
 #include "logging/access/AccessLogTemplate.h"
 #include "logging/access/TemplateEncoder.h"
@@ -375,6 +382,14 @@ void validateListener(
       warnings
   );
 
+  if (listener.endpoint.value()) {
+    warnings.push_back(
+        "Listener '" + listener.name.value() +
+        "': endpoint is deprecated and ignored; the listener accepts WebTransport on every path, "
+        "and services' match rules route by path"
+    );
+  }
+
   // picoquic and the mvfstr stack (rustls from PEM) both need a certificate and key file.
   const auto stack = parseQuicStack(listener.quic_stack.value());
   const char* pemOnlyStack = stack == QuicStack::Picoquic ? "picoquic"
@@ -557,31 +572,63 @@ void validateAuth(
 ) {
   if (auth.enabled.value()) {
     const auto& keys = auth.hmac_keys.value();
-    if (!keys.has_value() || keys->empty()) {
+    const auto& esKeys = auth.es256_keys.value();
+    if ((!keys || keys->empty()) && (!esKeys || esKeys->empty())) {
       errors.push_back(
-          "Service '" + serviceName + "': auth.hmac_keys is required when auth is enabled"
+          "Service '" + serviceName +
+          "': auth.hmac_keys or auth.es256_keys is required when auth is enabled"
       );
-    } else {
-      std::unordered_set<std::string> keyIDs;
+    }
+    std::unordered_set<std::string> keyIDs;
+    auto validateId = [&](const std::string& id, const std::string& prefix) {
+      if (id.empty()) {
+        errors.push_back(prefix + ".id must be non-empty");
+      } else if (!keyIDs.insert(id).second) {
+        errors.push_back(prefix + ".id duplicates another auth key");
+      }
+    };
+    if (keys) {
       for (size_t i = 0; i < keys->size(); ++i) {
         const auto& key = (*keys)[i];
         const auto prefix =
             "Service '" + serviceName + "': auth.hmac_keys[" + std::to_string(i) + "]";
-        if (key.id.value().empty()) {
-          errors.push_back(prefix + ".id must be non-empty");
-        } else if (!keyIDs.insert(key.id.value()).second) {
-          errors.push_back(prefix + ".id duplicates another auth key");
-        }
+        validateId(key.id.value(), prefix);
         if (key.secret.value().empty()) {
           errors.push_back(prefix + ".secret must be non-empty");
         }
       }
     }
-    // token_type 0 is a valid MOQT AUTHORIZATION_TOKEN type, accepted as-is
-    // and not treated as "unset". An omitted token_type also resolves to 0
-    // (see resolveAuth): omitting it and setting token_type: 0 are identical.
-    if (auth.token_type.value().value_or(0) >= kQuicVarintExclusiveUpperBound) {
+    if (esKeys) {
+      for (size_t i = 0; i < esKeys->size(); ++i) {
+        const auto& key = (*esKeys)[i];
+        const auto prefix =
+            "Service '" + serviceName + "': auth.es256_keys[" + std::to_string(i) + "]";
+        validateId(key.id.value(), prefix);
+        if (key.public_key_file.value().empty()) {
+          errors.push_back(prefix + ".public_key_file must be non-empty");
+        }
+      }
+    }
+    // Type 0 remains an explicit private override; the C4M default is 1.
+    if (auth.token_type.value().value_or(1) >= kQuicVarintExclusiveUpperBound) {
       errors.push_back("Service '" + serviceName + "': auth.token_type must fit in a QUIC varint");
+    }
+    for (const auto& [field, values] :
+         {std::pair{"audiences", &auth.audiences.value()},
+          std::pair{"issuers", &auth.issuers.value()}}) {
+      if (!values->has_value()) {
+        continue;
+      }
+      if ((*values)->empty()) {
+        errors.push_back("Service '" + serviceName + "': auth." + field + " must not be empty");
+      }
+      for (const auto& v : **values) {
+        if (v.empty()) {
+          errors.push_back(
+              "Service '" + serviceName + "': auth." + field + " entries must be non-empty"
+          );
+        }
+      }
     }
     const auto& maxTokens = auth.max_tokens_per_message.value();
     if (!maxTokens.has_value()) {
@@ -621,8 +668,8 @@ void validateAuth(
     for (const auto& name : actions) {
       auto action = auth::canonicalAction(name);
       if (!action) {
-        errors.push_back(prefix + ".actions: '" + name + "' is not a recognized CAT4MOQ action");
-      } else if (*action == auth::Action::ClientSetup || *action == auth::Action::ServerSetup) {
+        errors.push_back(prefix + ".actions: '" + name + "' is not a recognized C4M action");
+      } else if (*action == auth::Action::ClientSetup) {
         errors.push_back(
             prefix + ".actions: '" + name +
             "' is not allowed here -- the anonymous claim never authorizes session setup"
@@ -632,17 +679,16 @@ void validateAuth(
   }
 }
 
-AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::AnonymousScope& scope) {
+// Fills the namespace and track fields shared by AnonymousScope and ActiveTrackRule.
+template <typename Out>
+void resolveTrackScope(
+    const std::optional<ParsedAuthConfig::AnonymousScope::NamespaceMatch>& nsMatch,
+    const std::optional<ParsedAuthConfig::AnonymousScope::TrackMatch>& trackMatch,
+    Out& out
+) {
   using Parsed = ParsedAuthConfig::AnonymousScope;
   using MatchMode = auth::MatchRuleType;
 
-  AuthConfig::AnonymousScope out;
-  // Resolution runs only on validated input; every name canonicalizes.
-  for (const auto& name : scope.actions.value()) {
-    out.actions.push_back(*auth::canonicalAction(name));
-  }
-
-  const auto& nsMatch = scope.namespace_match.value();
   if (nsMatch.has_value()) {
     nsMatch->visit([&](const auto& alt) {
       using N = std::decay_t<decltype(alt)>;
@@ -662,7 +708,6 @@ AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::Anonymo
     });
   }
 
-  const auto& trackMatch = scope.track_match.value();
   if (trackMatch.has_value()) {
     trackMatch->visit([&](const auto& alt) {
       using T = std::decay_t<decltype(alt)>;
@@ -681,8 +726,30 @@ AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::Anonymo
       }
     });
   }
+}
 
+AuthConfig::AnonymousScope resolveAnonymousScope(const ParsedAuthConfig::AnonymousScope& scope) {
+  AuthConfig::AnonymousScope out;
+  // Resolution runs only on validated input; every name canonicalizes.
+  for (const auto& name : scope.actions.value()) {
+    out.actions.push_back(*auth::canonicalAction(name));
+  }
+  resolveTrackScope(scope.namespace_match.value(), scope.track_match.value(), out);
   return out;
+}
+
+std::vector<ActiveTrackRule> resolveActiveTracks(const ParsedServiceConfig& svc) {
+  std::vector<ActiveTrackRule> rules;
+  if (const auto& parsed = svc.active_tracks.value()) {
+    for (const auto& entry : *parsed) {
+      resolveTrackScope(
+          entry.namespace_match.value(),
+          entry.track_match.value(),
+          rules.emplace_back()
+      );
+    }
+  }
+  return rules;
 }
 
 AuthConfig resolveAuth(const std::optional<ParsedAuthConfig>& parsed) {
@@ -691,17 +758,31 @@ AuthConfig resolveAuth(const std::optional<ParsedAuthConfig>& parsed) {
     return out;
   }
   out.enabled = parsed->enabled.value();
-  out.tokenType = parsed->token_type.value().value_or(0);
+  out.tokenType = parsed->token_type.value().value_or(1);
   out.requireSetupToken = parsed->require_setup_token.value().value_or(true);
   out.allowRequestTokenOverride = parsed->allow_request_token_override.value().value_or(true);
   out.strictClaims = parsed->strict_claims.value().value_or(false);
   out.maxTokensPerMessage = parsed->max_tokens_per_message.value().value_or(0);
+  out.minRevalidationSeconds = parsed->min_revalidation_interval_seconds.value().value_or(10);
+  if (parsed->audiences.value()) {
+    out.audiences = *parsed->audiences.value();
+  }
+  if (parsed->issuers.value()) {
+    out.issuers = *parsed->issuers.value();
+  }
   if (parsed->hmac_keys.value()) {
     for (const auto& key : *parsed->hmac_keys.value()) {
       out.hmacKeys.push_back(AuthConfig::HmacKey{
           .id = key.id.value(),
           .secret = key.secret.value(),
       });
+    }
+  }
+  if (parsed->es256_keys.value()) {
+    for (const auto& key : *parsed->es256_keys.value()) {
+      out.es256Keys.push_back(
+          AuthConfig::Es256Key{.id = key.id.value(), .publicKeyFile = key.public_key_file.value()}
+      );
     }
   }
   if (parsed->anonymous_claim.value()) {
@@ -976,10 +1057,29 @@ void validateAccessLog(
     } else if (!names.insert(name).second) {
       errors.push_back(label + ": duplicate sink name");
     }
-    // The one output key; syslog and otlp will be the others.
     const auto& file = sink.file.value();
-    if (!file || file->empty()) {
-      errors.push_back(label + ": an output is required (file)");
+    const auto& otlp = sink.otlp.value();
+    if (file && otlp) {
+      errors.push_back(label + ": set one output (file or otlp)");
+    } else if (otlp) {
+      proxygen::URL url(otlp->endpoint.value());
+      if (!url.isValid() || !url.hasHost() ||
+          (url.getScheme() != "http" && url.getScheme() != "https")) {
+        errors.push_back(label + ": otlp.endpoint must be an http:// or https:// URL with a host");
+      }
+      if (otlp->timeout_ms.value().value_or(1) == 0) {
+        errors.push_back(label + ": otlp.timeout_ms must be >= 1");
+      }
+      for (const auto& field : otlp->fields.value().value_or(std::vector<std::string>{})) {
+        if (!logging::findAccessLogVar(field)) {
+          errors.push_back(label + ": otlp.fields: unknown variable '" + field + "'");
+        }
+      }
+      if (sink.format.value()) {
+        errors.push_back(label + ": an otlp sink does not take a format");
+      }
+    } else if (!file || file->empty()) {
+      errors.push_back(label + ": an output is required (file or otlp)");
     } else if (*file != "-") {
       auto parent = std::filesystem::path(*file).parent_path();
       std::error_code ec;
@@ -1156,7 +1256,15 @@ std::optional<AccessLogConfig> resolveAccessLog(
   for (const auto& parsed : sinks.value_or(std::vector<ParsedAccessLogSinkConfig>{})) {
     AccessLogSinkConfig sink;
     sink.name = parsed.name.value();
-    sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};
+    if (auto otlp = parsed.otlp.value()) {
+      AccessLogOtlpOutput output;
+      output.endpoint = otlp->endpoint.value();
+      output.timeoutMs = otlp->timeout_ms.value().value_or(output.timeoutMs);
+      output.fields = otlp->fields.value().value_or(std::vector<std::string>{});
+      sink.output = std::move(output);
+    } else {
+      sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};
+    }
     if (auto batch = parsed.batch.value()) {
       sink.batchRecords = batch->records.value().value_or(sink.batchRecords);
       sink.flushMs = batch->flush_ms.value().value_or(sink.flushMs);
@@ -1224,6 +1332,8 @@ void applyQuicOverride(QuicConfig& base, const ParsedQuicConfig& overlay) {
     base.defaultDatagramPriority = *v;
   if (auto v = overlay.cc_algo.value())
     base.ccAlgo = *v;
+  if (auto v = overlay.stateless_reset_secret_file.value())
+    base.statelessResetSecretFile = *v;
 }
 
 // Merge listener_defaults.quic and per-listener quic override into a resolved QuicConfig.
@@ -1483,6 +1593,65 @@ void validateQuicConfig(
   }
 }
 
+// Sets quic.statelessResetSecret to HMAC-SHA256(file secret, listenerAddr).
+// Neither stack mixes the port into its tokens, so listeners sharing one file
+// would otherwise issue identical tokens. qmux runs over TCP and has no
+// stateless reset.
+void resolveStatelessResetSecret(
+    QuicConfig& quic,
+    QuicStack stack,
+    const std::string& listenerAddr,
+    const std::string& context,
+    std::vector<std::string>& errors
+) {
+  const auto& path = quic.statelessResetSecretFile;
+  if (path.empty() || stack == QuicStack::ProxygenQmux) {
+    return;
+  }
+  constexpr size_t kMaxSecretFileBytes = 4096;
+  std::string contents;
+  std::string bytes;
+  auto wipe = folly::makeGuard([&] {
+    OPENSSL_cleanse(contents.data(), contents.size());
+    OPENSSL_cleanse(bytes.data(), bytes.size());
+  });
+  // One byte past the cap tells a file that fits from a longer one.
+  if (!folly::readFile(path.c_str(), contents, kMaxSecretFileBytes + 1)) {
+    errors.push_back(context + " quic: failed to read stateless_reset_secret_file '" + path + "'");
+    return;
+  }
+  if (contents.size() > kMaxSecretFileBytes) {
+    errors.push_back(
+        context + " quic: stateless_reset_secret_file '" + path + "' is larger than " +
+        std::to_string(kMaxSecretFileBytes) + " bytes"
+    );
+    return;
+  }
+  auto hex = folly::trimWhitespace(contents);
+  if (hex.size() != 2 * kStatelessResetSecretBytes || !folly::unhexlify(hex, bytes)) {
+    errors.push_back(
+        context + " quic: stateless_reset_secret_file '" + path +
+        "' must hold 64 hex digits (32 bytes)"
+    );
+    return;
+  }
+  auto& secret = quic.statelessResetSecret.emplace();
+  unsigned int len = 0;
+  if (!HMAC(
+          EVP_sha256(),
+          bytes.data(),
+          static_cast<int>(bytes.size()),
+          reinterpret_cast<const unsigned char*>(listenerAddr.data()),
+          listenerAddr.size(),
+          secret.data(),
+          &len
+      ) ||
+      len != secret.size()) {
+    quic.statelessResetSecret.reset();
+    errors.push_back(context + " quic: failed to derive the stateless reset secret");
+  }
+}
+
 void validateMvfstConfig(
     const MvfstConfig& mvfst,
     const std::string& context,
@@ -1565,49 +1734,6 @@ void validateMvfstrConfig(
   }
 }
 
-// For pico listeners, h3zero routes WebTransport CONNECT by prefix-up-to-'?'
-// path matching. Only exact service paths can be registered as WT endpoints;
-// prefix-path service rules will not route any pico connections.
-void validatePicoServicePaths(
-    const std::string& listenerName,
-    const std::map<std::string, ParsedServiceConfig>& services,
-    const std::unordered_map<std::string, std::vector<std::string>>& serviceListeners,
-    std::vector<std::string>& warnings
-) {
-  auto listenerLabel = "Picoquic listener '" + listenerName + "'";
-
-  size_t exactPathCount = 0;
-  for (const auto& [svcName, svc] : services) {
-    const auto& bound = serviceListeners.at(svcName);
-    if (std::find(bound.begin(), bound.end(), listenerName) == bound.end()) {
-      continue;
-    }
-    const auto& matchRules = svc.match.value();
-    for (size_t j = 0; j < matchRules.size(); ++j) {
-      matchRules[j].path.value().visit([&](const auto& alt) {
-        using P = std::decay_t<decltype(alt)>;
-        if constexpr (std::is_same_v<P, ParsedServiceConfig::MatchRule::PrefixPath>) {
-          warnings.push_back(
-              listenerLabel + ": service '" + svcName + "' match[" + std::to_string(j) +
-              "] has prefix path '" + alt.prefix.value() +
-              "' — pico listeners only support exact path routing; "
-              "clients using this prefix may fail to connect."
-          );
-        } else {
-          ++exactPathCount;
-        }
-      });
-    }
-  }
-  if (exactPathCount == 0) {
-    warnings.push_back(
-        listenerLabel +
-        ": no exact-path service match rules found — "
-        "no WebTransport endpoints will be registered and all client connections will be rejected."
-    );
-  }
-}
-
 ListenerConfig resolveListener(
     const ParsedListenerConfig& listener,
     const QuicConfig& quic,
@@ -1631,7 +1757,6 @@ ListenerConfig resolveListener(
       .name = listener.name.value(),
       .address = folly::SocketAddress(sock.address.value(), sock.port.value()),
       .tlsMode = std::move(tlsMode),
-      .endpoint = listener.endpoint.value(),
       .moqtVersions = moqtVersionsToString(listener),
       .quicStack = quicStack,
       .quic = quic,
@@ -1701,7 +1826,214 @@ ServiceConfig resolveService(
       .upstreams = std::move(upstreams),
       .maxSubscriptionBufferKb = maxSubscriptionBufferKb,
       .accessLog = std::move(accessLog),
+      .activeTracks = resolveActiveTracks(svc),
   };
+}
+
+// Loads the certificate and key the way listeners do (tls/ReloadableCertManager.cpp), so a
+// fabric identity that loads here also loads in a TLS stack.
+void validateFabricTls(
+    const ParsedFabricTlsConfig& tls,
+    std::vector<std::string>& errors,
+    std::vector<std::string>& warnings
+) {
+  constexpr size_t kMaxPemFileBytes = 1024 * 1024;
+  const auto& certPath = tls.cert_file.value();
+  const auto& keyPath = tls.key_file.value();
+  std::string certPem;
+  std::string keyPem;
+  auto read = [&](const std::string& path, std::string& out, std::string_view field) {
+    // One byte past the cap tells a file that fits from a longer one.
+    if (!folly::readFile(path.c_str(), out, kMaxPemFileBytes + 1)) {
+      errors.push_back(std::string(field) + ": failed to read '" + path + "'");
+      return false;
+    }
+    if (out.empty() || out.size() > kMaxPemFileBytes) {
+      errors.push_back(std::string(field) + ": '" + path + "' must be between 1 byte and 1MB");
+      return false;
+    }
+    return true;
+  };
+  if (!read(certPath, certPem, "fabric.tls.cert_file") ||
+      !read(keyPath, keyPem, "fabric.tls.key_file")) {
+    return;
+  }
+
+  std::unique_ptr<fizz::SelfCert> cert;
+  fizz::Error err;
+  // An explicit empty password: with none, OpenSSL prompts on a terminal for an encrypted key.
+  if (fizz::openssl::CertUtils::makeSelfCert(
+          cert,
+          err,
+          std::move(certPem),
+          std::move(keyPem),
+          std::string()
+      ) == fizz::Status::Fail) {
+    errors.push_back(
+        "fabric.tls: invalid certificate or private key; the key must be unencrypted PEM and "
+        "match the certificate"
+    );
+    return;
+  }
+
+  std::error_code ec;
+  const auto perms = std::filesystem::status(keyPath, ec).permissions();
+  using std::filesystem::perms;
+  const auto exposed = perms::group_read | perms::group_write | perms::group_exec |
+                       perms::others_read | perms::others_write | perms::others_exec;
+  if (!ec && (perms & exposed) != perms::none) {
+    warnings.push_back(
+        "fabric.tls.key_file is readable by group or others; restrict it to the "
+        "relay user (0600): " +
+        keyPath
+    );
+  }
+}
+
+void validateFabric(
+    const ParsedConfig& config,
+    const ParsedFabricConfig& parsed,
+    std::vector<std::string>& errors,
+    std::vector<std::string>& warnings
+) {
+  if (const auto& nodeId = parsed.node_id.value()) {
+    if (auto problem = validateNodeId(*nodeId)) {
+      errors.push_back("fabric.node_id: " + *problem);
+    }
+  } else if (const auto& relayId = config.relay_id.value()) {
+    if (auto problem = validateNodeId(*relayId)) {
+      errors.push_back("relay_id is used as the moq-fabric node_id: " + *problem);
+    }
+  }
+
+  const uint16_t listenPort = parsed.listen_port.value().value_or(kFabricDefaultListenPort);
+  if (listenPort == 0) {
+    errors.push_back("fabric.listen_port must be from 1 to 65535");
+  } else {
+    for (const auto& listener : config.listeners.value()) {
+      if (listener.udp.value().socket.value().port.value() == listenPort) {
+        warnings.push_back(
+            "fabric.listen_port " + std::to_string(listenPort) + " is also a MoQT listener port (" +
+            listener.name.value() + ")"
+        );
+      }
+    }
+  }
+
+  if (const auto& interval = parsed.check_interval_ms.value()) {
+    if (*interval < kFabricMinCheckIntervalMs || *interval > kFabricMaxCheckIntervalMs) {
+      errors.push_back(
+          "fabric.check_interval_ms must be between " + std::to_string(kFabricMinCheckIntervalMs) +
+          " and " + std::to_string(kFabricMaxCheckIntervalMs)
+      );
+    }
+  }
+  if (const auto& queue = parsed.init_queue_size.value()) {
+    if (*queue == 0) {
+      errors.push_back("fabric.init_queue_size must be at least 1");
+    }
+  }
+
+  if (const auto& peers = parsed.peers.value()) {
+    if (peers->size() > kFabricMaxPeers) {
+      errors.push_back(
+          "fabric.peers is limited to " + std::to_string(kFabricMaxPeers) + " entries"
+      );
+    }
+    std::set<PeerEndpoint> seen;
+    for (size_t i = 0; i < peers->size(); ++i) {
+      const auto& peer = (*peers)[i];
+      const std::string label = "fabric.peers[" + std::to_string(i) + "]";
+      auto host = normalizePeerHost(peer.host.value());
+      if (!host) {
+        errors.push_back(label + ": " + host.error());
+        continue;
+      }
+      const PeerEndpoint endpoint{.host = std::move(*host), .port = peer.port.value()};
+      if (endpoint.port == 0) {
+        errors.push_back(label + ": peer port must be from 1 to 65535");
+        continue;
+      }
+      if (isLoopbackHost(endpoint.host) && endpoint.port == listenPort) {
+        errors.push_back(label + " dials this node's own listen port");
+      }
+      if (!seen.insert(endpoint).second) {
+        errors.push_back(
+            label + " duplicates " + endpoint.host + ":" + std::to_string(endpoint.port)
+        );
+      }
+    }
+  }
+
+  validateFabricTls(parsed.tls.value(), errors, warnings);
+
+  std::vector<std::string> upstreamServices;
+  for (const auto& [name, svc] : config.services.value()) {
+    if (svc.upstream.value() || (svc.upstreams.value() && !svc.upstreams.value()->empty())) {
+      upstreamServices.push_back(name);
+    }
+  }
+  if (!upstreamServices.empty()) {
+    errors.push_back(
+        "fabric cannot be combined with service upstreams; remove upstream from " +
+        folly::join(", ", upstreamServices) + " or remove the fabric block"
+    );
+  }
+}
+
+void validatePeeringSelection(
+    const ParsedConfig& config,
+    std::vector<std::string>& errors,
+    std::vector<std::string>& warnings
+) {
+  if (!config.fabric.value()) {
+    return;
+  }
+  if (config.cluster.value()) {
+    errors.push_back("cluster and fabric are both set; remove one of the two blocks");
+  }
+  validateFabric(config, *config.fabric.value(), errors, warnings);
+}
+
+FabricNodeType resolveNodeType(const ParsedFabricConfig& parsed) {
+  if (!parsed.node_type.value()) {
+    return FabricNodeType::Edge;
+  }
+  const auto name = parsed.node_type.value()->str();
+  if (name == "via") {
+    return FabricNodeType::Via;
+  }
+  if (name == "stub") {
+    return FabricNodeType::Stub;
+  }
+  return FabricNodeType::Edge;
+}
+
+// Runs after validateFabric has accepted every peer host.
+FabricConfig resolveFabric(const ParsedFabricConfig& parsed, const std::string& relayID) {
+  FabricConfig resolved;
+  resolved.nodeId = parsed.node_id.value().value_or(relayID);
+  resolved.nodeType = resolveNodeType(parsed);
+  resolved.nodeMetric = parsed.node_metric.value().value_or(kFabricDefaultNodeMetric);
+  resolved.listenPort = parsed.listen_port.value().value_or(kFabricDefaultListenPort);
+  resolved.objectTtlMs = parsed.object_ttl_ms.value().value_or(kFabricDefaultObjectTtlMs);
+  resolved.checkIntervalMs =
+      parsed.check_interval_ms.value().value_or(kFabricDefaultCheckIntervalMs);
+  resolved.initQueueSize = parsed.init_queue_size.value().value_or(kFabricDefaultInitQueueSize);
+  resolved.debug = parsed.debug.value().value_or(false);
+  resolved.tls.certFile = parsed.tls.value().cert_file.value();
+  resolved.tls.keyFile = parsed.tls.value().key_file.value();
+  if (const auto& peers = parsed.peers.value()) {
+    resolved.peers.reserve(peers->size());
+    for (const auto& peer : *peers) {
+      resolved.peers.push_back(FabricPeer{
+          .host = normalizePeerHost(peer.host.value()).value(),
+          .port = peer.port.value(),
+          .metric = peer.metric.value(),
+      });
+    }
+  }
+  return resolved;
 }
 
 } // namespace
@@ -1735,7 +2067,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   std::vector<std::pair<std::string, uint32_t>> mvfstrBudgets;
   std::vector<std::optional<TlsMaterial>> listenerTlsMaterials;
   std::vector<std::string> listenerNames; // unique, in config.listeners order
-  std::unordered_set<std::string> picoListenerNames;
   if (config.listeners.value().listForm()) {
     warnings.push_back("listeners: the list form is deprecated; key each listener by its name");
   }
@@ -1750,9 +2081,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         errors.push_back(
             "Listener name '" + listener.name.value() + "' is used by several listeners"
         );
-      }
-      if (parseQuicStack(listener.quic_stack.value()) == QuicStack::Picoquic) {
-        picoListenerNames.insert(listener.name.value());
       }
       validateListener(listener, errors, warnings);
       // Transcode any PKCS#12 bundle now (skipped for insecure listeners) so a
@@ -1810,6 +2138,13 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
         hasMvfstListener = true;
       }
       validateQuicConfig(quic, stack, label, errors, warnings);
+      resolveStatelessResetSecret(
+          quic,
+          stack,
+          addr,
+          "Listener '" + listener.name.value() + "'",
+          errors
+      );
       mergedQuicConfigs.push_back(quic);
       mergedMvfstConfigs.push_back(mergeMvfstConfig(mvfstDefaults, listener.mvfst.value()));
       mergedMvfstrConfigs.push_back(mergeMvfstrConfig(mvfstrDefaults, listener.mvfstr.value()));
@@ -1926,8 +2261,6 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       warnings.push_back(
           "Listener '" + name + "': no service is available on it; all sessions are rejected"
       );
-    } else if (picoListenerNames.contains(name)) {
-      validatePicoServicePaths(name, services, serviceListeners, warnings);
     }
   }
 
@@ -2019,6 +2352,8 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     }
   }
 
+  validatePeeringSelection(config, errors, warnings);
+
   if (!errors.empty()) {
     return folly::makeUnexpected("Config validation failed:\n  - " + folly::join("\n  - ", errors));
   }
@@ -2103,14 +2438,26 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   }
 
   // Resolve relayID: use configured value or generate a random hex string
-  std::string relayID = config.relay_id.value().value_or(generateRelayID());
+  const auto& configuredRelayID = config.relay_id.value();
+  const bool relayIdGenerated = !configuredRelayID.has_value();
+  std::string relayID = configuredRelayID.value_or(generateRelayID());
 
+  std::optional<FabricConfig> fabric;
   std::optional<ClusterConfig> cluster;
-  const auto& parsedCluster = config.cluster.value();
-  if (!parsedCluster) {
-    cluster = ClusterConfig{.hopID = generateHopID()};
-  } else if (parsedCluster->enabled.value().value_or(true)) {
-    cluster = ClusterConfig{.hopID = parsedCluster->hop_id.value().value_or(generateHopID())};
+  bool hopIdGenerated = false;
+  if (const auto& parsedFabric = config.fabric.value()) {
+    // MoQ Cluster stays off, although an absent cluster block normally enables it.
+    fabric = resolveFabric(*parsedFabric, relayID);
+  } else {
+    const auto& parsedCluster = config.cluster.value();
+    if (!parsedCluster) {
+      hopIdGenerated = true;
+      cluster = ClusterConfig{.hopID = generateHopID()};
+    } else if (parsedCluster->enabled.value().value_or(true)) {
+      const auto& configuredHopID = parsedCluster->hop_id.value();
+      hopIdGenerated = !configuredHopID.has_value();
+      cluster = ClusterConfig{.hopID = configuredHopID.value_or(generateHopID())};
+    }
   }
 
   // Resolve logging config
@@ -2190,8 +2537,11 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .mvfstBpfSteering = mvfstBpfSteering,
               .logging = std::move(loggingConfig),
               .cluster = cluster,
+              .fabric = std::move(fabric),
           },
       .warnings = std::move(warnings),
+      .relayIdGenerated = relayIdGenerated,
+      .hopIdGenerated = hopIdGenerated,
   };
 }
 

@@ -45,6 +45,10 @@ namespace openmoq::moqx {
 
 class CrossExecFilter;
 
+// PUBLISH_DONE reason phrase when a PUBLISH replaces a subscription's track. The fabric
+// participant reads it to tell a replacement from an ended track.
+inline constexpr char kPublisherReplacedReason[] = "publisher replaced";
+
 // Visitor interface for relay state inspection.
 // MoqxRelay::dumpState() calls these methods while walking internal state.
 // Implement this to serialize state into any format without adding format
@@ -77,6 +81,7 @@ public:
     uint64_t totalGroupsReceived{0};
     uint64_t totalObjectsReceived{0};
     std::string_view sourceAddress;
+    bool active{false};
   };
   virtual void onSubscription(const SubscriptionInfo& info) = 0;
   virtual void onSubscriptionsEnd() = 0;
@@ -132,11 +137,18 @@ public:
   // Below kMaxNamespaceMatches, so a filter from the wire never counts toward that limit.
   static constexpr uint64_t kMaxTopTracks = 100;
 
+  // The parts of a service's config the relay uses, fixed for its life.
+  struct Config {
+    config::CacheConfig cache;
+    // Tracks kept unpaused upstream until their publisher ends them.
+    std::vector<config::ActiveTrackRule> activeTracks;
+  };
+
   // relayExec, when set, is owned by the relay and isolates all state on it;
   // null runs everything on the calling thread. useLocalForwarders (requires
   // relayExec) enables the per-thread local-forwarder data plane.
   explicit MoqxRelay(
-      config::CacheConfig cache = {},
+      Config relayConfig = {},
       std::string relayID = {},
       std::shared_ptr<folly::Executor> relayExec = nullptr,
       bool useLocalForwarders = false,
@@ -144,10 +156,11 @@ public:
       std::chrono::milliseconds idleTimeout = kDefaultIdleTimeout,
       std::chrono::milliseconds activityThreshold = kDefaultActivityThreshold
   )
-      : relayID_(std::move(relayID)), ownedRelayExec_(std::move(relayExec)),
-        relayExec_(ownedRelayExec_.get()), useLocalForwarders_(useLocalForwarders),
-        maxDeselected_(maxDeselected), idleTimeout_(idleTimeout),
-        activityThreshold_(activityThreshold) {
+      : activeTracks_(std::move(relayConfig.activeTracks)), relayID_(std::move(relayID)),
+        ownedRelayExec_(std::move(relayExec)), relayExec_(ownedRelayExec_.get()),
+        useLocalForwarders_(useLocalForwarders), maxDeselected_(maxDeselected),
+        idleTimeout_(idleTimeout), activityThreshold_(activityThreshold) {
+    const auto& cache = relayConfig.cache;
     if (relayExec_) {
       auto* follyExec = dynamic_cast<moxygen::MoQFollyExecutorImpl*>(relayExec_);
       XCHECK(follyExec) << "the relay executor must be EventBase-backed";
@@ -157,13 +170,20 @@ public:
       timekeeper_ = std::make_unique<folly::EventBaseThreadTimekeeper>(*relayEvb_);
     }
     if (cache.maxCachedTracks > 0) {
-      cache_ = std::make_unique<MoqxCache>(cache.maxCachedTracks, cache.maxCachedGroupsPerTrack);
+      cache_ = {
+          new MoqxCache(cache.maxCachedTracks, cache.maxCachedGroupsPerTrack),
+          DeleteOnEvb{relayEvb_}
+      };
       cache_->setMaxCachedBytes(static_cast<size_t>(cache.maxCachedMb) * 1024 * 1024);
       cache_->setMinEvictionBytes(static_cast<size_t>(cache.minEvictionKb) * 1024);
       cache_->setDefaultMaxCacheDuration(cache.defaultMaxCacheDuration);
       cache_->setMaxAllowedCacheDuration(cache.maxCacheDuration);
     }
   }
+
+  // Peering publishes bind their handle to this relay's executor. That executor
+  // is destroyed before the subscription registry, so drop those handles first.
+  ~MoqxRelay() override;
 
   folly::Executor* getRelayExec() const { return relayExec_; }
   const std::string& getRelayID() const { return relayID_; }
@@ -174,7 +194,12 @@ public:
   const stats::TrackStatsRegistry& trackStatsRegistry() const { return trackStats_; }
 
   struct TrackMatch {
-    std::vector<moxygen::FullTrackName> keys;
+    struct Track {
+      moxygen::FullTrackName ftn;
+      size_t cachedBytes{0}; // payload bytes held in the cache
+      bool active{false};    // matches Config::activeTracks
+    };
+    std::vector<Track> tracks;
     // Total matches before the limit was applied.
     size_t matched{0};
   };
@@ -188,6 +213,10 @@ public:
     allowedNamespacePrefix_ = std::move(allowed);
   }
 
+  // Whether `ftn` matches Config::activeTracks. A subscription stores the answer when it is
+  // created. Safe on any executor.
+  bool isActiveTrack(const moxygen::FullTrackName& ftn) const;
+
   // Returns the per-session publish/subscribe handler: a local-forwarder or
   // cross-exec filter when relayExec_ is set, otherwise the relay itself.
   std::shared_ptr<moxygen::Publisher> createPublisherFilter();
@@ -195,6 +224,15 @@ public:
 
   // Set before the relay serves requests.
   void setPeering(PeeringBackend* peering) { peering_ = peering; }
+
+  // Serves a SUBSCRIBE that arrives before any publisher has announced the track.
+  // The peering participant pulls the track so a publisher that starts later is
+  // already being asked to forward. Relay executor only.
+  void setPeeringFallback(Participant participant) { peeringFallback_ = std::move(participant); }
+  void clearPeeringFallback() { peeringFallback_.reset(); }
+  // Drops fabric publications while the executor their handles are bound to is
+  // still alive. Registry destruction runs after that executor.
+  void releaseFabricPublications();
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.
@@ -228,7 +266,7 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle = nullptr
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle = nullptr
   ) override;
 
   folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult>
@@ -288,6 +326,11 @@ public:
   // single io thread when there is none.
   void dumpState(RelayStateVisitor& visitor) const;
 
+  // Runs fn on the relay executor, or inline in single-thread mode, where the
+  // caller is on the one I/O thread. The fabric participant sets and clears the
+  // peering fallback through this.
+  void deferOnRelay(folly::Function<void()> fn);
+
   // Test accessor: check if a publish exists and return node/publish state
   struct PublishState {
     bool nodeExists{false};                      // true if tree node exists
@@ -319,12 +362,31 @@ private:
 
   void onPublishDone(const moxygen::FullTrackName& ftn);
 
+  // Deletes on the relay EventBase, which outlives the relay. ~MoqxRelay first releases every
+  // relay chain on the calling thread, which queues their writeback deletes ahead of this one.
+  struct DeleteOnEvb {
+    folly::EventBase* evb;
+    void operator()(MoqxCache* cache) const {
+      if (evb) {
+        evb->add([cache] { delete cache; });
+      } else {
+        delete cache;
+      }
+    }
+  };
+
+  // Before every member that can hold its writebacks, so it is destroyed after them.
+  std::unique_ptr<MoqxCache, DeleteOnEvb> cache_;
+
   NamespaceTree namespaceTree_;
 
   // Every subscription that wants tracks, from SUBSCRIBE_TRACKS or SUBSCRIBE_NAMESPACE.
   TracksTree tracksTree_;
 
   void onEmpty(moxygen::MoQForwarder* forwarder) override;
+  // RelayIngestFilter calls onPublishDone(ftn). This callback stays empty so a
+  // publish is not torn down twice.
+  void onPublishDone(moxygen::MoQForwarder* /*forwarder*/) override {}
   void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override;
   void fillRequested(
@@ -341,9 +403,17 @@ private:
 
   // FTN-keyed impl variants — called by the MoQForwarder::Callback overrides
   // above (single-thread) or by WeakRelayForwarderCallback on relay exec.
-  void onEmptyImpl(const moxygen::FullTrackName& ftn);
-  void forwardChangedImpl(const moxygen::FullTrackName& ftn, bool forward);
-  void newGroupRequestedImpl(const moxygen::FullTrackName& ftn, uint64_t group);
+  void onEmptyImpl(const moxygen::FullTrackName& ftn, const moxygen::MoQForwarder* source);
+  void forwardChangedImpl(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      bool forward
+  );
+  void newGroupRequestedImpl(
+      const moxygen::FullTrackName& ftn,
+      const moxygen::MoQForwarder* source,
+      uint64_t group
+  );
 
   struct PreparedPublish {
     std::shared_ptr<moxygen::MoQForwarder::Subscriber> subscriber;
@@ -409,10 +479,13 @@ private:
   // The displaced forwarder (if any) is released on the publisher's exec after the
   // new forwarder is registered with the relay's registry.
   enum class InstallKind { FromPublish, FromSubscribe };
+  // `active`: the track matches activeTracks_, so a FromSubscribe forwarder outlives its
+  // subscribers.
   LocalForwarderRegistry::ParkResult installPublisherForwarder(
       const moxygen::FullTrackName& ftn,
       const std::shared_ptr<moxygen::MoQForwarder>& fwd,
-      InstallKind kind
+      InstallKind kind,
+      bool active = false
   );
 
   std::optional<moxygen::PublishError> validatePublishNamespace(
@@ -464,10 +537,12 @@ private:
   void onTrackEvicted(const moxygen::FullTrackName& ftn, const Participant& subscriber);
 
   moxygen::TrackNamespace allowedNamespacePrefix_;
+  const std::vector<config::ActiveTrackRule> activeTracks_;
   // Operational identity used by relay authentication and upstream routing.
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
   PeeringBackend* peering_{nullptr};
+  std::optional<Participant> peeringFallback_;
   // Part of *peering_, or null.
   ReciprocalMoqtPeerHandler* reciprocal_{nullptr};
 
@@ -485,6 +560,11 @@ private:
   ) const;
   // Erases subscriptions under ns whose upstream is sessionId.
   void dropSubscriptionsFrom(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId);
+  // Ends each matching subscription. Its subscribers get PUBLISH_DONE and subscribe again.
+  void endSubscriptions(folly::FunctionRef<bool(const SubscriptionRegistry::EntryView&)> matches);
+  // Ends the subscriptions under ns that the peering fallback serves without a route of
+  // its own. A local publisher is not reached through the fallback.
+  void endFallbackSubscriptions(const moxygen::TrackNamespace& ns);
   // Sends NAMESPACE, an update, or NAMESPACE_DONE so the subscription matches advertisableRoute.
   void reconcileAdvertisement(
       NamespaceNode& node,
@@ -507,6 +587,7 @@ private:
       std::shared_ptr<moxygen::TrackConsumer> upstreamConsumer;
       SubscriptionRegistry::UpstreamSubscribePending pending;
       moxygen::RequestID clientRequestID;
+      bool active{false}; // the track matches activeTracks_
     };
     std::optional<FirstSubscriberSetup> firstSetup;
   };
@@ -548,6 +629,7 @@ private:
   struct PublisherAttachment {
     ForwarderRef publisherRef;
     bool ownsRelayChain{false}; // firstSetup path installed the passive relay chain
+    bool active{false};         // set with ownsRelayChain: the track matches activeTracks_
     std::shared_ptr<moxygen::MoQForwarder::Callback> finalCallback;
     // Captured off the publisher forwarder on its own exec, the only race-free place.
     InitialTrackState initial;
@@ -624,6 +706,12 @@ private:
       ForwarderRef publisherRef
   );
 
+  // True when this session must leave the track alone: a subscribe to it is still
+  // in flight, or this session already holds it. Consulted only for the fabric
+  // participant. A client or cluster publish still replaces the forwarder.
+  // Relay executor only.
+  bool trackServedBy(const moxygen::FullTrackName& ftn, moxygen::SessionId session) const;
+
   std::shared_ptr<folly::Executor> ownedRelayExec_;
   std::unique_ptr<folly::EventBaseThreadTimekeeper> timekeeper_;
   folly::Executor* relayExec_{nullptr};
@@ -679,6 +767,11 @@ private:
         namespaceTree_.findPublisher(ftn.trackNamespace);
   }
 
+  // A published namespace wins. Otherwise the peering fallback, unless this
+  // requester is that participant.
+  std::optional<Participant>
+  resolvePublisher(const moxygen::TrackNamespace& ns, const RouteExclusion& exclusion);
+
   std::shared_ptr<moxygen::Publisher> findUpstreamPublisher(
       const moxygen::TrackNamespace& ns,
       const std::optional<RouteExclusion>& exclusion = std::nullopt
@@ -692,7 +785,6 @@ private:
 
   stats::TrackStatsRegistry trackStats_;
 
-  std::unique_ptr<MoqxCache> cache_;
   uint64_t maxDeselected_{kDefaultMaxDeselected};
 
   // === Pending rendezvous (draft 18+ SUBSCRIBE with RENDEZVOUS_TIMEOUT) ===

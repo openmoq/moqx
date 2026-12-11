@@ -30,6 +30,33 @@ using ::testing::UnorderedElementsAreArray;
 
 // --- Parse tests ---
 
+TEST(ConfigLoader, Es256PublicKeyAuthParsesAndResolvesWithoutHmac) {
+  TempYamlFile yaml(R"(
+listeners:
+  main:
+    udp: {socket: {address: "127.0.0.1", port: 9668}}
+    tls: {insecure: true}
+    endpoint: "/moq"
+service_defaults:
+  max_subscription_buffer_kb: 51200
+services:
+  live:
+    match: [{authority: {any: true}, path: {prefix: "/"}}]
+    cache: {enabled: true, max_tracks: 100, max_groups_per_track: 3}
+    auth:
+      enabled: true
+      es256_keys: [{id: "es-key", public_key_file: "/etc/moqx/token-public.pem"}]
+      max_tokens_per_message: 4
+)");
+  auto parsed = loadConfig(yaml.path(), true);
+  auto resolved = resolveConfig(parsed);
+  ASSERT_TRUE(resolved.hasValue()) << resolved.error();
+  const auto& auth = resolved.value().config.services.at("live").auth;
+  EXPECT_TRUE(auth.hmacKeys.empty());
+  ASSERT_EQ(auth.es256Keys.size(), 1u);
+  EXPECT_EQ(auth.es256Keys[0].publicKeyFile, "/etc/moqx/token-public.pem");
+}
+
 TEST(ConfigLoader, MinimalConfig) {
   TempYamlFile yaml(R"(
 listeners:
@@ -394,8 +421,8 @@ TEST(ConfigSchema, RequiredListsNonOptionalFieldsOnly) {
 
   const std::vector<std::pair<std::string, std::vector<std::string>>> cases = {
       {"ParsedConfig", {"listeners", "services"}},
-      {"ParsedListenerEntry", {"udp", "tls", "endpoint"}},
-      {"ParsedDeprecatedListenerListEntry", {"name", "udp", "tls", "endpoint"}},
+      {"ParsedListenerEntry", {"udp", "tls"}},
+      {"ParsedDeprecatedListenerListEntry", {"name", "udp", "tls"}},
       {"ParsedListenerTlsConfig", {"insecure"}},
       {"ParsedServiceConfig", {"match"}},
       {"ParsedAuthConfig", {"enabled"}},
@@ -744,6 +771,39 @@ TEST(ConfigLoader, ExampleYamlValid) {
   EXPECT_NO_THROW(loadConfig(CONFIG_EXAMPLE_PATH, /*strict=*/true));
 }
 #endif
+
+TEST(ConfigLoader, FabricBlockParses) {
+  TempYamlFile yaml(R"(
+listeners:
+  - name: main
+    udp:
+      socket:
+        address: "::"
+        port: 9668
+    tls:
+      insecure: true
+    endpoint: "/moq-relay"
+services:
+  default:
+    match:
+      - authority: {any: true}
+        path: {prefix: "/"}
+fabric:
+  node_type: via
+  listen_port: 33434
+  tls:
+    cert_file: /tmp/moqx-cert.pem
+    key_file: /tmp/moqx-key.pem
+  peers:
+    - host: 192.0.2.10
+      port: 33440
+      metric: 150
+)");
+
+  auto cfg = loadConfig(yaml.path(), /*strict=*/true);
+  ASSERT_TRUE(cfg.fabric.value());
+  EXPECT_EQ(cfg.fabric.value()->node_type.value()->str(), "via");
+}
 
 #ifdef CONFIG_SCHEMA_PATH
 TEST(ConfigSchema, CommittedSchemaIsCurrent) {

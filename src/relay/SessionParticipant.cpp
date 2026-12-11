@@ -54,7 +54,8 @@ folly::coro::Task<Result> withSession(WeakSession weak, Error closed, Fn call) {
 // Calls into a session that the relay must not keep alive.
 class WeakSessionPublisher : public moxygen::Publisher {
 public:
-  explicit WeakSessionPublisher(WeakSession session) : session_(std::move(session)) {}
+  WeakSessionPublisher(WeakSession session, std::shared_ptr<DependentRequestTracker> depTracker)
+      : session_(std::move(session)), depTracker_(std::move(depTracker)) {}
 
   folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus req) override {
     moxygen::TrackStatusError closed{
@@ -80,12 +81,18 @@ public:
         moxygen::SubscribeErrorCode::INTERNAL_ERROR,
         std::string(kSessionClosed)
     };
-    return withSession<SubscribeResult>(
+    auto ftn = sub.fullTrackName;
+    std::weak_ptr<moxygen::TrackConsumer> weakConsumer = consumer;
+    auto send = withSession<SubscribeResult>(
         session_,
         std::move(closed),
         [sub = std::move(sub), consumer = std::move(consumer)](moxygen::MoQSession& session
         ) mutable { return session.subscribe(std::move(sub), std::move(consumer)); }
     );
+    if (!depTracker_) {
+      return send;
+    }
+    return depTracker_->sendSubscribe(ftn, std::move(weakConsumer), std::move(send));
   }
 
   folly::coro::Task<FetchResult>
@@ -122,7 +129,7 @@ public:
 
   folly::coro::Task<SubscribeTracksResult> subscribeTracks(
       moxygen::SubscribeTracks subTracks,
-      std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+      std::shared_ptr<TracksPublishHandle> tracksPublishHandle
   ) override {
     moxygen::SubscribeTracksError closed{
         moxygen::MoQSession::failedLocalRequestID(),
@@ -133,20 +140,22 @@ public:
         session_,
         std::move(closed),
         [subTracks = std::move(subTracks),
-         publishBlockedHandle =
-             std::move(publishBlockedHandle)](moxygen::MoQSession& session) mutable {
-          return session.subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
+         tracksPublishHandle =
+             std::move(tracksPublishHandle)](moxygen::MoQSession& session) mutable {
+          return session.subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
         }
     );
   }
 
 private:
   WeakSession session_;
+  std::shared_ptr<DependentRequestTracker> depTracker_;
 };
 
 class WeakSessionSubscriber : public moxygen::Subscriber {
 public:
-  explicit WeakSessionSubscriber(WeakSession session) : session_(std::move(session)) {}
+  WeakSessionSubscriber(WeakSession session, std::shared_ptr<DependentRequestTracker> depTracker)
+      : session_(std::move(session)), depTracker_(std::move(depTracker)) {}
 
   folly::coro::Task<PublishNamespaceResult> publishNamespace(
       moxygen::PublishNamespace pubNs,
@@ -177,11 +186,19 @@ public:
           std::string(kSessionClosed)
       });
     }
-    return session->publish(std::move(pub), std::move(handle));
+    if (!depTracker_) {
+      return session->publish(std::move(pub), std::move(handle));
+    }
+    auto ftn = pub.fullTrackName;
+    std::weak_ptr<moxygen::Publisher::SubscriptionHandle> weakHandle = handle;
+    return depTracker_->sendPublish(ftn, std::move(weakHandle), [&] {
+      return session->publish(std::move(pub), std::move(handle));
+    });
   }
 
 private:
   WeakSession session_;
+  std::shared_ptr<DependentRequestTracker> depTracker_;
 };
 
 } // namespace
@@ -191,7 +208,8 @@ SessionParticipant::SessionParticipant(
     std::shared_ptr<moxygen::Subscriber> subscriber,
     folly::Executor* relayExec,
     const PeeringBackend* peering,
-    std::shared_ptr<logging::AccessLogSessionContext> accessLogContext
+    std::shared_ptr<logging::AccessLogSessionContext> accessLogContext,
+    std::shared_ptr<DependentRequestTracker> depTracker
 )
     : publisher_(
           logging::logPublisher(std::move(publisher), accessLogContext, logging::AccessLogDir::Rx)
@@ -199,7 +217,8 @@ SessionParticipant::SessionParticipant(
       subscriber_(
           logging::logSubscriber(std::move(subscriber), accessLogContext, logging::AccessLogDir::Rx)
       ),
-      relayExec_(relayExec), peering_(peering), accessLogContext_(std::move(accessLogContext)) {}
+      relayExec_(relayExec), peering_(peering), accessLogContext_(std::move(accessLogContext)),
+      depTracker_(std::move(depTracker)) {}
 
 ParticipantInfo
 SessionParticipant::snapshot(const moxygen::MoQSession& session, const PeeringBackend* peering) {
@@ -225,15 +244,16 @@ Participant SessionParticipant::makeParticipant(
     const std::shared_ptr<moxygen::MoQSession>& session,
     folly::Executor* relayExec,
     const PeeringBackend* peering,
-    std::shared_ptr<logging::AccessLogSessionContext> accessLogContext
+    std::shared_ptr<logging::AccessLogSessionContext> accessLogContext,
+    std::shared_ptr<DependentRequestTracker> depTracker
 ) {
   auto onExecutorPublisher = logging::logPublisher(
-      std::make_shared<WeakSessionPublisher>(WeakSession(session)),
+      std::make_shared<WeakSessionPublisher>(WeakSession(session), depTracker),
       accessLogContext,
       logging::AccessLogDir::Tx
   );
   auto onExecutorSubscriber = logging::logSubscriber(
-      std::make_shared<WeakSessionSubscriber>(WeakSession(session)),
+      std::make_shared<WeakSessionSubscriber>(WeakSession(session), std::move(depTracker)),
       std::move(accessLogContext),
       logging::AccessLogDir::Tx
   );
@@ -258,7 +278,7 @@ void SessionParticipant::attachToRequest() {
     auto session = getSession();
     XCHECK(session) << "a session request outlived its session";
     XDCHECK(onExecutor(session->getExecutor())) << "session request off its executor";
-    participant_ = makeParticipant(session, relayExec_, peering_, accessLogContext_);
+    participant_ = makeParticipant(session, relayExec_, peering_, accessLogContext_, depTracker_);
   }
   attachParticipant(*participant_);
 }
@@ -301,10 +321,10 @@ SessionParticipant::subscribeNamespace(
 
 folly::coro::Task<moxygen::Publisher::SubscribeTracksResult> SessionParticipant::subscribeTracks(
     moxygen::SubscribeTracks subTracks,
-    std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+    std::shared_ptr<TracksPublishHandle> tracksPublishHandle
 ) {
   attachToRequest();
-  return publisher_->subscribeTracks(std::move(subTracks), std::move(publishBlockedHandle));
+  return publisher_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
 }
 
 folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult> SessionParticipant::publishNamespace(

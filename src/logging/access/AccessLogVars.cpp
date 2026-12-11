@@ -18,7 +18,7 @@ namespace openmoq::moqx::logging {
 
 namespace {
 
-constexpr std::array<std::string_view, 23> kEventNames = {
+constexpr std::array<std::string_view, 25> kEventNames = {
     "SETUP",
     "GOAWAY",
     "SESSION_END",
@@ -33,6 +33,8 @@ constexpr std::array<std::string_view, 23> kEventNames = {
     "PUBLISH_NAMESPACE_CANCEL",
     "UNSUBSCRIBE_NAMESPACE",
     "UNSUBSCRIBE_TRACKS",
+    "SUBSCRIBE_NAMESPACE_DONE",
+    "SUBSCRIBE_TRACKS_DONE",
     "FETCH",
     "TRACK_STATUS",
     "REQUEST_UPDATE",
@@ -97,6 +99,10 @@ template <typename T> Value optionalValue(const std::optional<T>& value) {
 #define MOQX_SESSION_TEXT(member)                                                                  \
   +[](const Rec& r, const Ctx&) -> Value {                                                         \
     return r.session ? textValue(r.session->member) : Value{};                                     \
+  }
+#define MOQX_SESSION_OPT(member)                                                                   \
+  +[](const Rec& r, const Ctx&) -> Value {                                                         \
+    return r.session ? optionalValue(r.session->member) : Value{};                                 \
   }
 #define MOQX_RECORD_TEXT(member)                                                                   \
   +[](const Rec& r, const Ctx&) -> Value { return textValue(r.member); }
@@ -260,18 +266,13 @@ const auto kVars = std::to_array<AccessLogVar>({
     {"host", kAll, kEscaped, MOQX_RELAY_TEXT(host)},
     {"moqx_version", kAll, kEscaped, MOQX_RELAY_TEXT(moqxVersion)},
     {"service", kAll, kEscaped, MOQX_SESSION_TEXT(service)},
-    {"session", kAll, kEscaped, MOQX_SESSION_TEXT(session)},
+    {"session", kAll, kPlain, MOQX_SESSION_OPT(sessionId)},
     {"opened", kAll, kPlain, valueOpened},
     {"peer", kAll, kEscaped, MOQX_SESSION_TEXT(peer)},
     {"local", kAll, kEscaped, MOQX_SESSION_TEXT(local)},
     {"peer_trunc", kAll, kEscaped, MOQX_SESSION_TEXT(peerTrunc)},
     {"peer_class", kAll, kEscaped, MOQX_SESSION_TEXT(peerClass)},
-    {"version",
-     kAll,
-     kPlain,
-     +[](const Rec& r, const Ctx&) -> Value {
-       return r.session ? optionalValue(r.session->version) : Value{};
-     }},
+    {"version", kAll, kPlain, MOQX_SESSION_OPT(version)},
     {"authority", kAll, kEscaped, MOQX_SESSION_TEXT(authority)},
     {"path", kAll, kEscaped, MOQX_SESSION_TEXT(path)},
     {"path_raw", kAll, kEscaped, MOQX_SESSION_TEXT(pathRaw)},
@@ -298,6 +299,8 @@ const auto kVars = std::to_array<AccessLogVar>({
     // Request
     {"req", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(requestID)},
     {"alias", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(alias)},
+    {"parent_session", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(parentSession)},
+    {"parent_req", kRequest | kPeriodic, kPlain, MOQX_RECORD_OPT(parentRequestID)},
     {"namespace", kRequest | kPeriodic, kName, valueNamespace},
     {"track", kRequest | kPeriodic, kName, valueTrack},
     {"ns_prefix", kRequest, kName, valueNsPrefix},
@@ -386,6 +389,7 @@ const auto kVars = std::to_array<AccessLogVar>({
 });
 
 #undef MOQX_SESSION_TEXT
+#undef MOQX_SESSION_OPT
 #undef MOQX_RECORD_TEXT
 #undef MOQX_RECORD_OPT
 #undef MOQX_RELAY_TEXT

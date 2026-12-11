@@ -22,9 +22,11 @@
 
 #include <folly/ScopeGuard.h>
 #include <folly/String.h>
+#include <folly/coro/Baton.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Sleep.h>
 #include <folly/coro/Timeout.h>
+#include <folly/executors/ManualExecutor.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
@@ -119,12 +121,12 @@ std::unique_ptr<AccessLogSink> callbackSink(
   );
 }
 
-std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, std::string session = "s1") {
+std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, uint64_t session = 7) {
   auto r = std::make_unique<AccessLogRecord>();
   r->event = event;
   r->time = std::chrono::system_clock::now();
   auto info = std::make_shared<AccessLogSessionInfo>();
-  info->session = std::move(session);
+  info->sessionId = session;
   r->session = std::move(info);
   return r;
 }
@@ -157,7 +159,7 @@ TEST(MoqxAccessLogTest, WritesRecordsInOrderWithSeq) {
   log->stop(std::chrono::steady_clock::now() + 5s);
   EXPECT_EQ(
       captured->get(),
-      (std::vector<std::string>{"1 SETUP s1", "2 SUBSCRIBE s1", "3 SESSION_END s1"})
+      (std::vector<std::string>{"1 SETUP 7", "2 SUBSCRIBE 7", "3 SESSION_END 7"})
   );
 }
 
@@ -317,14 +319,14 @@ TEST(MoqxAccessLogTest, OverflowCountsDropsAndReportsThem) {
   auto gate = log->gateSession("live", "viewer", "s1");
   auto mask = log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false);
   // The log has not started, so the second and third records overflow the queue.
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "a"), mask);
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "b"), mask);
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "c"), mask);
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 11), mask);
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 12), mask);
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 13), mask);
   EXPECT_EQ(log->queueDropped(), 2u);
   log->start();
   log->stop(std::chrono::steady_clock::now() + 5s);
-  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 LOG_DROPPED 2", "2 SUBSCRIBE a"}));
-  log->submit(record(AccessLogEvent::SUBSCRIBE, "d"), mask);
+  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 LOG_DROPPED 2", "2 SUBSCRIBE 11"}));
+  log->submit(record(AccessLogEvent::SUBSCRIBE, 14), mask);
   EXPECT_EQ(log->queueDropped(), 3u);
 }
 
@@ -337,12 +339,12 @@ TEST(MoqxAccessLogTest, EventBaseThreadsSubmitInBatches) {
   auto log = makeLog(std::move(sinks), /*queueLimit=*/1);
   auto gate = log->gateSession("live", "viewer", "s1");
   auto mask = log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false);
-  auto submitThree = [&](folly::ScopedEventBaseThread& thread, std::string prefix) {
+  auto submitThree = [&](folly::ScopedEventBaseThread& thread, uint64_t firstSession) {
     folly::Baton<> handedOver;
     auto* evb = thread.getEventBase();
     evb->runInEventBaseThread([&] {
       for (int i = 0; i < 3; ++i) {
-        log->submit(record(AccessLogEvent::SUBSCRIBE, prefix + std::to_string(i)), mask);
+        log->submit(record(AccessLogEvent::SUBSCRIBE, firstSession + i), mask);
       }
       // Runs after the access log's loop callback, which was scheduled first.
       evb->runInLoop([&] { handedOver.post(); });
@@ -351,16 +353,16 @@ TEST(MoqxAccessLogTest, EventBaseThreadsSubmitInBatches) {
   };
   folly::ScopedEventBaseThread a("a");
   folly::ScopedEventBaseThread b("b");
-  submitThree(a, "a");
+  submitThree(a, 10);
   EXPECT_EQ(log->queueDepth(), 3u);
-  submitThree(b, "b");
+  submitThree(b, 20);
   EXPECT_EQ(log->queueDropped(), 3u);
   log->start();
   log->stop(std::chrono::steady_clock::now() + 5s);
   EXPECT_EQ(
       captured->get(),
       (std::vector<
-          std::string>{"1 LOG_DROPPED 3", "2 SUBSCRIBE a0", "3 SUBSCRIBE a1", "4 SUBSCRIBE a2"})
+          std::string>{"1 LOG_DROPPED 3", "2 SUBSCRIBE 10", "3 SUBSCRIBE 11", "4 SUBSCRIBE 12"})
   );
 }
 
@@ -377,7 +379,7 @@ TEST(MoqxAccessLogTest, RecordsBufferedOnAnEventBaseSurviveItsDestruction) {
       folly::EventBaseManager::get()->clearEventBase();
     };
     log->submit(
-        record(AccessLogEvent::SUBSCRIBE, "a"),
+        record(AccessLogEvent::SUBSCRIBE, 11),
         log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false)
     );
     EXPECT_EQ(log->queueDepth(), 0u);
@@ -385,7 +387,7 @@ TEST(MoqxAccessLogTest, RecordsBufferedOnAnEventBaseSurviveItsDestruction) {
   EXPECT_EQ(log->queueDepth(), 1u);
   log->start();
   log->stop(std::chrono::steady_clock::now() + 5s);
-  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 SUBSCRIBE a"}));
+  EXPECT_EQ(captured->get(), (std::vector<std::string>{"1 SUBSCRIBE 11"}));
 }
 
 TEST(MoqxAccessLogTest, MetricsNameEachSink) {
@@ -396,7 +398,7 @@ TEST(MoqxAccessLogTest, MetricsNameEachSink) {
   log->start();
   auto gate = log->gateSession("live", "participant", "s1");
   log->submit(
-      record(AccessLogEvent::SUBSCRIBE, "a"),
+      record(AccessLogEvent::SUBSCRIBE, 11),
       log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false)
   );
   auto text =
@@ -631,11 +633,18 @@ private:
   size_t failures_;
 };
 
-std::unique_ptr<AccessLogSink>
-sinkWith(std::unique_ptr<AccessLogTransport> transport, size_t batchRecords = 256) {
+// A backlog of 52 bytes holds four "$seq $event" lines of 12 or 13 bytes.
+constexpr size_t kFourLines = 52;
+
+std::unique_ptr<AccessLogSink> sinkWith(
+    std::unique_ptr<AccessLogTransport> transport,
+    size_t batchRecords = 256,
+    size_t maxBacklogBytes = kMaxAccessLogBacklogBytes
+) {
   AccessLogSinkOptions opts;
   opts.name = "scripted";
   opts.batchRecords = batchRecords;
+  opts.maxBacklogBytes = maxBacklogBytes;
   TemplateEncoder encoder;
   encoder.setClassTemplate(AccessLogClass::Request, *AccessLogTemplate::parse("$seq $event"));
   return std::make_unique<LineSink>(
@@ -647,13 +656,14 @@ sinkWith(std::unique_ptr<AccessLogTransport> transport, size_t batchRecords = 25
 }
 
 TEST(MoqxAccessLogTest, RetryKeepsABoundedBacklog) {
-  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/2);
+  // Lines 3 to 10 take 97 bytes.
+  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/2, 100);
   for (int i = 0; i < 10; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   }
   folly::coro::blockingWait(sink->flush());
   EXPECT_EQ(sink->stats().writeErrors, 1u);
-  // Four batches of two are kept. The two oldest lines are dropped and leave a seq gap.
+  // The two oldest lines are dropped and leave a seq gap.
   EXPECT_EQ(sink->stats().dropped, 2u);
   EXPECT_TRUE(sink->hasPending());
 }
@@ -661,7 +671,8 @@ TEST(MoqxAccessLogTest, RetryKeepsABoundedBacklog) {
 TEST(MoqxAccessLogTest, LinesLostToTheBacklogAreReportedAtClose) {
   auto sink = sinkWith(
       std::make_unique<RetryTransport>(AccessLogWriteStatus::Failed),
-      /*batchRecords=*/1
+      /*batchRecords=*/1,
+      kFourLines
   );
   for (int i = 0; i < 6; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
@@ -821,14 +832,25 @@ private:
 };
 
 TEST(MoqxAccessLogTest, BacklogStaysBoundedWhileWaitingToRetry) {
-  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/1);
+  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/1, kFourLines);
   sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   folly::coro::blockingWait(sink->flush());
-  // The sink waits to retry, and new lines still respect the four-line limit.
+  // The sink waits to retry, and new lines still stay within four lines.
   for (int i = 0; i < 10; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   }
   EXPECT_EQ(sink->stats().dropped, 7u);
+}
+
+TEST(MoqxAccessLogTest, TheBacklogLimitCountsBytes) {
+  auto sink = sinkWith(std::make_unique<RetryTransport>(), /*batchRecords=*/1);
+  sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  folly::coro::blockingWait(sink->flush());
+  // A thousand short lines fit in the default backlog, whatever the batch size.
+  for (int i = 0; i < 1000; ++i) {
+    sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  }
+  EXPECT_EQ(sink->stats().dropped, 0u);
 }
 
 TEST(MoqxAccessLogTest, ATrimmedLogDroppedLineKeepsItsCount) {
@@ -837,6 +859,7 @@ TEST(MoqxAccessLogTest, ATrimmedLogDroppedLineKeepsItsCount) {
   AccessLogSinkOptions opts;
   opts.name = "trimmed";
   opts.batchRecords = 1;
+  opts.maxBacklogBytes = kFourLines;
   LineSink sink(std::move(opts), testRelayInfo(), encoderFor("$seq $event"), std::move(transport));
   // Five queue drops put a LOG_DROPPED line first. The failed write starts a retry wait.
   sink.append(*record(AccessLogEvent::SUBSCRIBE), 5);
@@ -926,7 +949,7 @@ TEST(MoqxAccessLogTest, AReopenWaitsForAPartlyWrittenLine) {
 TEST(MoqxAccessLogTest, ABacklogDropKeepsAPartlyWrittenLine) {
   auto transport = std::make_unique<PartialTransport>(/*limit=*/3);
   auto* raw = transport.get();
-  auto sink = sinkWith(std::move(transport), /*batchRecords=*/1);
+  auto sink = sinkWith(std::move(transport), /*batchRecords=*/1, kFourLines);
   for (int i = 0; i < 6; ++i) {
     sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
   }
@@ -936,6 +959,99 @@ TEST(MoqxAccessLogTest, ABacklogDropKeepsAPartlyWrittenLine) {
   folly::coro::blockingWait(sink->close(0));
   EXPECT_EQ(raw->out, "1 SUBSCRIBE\n4 SUBSCRIBE\n5 SUBSCRIBE\n6 SUBSCRIBE\nLOG_DROPPED\n");
   EXPECT_EQ(sink->stats().records, 5u);
+}
+
+// Holds its first write until the test opens the gate. Later writes go through.
+class GatedTransport : public AccessLogTransport {
+public:
+  folly::coro::Task<AccessLogWriteResult>
+  write(const folly::IOBuf& data, std::span<const size_t>) override {
+    if (writes_++ == 0) {
+      started.post();
+      co_await gate;
+    }
+    std::lock_guard g(mutex);
+    out += data.to<std::string>();
+    co_return AccessLogWriteResult{};
+  }
+  folly::coro::Task<void> close() override { co_return; }
+
+  std::string written() {
+    std::lock_guard g(mutex);
+    return out;
+  }
+
+  folly::Baton<> started;
+  folly::coro::Baton gate;
+  std::mutex mutex;
+  std::string out;
+
+private:
+  size_t writes_{0};
+};
+
+TEST(MoqxAccessLogTest, ASlowSinkDoesNotDelayTheOthers) {
+  auto captured = std::make_shared<Captured>();
+  auto transport = std::make_unique<GatedTransport>();
+  auto* gated = transport.get();
+  std::vector<std::unique_ptr<AccessLogSink>> sinks;
+  sinks.push_back(sinkWith(std::move(transport), /*batchRecords=*/1));
+  sinks.push_back(callbackSink(captured));
+  auto log = makeLog(std::move(sinks));
+  // A gated write has to finish before the log stops.
+  SCOPE_EXIT {
+    gated->gate.post();
+  };
+  log->start();
+  auto gate = log->gateSession("live", "viewer", "s1");
+  auto submit = [&] {
+    log->submit(
+        record(AccessLogEvent::SUBSCRIBE),
+        log->eventMask(gate, AccessLogEvent::SUBSCRIBE, false)
+    );
+  };
+  submit();
+  ASSERT_TRUE(gated->started.try_wait_for(5s));
+  submit();
+  auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (captured->get().size() < 2 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(captured->get().size(), 2u);
+  EXPECT_EQ(gated->written(), "");
+  gated->gate.post();
+  log->stop(std::chrono::steady_clock::now() + 5s);
+  EXPECT_EQ(gated->written(), "1 SUBSCRIBE\n2 SUBSCRIBE\n");
+}
+
+TEST(MoqxAccessLogTest, ABacklogDropDuringAWriteKeepsTheLinesInTheWrite) {
+  auto transport = std::make_unique<GatedTransport>();
+  auto* gated = transport.get();
+  AccessLogSinkOptions opts;
+  opts.name = "gated";
+  opts.batchRecords = 1;
+  opts.maxBacklogBytes = kFourLines;
+  LineSink sink(std::move(opts), testRelayInfo(), encoderFor("$seq $event"), std::move(transport));
+  sink.append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  folly::ManualExecutor executor;
+  auto flushed = folly::coro::co_withExecutor(&executor, sink.flush()).start();
+  executor.drain();
+  ASSERT_TRUE(sink.writing());
+  // The backlog holds four lines. Line 1 is in the write, so lines 2 to 8 are dropped.
+  for (int i = 0; i < 10; ++i) {
+    sink.append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  }
+  EXPECT_EQ(sink.stats().dropped, 7u);
+  gated->gate.post();
+  executor.drain();
+  ASSERT_TRUE(flushed.isReady());
+  // The successful write reports the loss, so the next write carries it before close.
+  folly::coro::blockingWait(sink.flush());
+  EXPECT_EQ(
+      gated->written(),
+      "1 SUBSCRIBE\n9 SUBSCRIBE\n10 SUBSCRIBE\n11 SUBSCRIBE\n12 LOG_DROPPED 7\n"
+  );
+  folly::coro::blockingWait(sink.close(0));
 }
 
 TEST(AccessLogSetupTest, SinkSelectionExpandsClassesAndDefaultsToEveryClass) {
@@ -1025,6 +1141,18 @@ TEST(AccessLogSetupTest, UnopenableFileFails) {
   auto log = makeAccessLog(cfg);
   ASSERT_TRUE(log.hasError());
   EXPECT_NE(log.error().find("cannot open"), std::string::npos);
+}
+
+TEST(AccessLogSetupTest, AnOtlpOutputBuildsAnOtlpSink) {
+  config::Config cfg;
+  cfg.logging = config::LoggingConfig{};
+  config::AccessLogSinkConfig sink;
+  sink.name = "otel";
+  sink.output = config::AccessLogOtlpOutput{.endpoint = "http://127.0.0.1:4318/v1/logs"};
+  cfg.logging->access = config::AccessLogConfig{.sinks = {sink}};
+  auto log = makeAccessLog(cfg);
+  ASSERT_TRUE(log.hasValue()) << log.error();
+  EXPECT_TRUE(log.value()->enabled());
 }
 
 } // namespace

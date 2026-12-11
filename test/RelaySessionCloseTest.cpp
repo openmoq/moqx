@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <thread>
+#include <vector>
 
 using namespace moxygen;
 using namespace moxygen::test;
@@ -47,10 +48,12 @@ protected:
   }
   std::shared_ptr<Subscriber> createServerSubscribeHandler() override { return participant_; }
 
+  std::vector<folly::EventBase*> evbsToDrain() override { return {relayThread_.getEventBase()}; }
+
   void SetUp() override {
     relayExec_ = std::make_shared<MoQFollyExecutorImpl>(relayThread_.getEventBase());
     relay_ = std::make_shared<MoqxRelay>(
-        config::CacheConfig{.maxCachedTracks = 0},
+        MoqxRelay::Config{.cache = {.maxCachedTracks = 0}},
         /*relayID=*/"",
         relayExec_
     );
@@ -68,7 +71,7 @@ protected:
               ok.expires = std::chrono::milliseconds(0);
               ok.groupOrder = GroupOrder::OldestFirst;
               upstreamHandle_ = std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
-              ON_CALL(*upstreamHandle_, unsubscribe()).WillByDefault([this] {
+              ON_CALL(*upstreamHandle_, unsubscribe(_)).WillByDefault([this] {
                 unsubscribed_ = true;
               });
               co_return upstreamHandle_;

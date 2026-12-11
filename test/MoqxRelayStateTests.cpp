@@ -184,7 +184,7 @@ TEST_P(MoQRelayStateTest, CancelledPeerRequestReleasesItsReciprocal) {
       );
     }
     folly::coro::Task<Publisher::SubscribeTracksResult>
-    subscribeTracks(SubscribeTracks subTracks, std::shared_ptr<Publisher::PublishBlockedHandle>)
+    subscribeTracks(SubscribeTracks subTracks, std::shared_ptr<Publisher::TracksPublishHandle>)
         override {
       tracksRequested = true;
       co_await gate;
@@ -268,6 +268,32 @@ TEST_P(MoQRelayStateTest, PublishedTracksAppearInEveryMode) {
   ASSERT_NE(first, nullptr) << folly::toJson(state);
   EXPECT_TRUE((*first)["is_publish"].asBool());
   EXPECT_NE(findSubscription(state, "track2"), nullptr) << folly::toJson(state);
+
+  removeSession(publisherSession);
+  exec_->drive();
+}
+
+TEST_P(MoQRelayStateTest, ActiveTracksAreMarked) {
+  resetRelay(MoqxRelay::Config{
+      .activeTracks = {{
+          .namespaceSegments = kTestNamespace.trackNamespace,
+          .trackName = kTestTrackName.trackName,
+      }},
+  });
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+  auto publisherSession = createMockSession();
+  doPublish(publisherSession, kTestTrackName);
+  doPublish(publisherSession, FullTrackName{kTestNamespace, "track2"});
+  driveIfMultiThread();
+
+  auto state = dumpState();
+
+  const auto* active = findSubscription(state, "track1");
+  const auto* onDemand = findSubscription(state, "track2");
+  ASSERT_NE(active, nullptr) << folly::toJson(state);
+  ASSERT_NE(onDemand, nullptr) << folly::toJson(state);
+  EXPECT_TRUE((*active)["active"].asBool());
+  EXPECT_FALSE((*onDemand)["active"].asBool());
 
   removeSession(publisherSession);
   exec_->drive();

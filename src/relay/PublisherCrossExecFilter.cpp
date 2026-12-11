@@ -22,8 +22,8 @@ public:
   )
       : FetchHandle(inner->fetchOk()), inner_(std::move(inner), exec) {}
 
-  void fetchCancel() override {
-    inner_.add([](const auto& inner) { inner->fetchCancel(); });
+  void fetchCancel(moxygen::ResetStreamErrorCode code) override {
+    inner_.add([code](const auto& inner) { inner->fetchCancel(code); });
   }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
@@ -57,6 +57,10 @@ public:
     inner_.add([ns](const auto& inner) { inner->namespaceDoneMsg(ns); });
   }
 
+  void subscribeNamespaceDone(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    inner_.add([error](const auto& inner) { inner->subscribeNamespaceDone(error); });
+  }
+
 private:
   ExecBound<std::shared_ptr<moxygen::Publisher::NamespacePublishHandle>> inner_;
 };
@@ -69,8 +73,8 @@ public:
   )
       : SubscribeNamespaceHandle(inner->subscribeNamespaceOk()), inner_(std::move(inner), exec) {}
 
-  void unsubscribeNamespace() override {
-    inner_.add([](const auto& inner) { inner->unsubscribeNamespace(); });
+  void unsubscribeNamespace(moxygen::ResetStreamErrorCode code) override {
+    inner_.add([code](const auto& inner) { inner->unsubscribeNamespace(code); });
   }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
@@ -81,12 +85,12 @@ private:
   ExecBound<std::shared_ptr<moxygen::Publisher::SubscribeNamespaceHandle>> inner_;
 };
 
-// Wraps a PublishBlockedHandle so publishBlocked() dispatches back to the
-// caller's executor. Held by the inner session on targetExec_.
-class CrossExecPublishBlockedHandle : public moxygen::Publisher::PublishBlockedHandle {
+// Wraps a TracksPublishHandle so publishBlocked() and subscribeTracksDone()
+// dispatch back to the caller's executor. Held by the inner session on targetExec_.
+class CrossExecTracksPublishHandle : public moxygen::Publisher::TracksPublishHandle {
 public:
-  CrossExecPublishBlockedHandle(
-      std::shared_ptr<moxygen::Publisher::PublishBlockedHandle> inner,
+  CrossExecTracksPublishHandle(
+      std::shared_ptr<moxygen::Publisher::TracksPublishHandle> inner,
       folly::Executor* exec
   )
       : inner_(std::move(inner), exec) {}
@@ -100,8 +104,12 @@ public:
     });
   }
 
+  void subscribeTracksDone(std::optional<moxygen::ResetStreamErrorCode> error) override {
+    inner_.add([error](const auto& inner) { inner->subscribeTracksDone(error); });
+  }
+
 private:
-  ExecBound<std::shared_ptr<moxygen::Publisher::PublishBlockedHandle>> inner_;
+  ExecBound<std::shared_ptr<moxygen::Publisher::TracksPublishHandle>> inner_;
 };
 
 class CrossExecSubscribeTracksHandle : public moxygen::Publisher::SubscribeTracksHandle {
@@ -112,8 +120,8 @@ public:
   )
       : SubscribeTracksHandle(inner->subscribeTracksOk()), inner_(std::move(inner), exec) {}
 
-  void unsubscribeTracks() override {
-    inner_.add([](const auto& inner) { inner->unsubscribeTracks(); });
+  void unsubscribeTracks(moxygen::ResetStreamErrorCode code) override {
+    inner_.add([code](const auto& inner) { inner->unsubscribeTracks(code); });
   }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
@@ -209,14 +217,14 @@ PublisherCrossExecFilter::subscribeNamespace(
 folly::coro::Task<moxygen::Publisher::SubscribeTracksResult>
 PublisherCrossExecFilter::subscribeTracks(
     moxygen::SubscribeTracks subTracks,
-    std::shared_ptr<PublishBlockedHandle> publishBlockedHandle
+    std::shared_ptr<TracksPublishHandle> tracksPublishHandle
 ) {
   auto callerExec = co_await folly::coro::co_current_executor;
-  auto wrappedHandle = publishBlockedHandle ? std::make_shared<CrossExecPublishBlockedHandle>(
-                                                  std::move(publishBlockedHandle),
-                                                  callerExec
-                                              )
-                                            : nullptr;
+  auto wrappedHandle = tracksPublishHandle ? std::make_shared<CrossExecTracksPublishHandle>(
+                                                 std::move(tracksPublishHandle),
+                                                 callerExec
+                                             )
+                                           : nullptr;
   auto* targetExec = targetExec_;
   auto start =
       [inner = inner_, subTracks = std::move(subTracks), wrappedHandle = std::move(wrappedHandle)](

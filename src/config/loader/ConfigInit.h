@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <folly/Expected.h>
 
@@ -22,8 +23,8 @@ constexpr std::string_view kValidateConfigCommand = "validate-config";
 /// Returns usage lines for config-specific subcommands.
 std::string configSubcommandUsage();
 
-/// Handle config-specific subcommands or load+resolve config.
-/// Returns ResolvedConfig (with warnings) or an exit code.
+/// Handle config-specific subcommands or load+resolve config (via loadAndResolveConfig),
+/// printing errors to stderr. Returns ResolvedConfig (with warnings) or an exit code.
 folly::Expected<ResolvedConfig, int> handleConfigSubcommand(
     std::string_view subcommand,
     std::string_view configPath,
@@ -35,5 +36,12 @@ folly::Expected<ResolvedConfig, int> handleConfigSubcommand(
 /// mvfstr when `withMvfstr` is false (a moqx built without -DMOQX_WITH_MVFSTR=ON), in the server
 /// factory's words. Empty when every listener's stack is built.
 std::optional<std::string> checkListenerStacks(const Config& config, bool withMvfstr);
+
+/// Load, resolve, and (when strict) reject warnings. No printing, no exit.
+/// On failure returns the error lines: a single message for load/resolve
+/// failures, or a header followed by one entry per warning for the
+/// strict-warnings rule.
+folly::Expected<ResolvedConfig, std::vector<std::string>>
+loadAndResolveConfig(std::string_view configPath, bool strictConfig);
 
 } // namespace openmoq::moqx::config

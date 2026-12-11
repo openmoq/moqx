@@ -331,6 +331,10 @@ on the publisher's own forwarder must reach relay-global state on `relayExec_`:
 [Relay]           └─ WeakRelayForwarderCallback ──▶ MoqxRelay::onEmptyImpl / forwardChangedImpl / newGroupRequestedImpl
 ```
 
+Each event carries the forwarder that fired it. The `…Impl` methods drop an event whose
+forwarder is no longer the one registered for the track, as when a reconnecting publisher has
+replaced it.
+
 ### Local forwarder → publisher
 
 Built by `buildLocalToPublisherCallbacks` (subscribe and fan-out paths). A subscriber thread's
@@ -383,10 +387,12 @@ Ownership edges onto a forwarder are deliberately avoided with `weak_ptr`:
   side never keeps it alive. It is built on `[Pub]` and keeps the weak private, so nothing off
   that thread can lock it; `detach()` checks it is running on the thread it was built on.
 
-`CrossExecForwarderCallback` holds no reference to a forwarder at all. It reads
+`CrossExecForwarderCallback` never holds a strong reference to a forwarder. It reads
 `fullTrackName()` on the calling thread — the forwarder's owner, where it is known alive — and
-sends only the name, so nothing it dispatches can dereference or destroy a forwarder off its
-executor.
+sends the name across, so nothing it dispatches can dereference or destroy a forwarder off its
+executor. An event that the relay checks against the current publication also carries the
+forwarder's address, which is compared and never dereferenced, and a `weak_ptr` to it, so that
+no other forwarder can take that address while the event is queued.
 
 ### Teardown
 

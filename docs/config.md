@@ -30,8 +30,11 @@ A config outside the repo may use the following form:
 relay_id: "my-relay"       # optional; auto-generated if absent
 threads: 1                 # optional; IO worker threads, default 1 (see Threading)
 
-cluster:                   # optional; MoQ Cluster negotiation and Hop ID
+cluster:                   # optional; MoQ Cluster (on unless fabric is set)
   { ... }
+
+fabric:                    # optional; moq-fabric instead of MoQ Cluster (not with cluster)
+  { ... }                  # see moq-fabric.md
 
 listener_defaults:         # optional; QUIC defaults inherited by all listeners
   quic: { ... }
@@ -54,6 +57,7 @@ services:                  # required; at least one
     cache: { ... }
     upstream: { ... }
     access_log: { ... }
+    active_tracks: [ ... ] # optional
 
 admin:                     # optional; omit to disable the admin server
   { ... }
@@ -98,7 +102,6 @@ listeners:
     tls:
       cert_file: /etc/moqx/cert.pem
       key_file:  /etc/moqx/key.pem
-    endpoint: /moq-relay
     quic_stack: mvfst         # optional; mvfst (default), picoquic, proxygen_qmux or mvfstr
     moqt_versions: []         # optional; empty = default [16]
     quic: { ... }             # optional; overrides listener_defaults.quic
@@ -131,6 +134,10 @@ including the Location Filter and fill fetch.
 
 **Duplicate listeners** (same address+port combination) are rejected.
 
+**WebTransport paths:** a listener accepts a WebTransport session on any path,
+on every QUIC stack. The services' [match rules](#matching-rules) route it.
+The `endpoint` field is deprecated and ignored. Setting it is a warning.
+
 **WebTransport idle timeout (mvfst):** `mvfst.h3_txn_timeout_ms` (per listener
 or in `listener_defaults`) closes a WebTransport session after that many ms
 without new streams, stream data or datagrams. 0 (default) disables it; the
@@ -153,6 +160,7 @@ Set under `listener_defaults.quic` (global defaults) or `listeners.<name>.quic`
 | `default_stream_priority` | 2 | Default stream priority. |
 | `default_datagram_priority` | 1 | Default datagram priority. |
 | `cc_algo` | `bbr` (`bbr3` on mvfstr) | Congestion control algorithm (see below). |
+| `stateless_reset_secret_file` | none | File holding the stateless reset secret (see below). qmux listeners ignore it. |
 
 **Congestion control algorithms by stack:**
 - `mvfst`: `bbr`, `bbr2`, `bbr2modular`, `bbr3`, `copa`, `cubic`, `newreno`
@@ -165,6 +173,37 @@ refuses `cc_algo: bbr` and names `bbr3` in the error. A config whose
 `listener_defaults.quic` sets `cc_algo: bbr` for its other listeners gives each
 mvfstr listener its own `quic: {cc_algo: bbr3}` (or `cubic`, `newreno`), which
 overrides the inherited value.
+
+**Stateless reset secret:** a relay that has lost a connection's state, for
+example after a restart, answers the client's next packet with a stateless
+reset. The client accepts it only if the relay derives the same token as
+before, which needs the same secret. Without `stateless_reset_secret_file`,
+mvfst and picoquic pick a random secret at each start, so clients of a
+restarted relay wait for their idle timeout instead.
+
+```bash
+openssl rand -hex 32 > /etc/moqx/reset.key
+```
+
+- The file holds 64 hex digits (32 bytes); surrounding whitespace is ignored.
+  moqx reads it at load, and a missing or malformed file fails the load.
+- Each listener derives its own secret from the file and its configured
+  address and port, so several listeners can share one file. The restarted
+  relay must keep each listener's address and port.
+- picoquic listeners with `threads` above 1 give each thread its own secret,
+  and the kernel picks the thread from each packet's addresses and ports. The
+  restarted relay must run the same `threads` on the same host, without a
+  reboot and in the same network namespace (a restarted container usually
+  gets a new one), or the packet can reach a thread whose reset the client
+  rejects.
+- A client learns of the restart only when it next sends a packet. An idle
+  subscriber with no keepalive still waits for its idle timeout.
+- Anyone holding the secret and seeing a connection's packets can close that
+  connection. The secret plays no part in TLS, so it cannot decrypt or alter
+  traffic. Keep the file readable only by the relay's user.
+- Each stateless reset reveals its token, and a persistent secret keeps those
+  tokens valid until the secret changes. Replace the file now and then, for
+  example at upgrades; only the restart that follows loses valid resets.
 
 ### mvfst Settings
 
@@ -304,9 +343,10 @@ any path
 Duplicate (authority, path) combinations within a service are rejected.
 Across services, they are rejected when the services share a listener.
 
-**picoquic limitation:** Only exact path matches work reliably with
-picoquic. Prefix path rules on a service bound to a picoquic listener generate
-a warning, and connections may fail to route correctly.
+Authority rules compare the authority as the client sent it: the `:authority`
+of a WebTransport CONNECT, or the AUTHORITY setup parameter of a raw QUIC
+session. Clients include a port other than the default, so an exact rule for
+clients of `https://live.example.com:4433/` is `{exact: "live.example.com:4433"}`.
 
 ### Listener Binding
 
@@ -322,6 +362,8 @@ service available on every listener.
 - `listeners: []` is a warning: no incoming session can select the service.
   Its upstreams still connect.
 - A listener that no service is bound to is a warning: it rejects every session.
+- On [reload](#reloading), a new service binds only to listeners that are
+  running. Other bindings are dropped; the service is ignored if none remain.
 
 ```yaml
 listeners:
@@ -340,11 +382,34 @@ services:
         path: {exact: "/ops"}
 ```
 
-An mvfst listener accepts WebTransport sessions only on its `endpoint` path, so
-its WebTransport clients reach only the services that match that path.
-
 `/config` reports each service's resolved `listeners`. `/state` reports the
 listener each downstream peer connected on.
+
+### Active Tracks
+
+`active_tracks` lists tracks the relay keeps unpaused upstream, with or without
+subscribers, until their publisher ends them, so a standby relay's cache stays
+warm. Other tracks are paused upstream while no subscriber forwards them.
+
+```yaml
+services:
+  contribution:
+    active_tracks:
+      - namespace_match: {prefix: ["contrib"]}
+      - namespace_match: {exact: ["live", "cam1"]}
+        track_match: {prefix: "video"}
+```
+
+- Entries take the `namespace_match` and `track_match` forms of
+  [`anonymous_claim`](#anonymous-claim). An omitted field matches anything.
+- A PUBLISH is answered unpaused; one with FORWARD=0 waits for its first
+  forwarding subscriber. A TRACK_FILTER subscriber counts once it selects the
+  track. A SUBSCRIBE, even a paused one, pulls the track unpaused. Once
+  flowing, the track keeps flowing after its subscribers pause or leave.
+- [Cache](#cache) limits apply as usual. With the cache disabled, objects no
+  subscriber takes are dropped.
+- Any authorized subscriber can start a pulled active track, so list only the
+  namespaces that need a standby.
 
 ---
 
@@ -363,7 +428,7 @@ services:
         path: {exact: "/moq-relay"}
     auth:
       enabled: true
-      token_type: 16
+      token_type: 1
       hmac_keys:
         - id: "cat-dev"
           secret: "replace-with-long-random-secret"
@@ -378,17 +443,107 @@ services:
 
 | Field | Default | Notes |
 |---|---|---|
-| `enabled` | `false` | Enables CAT-style authorization for this service. When `false`, nothing is enforced and the other `auth` fields have no effect. |
-| `token_type` | `0` | MOQT `AUTHORIZATION_TOKEN` type to accept. Use `16` with CAT4MOQ tokens produced for moqxr's CAT wrapper. Type `0` is valid for private or out-of-band deployments. The value must fit in a QUIC variable integer. |
-| `hmac_keys` | empty | Required when `enabled: true`. Each key needs a non-empty `id` and `secret`; duplicate key IDs are rejected. The token issuer must use the same key ID and secret. |
+| `enabled` | `false` | Enables C4M draft-02 bearer-token authorization for this service. When `false`, nothing is enforced and the other `auth` fields have no effect. |
+| `token_type` | `1` | C4M CAT token type `0x01` (draft 02 section 8.2). An explicit override is for private deployments; it does not enable the legacy CAT4MOQ wire format. The value must fit in a QUIC variable integer. |
+| `hmac_keys` | empty | HMAC verification secrets. Each entry needs a non-empty `id` and `secret`. At least one HMAC or ES256 key is required when enabled. |
+| `es256_keys` | empty | ES256 public keys: `{id, public_key_file}`. Each file must contain a PEM P-256 public key, loaded once when service auth is initialized. IDs must be unique across both key lists. Private keys and other curves are rejected. Paths resolve from the process working directory. Public-only services need no HMAC secret. |
 | `require_setup_token` | `true` | Requires a valid setup token authorizing `client_setup` during session setup. If `false`, clients can connect without setup grants; per-request actions still need an authorized token or a matching `anonymous_claim` entry. |
 | `allow_request_token_override` | `true` | Lets a token on a request count as one more candidate grant for that request, alongside the session's setup-token grants and `anonymous_claim`. If `false`, request tokens are ignored and authorization uses only the setup token grants and `anonymous_claim`. |
-| `strict_claims` | `false` | When `true`, rejects a token that carries any claim other than `exp` and `moqt`, the claims the relay enforces. It also rejects a repeated claim and an `exp` that is not an unsigned integer. The relay does not enforce `moqt-reval`, so a token that carries it is rejected. Keep this `false` for current CAT4MOQ interop unless every issuer is known to send only supported claims. |
+| `audiences` | none | CWT `aud` values this relay accepts. When set, a token must carry `aud` (a string or array of strings) and at least one value must equal an entry, otherwise it is rejected. When omitted, any token carrying `aud` is rejected. Entries must be non-empty. |
+| `issuers` | none | CWT `iss` values this relay accepts. When set, a token must carry a matching `iss`. When omitted, `iss` is informational. Entries must be non-empty. |
+| `min_revalidation_interval_seconds` | `10` | Smallest `moqt-reval` interval, in seconds, that tokens may request. A token with a shorter interval is rejected, and `0` rejects every token carrying a nonzero `moqt-reval` (the draft's "unable to revalidate" case). See [Revalidation](#revalidation-moqt-reval). |
+| `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims. Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
 | `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
 | `anonymous_claim` | empty | Statically-granted scopes applied to every request on this service, regardless of what token (if any) authenticated it. See [Anonymous Claim](#anonymous-claim) below. |
 
 The relay only verifies tokens; it does not call an external grant handler.
-Grant decisions are encoded by the token issuer as CAT4MOQ actions and scopes.
+Grant decisions are encoded by the issuer using
+[`draft-ietf-moq-c4m-02`](ref/draft-ietf-moq-c4m-02.txt). This initial implementation
+accepts tagged COSE_Mac0 with HMAC-SHA256 (algorithm 5, `MAC0` context) and
+tagged COSE_Sign1 with ES256 (algorithm -7, `Signature1` context). The adapter
+uses catapult cryptographic primitives, converts its DER ECDSA signatures
+to/from the COSE fixed-width 64-byte form, and retains draft-02 claim handling.
+The legacy CAT4MOQ token format is rejected; existing clients
+must obtain new tokens and send them with the configured `token_type` (default
+`1`).
+
+The `moqt` and `moqt-reval` claim labels are still unassigned. moqx uses the
+appendix's Private Use placeholders `-65537` and `-65538`, respectively; these
+are provisional interoperability values, not IANA assignments.
+
+C4M namespace matches apply separately to each namespace field. Exact matches
+are byte strings, prefix/suffix matches are `[1, bytes]` / `[2, bytes]`, and a
+final `nil` limits the namespace to exactly that number of fields. Without
+`nil`, matching namespace descendants are included. Track matching permits one
+exact, prefix, or suffix rule. Compound and contains rules are not token formats.
+A track-restricted scope cannot authorize a namespace-only request.
+
+This is a bearer-token subset, not full draft-02 conformance. `exp` and `nbf`
+are enforced, including duplicate-key and timestamp-range checks. Integer
+NumericDates are supported; floating-point time values are rejected. Optional
+`catv` must be `1`. `catreplay` is not supported: a token carrying a nonzero value is
+rejected. Composites, or other unsupported restrictions are rejected. `aud` is rejected unless `audiences` is configured.
+
+### Revalidation (`moqt-reval`)
+
+A token with `moqt-reval` N (seconds, at least
+`min_revalidation_interval_seconds` and at most 365 days) and an `exp` stays good
+for an ongoing action only until it expires. Nothing else the relay validates can
+change while a token is live, so it does not poll: it arms one timer for the
+expiry and then ends only that action. When the protocol has a way to tell the
+peer whose token expired, the relay sends PUBLISH_DONE `EXPIRED` or resets the
+stream with `EXPIRED_AUTH_TOKEN`, depending on the action. The table lists the
+exceptions: the signals that drafts before 18 use instead, and the cases where
+the peer does not get an end message. Subscribers of an ended publication are
+still authorized, so they get `INTERNAL_ERROR`.
+
+| Action | What happens |
+|---|---|
+| `subscribe` | The relay unsubscribes and sends PUBLISH_DONE `EXPIRED` for that subscription. |
+| `fetch` | The fetch is cancelled and its stream is reset with `EXPIRED_AUTH_TOKEN`. Before draft 18 the reset uses `CANCELLED`, because those drafts do not have a code for an expired token. |
+| `subscribe_namespace` | The relay stops sending NAMESPACE updates for that subscription. On draft 18 and later it resets the request stream with `EXPIRED_AUTH_TOKEN`. Before draft 18 the request shares the control stream, and the subscriber does not get an end message. Before draft 18, the PUBLISHes the subscription asked for also end with PUBLISH_DONE `EXPIRED`. |
+| `subscribe_tracks` | The relay ends that SUBSCRIBE_TRACKS, resetting its request stream with `EXPIRED_AUTH_TOKEN`, and the PUBLISHes it sent the subscriber under it: each is unsubscribed and the subscriber gets PUBLISH_DONE `EXPIRED`. |
+| `publish_namespace` | The namespace is withdrawn from the relay, then the publisher is told: on draft 18 and later by resetting the request stream with `EXPIRED_AUTH_TOKEN`, before that by PUBLISH_NAMESPACE_CANCEL with `EXPIRED_AUTH_TOKEN`. The relay's SUBSCRIBEs to that publisher under the namespace are ended too: it unsubscribes and sends the tracks' subscribers PUBLISH_DONE `INTERNAL_ERROR`, since they are still authorized, so a publisher that ignores the cancel cannot keep feeding open subscriptions. A SUBSCRIBE that another live PUBLISH_NAMESPACE from the same session covers, such as one that re-announced the namespace, carries on. Tracks the publisher sent with PUBLISH end with their own `publish` authorization. |
+| `publish` | The relay unsubscribes from the publisher's track and sends the track's subscribers PUBLISH_DONE `INTERNAL_ERROR`, since they are still authorized. The publisher is not sent a separate error. |
+
+The session and every other action on it are left alone. An action is ended only
+when everything that authorizes it has expired: if it is also covered by a token
+without `moqt-reval`, a token that never expires, or an `anonymous_claim`, it
+continues. When several revalidated tokens cover it, it ends after the latest
+expiry. New requests after expiry are refused by the normal expiry check. A
+SUBSCRIBE or FETCH still being set up at expiry is refused with
+`EXPIRED_AUTH_TOKEN` once the setup succeeds.
+
+A token sent in `REQUEST_UPDATE` replaces the earlier one when it covers the
+action itself (`subscribe` for a subscription, and so on), not only the update.
+Once the update succeeds, the deadline is recalculated from that token and the
+session's grants, so it can move later or earlier, or go away if the new token
+does not ask for revalidation. A refused update, an update without a token, or a
+token that does not cover the action leaves the deadline as it was.
+
+The relay logs each ending at INFO (`revalidation: the token authorizing a ... is no
+longer acceptable; ending it`).
+
+Limits: `setup` is not revalidated. A `setup` token that expires does not close
+the session, but the grants it supplied stop authorizing new requests. The timer
+for a `publish` starts when PUBLISH_OK arrives, so a refused PUBLISH never gets
+one. A token that carries `moqt-reval` without `exp` never changes, so there is
+nothing to end. N may be an integer or a float; a fraction is dropped.
+
+DPoP (draft section 4) is not supported: tokens carrying `cnf` or `catdpop` are
+rejected.
+`iss`/`sub`/`iat`/`cti` are informational and do not authenticate identities.
+The decoder accepts definite-length CBOR, at most 64 KiB per token, 1024 scopes,
+and 32 namespace fields per scope. Unsupported encodings are rejected.
+
+HMAC keys are derived from configured secrets using the existing HKDF-SHA256
+scheme (`salt=moqx-catapult-v1`, `info=moqx-catapult-hmac-token-verify`, 32 output
+bytes). Those strings remain fixed for configured-secret continuity; independent
+issuers must derive the same key. They are local deployment conventions, not
+requirements of C4M. COSE `kid` is a byte string; the issuer places it in the
+protected header. A configured key is never used with a different algorithm,
+even if its `kid` matches. Tokens without `kid` are tried only against keys of
+the algorithm named in their protected header.
 
 A message (SETUP or any per-request message) may carry more than one
 `AUTHORIZATION_TOKEN` of the configured `token_type`, up to
@@ -404,7 +559,7 @@ request outright, as long as some other token, the session's setup grants, or
 `anonymous_claim` grants a floor of access to every request on the service,
 whether or not the request carries a token at all, whether or not a setup
 token was presented, and regardless of what any presented token grants. It
-never authorizes `client_setup`/`server_setup` — connecting still needs a
+never authorizes `setup`/`client_setup` — connecting still needs a
 valid setup token whenever `require_setup_token: true`; the claim only ever
 widens what an already-connected session (or an anonymous one, when
 `require_setup_token: false`) can do per request.
@@ -424,17 +579,15 @@ auth:
 Each entry:
 - `actions` — one or more action names from the table below (aliases and
   numeric IDs accepted, same as `moqx-issuer`'s `--auth-actions`).
-  `client_setup`/`server_setup` are rejected.
+  `setup`/`client_setup` are rejected. The obsolete `server_setup` name is not accepted.
 - `namespace_match` — optional; a list of namespace segments matched by
   `exact`, `prefix`, `suffix`, or `contains`. Omit to match any namespace.
 - `track_match` — optional; a single track name matched by `exact`, `prefix`,
   `suffix`, or `contains`. Omit to match any track.
 
-The four match modes are the same `BinaryMatchType` (exact/prefix/suffix/contains)
-CAT4MOQ tokens use for their own namespace/track claims, so an `anonymous_claim`
-scope matches namespaces and tracks with identical semantics to a token-granted
-scope.
-
+Anonymous policies are local configuration, separate from C4M token scopes.
+Their existing whole-namespace matching and exact/prefix/suffix/contains modes
+remain available; they are not serialized into tokens.
 ### Issuing Tokens
 
 Use the standalone `moqx-issuer` binary as the deployment/operator tool. For
@@ -446,11 +599,18 @@ moqx-issuer \
   --config /etc/moqx/config.yaml \
   --auth-service live \
   --auth-key-id cat-dev \
-  --auth-actions client_setup,publish_namespace,publish \
+  --auth-actions setup,publish_namespace,publish \
   --auth-namespace live/event/main \
   --auth-track video \
   --auth-ttl-seconds 3600
 ```
+
+`--auth_revalidate_seconds` must be 0 to 31536000. A relay also rejects a nonzero
+value below its
+[`min_revalidation_interval_seconds`](#authentication-and-authorization), and
+rejects every nonzero value when that setting is 0.
+`--auth_issuer` adds an `iss` claim and `--auth_audience` (comma-separated for several
+audiences) adds an `aud` claim, for relays that configure `issuers`/`audiences`.
 
 The default output is `base64:<token>`, which is suitable for tools that accept
 a base64-prefixed CAT token string. Use `--auth-output base64`, `hex`, or `raw`
@@ -463,55 +623,96 @@ reading relay config:
 moqx-issuer \
   --auth-key-id cat-dev \
   --auth-secret replace-with-long-random-secret \
-  --auth-actions client_setup,publish_namespace,publish \
+  --auth-actions setup,publish_namespace,publish \
   --auth-namespace live/event/main \
   --auth-track video
 ```
+
+For ES256, keep the private key on the issuer and distribute only the public key
+to relays. Generate a P-256 key pair on the issuer host:
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out issuer-private.pem
+openssl pkey -in issuer-private.pem -pubout -out issuer-public.pem
+```
+
+Configure the relay without a signing secret:
+
+```yaml
+auth:
+  enabled: true
+  es256_keys:
+    - id: issuer-main
+      public_key_file: /etc/moqx/issuer-public.pem
+  max_tokens_per_message: 4
+```
+
+Sign on the issuer host:
+
+```bash
+moqx-issuer \
+  --auth-private-key-file /secure/issuer-private.pem \
+  --auth-key-id issuer-main \
+  --auth-actions setup,publish_namespace,publish \
+  --auth-namespace live/event/main \
+  --auth-track video
+```
+
+`--auth-private-key-file` and `--auth-secret` are mutually exclusive. The private
+key must be unencrypted PEM P-256; encrypted files are rejected without prompting.
+With `--config` and `--auth-service`, ES256 mode selects an `es256_keys` ID and
+checks that the private key produces tokens verifiable with that public key
+before printing a token. With no explicit ID it selects the first configured
+ES256 key; HMAC mode selects the first HMAC key. Tokens are signed with HMAC-SHA256 or
+ES256, the two algorithms the draft defines; PS256 tokens are not supported.
+This implements the ES256 signing/verification requested in
+[issue #971](https://github.com/openmoq/moqx/issues/971).
 
 Supported action names are:
 
 | Name | Draft action |
 |---|---|
-| `client_setup` or `setup` | `CLIENT_SETUP` |
-| `server_setup` | `SERVER_SETUP` |
-| `publish_namespace` or `announce` | `ANNOUNCE` |
+| `setup` or `client_setup` | `SETUP` (1) |
+| `publish_namespace` or `announce` | `PUBLISH_NAMESPACE` (2) |
 | `subscribe_namespace` | `SUBSCRIBE_NAMESPACE` |
 | `subscribe` | `SUBSCRIBE` |
-| `request_update` or `subscribe_update` | `SUBSCRIBE_UPDATE` |
+| `request_update` or `subscribe_update` | `REQUEST_UPDATE` (5) |
 | `publish` | `PUBLISH` |
 | `fetch` | `FETCH` |
-| `track_status` | `TRACK_STATUS` |
+| `track_status` | `TRACK_STATUS` (8) |
+| `subscribe_tracks` | `SUBSCRIBE_TRACKS` (9) |
 
-The CLI also accepts the numeric draft action values `0` through `8`.
-`--auth-actions` defaults to `client_setup,publish_namespace,publish`, which is
-the common publisher case. The `client_setup` grant is unconstrained. Namespace
+The CLI also accepts the numeric draft action values `1` through `9`.
+`--auth-actions` defaults to `setup,publish_namespace,publish`, which is
+the common publisher case. The `setup` grant is unconstrained. Namespace
 actions are scoped by `--auth-namespace`, and track actions are scoped by
 `--auth-namespace` plus `--auth-track` when a track is provided. Namespace
-segments are slash-separated on the CLI, for example `live/event/main`.
+segments are slash-separated on the CLI, for example `live/event/main`. The
+issuer terminates a supplied namespace with `nil`, so the token does not grant
+access to additional namespace fields. A track restriction without a supplied
+namespace is limited to the zero-field namespace. `SUBSCRIBE_TRACKS` requires
+its own grant; `subscribe_namespace` does not cover it. REQUEST_UPDATE requires
+an independent grant for the original request target. A
+REQUEST_UPDATE that carries `TRACK_NAMESPACE_PREFIX`, even one repeating the
+current prefix, is refused with `NOT_SUPPORTED` by this initial core.
 
-### Using Auth From moqxr
+A REQUEST_UPDATE that carries a fill (`FILL_PARAMETERS`) is authorized like any
+other.
 
-A publisher app should obtain a token before connecting or before issuing a
-request that needs narrower grants, then pass that token as the MOQT
-`AUTHORIZATION_TOKEN` value with the relay's configured token type. For moqxr's
-auth example, the easiest local setup is to call the moqx-issuer command:
+### Client Integration
 
-```bash
-export CATAPULT_CAT4MOQ_COMMAND='moqx-issuer \
-  --config /etc/moqx/config.yaml \
-  --auth-service live \
-  --auth-key-id cat-dev \
-  --auth-actions client_setup,publish_namespace,publish \
-  --auth-namespace {namespace} \
-  --auth-track {track}'
-```
+Clients must send the binary CWT in `AUTHORIZATION_TOKEN` with token type `1`
+(or the explicitly configured private type). Base64 is an application transport
+representation; decode it before forming the MOQT parameter.
 
-The placeholders are replaced by the publisher example. If a deployment issues
-one broad publisher token, keep the fixed action list shown above. If it issues
-request-specific tokens, include the `{action}` placeholder and map it to the
-grant set required by that request; for the current moqxr auth example, the
-publisher command is invoked with `{action}` set to `client_setup` for the setup
-token and `publish` for the action token.
+Use the sibling moqxr publisher for media interoperability testing. Passing a
+token minted by `moqx-issuer` to `openmoq-publisher` with
+`--auth-profile c4m-01 --auth-token-file <file>` (token type 1) has been
+verified for HMAC tokens over MoQT draft 18 and WebTransport: the relay accepts
+a correctly scoped publisher, rejects a missing or wrong-scope token, and
+delivers media to a subscriber. Its legacy CAT4MOQ issuer/wrapper must not be
+assumed compatible: action IDs, claim labels, namespace matching, COSE tags, and
+MAC context have changed.
 
 ### Docker Usage
 
@@ -526,7 +727,7 @@ docker run --rm \
   --config /etc/moqx/config.yaml \
   --auth-service live \
   --auth-key-id cat-dev \
-  --auth-actions client_setup,publish_namespace,publish \
+  --auth-actions setup,publish_namespace,publish \
   --auth-namespace live/event/main \
   --auth-track video
 ```
@@ -655,6 +856,18 @@ Keep any graph segment containing a relay without MoQ Cluster acyclic, because
 that relay cannot preserve the path needed to recognize a returning
 advertisement.
 
+### Cluster or fabric
+
+Define either a [`cluster`](#cluster) block or a [`fabric`](moq-fabric.md)
+block, not both. The block you define is the interconnect the process uses;
+with neither, MoQ Cluster is on. A config that sets both is rejected at load,
+even with `cluster.enabled: false`. A config that sets `fabric` and gives any
+service an upstream is also rejected.
+
+With `fabric`, the process starts a
+[moq-fabric](https://github.com/Quicr/moq-fabric) node. Its fields are in
+[moq-fabric.md](moq-fabric.md).
+
 ### Cluster
 
 ```yaml
@@ -754,6 +967,11 @@ logging:
         file: /var/log/moqx/access-errors.log
       - name: acme
         file: /var/log/moqx/acme.log
+      - name: otel
+        otlp:
+          endpoint: http://otel-collector:4318/v1/logs
+          timeout_ms: 5000
+          fields: [session, peer, req, ftn, status, latency_ms, bytes]
 
 service_defaults:
   access_log:
@@ -763,6 +981,7 @@ service_defaults:
       - { name: control, events: [session, request] }
       - { name: data, events: [periodic] }
       - { name: errors, errors_only: true }
+      - { name: otel }
 
 services:
   acme:
@@ -773,6 +992,7 @@ services:
         - { name: control, events: [session, request] }
         - { name: errors, errors_only: true }
         - { name: acme, events: [SETUP, SESSION_END, SUBSCRIBE], peer_classes: [participant] }
+        - { name: otel }
 ```
 
 #### Sinks
@@ -782,14 +1002,83 @@ services:
 | `vars` | `{string: string}` | none | Template variables that every sink can print, for fleet identity such as region or pop. `$name` prints the value as written. A name uses `a-z`, `0-9` and `_`, and must not be a built-in variable. A value must not contain spaces or control bytes. |
 | `queue_limit` | `uint32` | `65536` | Records waiting for the writer. A record that arrives when the queue is full is dropped and counted, and each sink later writes a `LOG_DROPPED` line. |
 | `sinks[].name` | `string` | required | Unique sink name. |
-| `sinks[].file` | `string` | required | The sink's output: a file opened in append mode, or `-` for stdout. It is the only output type for now. |
+| `sinks[].file` | `string` | one output required | Write lines to a file opened in append mode, or `-` for stdout. |
+| `sinks[].otlp.endpoint` | `string` | one output required | Export records to an OpenTelemetry collector, as OTLP/HTTP JSON POSTs to this `http://` or `https://` logs endpoint. See [OTLP sinks](#otlp-sinks). |
+| `sinks[].otlp.timeout_ms` | `uint32` | `5000` | Time limit for one POST, including the connection. A POST that runs out of time is retried. |
+| `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except two kinds. `path_raw` is left out because its query can include a token. `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
 | `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
 | `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
 | `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
 
+While a sink writes or waits to retry, records that arrive wait behind the write, up to
+64 MB per sink. Past that, the sink drops the oldest waiting records, and its next
+`LOG_DROPPED` line counts them.
+
 In a rendered line, `-` means the field does not apply to the record or is not known, and
 `0` is a real zero. Names use the `safeName()` form (`ns1-ns2--track`), and free text
 escapes space, `"`, `\` and non-printable bytes as `\xHH`.
+
+#### Rotation
+
+The relay does not rotate the access log. Every `file` sink reopens its path when the relay
+receives `SIGUSR1` or a `POST /reopen_logs` on the [admin server](#admin-server). The
+reopen creates a new file when logrotate has moved the old one away. Stdout and OTLP sinks
+do not change. A logrotate config:
+
+```
+/var/log/moqx/*.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    postrotate
+        kill -USR1 $(pidof moqx)
+    endscript
+}
+```
+
+`delaycompress` keeps the newest rotated file uncompressed. The relay can write one more
+batch to that file before the reopen.
+
+#### OTLP sinks
+
+An `otlp` sink sends each record as an OpenTelemetry log record. A sink with `otlp` does
+not take a `format`.
+
+- `eventName` is the event, such as `SUBSCRIBE`, and `timeUnixNano` is the record's time.
+- Every record of one request has the same `spanId`. A request and the requests that name it
+  in `parent_session` and `parent_req` have the same `traceId`. The IDs are hashes of the
+  boot ID, `session` and `req`, so they do not match across relays.
+- `severityText` is `INFO` for an `ok` status or a record without a status, `WARN` for
+  `rejected` and `LOG_DROPPED`, and `ERROR` for `error` and `aborted`.
+- Each variable in `fields` that applies to the record is an attribute with the variable's
+  name. Counts are `intValue`, flags are `boolValue`, and the rest are `stringValue`. Free
+  text prints a backslash and bytes outside printable ASCII as `\xHH`.
+- The resource carries `service.name` (`moqx`), `service.instance.id` (the relay ID),
+  `service.version`, `host.name`, `moqx.boot_id`, `moqx.schema` and the `vars`.
+
+Each POST carries at most `batch.records` records. A `429`, `502`, `503` or `504` response,
+a timeout or a connection error retries the batch, after a `Retry-After` delay in seconds
+when the collector sends one. Any other error response drops the batch. When a connection
+to the collector fails to open, the next POST looks up the collector's name again. Records
+that a `partialSuccess` response rejects count as dropped. Dropped records show up in the next
+`LOG_DROPPED` record and in `moqx_access_log_dropped_total`.
+
+#### Request links
+
+A request that the relay sends while it handles a peer's request names that request in
+`parent_session` and `parent_req`: an upstream `SUBSCRIBE`, each `FETCH` that fills a
+subscription or a cached `FETCH`, and each `PUBLISH` forwarded to a namespace subscriber. A
+`SUBSCRIBE` that joins an existing subscription does not cause an upstream `SUBSCRIBE`, so
+only its own fill names it.
+
+When the `rx` request's session is not logged to any sink, the parent session ID and request ID
+are empty. If sampling omits the parent's line, the `tx` request has a parent session ID and
+request ID that do not match any line in the log.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `parent_session`, `parent_req` | request, periodic | On a `tx` request, the `session` and `req` of the `rx` request that caused it. |
 
 #### Data and transport variables
 
@@ -921,13 +1210,84 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/info` | Returns `{"service":"moqx","version":"...","start_time":<epoch seconds>,"uptime_seconds":<n>}`. |
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
-| `GET` | `/state` | Relay state: connected peers, active subscriptions, namespace tree, and cache stats. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. |
+| `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
+| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node and peer sessions also returned by `/fabric`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
+| `POST` | `/config/reload` | Re-reads the `--config` file, reloads listener certificates and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored, a new service failed to start or a certificate was rejected (check `errors`, `ignored` and `certificates`). The `200` body also has `certificates` when a listener started with TLS; see [Certificate reload](#certificate-reload). `400` with the same body, without `certificates`, when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
+| `GET` | `/fabric` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node and each peer session. |
+| `POST` | `/fabric/add-peer` | fabric only. Dial a peer, or remember the address when that peer is already accepted. |
+| `POST` | `/fabric/remove-peer` | fabric only. Disconnect a peer and drop its forwarding state. |
+| `POST` | `/fabric/restart-peer` | fabric only. Drop the connection and its forwarding state. A dialed peer is connected again. |
+| `POST` | `/fabric/set-peer-metric` | fabric only. Set the metric advertised on one session when it is greater than the node metric. |
+
+Request bodies, status codes, and curl examples for the moq-fabric routes are in [moq-fabric.md](moq-fabric.md#admin-api). A `/fabric` POST while the method is `cluster` answers `409`.
+
+The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever
+file is at the configured path, so bind the admin listener to loopback or a management network
+only.
 
 ---
 
 ## Reloading
 
-Config is read once at startup; every change requires a restart. Reload is
-planned ([#786](https://github.com/openmoq/moqx/issues/786),
-[design/hot-reloading.md](/design/hot-reloading.md)).
-On `SIGHUP` the relay logs a warning and keeps running.
+Send `SIGHUP` to re-read the file given by `--config`. The relay reloads certificates on
+supported listeners and adds every service the file contains that is not already running.
+New sessions can use these changes at once. Existing sessions and services continue, and the
+process keeps its PID.
+
+Everything else a reload finds is reported and ignored, never applied: a changed or removed
+service, a changed or added listener apart from its certificate, and every global setting. A new
+service is ignored too if its route rules collide with a running service on a shared listener, as a
+renamed service's do, or if it names an access log sink that is not running, or if its access log
+settings differ from the running `service_defaults`. Each ignored change is logged as a warning
+naming its path and the reason. The running value, for example `threads`, stays in
+effect until the relay restarts. The file is compared with what is *running*, not with the
+previous file, so an ignored change is reported again on every reload until a restart. A new
+service that fails to start, for example
+because its upstream CA file cannot be read, is skipped and logged as an error; the other new
+services still apply, and the skipped one is tried again on the next reload. A `SIGHUP` that
+arrives during a reload is dropped and logged as an error, not queued; send it again once the
+reload has finished.
+
+A file that does not load (a syntax or validation error, or a warning under `--strict_config`)
+changes nothing, and the error is logged. `GET /config` shows the running config, which differs
+from the file whenever something was ignored.
+
+To change a running relay, write the complete new file beside the active one, check it with
+`moqx validate-config --config <replacement-file>`, rename it over the configured path, and send
+the signal. Do not edit the active file in place. Removing a service, or any other change in the
+list above, needs a restart.
+
+`--config` must stay on a local filesystem. The relay reads and resolves the file on its main
+event loop, so a slow read or resolution blocks signal handling, including shutdown signals.
+`moqx validate-config` does not avoid this cost, because the relay reads the file again when it
+handles the signal.
+
+`POST /config/reload` on the admin server does the same and returns the result as JSON; see
+[Endpoints](#endpoints). It answers `409` while a reload is already running instead of queueing
+another.
+
+### Certificate reload
+
+A reload re-reads the certificate and key of each secure `mvfst` and `proxygen_qmux` listener:
+its PEM files, even at unchanged paths, or its PKCS#12 bundle. Write complete, matching files
+before triggering it. New handshakes get the new certificate and established sessions continue.
+Tickets issued before the reload still resume while the certificate's subject name is unchanged.
+A PEM certificate that does not load, or a key that does not match it, leaves that listener on its
+current certificate, and the other listeners still reload. A PKCS#12 bundle is opened while the
+config file loads, so one that cannot be opened fails the whole reload: no listener gets a new
+certificate, and `POST` answers `400`. Picoquic listeners keep their startup certificate. Turning
+TLS on or off for a listener needs a restart.
+
+When the file loads, the response lists each listener that started with TLS under `certificates`:
+
+| Field | Meaning |
+|---|---|
+| `listener` | Listener name. |
+| `status` | `applied`; `rejected`, when the listener keeps its current certificate; or `unsupported` for picoquic. |
+| `fingerprint_sha256`, `expires_at` | The certificate the listener now serves: lowercase SHA-256 of the leaf DER, and its expiry in UTC. `null` when `unsupported`. |
+| `error` | Why the certificate was not applied, or `null`. It names no file path or key material. |
+
+HTTP 200 means the file was processed, so check each listener's `status`. `GET /config` shows the
+new certificate source of each applied listener.
+
+`SIGUSR1` reopens the access log files, as [Rotation](#rotation) describes.

@@ -160,9 +160,9 @@ TEST_P(MoqxRelayTracksTest, CancelledSubscribeTracksLeavesNoSubscriber) {
   driveIfMultiThread();
 }
 
-// Draft 18 §10.19: a SUBSCRIBE_TRACKS from a session that already has a
-// registration at an exact / ancestor / descendant prefix must be rejected
-// with PREFIX_OVERLAP. Cross-session overlap is permitted.
+// A SUBSCRIBE_TRACKS from a session that already has a registration at an
+// exact / ancestor / descendant prefix must be rejected with PREFIX_OVERLAP.
+// Cross-session overlap is permitted.
 TEST_P(MoqxRelayTracksTest, OverlappingSubscribeTracksRejected) {
   auto session = createV18Session();
   const TrackNamespace base{{"a", "b"}};
@@ -271,6 +271,72 @@ TEST_P(MoqxRelayTracksTest, UnsubscribeTracksStopsFanout) {
   ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(subscriber.get()));
   removeSession(subscriber);
   removeSession(publisher);
+  driveIfMultiThread();
+}
+
+namespace {
+// Accepts each PUBLISH with consumer and records the relay's handle for session.
+void acceptPublishesWith(
+    MockMoQSession& session,
+    std::shared_ptr<TrackConsumer> consumer,
+    std::shared_ptr<Publisher::SubscriptionHandle>& handle
+) {
+  ON_CALL(session, publish(_, _))
+      .WillByDefault([consumer, &handle](PublishRequest pub, auto relayHandle) {
+        handle = std::move(relayHandle);
+        PublishOk ok{pub.requestID, pub.forward, 128, std::nullopt, LocationFilter::nextObject()};
+        return Subscriber::PublishResult(Subscriber::PublishConsumerAndReplyTask{
+            consumer,
+            folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok))
+        });
+      });
+}
+} // namespace
+
+// With auth on, the relay's PUBLISHes under a SUBSCRIBE_TRACKS end when its authorization is
+// revoked: the subscriber gets PUBLISH_DONE EXPIRED.
+TEST_P(MoqxRelayTracksTest, RevokingASubscribeTracksParentEndsItsPublishes) {
+  auto subscriber = createV18Session();
+  auto publisher = createMockSession();
+  auto parent = addDepTracker(subscriber)->addParent(ChildRequest::Type::Publish, kTestNamespace);
+  auto consumer = createMockConsumer();
+  std::shared_ptr<Publisher::SubscriptionHandle> relayHandle;
+  acceptPublishesWith(*subscriber, consumer, relayHandle);
+  std::atomic<bool> ended{false};
+  EXPECT_CALL(
+      *consumer,
+      publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::EXPIRED))
+  )
+      .WillOnce([&](auto) {
+        ended = true;
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      });
+
+  doSubscribeTracks(subscriber, kTestNamespace);
+  doPublish(publisher, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return relayHandle != nullptr; }));
+
+  parent->revoke();
+  EXPECT_TRUE(driveUntil([&] { return ended.load(); }));
+
+  removeSession(publisher);
+  removeSession(subscriber);
+  driveIfMultiThread();
+}
+
+// With auth on, the relay does not send a PUBLISH that no authorized SUBSCRIBE_TRACKS covers.
+TEST_P(MoqxRelayTracksTest, APublishWithoutAParentIsNotSent) {
+  auto subscriber = createV18Session();
+  auto publisher = createMockSession();
+  addDepTracker(subscriber);
+  EXPECT_CALL(*subscriber, publish(_, _)).Times(0);
+
+  doSubscribeTracks(subscriber, kTestNamespace);
+  doPublish(publisher, kTestTrackName);
+  driveUntil([] { return false; }, 20);
+
+  removeSession(publisher);
+  removeSession(subscriber);
   driveIfMultiThread();
 }
 

@@ -188,16 +188,21 @@ Merges the sync PR if CI passed. Deletes the branch after merge.
 
 ### 5. `deploy relay` — Manual deployment
 
-**Trigger:** manual `workflow_dispatch` | **Runner:** self-hosted (relay)
+**Trigger:** manual `workflow_dispatch` | **Runner:** self-hosted (relay, or moqx-001)
 
 Deploys a specific image tag to a named instance. Handles TLS cert
 provisioning/renewal via Route53, health check verification, Slack notification.
 
-Reserved instances:
-- `moqx-main` — CI auto-deploy target (updated automatically by `ci main`)
+Both this workflow and the `ci main` deploy run compose from a copy of `docker/` in
+`~/moqx-relay` on the host, not from the runner's workspace: other jobs on the runner
+check out over the workspace, which deletes `.env` and replaces the files the relay mounts.
 
-Developer instances (`moqx-001+`) can be added to the instance list for manual
-testing deployments.
+Hosts (input `host`):
+- `moqx-main` — CI auto-deploy target (updated automatically by `ci main`). Runner label `relay`.
+- `moqx-001` — manual deploys only, at moqx-001.ci.openmoq.org. Its runner carries the label
+  `moqx-001`, added by an org admin, and must not carry `relay`, which `ci main` and the perf
+  test use. The host also runs build jobs. Its relay's crash reports stay on the host instead of
+  being filed as issues. Provision it once with `sudo bash docker/setup-host.sh --deploy-tools`.
 
 ---
 

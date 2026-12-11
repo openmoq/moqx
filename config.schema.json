@@ -140,6 +140,43 @@
             },
             "required": []
         },
+        "openmoq__moqx__config__ParsedAccessLogOtlpConfig": {
+            "type": "object",
+            "properties": {
+                "endpoint": {
+                    "type": "string",
+                    "description": "OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs"
+                },
+                "timeout_ms": {
+                    "description": "Request timeout in ms (default 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "fields": {
+                    "description": "Variables to send as attributes (default: every variable that applies)",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "endpoint"
+            ]
+        },
         "openmoq__moqx__config__ParsedAccessLogSampleConfig": {
             "type": "object",
             "properties": {
@@ -222,6 +259,17 @@
                     "anyOf": [
                         {
                             "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "otlp": {
+                    "description": "Export to an OpenTelemetry collector over OTLP/HTTP",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedAccessLogOtlpConfig"
                         },
                         {
                             "type": "null"
@@ -550,6 +598,20 @@
                         }
                     ]
                 },
+                "es256_keys": {
+                    "description": "Accepted ES256 public verification keys",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__Es256Key"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "require_setup_token": {
                     "description": "Require a valid setup token during CLIENT_SETUP (default: true)",
                     "anyOf": [
@@ -573,10 +635,49 @@
                     ]
                 },
                 "strict_claims": {
-                    "description": "Reject unsupported token claims instead of ignoring them (default: false)",
+                    "description": "Also reject informational CWT claims; unsupported restrictions are always rejected (default: false)",
                     "anyOf": [
                         {
                             "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "min_revalidation_interval_seconds": {
+                    "description": "Smallest moqt-reval interval in seconds that tokens may request. Tokens at or above it are honored by ending the affected action when the token expires; 0 rejects every token carrying a nonzero moqt-reval (default: 10)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "audiences": {
+                    "description": "CWT audience values this relay accepts. When set, tokens must carry a matching aud claim; when omitted, tokens carrying aud are rejected",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "issuers": {
+                    "description": "CWT issuer values this relay accepts. When set, tokens must carry a matching iss claim",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
                         },
                         {
                             "type": "null"
@@ -618,7 +719,7 @@
             "properties": {
                 "actions": {
                     "type": "array",
-                    "description": "CAT4MOQ action names this scope grants without any token; client_setup/server_setup are rejected -- the anonymous claim never authorizes session setup",
+                    "description": "C4M action names this scope grants without any token; setup/client_setup are rejected -- the anonymous claim never authorizes session setup",
                     "items": {
                         "type": "string"
                     }
@@ -782,6 +883,23 @@
             },
             "required": [
                 "suffix"
+            ]
+        },
+        "openmoq__moqx__config__ParsedAuthConfig__Es256Key": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Key identifier embedded in the token envelope"
+                },
+                "public_key_file": {
+                    "type": "string",
+                    "description": "PEM P-256 public key file used for ES256 verification"
+                }
+            },
+            "required": [
+                "id",
+                "public_key_file"
             ]
         },
         "openmoq__moqx__config__ParsedAuthConfig__HmacKey": {
@@ -1026,10 +1144,21 @@
                     ]
                 },
                 "cluster": {
-                    "description": "MoQ Cluster settings",
+                    "description": "MoQ Cluster settings. MoQ Cluster is on unless fabric is set. Cannot be combined with fabric.",
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedClusterConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "fabric": {
+                    "description": "moq-fabric settings. Setting this block uses moq-fabric instead of MoQ Cluster. Cannot be combined with cluster or with service upstreams.",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricConfig"
                         },
                         {
                             "type": "null"
@@ -1058,8 +1187,15 @@
                     "description": "TLS configuration"
                 },
                 "endpoint": {
-                    "type": "string",
-                    "description": "WebTransport endpoint path"
+                    "description": "Deprecated and ignored: listeners accept WebTransport on every path, and services' match rules route by path",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 },
                 "moqt_versions": {
                     "description": "MOQT draft versions: any of 16, 18, 22 in server preference order (empty = default 16)",
@@ -1129,8 +1265,171 @@
             "required": [
                 "name",
                 "udp",
-                "tls",
-                "endpoint"
+                "tls"
+            ]
+        },
+        "openmoq__moqx__config__ParsedFabricConfig": {
+            "type": "object",
+            "properties": {
+                "node_id": {
+                    "description": "Contact label. The numeric node id is the hash of this string. Defaults to relay_id.",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "node_type": {
+                    "description": "Relay role: edge, via, or stub (default: edge)",
+                    "anyOf": [
+                        {
+                            "type": "string",
+                            "enum": [
+                                "edge",
+                                "via",
+                                "stub"
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "node_metric": {
+                    "description": "Cost advertised for this node. Lower path sums are preferred (default: 100).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "listen_port": {
+                    "description": "UDP port for inbound peering (default: 33434)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "peers": {
+                    "description": "Peers dialed when the process starts",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricPeerConfig"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "tls": {
+                    "$ref": "#/$defs/openmoq__moqx__config__ParsedFabricTlsConfig",
+                    "description": "Certificate and key this node presents"
+                },
+                "object_ttl_ms": {
+                    "description": "TTL in milliseconds attached when a subgroup stream finishes (default: 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "check_interval_ms": {
+                    "description": "How often a disconnected outbound peer is dialed again, from 2000 to 10000 (default: 5000).",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "init_queue_size": {
+                    "description": "Accepted by moq-fabric and not read by the current library (default: 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "debug": {
+                    "description": "Log extra subscriber-node-set detail (default: false)",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "tls"
+            ]
+        },
+        "openmoq__moqx__config__ParsedFabricPeerConfig": {
+            "type": "object",
+            "properties": {
+                "host": {
+                    "type": "string",
+                    "description": "Peer hostname or IP. Brackets around an IPv6 address are optional."
+                },
+                "port": {
+                    "type": "integer",
+                    "description": "Peer UDP port, 1-65535"
+                },
+                "metric": {
+                    "description": "Session metric used when it is greater than node_metric. Omit to use node_metric.",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "host",
+                "port"
+            ]
+        },
+        "openmoq__moqx__config__ParsedFabricTlsConfig": {
+            "type": "object",
+            "properties": {
+                "cert_file": {
+                    "type": "string",
+                    "description": "PEM certificate chain this node presents"
+                },
+                "key_file": {
+                    "type": "string",
+                    "description": "Matching unencrypted PEM private key"
+                }
+            },
+            "required": [
+                "cert_file",
+                "key_file"
             ]
         },
         "openmoq__moqx__config__ParsedListenerDefaultsConfig": {
@@ -1184,8 +1483,15 @@
                     "description": "TLS configuration"
                 },
                 "endpoint": {
-                    "type": "string",
-                    "description": "WebTransport endpoint path"
+                    "description": "Deprecated and ignored: listeners accept WebTransport on every path, and services' match rules route by path",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 },
                 "moqt_versions": {
                     "description": "MOQT draft versions: any of 16, 18, 22 in server preference order (empty = default 16)",
@@ -1254,8 +1560,7 @@
             },
             "required": [
                 "udp",
-                "tls",
-                "endpoint"
+                "tls"
             ]
         },
         "openmoq__moqx__config__ParsedListenerTlsConfig": {
@@ -2183,6 +2488,17 @@
                             "type": "null"
                         }
                     ]
+                },
+                "stateless_reset_secret_file": {
+                    "description": "File holding the stateless reset secret as 64 hex digits (32 bytes), e.g. from `openssl rand -hex 32`. Keeps stateless resets valid across restarts, so clients notice a restart at their next packet. Default: a random secret at each start.",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": []
@@ -2279,11 +2595,79 @@
                             "type": "null"
                         }
                     ]
+                },
+                "active_tracks": {
+                    "description": "Tracks kept unpaused upstream until their publisher ends them (default: none)",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/openmoq__moqx__config__ParsedServiceConfig__ActiveTrack"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [
                 "match"
             ]
+        },
+        "openmoq__moqx__config__ParsedServiceConfig__ActiveTrack": {
+            "type": "object",
+            "properties": {
+                "namespace_match": {
+                    "description": "Namespace match; omit to match any namespace",
+                    "anyOf": [
+                        {
+                            "anyOf": [
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ExactNamespace"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__PrefixNamespace"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__SuffixNamespace"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ContainsNamespace"
+                                }
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "track_match": {
+                    "description": "Track match; omit to match any track",
+                    "anyOf": [
+                        {
+                            "anyOf": [
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ExactTrack"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__PrefixTrack"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__SuffixTrack"
+                                },
+                                {
+                                    "$ref": "#/$defs/openmoq__moqx__config__ParsedAuthConfig__AnonymousScope__ContainsTrack"
+                                }
+                            ]
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
         },
         "openmoq__moqx__config__ParsedServiceConfig__MatchRule": {
             "type": "object",

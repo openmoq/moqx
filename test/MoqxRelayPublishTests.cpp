@@ -10,6 +10,7 @@
 #include <atomic>
 
 #include <folly/coro/Baton.h>
+#include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
 namespace openmoq::moqx::test {
 
@@ -17,9 +18,12 @@ namespace openmoq::moqx::test {
 TEST_P(MoQRelayTest, AllowedNamespacePrefix) {
   // This just verifies the relay can be constructed with a namespace prefix
   // More detailed testing requires full session setup
-  auto relay2 = std::make_shared<MoqxRelay>(config::CacheConfig{
-      .maxCachedTracks = openmoq::moqx::kDefaultMaxCachedTracks,
-      .maxCachedGroupsPerTrack = openmoq::moqx::kDefaultMaxCachedGroupsPerTrack,
+  auto relay2 = std::make_shared<MoqxRelay>(MoqxRelay::Config{
+      .cache =
+          {
+              .maxCachedTracks = openmoq::moqx::kDefaultMaxCachedTracks,
+              .maxCachedGroupsPerTrack = openmoq::moqx::kDefaultMaxCachedGroupsPerTrack,
+          },
   });
   relay2->setAllowedNamespacePrefix(kTestNamespace);
   EXPECT_NE(relay2, nullptr);
@@ -390,6 +394,204 @@ TEST_P(MoQRelayTest, PublishDoneBeforeSubgroupTailDeliversTail) {
   driveIfMultiThread();
 }
 
+namespace {
+// Counts the REQUEST_UPDATEs that tell a publisher to stop forwarding.
+void expectNeverToldToStopForwarding(
+    const std::shared_ptr<NiceMock<MockSubscriptionHandle>>& handle,
+    std::atomic<int>& stops
+) {
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&stops](const RequestUpdate& update) {
+    if (update.forward.has_value() && !*update.forward) {
+      stops.fetch_add(1);
+    }
+  });
+}
+} // namespace
+
+// A replaced publisher's forwarder can empty long after its replacement registered, here because
+// a subscriber still has a subgroup open on it. That onEmpty is not about the replacement.
+TEST_P(MoQRelayTest, LateOnEmptyFromAReplacedForwarderLeavesTheReplacementForwarding) {
+  auto oldSession = createMockSession();
+  auto newSession = createMockSession();
+  auto oldSubscriber = createMockSession();
+  auto newSubscriber = createMockSession();
+  doPublishNamespace(oldSession, kTestNamespace);
+  auto oldConsumer = doPublishWithHandle(oldSession, kTestTrackName, makePublishHandle());
+  ASSERT_NE(oldConsumer, nullptr);
+
+  auto mockSg = createMockSubgroupConsumer();
+  auto oldDownstream = createMockConsumer();
+  ON_CALL(*oldDownstream, beginSubgroup(_, _, _, _))
+      .WillByDefault(Return(
+          folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(mockSg))
+      ));
+  ASSERT_NE(subscribeToTrack(oldSubscriber, kTestTrackName, oldDownstream), nullptr);
+  std::shared_ptr<SubgroupConsumer> sg;
+  withSessionContext(oldSession, [&]() {
+    auto sgRes = oldConsumer->beginSubgroup(0, 0, 0, moxygen::BeginSubgroupOptions{});
+    ASSERT_TRUE(sgRes.hasValue());
+    sg = *sgRes;
+  });
+  driveIfMultiThread();
+
+  std::atomic<int> stops{0};
+  auto newHandle = makePublishHandle();
+  expectNeverToldToStopForwarding(newHandle, stops);
+  ASSERT_NE(doPublishWithHandle(newSession, kTestTrackName, newHandle), nullptr);
+  ASSERT_NE(
+      subscribeToTrack(newSubscriber, kTestTrackName, createMockConsumer(), RequestID(1)),
+      nullptr
+  );
+
+  // The old subgroup ends, so the old forwarder loses its last subscriber now.
+  EXPECT_TRUE(sg->endOfSubgroup().hasValue());
+  sg.reset();
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(stops.load(), 0);
+
+  removeSession(oldSession);
+  removeSession(newSession);
+  removeSession(oldSubscriber);
+  removeSession(newSubscriber);
+  driveIfMultiThread();
+}
+
+// Draining a replaced forwarder can drop its forwarding count to zero while others remain, which
+// is not about the replacement either.
+TEST_P(MoQRelayTest, ForwardChangeFromADrainedForwarderLeavesTheReplacementForwarding) {
+  auto oldSession = createMockSession();
+  auto newSession = createMockSession();
+  auto forwardingSubscriber = createMockSession();
+  doPublishNamespace(oldSession, kTestNamespace);
+  ASSERT_NE(doPublishWithHandle(oldSession, kTestTrackName, makePublishHandle()), nullptr);
+  std::vector<std::shared_ptr<MockMoQSession>> paused;
+  for (uint64_t i = 0; i < 4; ++i) {
+    auto session = paused.emplace_back(createMockSession());
+    SubscribeRequest sub;
+    sub.fullTrackName = kTestTrackName;
+    sub.requestID = RequestID(i + 1);
+    sub.filter = LocationFilter::nextObject();
+    sub.forward = false;
+    auto consumer = createMockConsumer();
+    withSessionContext(session, [&]() {
+      auto res = folly::coro::blockingWait(
+          publisherInterface()->subscribe(std::move(sub), consumer),
+          exec_.get()
+      );
+      ASSERT_TRUE(res.hasValue());
+      getOrCreateMockState(session)->subscribeHandles.push_back(*res);
+    });
+  }
+  // Last in, so that it is drained while the paused ones remain.
+  ASSERT_NE(subscribeToTrack(forwardingSubscriber, kTestTrackName, createMockConsumer()), nullptr);
+  driveIfMultiThread();
+
+  std::atomic<int> stops{0};
+  auto newHandle = makePublishHandle();
+  expectNeverToldToStopForwarding(newHandle, stops);
+  ASSERT_NE(doPublishWithHandle(newSession, kTestTrackName, newHandle), nullptr);
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(stops.load(), 0);
+
+  removeSession(oldSession);
+  removeSession(newSession);
+  removeSession(forwardingSubscriber);
+  for (auto& session : paused) {
+    removeSession(session);
+  }
+  driveIfMultiThread();
+}
+
+// Events from a forwarder that is not the one registered for the name are not sent upstream.
+TEST_P(MoQRelayTest, UpstreamUpdatesFromAReplacedForwarderAreDropped) {
+  auto publisherSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  auto handle = makePublishHandle();
+  ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, handle), nullptr);
+  driveIfMultiThread();
+
+  std::atomic<int> updates{0};
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&](const RequestUpdate&) {
+    updates.fetch_add(1);
+  });
+  MoQForwarder stale(kTestTrackName);
+  verifyOnRelayExec([&] {
+    MoQForwarder::Callback& callback = *relay_;
+    callback.forwardChanged(&stale, false);
+    callback.newGroupRequested(&stale, 7);
+  });
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(updates.load(), 0);
+
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+// The forwarder's onEmpty waits for an open subgroup, so the publisher is paused when its last
+// subscriber leaves, not when the subgroup ends.
+TEST_P(MoQRelayTest, LastSubscriberLeavingWithAnOpenSubgroupPausesThePublisher) {
+  auto publisherSession = createMockSession();
+  auto subscriberSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  auto handle = makePublishHandle();
+  // The relay pauses again from onEmpty when the subgroup closes, which can be in teardown.
+  auto stops = std::make_shared<std::atomic<int>>(0);
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([stops](const RequestUpdate& update) {
+    if (update.forward.has_value() && !*update.forward) {
+      stops->fetch_add(1);
+    }
+  });
+  auto publisher = doPublishWithHandle(publisherSession, kTestTrackName, handle);
+  ASSERT_NE(publisher, nullptr);
+
+  auto mockSg = createMockSubgroupConsumer();
+  auto downstream = createMockConsumer();
+  auto gotSubgroup = std::make_shared<std::atomic<bool>>(false);
+  ON_CALL(*downstream, beginSubgroup(_, _, _, _))
+      .WillByDefault([gotSubgroup,
+                      mockSg](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotSubgroup->store(true);
+        return folly::makeExpected<MoQPublishError>(
+            std::static_pointer_cast<SubgroupConsumer>(mockSg)
+        );
+      });
+  auto subHandle = subscribeToTrack(
+      subscriberSession,
+      kTestTrackName,
+      downstream,
+      RequestID(0),
+      /*addToState=*/false
+  );
+  ASSERT_NE(subHandle, nullptr);
+
+  std::shared_ptr<SubgroupConsumer> sg;
+  withSessionContext(publisherSession, [&]() {
+    auto sgRes = publisher->beginSubgroup(0, 0, 0, moxygen::BeginSubgroupOptions{});
+    ASSERT_TRUE(sgRes.hasValue());
+    sg = *sgRes;
+  });
+  ASSERT_TRUE(driveUntil([&] { return gotSubgroup->load(); }));
+
+  subHandle->unsubscribe();
+  EXPECT_TRUE(driveUntil([&] { return stops->load() > 0; }))
+      << "the publisher kept forwarding with nobody subscribed";
+
+  EXPECT_TRUE(sg->endOfSubgroup().hasValue());
+  sg.reset();
+  removeSession(subscriberSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
 // ============================================================
 // Publish Replaces Subscribe Tests
 // ============================================================
@@ -472,12 +674,12 @@ TEST_P(MoQRelayTest, PublishReplacesSubscribeDrainsOldAndServesNew) {
 // (doPublishNamespace for publisher 2) erases the subscribe-path subscriptions_
 // entry (upstream == publisherSession1 == nodePtr->sourceSession), then
 // publish() for the same FTN creates a new entry whose promise is already
-// satisfied.  The subscribe scope guard then calls setException() on the
+// satisfied.  The subscribe parent guard then calls setException() on the
 // already-satisfied promise → folly::PromiseAlreadySatisfied →
 // ScopeGuardImplBase::terminate() → std::terminate (exit code 139).
 //
 // Without the fix: crashes.  With the fix: subscribe returns an error cleanly.
-TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeScopeGuardCrash) {
+TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
   auto publisherSession1 = createMockSession();
   auto publisherSession2 = createMockSession();
   auto subscriberSession = createMockSession();
@@ -496,7 +698,7 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeScopeGuardCrash) {
   //   2. Publisher 2 publishes the FTN — publish() emplaces a new subscriptions_
   //      entry and immediately calls rsub.promise.setValue(folly::unit).
   //   3. Returns an error, simulating the old session being cancelled.
-  // After the mock returns, the subscribe error path fires the scope guard which
+  // After the mock returns, the subscribe error path fires the parent guard which
   // does subscriptions_.find(trackName), finds the new publish-path entry, and
   // calls it->second.promise.setException() on an already-satisfied promise →
   // PromiseAlreadySatisfied → terminate().
@@ -573,7 +775,7 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeScopeGuardCrash) {
 }
 
 // Same reconnect scenario but the upstream subscribe returns OK instead of an
-// error.  Without the fix, the crash moves from the scope guard to the success
+// error.  Without the fix, the crash moves from the parent guard to the success
 // path: after g.dismiss(), subscriptions_.find() returns the new publish-path
 // entry (promise already satisfied), and rsub.promise.setValue() throws
 // PromiseAlreadySatisfied, which propagates as an unhandled coroutine exception.
@@ -712,6 +914,17 @@ TEST_P(MoQRelayTest, SubscribeOkLargestReachesCache) {
   removeSession(fetchSession);
   removeSession(publisherSession);
   driveIfMultiThread();
+}
+
+// The relay frees its cache after the registry entries whose writebacks update it.
+TEST_P(MoQRelayTest, RelayDestroyedWithACachedTrackStillRegistered) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10});
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+  auto publisherSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+  ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, makePublishHandle()), nullptr);
+  driveIfMultiThread();
+  // No removeSession: TearDown destroys the relay with the track still registered.
 }
 
 // A SUBSCRIBE_OK that arrives after a reconnect replaced its entry leaves the
@@ -976,6 +1189,175 @@ TEST_P(MoQRelayTest, RejectedPublishReleasesConsumerWithOpenSubgroup) {
   subgroup.value()->reset(ResetStreamErrorCode::CANCELLED);
 
   removeSession(subscriberSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+namespace {
+
+Subscriber::PublishResult
+acceptPublish(const PublishRequest& pub, std::shared_ptr<TrackConsumer> consumer) {
+  PublishOk ok{pub.requestID, true, 128, GroupOrder::OldestFirst, LocationFilter::nextObject()};
+  return Subscriber::PublishConsumerAndReplyTask{
+      std::move(consumer),
+      folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok))
+  };
+}
+
+// SUBSCRIBE_NAMESPACE for the single highest-ranked track under "test".
+SubscribeNamespace topOneSubscription() {
+  SubscribeNamespace subNs;
+  subNs.trackNamespacePrefix = TrackNamespace{{"test"}};
+  subNs.options = SubscribeNamespaceOptions::PUBLISH;
+  subNs.forward = true;
+  subNs.params.insertParam(TopTracksExtension::encode(
+      TrackFilter{/*propertyType=*/0x100, /*maxSelected=*/1},
+      kVersionDraft16
+  ));
+  return subNs;
+}
+
+} // namespace
+
+// A replacement is a new track to the rankings: top-N subscribers of the old one are offered it,
+// and the replaced publisher finishing late does not take it out again.
+TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
+  auto publisherSession = createMockSession();
+  auto replacementSession = createMockSession();
+  auto otherPublisherSession = createMockSession();
+  auto viewer = createMockSession();
+  const FullTrackName otherTrack{TrackNamespace{{"test", "other"}}, "track1"};
+
+  std::atomic<int> offeredFirst{0};
+  std::atomic<int> offeredOther{0};
+  ON_CALL(*viewer, publish(testing::_, testing::_))
+      .WillByDefault([&](const PublishRequest& pub, auto) {
+        ++(pub.fullTrackName == otherTrack ? offeredOther : offeredFirst);
+        return acceptPublish(pub, createMockConsumer());
+      });
+  auto viewerHandle = withSessionContext(viewer, [&]() {
+    return folly::coro::blockingWait(
+        publisherInterface()->subscribeNamespace(topOneSubscription(), nullptr),
+        exec_.get()
+    );
+  });
+  ASSERT_TRUE(viewerHandle.hasValue());
+
+  auto replacedConsumer = doPublish(publisherSession, kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return offeredFirst == 1; }));
+  doPublish(replacementSession, kTestTrackName);
+  EXPECT_TRUE(driveUntil([&] { return offeredFirst == 2; })) << "never offered the replacement";
+
+  doPublish(otherPublisherSession, otherTrack);
+  replacedConsumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  EXPECT_EQ(offeredOther, 0) << "the replacement still holds the only top-1 place";
+
+  (*viewerHandle)->unsubscribeNamespace();
+  removeSession(publisherSession);
+  removeSession(replacementSession);
+  removeSession(otherPublisherSession);
+  removeSession(viewer);
+  driveIfMultiThread();
+}
+
+// The replaced publisher finishing late must not take the track from its replacement.
+TEST_P(MoQRelayTest, LatePublishDoneFromAReplacedPublisherLeavesTheReplacement) {
+  auto oldPublisher = createMockSession();
+  auto newPublisher = createMockSession();
+  auto subSession = createMockSession();
+  auto oldConsumer = doPublish(oldPublisher, kTestTrackName);
+  doPublish(newPublisher, kTestTrackName);
+
+  oldConsumer->publishDone(PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+
+  EXPECT_NE(
+      subscribeToTrack(subSession, kTestTrackName, createMockConsumer(), RequestID(0)),
+      nullptr
+  );
+
+  removeSession(oldPublisher);
+  removeSession(newPublisher);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
+namespace {
+std::shared_ptr<NiceMock<MockSubscriptionHandle>> upstreamHandle() {
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  ok.trackAlias = TrackAlias(1);
+  ok.expires = std::chrono::milliseconds(0);
+  ok.groupOrder = GroupOrder::OldestFirst;
+  return std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
+}
+} // namespace
+
+// With auth on, the relay's SUBSCRIBE to a publisher ends when the publisher's authorization for
+// the namespace is revoked, and the track's subscribers get PUBLISH_DONE.
+TEST_P(MoQRelayTest, RevokingANamespaceParentEndsTheUpstreamSubscribe) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  auto parent =
+      addDepTracker(publisherSession)->addParent(ChildRequest::Type::Subscribe, kTestNamespace);
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  auto upstream = upstreamHandle();
+  std::atomic<bool> unsubscribed{false};
+  EXPECT_CALL(*upstream, unsubscribe(_)).WillOnce([&] { unsubscribed = true; });
+  // A session holds the relay's consumer for the life of the subscription.
+  std::shared_ptr<TrackConsumer> heldConsumer;
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce([upstream, &heldConsumer](auto, std::shared_ptr<TrackConsumer> relayConsumer) {
+        heldConsumer = std::move(relayConsumer);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            std::shared_ptr<SubscriptionHandle>(upstream)
+        );
+      });
+  auto consumer = createMockConsumer();
+  std::atomic<bool> ended{false};
+  EXPECT_CALL(*consumer, publishDone(_)).WillRepeatedly([&](auto) {
+    ended = true;
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  ASSERT_NE(subscribeToTrack(subSession, kTestTrackName, consumer), nullptr);
+
+  parent->revoke();
+  EXPECT_TRUE(driveUntil([&] { return unsubscribed.load() && ended.load(); }));
+
+  removeSession(subSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+// With auth on, the relay does not send a SUBSCRIBE that no authorized namespace covers.
+TEST_P(MoQRelayTest, AnUpstreamSubscribeWithoutAParentIsRefused) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  addDepTracker(publisherSession);
+  doPublishNamespace(publisherSession, kTestNamespace);
+  EXPECT_CALL(*publisherSession, subscribe(_, _)).Times(0);
+
+  subscribeToTrack(
+      subSession,
+      kTestTrackName,
+      createMockConsumer(),
+      RequestID(0),
+      /*addToState=*/false,
+      SubscribeErrorCode::INTERNAL_ERROR
+  );
+
+  removeSession(subSession);
   removeSession(publisherSession);
   driveIfMultiThread();
 }

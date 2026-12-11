@@ -3,8 +3,8 @@
 # Filled by scripts/moqx-run.sh, which resolves the ${MOQX_*} / ${DOMAIN}
 # placeholders below from CLI flags > .env > built-in defaults, then serves
 # the resolved config. One listener at a time (mvfst or picoquic), selected
-# by MOQX_STACK (--quic-stack); it serves WebTransport via the endpoint path
-# and raw QUIC moqt://. To serve both stacks at once, use the docker config
+# by MOQX_STACK (--quic-stack); it serves WebTransport on every path and raw
+# QUIC moqt://. To serve both stacks at once, use the docker config
 # template instead (docker/config.docker.yaml).
 #
 # Tunable via env / CLI (defaults live in moqx-run.sh):
@@ -14,7 +14,6 @@
 #                      order (default [16, 18]; first listed wins)
 #   MOQX_PORT          UDP listen port
 #   MOQX_ADMIN_PORT    admin HTTP port
-#   MOQX_ENDPOINT      WebTransport endpoint path
 #   MOQX_INSECURE      use built-in dev cert, ignore cert/key (true|false)
 #   MOQX_CERT          TLS certificate PEM (default: letsencrypt under DOMAIN)
 #   MOQX_KEY           TLS private key PEM  (default: letsencrypt under DOMAIN)
@@ -91,20 +90,12 @@ listeners:
       cert_file: "${MOQX_CERT}"
       key_file: "${MOQX_KEY}"
       insecure: ${MOQX_INSECURE}
-    endpoint: "${MOQX_ENDPOINT}"
     quic:
       cc_algo: ${MOQX_CC}
 
 services:
   default:
     match:
-      # Two rules so both transports work under either stack:
-      #   exact endpoint → WebTransport on ${MOQX_ENDPOINT} (mvfst AND picoquic;
-      #                    pico only registers WT endpoints for exact-path rules)
-      #   prefix "/"     → raw QUIC (moqt://) on the base URL (mvfst). A picoquic
-      #                    listener logs an "unsupported prefix" warning + ignores it.
-      - authority: {any: true}
-        path: {exact: "${MOQX_ENDPOINT}"}
       - authority: {any: true}
         path: {prefix: "/"}
 

@@ -153,14 +153,26 @@ formatTrackMetrics(const MoqxRelayContext::TrackMetricsResult& result, bool omit
     out.append("\n");
   }
 
-  out.header("moqx_track_subscribers", "gauge", "Current downstream subscribers");
-  for (size_t i = 0; i < result.tracks.size(); ++i) {
-    out.append("moqx_track_subscribers");
-    out.append(labels[i]);
-    out.num(result.tracks[i].counters.subscribers);
+  auto gauge = [&](std::string_view name, std::string_view help, auto value) {
+    out.header(name, "gauge", help);
+    for (size_t i = 0; i < result.tracks.size(); ++i) {
+      out.append(name);
+      out.append(labels[i]);
+      out.num(value(result.tracks[i]));
+      out.append("\n");
+    }
     out.append("\n");
-  }
-  out.append("\n");
+  };
+  using Entry = MoqxRelayContext::TrackMetricsEntry;
+  gauge("moqx_track_subscribers", "Current downstream subscribers", [](const Entry& t) {
+    return t.counters.subscribers;
+  });
+  gauge("moqx_track_active", "1 if the track matches active_tracks, else 0", [](const Entry& t) {
+    return t.active ? 1 : 0;
+  });
+  gauge("moqx_track_cached_bytes", "Object payload bytes held in the cache", [](const Entry& t) {
+    return t.cachedBytes;
+  });
 
   return out.move();
 }

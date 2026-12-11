@@ -15,7 +15,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <folly/String.h>
+
+#include <filesystem>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <unistd.h>
 #include <variant>
 
 namespace openmoq::moqx::config {
@@ -144,7 +150,6 @@ ParsedConfig makeMinimalInsecureConfig(std::string name = "test") {
   ParsedListenerTlsConfig tls;
   tls.insecure = true;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc));
   cfg.services.value().emplace("default", makeDefaultService());
   cfg.service_defaults = std::optional<ParsedServiceDefaultsConfig>{makeServiceDefaults()};
@@ -683,7 +688,7 @@ TEST(ResolveConfig, AuthEnabledRequiresHmacKeys) {
 
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("auth.hmac_keys is required"));
+  EXPECT_THAT(result.error(), HasSubstr("auth.hmac_keys or auth.es256_keys is required"));
 }
 
 TEST(ResolveConfig, AuthEnabledRejectsEmptyHmacKeys) {
@@ -698,7 +703,7 @@ TEST(ResolveConfig, AuthEnabledRejectsEmptyHmacKeys) {
 
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("auth.hmac_keys is required"));
+  EXPECT_THAT(result.error(), HasSubstr("auth.hmac_keys or auth.es256_keys is required"));
 }
 
 TEST(ResolveConfig, AuthRejectsDuplicateKeyIDs) {
@@ -747,7 +752,7 @@ TEST(ResolveConfig, AuthAccumulatesMissingKeysAndInvalidTokenType) {
 
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("auth.hmac_keys is required"));
+  EXPECT_THAT(result.error(), HasSubstr("auth.hmac_keys or auth.es256_keys is required"));
   EXPECT_THAT(result.error(), HasSubstr("auth.token_type must fit in a QUIC varint"));
 }
 
@@ -803,10 +808,55 @@ TEST(ResolveConfig, AuthOptionalFieldsDefaultCorrectly) {
   ASSERT_TRUE(result.hasValue());
   const auto& authOut = result.value().config.services.at("svc").auth;
   EXPECT_TRUE(authOut.enabled);
-  EXPECT_EQ(authOut.tokenType, 0u);
+  EXPECT_EQ(authOut.tokenType, 1u);
   EXPECT_TRUE(authOut.requireSetupToken);
   EXPECT_TRUE(authOut.allowRequestTokenOverride);
   EXPECT_FALSE(authOut.strictClaims);
+}
+
+TEST(ResolveConfig, AuthEs256PublicKeysWorkWithoutHmacSecrets) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  auto auth = makeAuthConfig({});
+  ParsedAuthConfig::Es256Key key;
+  key.id = std::string("es-key");
+  key.public_key_file = std::string("/etc/moqx/token-public.pem");
+  auth.es256_keys = std::optional<std::vector<ParsedAuthConfig::Es256Key>>{{key}};
+  cfg.services.value().emplace("svc", makeAuthService(auth));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& resolved = result.value().config.services.at("svc").auth;
+  EXPECT_TRUE(resolved.hmacKeys.empty());
+  ASSERT_EQ(resolved.es256Keys.size(), 1u);
+  EXPECT_EQ(resolved.es256Keys[0].id, "es-key");
+  EXPECT_EQ(resolved.es256Keys[0].publicKeyFile, "/etc/moqx/token-public.pem");
+}
+
+TEST(ResolveConfig, AuthKeyIdsMustBeUniqueAcrossAlgorithms) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  auto auth = makeAuthConfig();
+  ParsedAuthConfig::Es256Key key;
+  key.id = std::string("key-1");
+  key.public_key_file = std::string("public.pem");
+  auth.es256_keys = std::optional<std::vector<ParsedAuthConfig::Es256Key>>{{key}};
+  cfg.services.value().emplace("svc", makeAuthService(auth));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("duplicates another auth key"));
+}
+
+TEST(ResolveConfig, AuthEs256RejectsEmptyPublicKeyPathAndId) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  auto auth = makeAuthConfig({});
+  auth.es256_keys =
+      std::optional<std::vector<ParsedAuthConfig::Es256Key>>{{ParsedAuthConfig::Es256Key{}}};
+  cfg.services.value().emplace("svc", makeAuthService(auth));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("public_key_file must be non-empty"));
+  EXPECT_THAT(result.error(), HasSubstr(".id must be non-empty"));
 }
 
 TEST(ResolveConfig, AuthAbsentDefaultsDisabled) {
@@ -938,6 +988,39 @@ TEST(ResolveConfig, AuthAnonymousClaimAbsentResolvesToEmpty) {
   EXPECT_THAT(result.value().config.services.at("svc").auth.anonymousClaim, IsEmpty());
 }
 
+TEST(ResolveConfig, ActiveTracksResolveEachEntry) {
+  auto cfg = makeMinimalInsecureConfig();
+  using ActiveTrack = ParsedServiceConfig::ActiveTrack;
+  ActiveTrack contrib;
+  contrib.namespace_match =
+      std::optional<AnonymousScope::NamespaceMatch>{prefixNamespaceMatch({"contrib"})};
+  ActiveTrack video;
+  video.track_match = std::optional<AnonymousScope::TrackMatch>{exactTrackMatch("video")};
+  cfg.services.value().at("default").active_tracks =
+      std::optional<std::vector<ActiveTrack>>{std::vector<ActiveTrack>{contrib, video, {}}};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& rules = result.value().config.services.at("default").activeTracks;
+  ASSERT_EQ(rules.size(), 3u);
+  ASSERT_TRUE(rules[0].namespaceSegments.has_value());
+  EXPECT_THAT(*rules[0].namespaceSegments, ElementsAre("contrib"));
+  EXPECT_EQ(rules[0].namespaceMatchMode, auth::MatchRuleType::Prefix);
+  EXPECT_FALSE(rules[0].trackName.has_value());
+  EXPECT_FALSE(rules[1].namespaceSegments.has_value());
+  ASSERT_TRUE(rules[1].trackName.has_value());
+  EXPECT_EQ(*rules[1].trackName, "video");
+  EXPECT_EQ(rules[1].trackMatchMode, auth::MatchRuleType::Exact);
+  EXPECT_FALSE(rules[2].namespaceSegments.has_value());
+  EXPECT_FALSE(rules[2].trackName.has_value());
+}
+
+TEST(ResolveConfig, ActiveTracksAbsentResolvesToEmpty) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().config.services.at("default").activeTracks, IsEmpty());
+}
+
 TEST(ResolveConfig, AuthAnonymousClaimOmittedNamespaceAndTrackMatchAnyNamespace) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.services.value().clear();
@@ -968,7 +1051,7 @@ TEST(ResolveConfig, AuthAnonymousClaimRejectsUnknownAction) {
 
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("is not a recognized CAT4MOQ action"));
+  EXPECT_THAT(result.error(), HasSubstr("is not a recognized C4M action"));
 }
 
 // Regression: anonymous_claim must be validated even when auth.enabled is
@@ -987,7 +1070,7 @@ TEST(ResolveConfig, AuthAnonymousClaimValidatedEvenWhenAuthDisabled) {
 
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("is not a recognized CAT4MOQ action"));
+  EXPECT_THAT(result.error(), HasSubstr("is not a recognized C4M action"));
 }
 
 TEST(ResolveConfig, AuthAnonymousClaimWarnsWhenAuthDisabled) {
@@ -1011,14 +1094,13 @@ TEST(ResolveConfig, AuthAnonymousClaimWarnsWhenAuthDisabled) {
   );
 }
 
-TEST(ResolveConfig, AuthAnonymousClaimRejectsClientSetupAndServerSetup) {
+TEST(ResolveConfig, AuthAnonymousClaimRejectsSetupActions) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.services.value().clear();
 
   auto auth = makeAuthConfig();
   auth.anonymous_claim = std::optional<std::vector<AnonymousScope>>{std::vector<AnonymousScope>{
       makeAnonymousScope({"client_setup"}),
-      makeAnonymousScope({"server_setup"}),
       makeAnonymousScope({"setup"}), // alias for client_setup
   }};
   cfg.services.value().emplace("svc", makeAuthService(std::move(auth)));
@@ -1054,7 +1136,6 @@ TEST(ResolveConfig, MinimalInsecure) {
   EXPECT_EQ(resolved.listeners[0].name, "main");
   EXPECT_EQ(resolved.listeners[0].address.getPort(), 9668);
   EXPECT_TRUE(std::holds_alternative<Insecure>(resolved.listeners[0].tlsMode));
-  EXPECT_EQ(resolved.listeners[0].endpoint, "/moq-relay");
   EXPECT_EQ(resolved.listeners[0].moqtVersions, "16");
   EXPECT_THAT(result.value().warnings, IsEmpty());
 
@@ -1078,7 +1159,6 @@ TEST(ResolveConfig, FullTls) {
   tls.key_file = std::string("/etc/ssl/key.pem");
   tls.insecure = false;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/relay");
   lc.moqt_versions = std::vector<uint32_t>{16, 18, 22};
   cfg.listeners.value().push_back(std::move(lc));
   cfg.services.value().emplace("default", makeDefaultService());
@@ -1091,7 +1171,6 @@ TEST(ResolveConfig, FullTls) {
 
   EXPECT_EQ(resolved.listeners[0].name, "production");
   EXPECT_EQ(resolved.listeners[0].address.getPort(), 4443);
-  EXPECT_EQ(resolved.listeners[0].endpoint, "/relay");
   EXPECT_EQ(resolved.listeners[0].moqtVersions, "16,18,22");
 
   ASSERT_TRUE(std::holds_alternative<TlsConfig>(resolved.listeners[0].tlsMode));
@@ -1615,6 +1694,7 @@ TEST(ResolveConfig, ClusterAbsentEnablesWithRandomHopID) {
   ASSERT_TRUE(r1.hasValue());
   ASSERT_TRUE(r2.hasValue());
   ASSERT_TRUE(r1.value().config.cluster && r2.value().config.cluster);
+  EXPECT_FALSE(r1.value().config.fabric);
   EXPECT_NE(r1.value().config.cluster->hopID, 0);
   EXPECT_NE(r1.value().config.cluster->hopID, r2.value().config.cluster->hopID);
 }
@@ -1718,7 +1798,6 @@ TEST(ResolveConfig, MultipleListeners) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -1739,7 +1818,6 @@ TEST(ResolveConfig, MultipleListenersDuplicateAddress) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -1761,7 +1839,6 @@ TEST(ResolveConfig, MultipleListenersInvalidPort) {
   ParsedListenerTlsConfig tls2;
   tls2.insecure = true;
   lc2.tls = std::move(tls2);
-  lc2.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc2));
 
   auto result = resolveConfig(cfg);
@@ -2020,7 +2097,7 @@ TEST(ResolveConfig, MvfstPacingDisabledRejectsBbr3) {
   EXPECT_THAT(result.error(), HasSubstr("bbr3"));
 }
 
-// --- Pico WebTransport path validation tests ---
+// --- WebTransport paths ---
 
 // Helper: make a minimal pico listener config (TLS required for picoquic).
 ParsedConfig makeMinimalPicoConfig() {
@@ -2034,64 +2111,187 @@ ParsedConfig makeMinimalPicoConfig() {
   return cfg;
 }
 
-TEST(ResolveConfig, PicoPrefixPathServiceWarning) {
-  // The default service uses only a prefix path — pico warns about the prefix
-  // rule AND about having no exact-path endpoints registered.
+TEST(ResolveConfig, PicoPrefixPathServiceResolvesWithoutWarnings) {
   auto cfg = makeMinimalPicoConfig();
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  const auto& warnings = result.value().warnings;
-  EXPECT_THAT(warnings, ::testing::Contains(HasSubstr("prefix path")));
-  EXPECT_THAT(warnings, ::testing::Contains(HasSubstr("no WebTransport endpoints")));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, IsEmpty());
 }
 
-TEST(ResolveConfig, PicoNoExactPathsWarning) {
-  // A pico listener with no services at all that have exact paths should warn
-  // that no WT endpoints will be registered.
-  auto cfg = makeMinimalPicoConfig();
-  // Replace default service with one that has only a prefix path.
-  cfg.services.value().clear();
-  ParsedServiceConfig svc;
-  ParsedServiceConfig::MatchRule entry;
-  entry.authority = AuthMatch{ParsedServiceConfig::MatchRule::AnyAuthority{true}};
-  entry.path = PMatch{ParsedServiceConfig::MatchRule::PrefixPath{"/"}};
-  svc.match.value().push_back(std::move(entry));
-  svc.cache = makeDefaultCache();
-  cfg.services.value().emplace("prefix-only-svc", std::move(svc));
-
+TEST(ResolveConfig, ListenerEndpointIsDeprecated) {
+  auto cfg = makeMinimalInsecureConfig("main");
+  cfg.listeners.value()[0].endpoint = std::string("/moq-relay");
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  EXPECT_THAT(result.value().warnings, ::testing::Contains(HasSubstr("no WebTransport endpoints")));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(
+      result.value().warnings,
+      ElementsAre(HasSubstr("Listener 'main': endpoint is deprecated and ignored"))
+  );
 }
 
-TEST(ResolveConfig, PicoExactPathServiceNoWarning) {
-  auto cfg = makeMinimalPicoConfig();
-  // Replace the default prefix-path service with an exact-path one.
-  cfg.services.value().clear();
-  ParsedServiceConfig svc;
-  ParsedServiceConfig::MatchRule entry;
-  entry.authority = AuthMatch{ParsedServiceConfig::MatchRule::AnyAuthority{true}};
-  entry.path = PMatch{ParsedServiceConfig::MatchRule::ExactPath{"/moq-relay"}};
-  svc.match.value().push_back(std::move(entry));
-  svc.cache = makeDefaultCache();
-  cfg.services.value().emplace("exact-svc", std::move(svc));
+// --- Stateless reset secret tests ---
 
+constexpr std::string_view kResetSecretHex =
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+// HMAC-SHA256(kResetSecretHex bytes, ":::9668") and (..., ":::9669").
+constexpr std::string_view kDerivedSecretHex9668 =
+    "023893b2b74b1bc72873361234241b8e423946fcb9d0f3cd8b460d1ff99c35c2";
+constexpr std::string_view kDerivedSecretHex9669 =
+    "1ba9ee129319f27f097355c6015692abac946da689b7ecd166dda0d0baaf8102";
+
+ParsedQuicConfig quicWithResetSecretFile(std::string path) {
+  ParsedQuicConfig quic;
+  quic.stateless_reset_secret_file = std::optional<std::string>{std::move(path)};
+  return quic;
+}
+
+std::string secretHex(const QuicConfig& quic) {
+  if (!quic.statelessResetSecret) {
+    return "";
+  }
+  const auto& s = *quic.statelessResetSecret;
+  return folly::hexlify(folly::ByteRange(s.data(), s.size()));
+}
+
+TEST(ResolveConfig, StatelessResetSecretUnsetByDefault) {
+  auto cfg = makeMinimalInsecureConfig();
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasValue());
-  // No pico path warnings
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, ::testing::Not(HasSubstr("Picoquic listener")));
+  const auto& quic = result.value().config.listeners[0].quic;
+  EXPECT_TRUE(quic.statelessResetSecretFile.empty());
+  EXPECT_FALSE(quic.statelessResetSecret.has_value());
+}
+
+TEST(ResolveConfig, StatelessResetSecretReadFromFile) {
+  test::TempFile file(std::string(kResetSecretHex) + "\n", ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& quic = result.value().config.listeners[0].quic;
+  EXPECT_EQ(quic.statelessResetSecretFile, file.path());
+  EXPECT_EQ(secretHex(quic), kDerivedSecretHex9668);
+}
+
+TEST(ResolveConfig, StatelessResetSecretInheritedFromListenerDefaults) {
+  test::TempFile file(kResetSecretHex, ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedListenerDefaultsConfig ld;
+  ld.quic = std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+  cfg.listener_defaults = std::optional<ParsedListenerDefaultsConfig>{std::move(ld)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
+}
+
+TEST(ResolveConfig, StatelessResetSecretDiffersPerListener) {
+  test::TempFile file(kResetSecretHex, ".key");
+  auto cfg = makeMinimalInsecureConfig("first");
+  ParsedListenerConfig lc2;
+  lc2.name = std::string("second");
+  ParsedSocketConfig sock2;
+  sock2.address = std::string("::");
+  sock2.port = uint16_t{9669};
+  ParsedUdpConfig udp2;
+  udp2.socket = std::move(sock2);
+  lc2.udp = std::move(udp2);
+  ParsedListenerTlsConfig tls2;
+  tls2.insecure = true;
+  lc2.tls = std::move(tls2);
+  lc2.endpoint = std::string("/moq-relay");
+  cfg.listeners.value().push_back(std::move(lc2));
+  ParsedListenerDefaultsConfig ld;
+  ld.quic = std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+  cfg.listener_defaults = std::optional<ParsedListenerDefaultsConfig>{std::move(ld)};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& listeners = result.value().config.listeners;
+  ASSERT_EQ(listeners.size(), 2u);
+  EXPECT_EQ(secretHex(listeners[0].quic), kDerivedSecretHex9668);
+  EXPECT_EQ(secretHex(listeners[1].quic), kDerivedSecretHex9669);
+}
+
+TEST(ResolveConfig, StatelessResetSecretMissingFileIsError) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile("/nonexistent/moqx-reset.key")};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("failed to read stateless_reset_secret_file"));
+}
+
+TEST(ResolveConfig, StatelessResetSecretMalformedFileIsError) {
+  const std::string hex(kResetSecretHex);
+  for (const std::string& contents :
+       {hex.substr(2), hex + "00", "zz" + hex.substr(2), std::string{}}) {
+    test::TempFile file(contents, ".key");
+    auto cfg = makeMinimalInsecureConfig();
+    cfg.listeners.value()[0].quic =
+        std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+    auto result = resolveConfig(cfg);
+    ASSERT_TRUE(result.hasError()) << "contents=" << contents;
+    EXPECT_THAT(result.error(), HasSubstr("must hold 64 hex digits"));
+    EXPECT_THAT(result.error(), Not(HasSubstr("0405060708090a0b")));
   }
 }
 
-TEST(ResolveConfig, MvfstPrefixPathServiceNoWarning) {
-  // Prefix paths on mvfst listeners are fine — no pico warning.
-  auto cfg = makeMinimalInsecureConfig(); // default stack = mvfst
+TEST(ResolveConfig, StatelessResetSecretFileOverCapIsError) {
+  std::string contents(kResetSecretHex);
+  contents.resize(4096, ' ');
+  contents += "zz";
+  test::TempFile file(contents, ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue());
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, ::testing::Not(HasSubstr("Picoquic listener")));
-  }
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("is larger than 4096 bytes"));
+  EXPECT_THAT(result.error(), Not(HasSubstr("0405060708090a0b")));
+}
+
+TEST(ResolveConfig, StatelessResetSecretFileAtCapIsRead) {
+  std::string contents(kResetSecretHex);
+  contents.resize(4096, ' ');
+  test::TempFile file(contents, ".key");
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
+}
+
+TEST(ResolveConfig, StatelessResetSecretOnPicoquic) {
+  test::TempFile file(kResetSecretHex, ".key");
+  auto cfg = makeMinimalPicoConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile(file.path())};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(secretHex(result.value().config.listeners[0].quic), kDerivedSecretHex9668);
+  EXPECT_THAT(
+      result.value().warnings,
+      ::testing::Not(::testing::Contains(HasSubstr("stateless_reset_secret_file")))
+  );
+}
+
+TEST(ResolveConfig, StatelessResetSecretMissingFileOnPicoquic) {
+  auto cfg = makeMinimalPicoConfig();
+  cfg.listeners.value()[0].quic =
+      std::optional<ParsedQuicConfig>{quicWithResetSecretFile("/nonexistent/moqx-reset.key")};
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("failed to read stateless_reset_secret_file"));
 }
 
 // --- maxCacheDuration tests ---
@@ -2513,7 +2713,6 @@ void addInsecureListener(ParsedConfig& cfg, std::string name, uint16_t port) {
   ParsedListenerTlsConfig tls;
   tls.insecure = true;
   lc.tls = std::move(tls);
-  lc.endpoint = std::string("/moq-relay");
   cfg.listeners.value().push_back(std::move(lc));
 }
 
@@ -2623,6 +2822,237 @@ TEST(ResolveConfig, ListFormListenersWarnDeprecated) {
   );
 }
 
+// Copies a checked-in fabric identity from test/config/fabric into a temp directory,
+// because git does not keep the key's 0600 mode.
+struct FabricTlsFiles {
+  std::filesystem::path dir;
+  std::string cert;
+  std::string key;
+
+  explicit FabricTlsFiles(std::string_view keyName = "key.pem") {
+    static int seq = 0;
+    dir = std::filesystem::temp_directory_path() /
+          ("moqx-fabric-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+           std::to_string(++seq));
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path source(FABRIC_TEST_DATA_DIR);
+    cert = (dir / "cert.pem").string();
+    key = (dir / "key.pem").string();
+    std::filesystem::copy_file(source / "cert.pem", cert);
+    std::filesystem::copy_file(source / keyName, key);
+    std::filesystem::permissions(
+        key,
+        std::filesystem::perms::owner_read,
+        std::filesystem::perm_options::replace
+    );
+  }
+
+  ~FabricTlsFiles() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  FabricTlsFiles(const FabricTlsFiles&) = delete;
+  FabricTlsFiles& operator=(const FabricTlsFiles&) = delete;
+};
+
+ParsedFabricPeerConfig makeFabricPeer(std::string host, uint16_t port) {
+  ParsedFabricPeerConfig peer;
+  peer.host = std::move(host);
+  peer.port = port;
+  return peer;
+}
+
+ParsedFabricConfig makeFabric(const FabricTlsFiles& files) {
+  ParsedFabricConfig fabric;
+  fabric.node_id = std::optional<std::string>{"edge-sea-1"};
+  fabric.node_type = ParsedFabricNodeType::make<"edge">();
+  fabric.node_metric = uint64_t{100};
+  fabric.listen_port = uint16_t{33434};
+  ParsedFabricTlsConfig tls;
+  tls.cert_file = files.cert;
+  tls.key_file = files.key;
+  fabric.tls = std::move(tls);
+  auto peer = makeFabricPeer("[2001:db8::10]", 33440);
+  peer.metric = std::optional<uint64_t>{150};
+  fabric.peers = std::optional<std::vector<ParsedFabricPeerConfig>>{
+      std::vector<ParsedFabricPeerConfig>{std::move(peer)}
+  };
+  return fabric;
+}
+
+ParsedConfig makeFabricConfig(const FabricTlsFiles& files) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.fabric = makeFabric(files);
+  return cfg;
+}
+
+void setFabricPeers(ParsedConfig& cfg, std::vector<ParsedFabricPeerConfig> peers) {
+  cfg.fabric.value()->peers = std::optional<std::vector<ParsedFabricPeerConfig>>{std::move(peers)};
+}
+
+TEST(ResolveConfig, FabricResolvesAndStripsIpv6Brackets) {
+  FabricTlsFiles files;
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.cluster);
+  ASSERT_TRUE(result.value().config.fabric);
+  const auto& fabric = *result.value().config.fabric;
+  EXPECT_EQ(fabric.nodeId, "edge-sea-1");
+  EXPECT_EQ(fabric.nodeType, FabricNodeType::Edge);
+  EXPECT_EQ(fabric.nodeMetric, 100u);
+  EXPECT_EQ(fabric.listenPort, 33434);
+  EXPECT_EQ(fabric.tls.certFile, files.cert);
+  EXPECT_EQ(fabric.tls.keyFile, files.key);
+  ASSERT_EQ(fabric.peers.size(), 1u);
+  EXPECT_EQ(fabric.peers[0].host, "2001:db8::10");
+  EXPECT_EQ(fabric.peers[0].port, 33440);
+  ASSERT_TRUE(fabric.peers[0].metric);
+  EXPECT_EQ(*fabric.peers[0].metric, 150u);
+  EXPECT_THAT(result.value().warnings, IsEmpty());
+}
+
+TEST(ResolveConfig, FabricDefaultsNodeIdToRelayId) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.relay_id = std::optional<std::string>{"relay-a"};
+  cfg.fabric.value()->node_id = std::nullopt;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.fabric->nodeId, "relay-a");
+}
+
+TEST(ResolveConfig, FabricRejectsClusterBlock) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.cluster = ParsedClusterConfig{};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("cluster and fabric are both set"));
+}
+
+TEST(ResolveConfig, FabricRejectsDisabledClusterBlock) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  ParsedClusterConfig cluster;
+  cluster.enabled = false;
+  cfg.cluster = cluster;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("cluster and fabric are both set"));
+}
+
+TEST(ResolveConfig, ClusterBlockSelectsCluster) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.cluster = ParsedClusterConfig{};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.cluster);
+  EXPECT_FALSE(result.value().config.fabric);
+}
+
+TEST(ResolveConfig, FabricRejectsServiceUpstream) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setServiceUpstream(cfg, makeUpstreamConfig());
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric cannot be combined with service upstreams"));
+  EXPECT_THAT(result.error(), HasSubstr("default"));
+}
+
+TEST(ResolveConfig, FabricRejectsEncryptedKey) {
+  FabricTlsFiles files("key-encrypted.pem");
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.tls: invalid certificate or private key"));
+}
+
+TEST(ResolveConfig, FabricRejectsKeyThatDoesNotMatchCertificate) {
+  FabricTlsFiles files("other-key.pem");
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.tls: invalid certificate or private key"));
+}
+
+TEST(ResolveConfig, FabricRejectsMissingCertificateFile) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.fabric.value()->tls.value().cert_file = (files.dir / "absent.pem").string();
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.tls.cert_file: failed to read"));
+}
+
+TEST(ResolveConfig, FabricRejectsBadHostAndShortInterval) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setFabricPeers(cfg, {makeFabricPeer("http://192.0.2.10/path", 33440)});
+  cfg.fabric.value()->check_interval_ms = uint64_t{1000};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("not an IP address or a hostname"));
+  EXPECT_THAT(result.error(), HasSubstr("check_interval_ms"));
+}
+
+TEST(ResolveConfig, FabricRejectsLongInterval) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.fabric.value()->check_interval_ms = kFabricMaxCheckIntervalMs + 1;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("check_interval_ms must be between"));
+
+  cfg.fabric.value()->check_interval_ms = kFabricMaxCheckIntervalMs;
+  EXPECT_TRUE(resolveConfig(cfg).hasValue());
+}
+
+TEST(ResolveConfig, FabricRejectsTwoSpellingsOfOnePeer) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setFabricPeers(
+      cfg,
+      {makeFabricPeer("2001:db8::10", 33440),
+       makeFabricPeer("[2001:DB8:0::10]", 33440),
+       makeFabricPeer("Relay-A.example.com", 33440),
+       makeFabricPeer("relay-a.example.com", 33440)}
+  );
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[1] duplicates 2001:db8::10:33440"));
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[3] duplicates relay-a.example.com:33440"));
+}
+
+TEST(ResolveConfig, FabricRejectsPeerThatIsThisNode) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  setFabricPeers(
+      cfg,
+      {makeFabricPeer("127.0.0.2", 33434),
+       makeFabricPeer("::ffff:127.0.0.1", 33434),
+       makeFabricPeer("LOCALHOST", 33434),
+       makeFabricPeer("127.0.0.1", 33435)}
+  );
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[0] dials this node's own listen port"));
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[1] dials this node's own listen port"));
+  EXPECT_THAT(result.error(), HasSubstr("fabric.peers[2] dials this node's own listen port"));
+  EXPECT_THAT(result.error(), Not(HasSubstr("fabric.peers[3]")));
+}
+
+TEST(ResolveConfig, FabricWarnsWhenKeyIsGroupReadable) {
+  FabricTlsFiles files;
+  std::filesystem::permissions(
+      files.key,
+      std::filesystem::perms::owner_read | std::filesystem::perms::group_read,
+      std::filesystem::perm_options::replace
+  );
+  auto result = resolveConfig(makeFabricConfig(files));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, ::testing::Contains(HasSubstr("0600")));
+}
+
 size_t countOccurrences(std::string_view haystack, std::string_view needle) {
   size_t n = 0;
   for (auto pos = haystack.find(needle); pos != std::string_view::npos;
@@ -2706,25 +3136,6 @@ TEST(ResolveConfig, DuplicateRuleWithinUnboundServiceRejected) {
       result.error(),
       HasSubstr("Duplicate (authority, path) combination in service 'unbound'")
   );
-}
-
-TEST(ResolveConfig, PicoPathWarningsScopedToBoundServices) {
-  // The pico listener only serves the exact-path service, so the prefix-path
-  // service bound elsewhere must not trigger a pico warning.
-  auto cfg = makeMinimalPicoConfig();
-  addInsecureListener(cfg, "mvfst", 9670);
-  const auto picoName = cfg.listeners.value()[0].name.value();
-  cfg.services.value().at("default") = makeServiceOn({"mvfst"});
-
-  auto exact = makeServiceOn({picoName});
-  exact.match.value()[0].path = PMatch{ParsedServiceConfig::MatchRule::ExactPath{"/moq-relay"}};
-  cfg.services.value().emplace("exact-svc", std::move(exact));
-
-  auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasValue()) << result.error();
-  for (const auto& w : result.value().warnings) {
-    EXPECT_THAT(w, Not(HasSubstr("Picoquic listener")));
-  }
 }
 
 ParsedAccessLogSinkConfig makeAccessSink(std::string name = "main") {
@@ -3018,6 +3429,58 @@ TEST(ResolveConfig, AccessLogRequiresAFile) {
   auto result = resolveConfig(withAccessSinks({std::move(sink)}));
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("an output is required"));
+}
+
+ParsedAccessLogSinkConfig makeOtlpSink(
+    std::string endpoint = "http://collector:4318/v1/logs",
+    std::optional<std::vector<std::string>> fields = std::nullopt
+) {
+  auto sink = makeAccessSink();
+  sink.file = std::nullopt;
+  ParsedAccessLogOtlpConfig otlp;
+  otlp.endpoint = std::move(endpoint);
+  otlp.fields = std::move(fields);
+  sink.otlp = std::move(otlp);
+  return sink;
+}
+
+TEST(ResolveConfig, AccessLogResolvesAnOtlpSink) {
+  auto sink =
+      makeOtlpSink("http://collector:4318/v1/logs", std::vector<std::string>{"bytes", "status"});
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& output =
+      std::get<AccessLogOtlpOutput>(result.value().config.logging->access->sinks[0].output);
+  EXPECT_EQ(output.endpoint, "http://collector:4318/v1/logs");
+  EXPECT_EQ(output.timeoutMs, 5000u);
+  EXPECT_EQ(output.fields, (std::vector<std::string>{"bytes", "status"}));
+}
+
+TEST(ResolveConfig, AccessLogRejectsABadOtlpSink) {
+  auto both = makeOtlpSink();
+  both.file = std::string("-");
+  auto result = resolveConfig(withAccessSinks({std::move(both)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("set one output"));
+
+  auto sink = makeOtlpSink("collector:4318", std::vector<std::string>{"nope"});
+  ParsedAccessLogFormatConfig format;
+  format.request = std::string("$event");
+  sink.format = std::move(format);
+  result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("otlp.endpoint must be"));
+  EXPECT_THAT(result.error(), HasSubstr("unknown variable 'nope'"));
+  EXPECT_THAT(result.error(), HasSubstr("does not take a format"));
+
+  for (const char* endpoint : {"http://", "https://:4318/v1/logs", "http://[]/v1/logs"}) {
+    result = resolveConfig(withAccessSinks({makeOtlpSink(endpoint)}));
+    ASSERT_TRUE(result.hasError()) << endpoint;
+    EXPECT_THAT(result.error(), HasSubstr("otlp.endpoint must be"));
+  }
+  EXPECT_TRUE(
+      resolveConfig(withAccessSinks({makeOtlpSink("https://[::1]:4318/v1/logs")})).hasValue()
+  );
 }
 
 TEST(ResolveConfig, AccessLogRejectsANanSampleRate) {

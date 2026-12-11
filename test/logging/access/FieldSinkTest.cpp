@@ -12,7 +12,9 @@
 #include <map>
 #include <mutex>
 
+#include <folly/coro/Baton.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/executors/ManualExecutor.h>
 #include <folly/logging/xlog.h>
 #include <gtest/gtest.h>
 
@@ -51,6 +53,8 @@ struct Exporter {
   size_t maxPerRequest{std::numeric_limits<size_t>::max()};
   // Requests that fail before the next one succeeds.
   int failures{0};
+  // The next request waits for this baton, if set.
+  folly::coro::Baton* release{nullptr};
   std::vector<std::vector<Fields>> requests;
   // The resource attributes that each request carried.
   std::vector<std::map<std::string, std::string>> resources;
@@ -83,7 +87,8 @@ public:
   }
 
 protected:
-  void addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override {
+  // Counts each record as one byte.
+  size_t addRecord(const AccessLogRecord& record, const AccessLogRenderContext& ctx) override {
     Fields fields;
     for (const auto* var : vars_) {
       auto value = accessLogVarValue(*var, record, ctx);
@@ -92,9 +97,13 @@ protected:
       }
     }
     batch_.push_back(std::move(fields));
+    return 1;
   }
 
   folly::coro::Task<AccessLogSinkWriteResult> writePending() override {
+    if (auto* release = std::exchange(exporter_->release, nullptr)) {
+      co_await *release;
+    }
     std::lock_guard g(exporter_->mutex);
     if (exporter_->failures > 0) {
       exporter_->failures--;
@@ -109,7 +118,11 @@ protected:
     co_return AccessLogSinkWriteResult{AccessLogWriteStatus::Ok, 0ms, count};
   }
 
-  void dropOldest(size_t count) override { batch_.erase(batch_.begin(), batch_.begin() + count); }
+  size_t maxRecordsPerWrite() const override { return exporter_->maxPerRequest; }
+
+  void dropRecords(size_t first, size_t count) override {
+    batch_.erase(batch_.begin() + first, batch_.begin() + first + count);
+  }
 
   folly::coro::Task<void> closeOutput() override {
     batch_.clear();
@@ -136,6 +149,7 @@ fieldSink(std::shared_ptr<Exporter> exporter, size_t batchRecords = 256) {
   AccessLogSinkOptions opts;
   opts.name = "fields";
   opts.batchRecords = batchRecords;
+  opts.maxBacklogBytes = 4;
   return std::make_unique<FieldSink>(
       std::move(opts),
       testRelayInfo(),
@@ -144,12 +158,12 @@ fieldSink(std::shared_ptr<Exporter> exporter, size_t batchRecords = 256) {
   );
 }
 
-std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, std::string session = "s1") {
+std::unique_ptr<AccessLogRecord> record(AccessLogEvent event, uint64_t session = 7) {
   auto r = std::make_unique<AccessLogRecord>();
   r->event = event;
   r->time = std::chrono::system_clock::now();
   auto info = std::make_shared<AccessLogSessionInfo>();
-  info->session = std::move(session);
+  info->sessionId = session;
   r->session = std::move(info);
   return r;
 }
@@ -182,7 +196,7 @@ TEST(FieldSinkTest, RecordsArriveAsTypedFields) {
   ASSERT_EQ(records.size(), 2u);
   EXPECT_EQ(std::get<uint64_t>(records[0].at("seq")), 1u);
   EXPECT_EQ(std::get<std::string>(records[0].at("event")), "SETUP");
-  EXPECT_EQ(std::get<std::string>(records[0].at("session")), "s1");
+  EXPECT_EQ(std::get<uint64_t>(records[0].at("session")), 7u);
   EXPECT_FALSE(records[0].contains("bytes"));
   // The vars and the relay's identity go with each request, not with each record.
   ASSERT_EQ(exporter->resources.size(), exporter->requests.size());
@@ -234,6 +248,36 @@ TEST(FieldSinkTest, AFailedExportKeepsABoundedBacklogAndReportsTheLoss) {
   EXPECT_EQ(std::get<uint64_t>(records[4].at("dropped")), 7u);
   EXPECT_EQ(sink->stats().dropped, 7u);
   EXPECT_EQ(sink->stats().records, 5u);
+}
+
+TEST(FieldSinkTest, TheBacklogLimitDropsRecordsThatAreNotInTheRequest) {
+  auto exporter = std::make_shared<Exporter>();
+  exporter->maxPerRequest = 2;
+  folly::coro::Baton release;
+  exporter->release = &release;
+  auto sink = fieldSink(exporter);
+  for (int i = 0; i < 4; ++i) {
+    sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  }
+  folly::ManualExecutor exec;
+  auto flushed = folly::coro::co_withExecutor(&exec, sink->flush()).start();
+  exec.drain();
+  ASSERT_TRUE(sink->writing());
+  // The request holds seq 1 and 2. The limit keeps four records, so it drops seq 3, 4 and 5.
+  for (int i = 0; i < 3; ++i) {
+    sink->append(*record(AccessLogEvent::SUBSCRIBE), 0);
+  }
+  release.post();
+  exec.drain();
+  EXPECT_EQ(std::move(flushed).get(), AccessLogWriteStatus::Ok);
+  folly::coro::blockingWait(sink->close(0));
+
+  std::vector<uint64_t> seqs;
+  for (const auto& fields : exporter->records()) {
+    seqs.push_back(std::get<uint64_t>(fields.at("seq")));
+  }
+  EXPECT_EQ(seqs, (std::vector<uint64_t>{1, 2, 6, 7, 8}));
+  EXPECT_EQ(sink->stats().dropped, 3u);
 }
 
 TEST(FieldSinkTest, ARequestLimitSendsTheRestWithoutErrors) {

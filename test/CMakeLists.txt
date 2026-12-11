@@ -13,6 +13,10 @@ find_package(Python3 3.9 COMPONENTS Interpreter REQUIRED)
 # intermittently failing macOS builds with "JSON failed parsing".
 set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 
+# Hard limit in seconds for every test. The slowest, relay_pyramid, takes about 14s under ASAN in
+# CI. Without a limit a hung test holds its ctest slot and stalls the run.
+set(MOQX_TEST_TIMEOUT 30)
+
 # moqx_add_gtest(<name> SRCS <sources...> LIBS <link targets...>)
 # Per-test extras (compile definitions, include dirs) go on <name> after the call.
 # moqx_warnings comes with it: test code is first-party code.
@@ -20,7 +24,7 @@ function(moqx_add_gtest name)
   cmake_parse_arguments(ARG "" "" "SRCS;LIBS" ${ARGN})
   add_executable(${name} ${ARG_SRCS})
   target_link_libraries(${name} PRIVATE ${ARG_LIBS} moqx_warnings)
-  gtest_discover_tests(${name})
+  gtest_discover_tests(${name} PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 endfunction()
 
 add_library(moqx_test_utils STATIC
@@ -71,6 +75,15 @@ target_link_libraries(moqx_test_fixture
 # its own main or conflicting globals. Put a file-specific define on the source
 # with set_source_files_properties. ctest runs each test case in its own process.
 
+# The wire codec also runs independently under ASAN/UBSAN.
+moqx_add_gtest(moqx_c4m_test
+  SRCS C4mTest.cpp
+  LIBS moqx_c4m GTest::gtest_main
+)
+set_source_files_properties(C4mTest.cpp AuthTest.cpp AuthTokenIssuerTest.cpp PROPERTIES
+  COMPILE_DEFINITIONS "TEST_C4M_KEY_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
+)
+
 # In-process relay through MoqxRelayTestFixture.
 moqx_add_gtest(moqx_relay_test
   SRCS
@@ -79,27 +92,34 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelaySubNsTests.cpp
     MoqxRelayDataPlaneTests.cpp
     MoqxRelayFetchTests.cpp
+    MoqxRelayAccessLogTests.cpp
     MoqxRelayTrackStatusTests.cpp
     MoqxRelayNGRTests.cpp
     MoqxRelayPeerTests.cpp
     MoqxRelayTracksTests.cpp
     MoqxRelayTrackStatsTests.cpp
     MoqxRelayStateTests.cpp
+    MoqxRelayActiveTrackTests.cpp
     MoqxRelayRendezvousTests.cpp
     MoqxRelayTestModes.cpp
+    fabric/FabricAnnounceTest.cpp
     MoqxTrackFilterTest.cpp
     MoqxNamespaceTooLargeTest.cpp
     MoqxRelayContextTest.cpp
-  LIBS moqx_test_fixture moqx_test_main
+    ConfigReloaderTest.cpp
+  LIBS moqx_test_fixture moqx_config_loader moqx_test_main
 )
 
 # Relays and clients over real sockets.
 moqx_add_gtest(moqx_relay_integration_test
   SRCS
     MoqxRelayServerTest.cpp
+    RelayActiveTrackWireTest.cpp
     RelaySessionCloseTest.cpp
     UpstreamProviderTest.cpp
     tls/FizzContextBuilderTest.cpp
+    tls/CertificateReloadTest.cpp
+    reload/CertificateReloaderTest.cpp
   LIBS
     moqx_core
     moqx_config_loader
@@ -139,9 +159,13 @@ moqx_add_gtest(moqx_relay_unit_test
     TopNFilterTest.cpp
     TracksTreeTest.cpp
     relay/AuthFiltersTest.cpp
+    relay/DependentRequestTrackerTest.cpp
     relay/ExecBoundTest.cpp
     relay/RouteCodecTest.cpp
     relay/SessionParticipantTest.cpp
+    fabric/FabricJsonTest.cpp
+    fabric/FabricObjectTest.cpp
+    fabric/FabricSessionTest.cpp
   LIBS
     moqx_core
     moqx_cache
@@ -157,6 +181,9 @@ moqx_add_gtest(moqx_relay_unit_test
     Folly::folly_io_async_scoped_event_base_thread
 )
 target_include_directories(moqx_relay_unit_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+set_source_files_properties(fabric/FabricSessionTest.cpp PROPERTIES
+  COMPILE_DEFINITIONS "TEST_CERT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
+)
 
 moqx_add_gtest(moqx_admin_stats_test
   SRCS
@@ -171,13 +198,14 @@ moqx_add_gtest(moqx_admin_stats_test
     stats/PicoQuicStatsCollectorTest.cpp
     stats/TrackStatsRegistryTest.cpp
     stats/TrackStatsTest.cpp
+    util/ForEachExecTest.cpp
   LIBS
     moqx_core
     moqx_test_main
     GTest::gmock
     Folly::folly_executors_manual_executor
 )
-target_include_directories(moqx_admin_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(moqx_admin_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 # The mvfstr stack's collector, only in a build with MOQX_WITH_MVFSTR=ON.
 if(MOQX_WITH_MVFSTR)
   target_sources(moqx_admin_stats_test PRIVATE stats/MvfstrStatsCollectorTest.cpp)
@@ -185,14 +213,19 @@ endif()
 
 moqx_add_gtest(moqx_config_test
   SRCS
+    config/ConfigDiffTest.cpp
     config/ConfigResolverTest.cpp
     config/ConfigSerializerTest.cpp
     config/LoaderTest.cpp
+    config/PeerEndpointTest.cpp
     config/Pkcs12Test.cpp
   LIBS moqx_config_loader OpenSSL::Crypto moqx_test_main GTest::gmock
 )
 set_source_files_properties(config/LoaderTest.cpp PROPERTIES COMPILE_DEFINITIONS
   "CONFIG_EXAMPLE_PATH=\"${PROJECT_SOURCE_DIR}/config.example.yaml\";CONFIG_SCHEMA_PATH=\"${PROJECT_SOURCE_DIR}/config.schema.json\""
+)
+set_source_files_properties(config/ConfigResolverTest.cpp PROPERTIES COMPILE_DEFINITIONS
+  "FABRIC_TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/config/fabric\""
 )
 
 moqx_add_gtest(moqx_logging_test
@@ -201,8 +234,9 @@ moqx_add_gtest(moqx_logging_test
     logging/access/AccessLogTemplateTest.cpp
     logging/access/MoqxAccessLogTest.cpp
     logging/access/FieldSinkTest.cpp
+    logging/access/OtlpSinkTest.cpp
     logging/access/AccessLogRequestTest.cpp
-  LIBS moqx_core moqx_test_main GTest::gmock
+  LIBS moqx_core moqx_test_main GTest::gmock Folly::folly_executors_manual_executor
 )
 
 # Registers an integration test once per QUIC stack. The mvfst run keeps the
@@ -214,7 +248,7 @@ moqx_add_gtest(moqx_logging_test
 # the same ports from test/test_ports.sh, so a RESOURCE_LOCK keeps ctest from
 # running them at the same time.
 function(moqx_add_dual_stack_test name)
-  cmake_parse_arguments(ARG "" "TIMEOUT" "COMMAND;ENVIRONMENT;MOQT_VERSIONS" ${ARGN})
+  cmake_parse_arguments(ARG "" "" "COMMAND;ENVIRONMENT;MOQT_VERSIONS" ${ARGN})
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
   endif()
@@ -239,59 +273,60 @@ function(moqx_add_dual_stack_test name)
       set_tests_properties(${test_name} PROPERTIES
         ENVIRONMENT "${test_env}"
         RESOURCE_LOCK "${name}_ports"
+        TIMEOUT ${MOQX_TEST_TIMEOUT}
       )
-      if(ARG_TIMEOUT)
-        set_tests_properties(${test_name} PROPERTIES TIMEOUT ${ARG_TIMEOUT})
-      endif()
     endforeach()
   endforeach()
 endfunction()
 
 moqx_add_dual_stack_test(relay_chain
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_chain.py $<TARGET_FILE:moqx>
-  TIMEOUT 120
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_hops_cycle
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_hops_cycle.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_pyramid
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_pyramid.py $<TARGET_FILE:moqx>
-  TIMEOUT 120
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_cluster_diamond
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_cluster_diamond.py $<TARGET_FILE:moqx>
-  TIMEOUT 120
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_upstreams
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_upstreams.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(relay_sighup
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_sighup.py $<TARGET_FILE:moqx>
-  TIMEOUT 60
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(relay_reopen_logs
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_reopen_logs.py $<TARGET_FILE:moqx>
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
 moqx_add_dual_stack_test(listener_services
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_listener_services.py $<TARGET_FILE:moqx>
-  TIMEOUT 90
   MOQT_VERSIONS 16 18 22
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(service_routing
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_service_routing.py $<TARGET_FILE:moqx>
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -306,7 +341,7 @@ foreach(version 16 18 22)
     COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_qmux_relay.sh $<TARGET_FILE:moqx>
   )
   set_tests_properties(${test_name} PROPERTIES
-    TIMEOUT 60
+    TIMEOUT ${MOQX_TEST_TIMEOUT}
     SKIP_RETURN_CODE 77
     ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR};MOQ_HARNESS_MOQT_VERSION=${version}"
     RESOURCE_LOCK qmux_relay_ports
@@ -314,10 +349,19 @@ foreach(version 16 18 22)
 endforeach()
 
 # Validates config files only; binds no port and runs no stack.
+find_program(OPENSSL_PROGRAM openssl REQUIRED)
+add_test(
+  NAME issue_es256
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_issue_es256.py
+    $<TARGET_FILE:moqx-issuer> ${OPENSSL_PROGRAM}
+)
+set_tests_properties(issue_es256 PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
+
 add_test(
   NAME validate_config
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
 )
+set_tests_properties(validate_config PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 # The mvfstr stack's bench knobs in scripts/moqx-run.sh: dry runs render the bench template, and
 # moqx validates the result; binds no port and runs no stack.
@@ -355,6 +399,9 @@ moqx_add_dual_stack_test(admin_cache_purge_endpoint
 )
 moqx_add_dual_stack_test(admin_config_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_config.sh $<TARGET_FILE:moqx>
+)
+moqx_add_dual_stack_test(admin_config_reload_endpoint
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_config_reload.sh $<TARGET_FILE:moqx>
 )
 moqx_add_dual_stack_test(admin_state_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_state.sh $<TARGET_FILE:moqx>

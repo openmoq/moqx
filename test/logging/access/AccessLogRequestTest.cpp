@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/EventBase.h>
+#include <folly/io/async/Request.h>
 
 #include <gtest/gtest.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
@@ -120,7 +121,7 @@ public:
 
 class FakeSubscriptionHandle : public moxygen::SubscriptionHandle {
 public:
-  void unsubscribe() override { ++unsubscribes; }
+  void unsubscribe(moxygen::ResetStreamErrorCode) override { ++unsubscribes; }
   folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
     co_return moxygen::RequestOk{update.requestID};
   }
@@ -221,7 +222,20 @@ TEST_F(AccessLogRequestTest, EndBeforeReplyWaitsForStartLine) {
   pending->ended(Event::PUBLISH_DONE, Reason::PublishDone, false, 2);
   EXPECT_TRUE(log_->records.empty());
   pending->ok(std::nullopt);
-  EXPECT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::PUBLISH_DONE}));
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::PUBLISH_DONE}));
+  EXPECT_EQ(line(1).endReason, "track_ended");
+}
+
+// A PUBLISH_DONE SESSION_CLOSED that arrives while the session is open matches the end that
+// teardown writes.
+TEST_F(AccessLogRequestTest, PublishDoneEndReasonsAreLowerCase) {
+  using Code = moxygen::PublishDoneStatusCode;
+  for (auto [code, name] :
+       {std::pair{Code::GOING_AWAY, "going_away"},
+        std::pair{Code::MALFORMED_TRACK, "malformed_track"},
+        std::pair{Code::SESSION_CLOSED, "session_closed"}}) {
+    EXPECT_EQ(accessLogEndReasonName(Reason::PublishDone, folly::to_underlying(code)), name);
+  }
 }
 
 TEST_F(AccessLogRequestTest, ErrorWritesOneLine) {
@@ -265,6 +279,66 @@ TEST_F(AccessLogRequestTest, PublisherFilterTakesRxIdFromRequestAndTxIdFromReply
   EXPECT_EQ(line(0).requestID, 4);
   EXPECT_EQ(line(1).requestID, 11);
   EXPECT_EQ(line(1).dir, AccessLogDir::Tx);
+}
+
+// The relay's handler for an rx SUBSCRIBE that sends a SUBSCRIBE upstream.
+class ForwardingPublisher : public moxygen::Publisher {
+public:
+  explicit ForwardingPublisher(std::shared_ptr<moxygen::Publisher> upstream)
+      : upstream_(std::move(upstream)) {}
+
+  folly::coro::Task<SubscribeResult> subscribe(
+      moxygen::SubscribeRequest sub,
+      std::shared_ptr<moxygen::TrackConsumer> consumer
+  ) override {
+    co_return co_await upstream_->subscribe(std::move(sub), std::move(consumer));
+  }
+
+private:
+  std::shared_ptr<moxygen::Publisher> upstream_;
+};
+
+TEST_F(AccessLogRequestTest, ATxRequestNamesTheRxRequestThatSentIt) {
+  auto upstreamSession = std::make_shared<NiceMock<MockMoQSession>>(exec_);
+  auto upstreamContext = std::make_shared<AccessLogSessionContext>(log_, AccessLogOpenedBy::Relay);
+  upstreamContext->setup(
+      accessLogSource(upstreamSession),
+      accessLogSetup(*upstreamSession, "live", "relay-peer")
+  );
+  ASSERT_NE(upstreamContext->sessionId(), context_->sessionId());
+  auto tx = logPublisher(std::make_shared<FakePublisher>(), upstreamContext, AccessLogDir::Tx);
+  auto rx = logPublisher(std::make_shared<ForwardingPublisher>(tx), context_, AccessLogDir::Rx);
+
+  auto sub = moxygen::SubscribeRequest::make(
+      moxygen::FullTrackName{moxygen::TrackNamespace({"live"}), "video"}
+  );
+  sub.requestID = 4;
+  std::vector<std::shared_ptr<moxygen::SubscriptionHandle>> handles;
+  // Each rx request runs in its own request context, as in the session.
+  {
+    folly::RequestContextScopeGuard guard;
+    auto result = folly::coro::blockingWait(rx->subscribe(sub, nullptr));
+    ASSERT_TRUE(result.hasValue());
+    handles.push_back(std::move(result.value()));
+  }
+  {
+    folly::RequestContextScopeGuard guard;
+    auto result = folly::coro::blockingWait(tx->subscribe(sub, nullptr));
+    ASSERT_TRUE(result.hasValue());
+    handles.push_back(std::move(result.value()));
+  }
+
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::SUBSCRIBE, Event::SUBSCRIBE}));
+  // The upstream reply comes first.
+  EXPECT_EQ(line(0).dir, AccessLogDir::Tx);
+  EXPECT_EQ(line(0).parentSession, context_->sessionId());
+  EXPECT_EQ(line(0).parentRequestID, 4);
+  EXPECT_EQ(line(1).dir, AccessLogDir::Rx);
+  EXPECT_FALSE(line(1).parentRequestID.has_value());
+  // Sent outside any rx request.
+  EXPECT_EQ(line(2).dir, AccessLogDir::Tx);
+  EXPECT_FALSE(line(2).parentSession.has_value());
+  EXPECT_FALSE(line(2).parentRequestID.has_value());
 }
 
 TEST_F(AccessLogRequestTest, TxSubscribeThroughTheFilterWritesReceivingSubStats) {
@@ -400,12 +474,12 @@ TEST_F(AccessLogRequestTest, PublishUpdateFlowsFromTheSubscriber) {
   EXPECT_EQ(line(1).dir, AccessLogDir::Tx);
 }
 
-// A relay's SUBSCRIBE_TRACKS without a PublishBlockedHandle still ends when the session
+// A relay's SUBSCRIBE_TRACKS without a TracksPublishHandle still ends when the session
 // releases the wrapper that it gets in its place.
 TEST_F(AccessLogRequestTest, NullBlockedHandleStillEndsTheRequest) {
   auto pending = request(Event::SUBSCRIBE_TRACKS, AccessLogDir::Tx, std::nullopt);
   auto handle = logged(
-      std::shared_ptr<moxygen::Publisher::PublishBlockedHandle>(),
+      std::shared_ptr<moxygen::Publisher::TracksPublishHandle>(),
       pending,
       /*sessionHeld=*/true
   );
@@ -413,7 +487,7 @@ TEST_F(AccessLogRequestTest, NullBlockedHandleStillEndsTheRequest) {
   pending->ok(3);
   session_->close(moxygen::SessionCloseErrorCode::NO_ERROR);
   handle.reset();
-  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_TRACKS, Event::UNSUBSCRIBE_TRACKS}));
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_TRACKS, Event::SUBSCRIBE_TRACKS_DONE}));
   EXPECT_EQ(line(1).endReason, "session_closed");
 }
 
@@ -478,7 +552,7 @@ TEST_F(AccessLogRequestTest, PublishBlockedKeepsAnEmptyTrackName) {
   auto pending = request(Event::SUBSCRIBE_TRACKS, AccessLogDir::Tx, std::nullopt);
   pending->ok(3);
   auto handle = logged(
-      std::shared_ptr<moxygen::Publisher::PublishBlockedHandle>(),
+      std::shared_ptr<moxygen::Publisher::TracksPublishHandle>(),
       pending,
       /*sessionHeld=*/false
   );
@@ -491,7 +565,7 @@ TEST_F(AccessLogRequestTest, PublishBlockedKeepsAnEmptyTrackName) {
 TEST_F(AccessLogRequestTest, ADroppedNamespaceHandleUnsubscribes) {
   class Inner : public moxygen::Publisher::SubscribeNamespaceHandle {
   public:
-    void unsubscribeNamespace() override { ++unsubscribes; }
+    void unsubscribeNamespace(moxygen::ResetStreamErrorCode) override { ++unsubscribes; }
     folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
       co_return moxygen::RequestOk{update.requestID};
     }
@@ -508,22 +582,84 @@ TEST_F(AccessLogRequestTest, ADroppedNamespaceHandleUnsubscribes) {
 }
 
 TEST_F(AccessLogRequestTest, ANamespaceCancelWithAnErrorCodeIsAnError) {
-  using Code = moxygen::RequestErrorCode;
-  log_->errorsOnly = true;
-  for (auto [code, isError] :
-       {std::pair{Code::CANCELLED, false}, std::pair{Code::UNAUTHORIZED, true}}) {
-    log_->records.clear();
-    auto pending = request(Event::PUBLISH_NAMESPACE, AccessLogDir::Tx, std::nullopt);
-    pending->ok(3);
-    auto callback = logged(
-        std::shared_ptr<moxygen::Subscriber::PublishNamespaceCallback>(),
-        pending,
-        /*sessionHeld=*/true
-    );
-    ASSERT_NE(callback, nullptr);
-    callback->publishNamespaceCancel(code, "");
-    EXPECT_EQ(events().size(), isError ? 1u : 0u);
+  using Code = moxygen::ResetStreamErrorCode;
+  struct Case {
+    std::optional<Code> code;
+    bool isError;
+    std::optional<uint64_t> loggedCode;
+  };
+  for (auto [code, isError, loggedCode] :
+       {Case{std::nullopt, false, std::nullopt},
+        Case{Code::CANCELLED, false, std::nullopt},
+        Case{Code::GOING_AWAY, false, 0x4},
+        Case{Code::EXCESSIVE_LOAD, true, 0x9}}) {
+    // The errors-only log keeps the cancel line only for an error.
+    for (bool errorsOnly : {true, false}) {
+      log_->errorsOnly = errorsOnly;
+      log_->records.clear();
+      auto pending = request(Event::PUBLISH_NAMESPACE, AccessLogDir::Tx, std::nullopt);
+      pending->ok(3);
+      auto callback = logged(
+          std::shared_ptr<moxygen::Subscriber::PublishNamespaceCallback>(),
+          pending,
+          /*sessionHeld=*/true
+      );
+      ASSERT_NE(callback, nullptr);
+      callback->publishNamespaceCancel(code);
+      if (errorsOnly) {
+        EXPECT_EQ(events().size(), isError ? 1u : 0u);
+      } else {
+        ASSERT_EQ(
+            events(),
+            (std::vector{Event::PUBLISH_NAMESPACE, Event::PUBLISH_NAMESPACE_CANCEL})
+        );
+        EXPECT_EQ(line(1).errorCode, loggedCode);
+      }
+    }
   }
+}
+
+TEST_F(AccessLogRequestTest, ThePublishersEndWritesADoneLine) {
+  using Code = moxygen::ResetStreamErrorCode;
+  struct Case {
+    std::optional<Code> code;
+    std::string_view endReason;
+    std::optional<uint64_t> loggedCode;
+  };
+  auto end =
+      [](Event start, const std::shared_ptr<AccessLogRequest>& pending, std::optional<Code> code) {
+        if (start == Event::SUBSCRIBE_NAMESPACE) {
+          logged(std::shared_ptr<moxygen::Publisher::NamespacePublishHandle>(), pending, true)
+              ->subscribeNamespaceDone(code);
+        } else {
+          logged(std::shared_ptr<moxygen::Publisher::TracksPublishHandle>(), pending, true)
+              ->subscribeTracksDone(code);
+        }
+      };
+  for (auto [start, done] :
+       {std::pair{Event::SUBSCRIBE_NAMESPACE, Event::SUBSCRIBE_NAMESPACE_DONE},
+        std::pair{Event::SUBSCRIBE_TRACKS, Event::SUBSCRIBE_TRACKS_DONE}}) {
+    for (auto [code, endReason, loggedCode] :
+         {Case{std::nullopt, "fin", std::nullopt},
+          Case{Code::CANCELLED, "reset", std::nullopt},
+          Case{Code::EXCESSIVE_LOAD, "reset", 0x9}}) {
+      log_->records.clear();
+      auto pending = request(start, AccessLogDir::Tx, std::nullopt);
+      pending->ok(3);
+      end(start, pending, code);
+      ASSERT_EQ(events(), (std::vector{start, done}));
+      EXPECT_EQ(line(1).endReason, endReason);
+      EXPECT_EQ(line(1).errorCode, loggedCode);
+    }
+  }
+  // When the session closes first, the handle receives SESSION_CLOSED.
+  log_->records.clear();
+  auto pending = request(Event::SUBSCRIBE_NAMESPACE, AccessLogDir::Tx, std::nullopt);
+  pending->ok(3);
+  session_->close(moxygen::SessionCloseErrorCode::NO_ERROR);
+  end(Event::SUBSCRIBE_NAMESPACE, pending, Code::SESSION_CLOSED);
+  ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE_NAMESPACE, Event::SUBSCRIBE_NAMESPACE_DONE}));
+  EXPECT_EQ(line(1).endReason, "session_closed");
 }
 
 TEST_F(AccessLogRequestTest, NamespaceMessagesExtendThePrefix) {
@@ -752,7 +888,7 @@ TEST_F(AccessLogRequestTest, AProbeReportsTheStateOfASessionWithoutMoQSession) {
   bool closed = false;
   context_ = std::make_shared<AccessLogSessionContext>(log_, AccessLogOpenedBy::Peer);
   context_->setup(
-      {.sessionId = "peer-7", .evb = &evb_, .probe = std::make_unique<FakeProbe>(closed)},
+      {.sessionId = 7, .evb = &evb_, .probe = std::make_unique<FakeProbe>(closed)},
       {.service = "live", .peerClass = "relay-peer"}
   );
   auto pending = request(Event::SUBSCRIBE, AccessLogDir::Rx);
@@ -761,7 +897,7 @@ TEST_F(AccessLogRequestTest, AProbeReportsTheStateOfASessionWithoutMoQSession) {
   pending.reset();
   context_->writeSessionEnd(std::nullopt);
   ASSERT_EQ(events(), (std::vector{Event::SUBSCRIBE, Event::UNSUBSCRIBE, Event::SESSION_END}));
-  EXPECT_EQ(line(0).session->session, "peer-7");
+  EXPECT_EQ(line(0).session->sessionId, 7u);
   EXPECT_EQ(line(1).endReason, "session_closed");
   EXPECT_EQ(line(2).srttUs, 1500);
 }

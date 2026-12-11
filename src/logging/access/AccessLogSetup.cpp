@@ -16,6 +16,7 @@
 
 #include "logging/access/FileTransport.h"
 #include "logging/access/LineSink.h"
+#include "logging/access/OtlpSink.h"
 #include "moqx/Version.h"
 
 #include "relay/SessionConfined.h"
@@ -126,6 +127,28 @@ makeAccessLog(const config::Config& config) {
     auto fail = [&](std::string_view error) {
       return folly::makeUnexpected(fmt::format("access log sink '{}': {}", sinkConfig.name, error));
     };
+    AccessLogSinkOptions options;
+    options.name = sinkConfig.name;
+    options.batchRecords = sinkConfig.batchRecords;
+    options.flushInterval = std::chrono::milliseconds(sinkConfig.flushMs);
+
+    if (const auto* otlp = std::get_if<config::AccessLogOtlpOutput>(&sinkConfig.output)) {
+      auto sink = OtlpSink::make(
+          std::move(options),
+          relay,
+          OtlpSinkOptions{
+              .endpoint = otlp->endpoint,
+              .timeout = std::chrono::milliseconds(otlp->timeoutMs),
+              .fields = otlp->fields,
+          }
+      );
+      if (sink.hasError()) {
+        return fail(sink.error());
+      }
+      sinks.push_back(std::move(*sink));
+      continue;
+    }
+
     auto encoder =
         makeTemplateEncoder(sinkConfig.classFormats, sinkConfig.eventFormats, access.vars);
     if (encoder.hasError()) {
@@ -134,29 +157,21 @@ makeAccessLog(const config::Config& config) {
 
     std::unique_ptr<AccessLogTransport> transport;
     std::string error;
-    std::visit(
-        [&](const config::AccessLogFileOutput& file) {
-          if (file.path == "-") {
-            transport = StdoutTransport::open();
-            return;
-          }
-          auto opened = FileTransport::open(file.path);
-          if (opened.hasError()) {
-            error = fmt::format("cannot open '{}': {}", file.path, opened.error());
-            return;
-          }
-          transport = std::move(*opened);
-        },
-        sinkConfig.output
-    );
+    const auto& file = std::get<config::AccessLogFileOutput>(sinkConfig.output);
+    if (file.path == "-") {
+      transport = StdoutTransport::open();
+    } else {
+      auto opened = FileTransport::open(file.path);
+      if (opened.hasError()) {
+        error = fmt::format("cannot open '{}': {}", file.path, opened.error());
+      } else {
+        transport = std::move(*opened);
+      }
+    }
     if (!transport) {
       return fail(error);
     }
 
-    AccessLogSinkOptions options;
-    options.name = sinkConfig.name;
-    options.batchRecords = sinkConfig.batchRecords;
-    options.flushInterval = std::chrono::milliseconds(sinkConfig.flushMs);
     sinks.push_back(std::make_unique<LineSink>(
         std::move(options),
         relay,

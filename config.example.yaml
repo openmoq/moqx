@@ -21,11 +21,11 @@ listeners:                    # Map keyed by listener name
       # pkcs12_password_env: MOQX_PKCS12_PASSWORD    # Cloud-vault friendly: read the password from this env var
       # pkcs12_password: "inline-secret"             # Discouraged: persists in the config at rest
       insecure: true          # Skip TLS for local development
-    endpoint: "/moq-relay"    # WebTransport endpoint path
     # moqt_versions: [16, 18, 22] # MOQT draft versions, server preference order (empty = default [16])
     quic:                     # Per-listener QUIC overrides (optional; inherits listener_defaults.quic)
       cc_algo: bbr2           # Congestion control (default: bbr); names differ per stack, see docs/config.md
       # max_data: 33554432    # Override connection flow control window for this listener
+      # stateless_reset_secret_file: /etc/moqx/reset.key  # 64 hex digits (openssl rand -hex 32); clients notice a restart at their next packet
     # mvfst:                  # mvfst transport tunables (optional; picoquic listeners ignore them)
     #   adaptive_loss_time_threshold: true  # Raise the loss time threshold after spurious losses (default: false)
 
@@ -77,6 +77,8 @@ services:
       # default_max_cache_duration_s: 0    # Override: opt-in-only for this service
     # access_log:                 # sample overrides service_defaults key by key; sinks replaces its list
     #   sample: { session: 1.0 }
+    # active_tracks:              # Optional: tracks kept unpaused upstream until their publisher ends them
+    #   - namespace_match: {prefix: ["contrib"]}
     # upstream:                   # Optional: enable relay chaining for this service
     #   url: "moqt://origin.example.com:4433/moq-relay"
     #   tls:
@@ -89,13 +91,18 @@ services:
     #   - url: "moqt://peer-b.example.com:4433/moq-relay"
     # auth:                       # Optional: enable CAT-style authorization for this service
     #   enabled: true             # Turn auth on for this service (default: false)
-    #   token_type: 16            # MOQT AUTHORIZATION_TOKEN type for CAT4MOQ/moqxr; 0 is valid for private deployments
+    #   token_type: 1             # C4M draft-02 CAT token type (0x01)
     #   hmac_keys:                # Keys that sign/verify CAT tokens (HMAC-SHA256)
     #     - id: "cat-dev"         # Key ID carried in the token envelope; selects which secret verifies it
     #       secret: "replace-with-long-random-secret"   # Shared secret used by moqx-issuer
+    #   # Alternatively, omit hmac_keys and verify ES256 with public keys only:
+    #   # es256_keys: [{id: "issuer-main", public_key_file: "/etc/moqx/issuer-public.pem"}]
     #   require_setup_token: true            # Require a client_setup token during CLIENT_SETUP
     #   allow_request_token_override: true   # Let a per-request token count as one more candidate grant, alongside setup-token grants and anonymous_claim
-    #   strict_claims: false       # Keep false for current CAT4MOQ interop unless all issuers send only supported claims
+    #   audiences: ["relay.example.com"]   # Accepted CWT aud values. Omitted: any token carrying aud is rejected
+    #   issuers: ["https://issuer.example.com"]  # Accepted CWT iss values. Omitted: iss is not checked
+    #   min_revalidation_interval_seconds: 10  # Smallest moqt-reval accepted; 0 rejects any nonzero moqt-reval
+    #   strict_claims: false       # Reject unsupported restrictions always; true also rejects informational claims
     #   max_tokens_per_message: 4  # Required directly or via service_defaults.auth; caps AUTHORIZATION_TOKEN params verified per message
     #   anonymous_claim:           # Statically-granted scopes applied to every request, with or without a token
     #     - actions: [subscribe, fetch]        # Anyone can subscribe/fetch under "live/..." without a token
@@ -145,12 +152,37 @@ logging:                    # Logging configuration (optional)
   #       file: "/tmp/moqx-access.log"   # "-" writes to stdout
   #     - name: errors
   #       file: "/tmp/moqx-access-errors.log"
+  #     - name: otel
+  #       otlp:                # OTLP/HTTP export to an OpenTelemetry collector, in place of file
+  #         endpoint: "http://localhost:4318/v1/logs"
+  #         timeout_ms: 5000   # Time limit for one POST
+  #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
+
+# Define cluster or fabric, not both. The one you define is the one the relay uses;
+# with neither, MoQ Cluster is on.
 
 # cluster:                    # MoQ Cluster on draft 18+ relay links (optional)
 #   enabled: true             # false: no loop detection; see docs/config.md#cluster (default: true)
 #   hop_id: 1001              # Hop ID (random if absent; 0 is anonymous)
+
+# fabric:                     # moq-fabric instead of MoQ Cluster; see docs/moq-fabric.md
+#   node_id: edge-sea-1       # Contact label (default: relay_id)
+#   node_type: edge           # edge, via, or stub (default: edge)
+#   node_metric: 100          # Cost advertised for this node (default: 100)
+#   listen_port: 33434        # UDP port for inbound peering (default: 33434)
+#   tls:                      # Required; PEM files, key unencrypted
+#     cert_file: /etc/moqx/cert.pem
+#     key_file: /etc/moqx/key.pem
+#   peers:                    # Dialed at startup (at most 128)
+#     - host: 192.0.2.10
+#       port: 33440
+#       metric: 150           # optional; used when greater than node_metric
+#   object_ttl_ms: 5000       # TTL attached when a subgroup stream finishes (default: 5000)
+#   check_interval_ms: 5000   # Redial interval for a lost peer, 2000 to 10000 (default: 5000)
+#   init_queue_size: 5000     # Not read by the current moq-fabric library (default: 5000)
+#   debug: false              # Log extra subscriber-node-set detail (default: false)
 
 # listener_defaults:          # Default settings inherited by all listeners
 #   quic:                     # QUIC transport tunables (optional; uses sensible defaults)

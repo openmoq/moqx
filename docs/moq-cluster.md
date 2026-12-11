@@ -26,8 +26,12 @@ listener `moqt_versions`.
 
 ## Configuration Model
 
-MoQ Cluster negotiation is on by default. The optional top-level `cluster`
-block controls it:
+A config defines either a `cluster` block or a `fabric` block, not both; with
+neither, MoQ Cluster is on. With a `fabric` block, the process does not
+negotiate MoQ Cluster. See [moq-fabric.md](moq-fabric.md) and
+[config.md](config.md#cluster-or-fabric).
+
+The optional top-level `cluster` block controls MoQ Cluster:
 
 ```yaml
 cluster:

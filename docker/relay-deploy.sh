@@ -2,12 +2,14 @@
 # Shared relay deploy core — used by both ci-main (auto-deploy on main) and
 # deploy-relay (manual workflow_dispatch), so the two never drift.
 #
-# Writes docker/.env, (re)creates the relay — plus the stats stack when
-# ENABLE_STATS=true — and runs a health check. Cert/DNS/GHCR-login and any
-# restart-only or image-tag logic stay in the calling workflow.
+# Copies docker/ to RELAY_DIR, writes its .env, (re)creates the relay — plus the
+# stats stack when ENABLE_STATS=true — and runs a health check. Cert/DNS/GHCR-login
+# and any restart-only or image-tag logic stay in the calling workflow.
 #
 # Inputs (env vars):
 #   DOMAIN            (required) relay hostname / cert name
+#   RELAY_DIR         (default ~/moqx-relay) where compose runs from, outside the
+#                     runner's workspace
 #   RELAY_PORT        (default 4433)
 #   ADMIN_PORT        (default 8000)
 #   MOQX_LOGGING      (optional) folly XLOG config; empty = baseline INFO
@@ -29,6 +31,16 @@
 #   CRASH_SLACK_WEBHOOK_URL (optional) Slack webhook for new crash issues
 set -euo pipefail
 cd "$(dirname "$0")"        # docker/
+
+# Other jobs check out over the workspace, deleting .env and replacing the files
+# the containers mount, so compose runs from a copy.
+RELAY_DIR="${RELAY_DIR:-$HOME/moqx-relay}"
+mkdir -p "$RELAY_DIR/docker" "$RELAY_DIR/tools"
+if ! [ "$PWD" -ef "$RELAY_DIR/docker" ]; then
+  cp -a ./. "$RELAY_DIR/docker/"
+  cp -a ../tools/metrics-dashboard.html "$RELAY_DIR/tools/"
+fi
+cd "$RELAY_DIR/docker"
 
 RELAY_PORT="${RELAY_PORT:-4433}"
 ADMIN_PORT="${ADMIN_PORT:-8000}"
@@ -69,8 +81,8 @@ if [ "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)" -lt 16777216 ]; 
 fi
 
 # ── crash watcher ────────────────────────────────────────────────────────────
-# A host service, not a compose service: it keeps running through the compose
-# down below, so a crash during shutdown is caught too.
+# A host service, not a compose service: it keeps running while the relay is
+# recreated below, so a crash during shutdown is caught too.
 install_if_changed() {  # src dst mode; succeeds only if dst was replaced
   if sudo cmp -s "$1" "$2"; then return 1; fi
   sudo install -D -m "$3" "$1" "$2" || exit 1
@@ -103,10 +115,51 @@ else
   docker compose pull
 fi
 
-echo "==> (Re)creating relay${PROFILE_ARGS:+ + stats stack} on ${DOMAIN}:${RELAY_PORT}..."
-docker compose ${PROFILE_ARGS} down --remove-orphans 2>/dev/null || true
-docker rm -f moqx logmon 2>/dev/null || true
-docker compose ${PROFILE_ARGS} up -d
+# Recreate the relay alone (SIGTERM, up to stop_grace_period) so clients wait only
+# for its restart; the other services follow once it answers.
+# Same-named containers from outside the compose project would block it.
+for c in moqx logmon; do
+  if docker container inspect "$c" >/dev/null 2>&1 &&
+     [ "$(docker container inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$c")" != moqx ]; then
+    docker stop "$c" >/dev/null && docker rm "$c"
+  fi
+done
+
+# Follow the old relay's log through shutdown, by ID so a late follower cannot
+# attach to the new relay; it is reported once the new relay answers or fails.
+since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+stoplog=$(mktemp)
+follower=
+trap 'rm -f "$stoplog"; [ -z "$follower" ] || kill "$follower" 2>/dev/null || true' EXIT
+if old_id=$(docker container inspect -f '{{.Id}}' moqx 2>/dev/null); then
+  docker logs --follow --since "$since" "$old_id" > "$stoplog" 2>&1 &
+  follower=$!
+fi
+
+echo "==> Recreating relay on ${DOMAIN}:${RELAY_PORT}..."
+docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate moqx
+
+# Old relay: time from SIGTERM to exit, exit code, and its log from the stop.
+report_old_relay() {
+  [ -z "$follower" ] || wait "$follower" || true
+  read -r stop_ms rc < <(docker events --since "$since" --until "$(date +%s.%N)" \
+    --filter container=moqx --filter event=kill --filter event=die \
+    --format '{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "exitCode"}}' |
+    awk '$2 == "kill" && !t { t = $1 } $2 == "die" { printf "%s %s\n", (t ? int(($1 - t) / 1e6) : "?"), $3; exit }') || true
+  if [ -n "${rc:-}" ]; then
+    echo "==> Old relay stopped in ${stop_ms} ms, exit code ${rc}. Its log from the stop:"
+    awk '/Received signal/ { on = 1 } on && n++ < 20' "$stoplog"
+    [ "$rc" != 137 ] || echo "::warning::Relay was killed at the end of stop_grace_period"
+  fi
+}
+
+# Recreate the other services so edits to their mounted files apply; nginx must
+# restart after the relay, since it resolves moqx's address only at startup.
+recreate_others() {
+  mapfile -t OTHERS < <(docker compose ${PROFILE_ARGS} config --services | grep -vx moqx)
+  echo "==> Recreating ${OTHERS[*]}..."
+  docker compose ${PROFILE_ARGS} up -d --no-deps --force-recreate --remove-orphans "${OTHERS[@]}"
+}
 
 # ── health check ─────────────────────────────────────────────────────────────
 for i in $(seq 1 30); do
@@ -115,10 +168,16 @@ for i in $(seq 1 30); do
   if [ "$i" -eq 30 ]; then
     echo "::error::Admin endpoint did not respond within 30s"
     docker compose logs moqx
+    report_old_relay || true
+    recreate_others || true
     exit 1
   fi
 done
 echo "==> Relay running: $(curl -sf http://127.0.0.1:${ADMIN_PORT}/info)"
+report_old_relay
+
+# ── other services ───────────────────────────────────────────────────────────
+recreate_others
 
 # ── override check ───────────────────────────────────────────────────────────
 # Compare the relay's live config with the requested settings; fail on mismatch.

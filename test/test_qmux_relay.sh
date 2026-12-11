@@ -160,7 +160,6 @@ listeners:
         port: $RELAY_PORT
     tls:
       insecure: true
-    endpoint: "/moq-relay"
     moqt_versions: ${MOQT_TEST_VERSIONS}
   isolated:
     quic_stack: proxygen_qmux
@@ -170,7 +169,6 @@ listeners:
         port: $ISOLATED_PORT
     tls:
       insecure: true
-    endpoint: "/moq-relay"
     moqt_versions: ${MOQT_TEST_VERSIONS}
 services:
   default:
@@ -255,13 +253,17 @@ while (( $(date +%s) < deadline )); do
   kill -0 "$TCPID" 2>/dev/null || break
   sleep 0.1
 done
-# Wait for the rejected client to exit.
+# Wait for the rejected client's session to end. moqtextclient logs "exit run"
+# once its run() returns; the process itself can then linger on a pending
+# timer, so its exit is not the signal.
 deadline=$(( $(date +%s) + TIMEOUT ))
-while kill -0 "$TCPID" 2>/dev/null && (( $(date +%s) < deadline )); do
+until grep -q "exit run" "$ISOLATED_OUT" 2>/dev/null; do
+  kill -0 "$TCPID" 2>/dev/null || break
+  (( $(date +%s) >= deadline )) && break
   sleep 0.1
 done
-ISOLATED_EXITED=1
-kill -0 "$TCPID" 2>/dev/null && ISOLATED_EXITED=0
+ISOLATED_EXITED=0
+grep -q "exit run" "$ISOLATED_OUT" 2>/dev/null && ISOLATED_EXITED=1
 kill "$TCPID" 2>/dev/null || true
 
 if grep -qE "^[0-9]" "$ISOLATED_OUT" 2>/dev/null; then
@@ -273,7 +275,7 @@ elif ! grep -q "No service matched on listener 'isolated'" "$RELAY_LOG"; then
   cat "$ISOLATED_OUT" >&2
   exit 1
 elif (( ! ISOLATED_EXITED )); then
-  echo "FAIL [qmux isolated]: client still running after the rejection" >&2
+  echo "FAIL [qmux isolated]: client session still running after the rejection" >&2
   cat "$ISOLATED_OUT" >&2
   exit 1
 else

@@ -107,6 +107,9 @@ protected:
   void SetUp() override;
   void TearDown() override;
 
+  // Run first in TearDown, before the relay is released.
+  std::vector<folly::Function<void()>> teardowns_;
+
   std::shared_ptr<MockMoQSession> createMockSession(uint64_t version = kVersionDraft16);
   // A session whose executor is some other iothread, for tests that split publisher and
   // subscriber across threads.
@@ -217,15 +220,35 @@ protected:
 
   // What the relay would hold for session.
   Participant participantOf(const std::shared_ptr<MoQSession>& session) {
-    return SessionParticipant::makeParticipant(session, relay_->getRelayExec(), peering_.get());
+    return SessionParticipant::makeParticipant(
+        session,
+        relay_->getRelayExec(),
+        peering_.get(),
+        accessLogContextOf(session),
+        depTrackerOf(session)
+    );
+  }
+
+  // Makes the relay's requests to session pass through a DependentRequestTracker, as with auth on.
+  std::shared_ptr<DependentRequestTracker> addDepTracker(const std::shared_ptr<MoQSession>& session
+  ) {
+    auto& depTracker = depTracker_[session.get()];
+    if (!depTracker) {
+      depTracker = std::make_shared<DependentRequestTracker>();
+    }
+    return depTracker;
+  }
+
+  std::shared_ptr<DependentRequestTracker> depTrackerOf(const std::shared_ptr<MoQSession>& session
+  ) const {
+    auto it = depTracker_.find(session.get());
+    return it == depTracker_.end() ? nullptr : it->second;
   }
 
   template <typename Func>
   auto withSessionContext(std::shared_ptr<MoQSession> session, Func&& func) -> decltype(func()) {
     folly::RequestContextScopeGuard guard;
-    attachParticipant(
-        SessionParticipant::makeParticipant(session, relay_->getRelayExec(), peering_.get())
-    );
+    attachParticipant(participantOf(session));
     folly::RequestContext::get()->setContextData(
         sessionRequestToken(),
         std::make_unique<MoQSession::MoQSessionRequestData>(std::move(session))
@@ -234,6 +257,14 @@ protected:
   }
 
   static const folly::RequestToken& sessionRequestToken();
+
+  // The relay's requests to a session in this map are logged as tx.
+  std::map<MoQSession*, std::shared_ptr<logging::AccessLogSessionContext>> accessLogContexts_;
+  std::shared_ptr<logging::AccessLogSessionContext>
+  accessLogContextOf(const std::shared_ptr<MoQSession>& session) const {
+    auto it = accessLogContexts_.find(session.get());
+    return it == accessLogContexts_.end() ? nullptr : it->second;
+  }
 
   struct MockSessionState {
     std::shared_ptr<MoQSession> session;
@@ -247,6 +278,7 @@ protected:
 
   std::map<MoQSession*, std::shared_ptr<MockSessionState>> mockSessions_;
   std::map<MoQSession*, std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> peerHandles_;
+  std::map<MoQSession*, std::shared_ptr<DependentRequestTracker>> depTracker_;
 
   std::shared_ptr<MockSessionState> getOrCreateMockState(std::shared_ptr<MoQSession> session);
   void cleanupMockSession(std::shared_ptr<MoQSession> session);
@@ -307,6 +339,11 @@ protected:
   // Use this instead of constructing relay_ directly in tests that need a custom relay.
   void
   resetRelay(config::CacheConfig cache, const std::string& relayID = "", uint64_t relayHopID = 0);
+  void resetRelay(
+      MoqxRelay::Config relayConfig,
+      const std::string& relayID = "",
+      uint64_t relayHopID = 0
+  );
 
   // An extra OS thread plus the MoQExecutor wrapping it, for a session off exec_.
   struct AuxExec {

@@ -10,6 +10,8 @@
 #include <string_view>
 #include <variant>
 
+#include <folly/Overload.h>
+
 #include "auth/Action.h"
 #include "config/Config.h"
 
@@ -108,6 +110,8 @@ inline void serializeQuic(ConfigSink& s, const QuicConfig& q) {
   s.uintField("default_stream_priority", q.defaultStreamPriority);
   s.uintField("default_datagram_priority", q.defaultDatagramPriority);
   s.stringField("cc_algo", q.ccAlgo);
+  // The path only; the secret never leaves the process.
+  s.stringField("stateless_reset_secret_file", q.statelessResetSecretFile);
   s.endObject();
 }
 
@@ -228,6 +232,28 @@ inline void serializeCache(ConfigSink& s, const CacheConfig& c) {
   s.endObject();
 }
 
+// The namespace and track fields shared by AnonymousScope and ActiveTrackRule.
+template <typename Scope> void serializeTrackScope(ConfigSink& s, const Scope& scope) {
+  // null (match any namespace) must stay distinguishable from an explicit
+  // empty list, which matches only the zero-segment namespace.
+  if (scope.namespaceSegments) {
+    s.beginArray("namespace_segments");
+    for (const auto& seg : *scope.namespaceSegments) {
+      s.stringField("", seg);
+    }
+    s.endArray();
+  } else {
+    s.nullField("namespace_segments");
+  }
+  s.stringField("namespace_match_mode", matchRuleTypeName(scope.namespaceMatchMode));
+  if (scope.trackName) {
+    s.stringField("track_name", *scope.trackName);
+  } else {
+    s.nullField("track_name");
+  }
+  s.stringField("track_match_mode", matchRuleTypeName(scope.trackMatchMode));
+}
+
 inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
   s.beginObject("auth");
   s.boolField("enabled", a.enabled);
@@ -235,7 +261,18 @@ inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
   s.boolField("require_setup_token", a.requireSetupToken);
   s.boolField("allow_request_token_override", a.allowRequestTokenOverride);
   s.boolField("strict_claims", a.strictClaims);
+  s.uintField("min_revalidation_interval_seconds", a.minRevalidationSeconds);
   s.uintField("max_tokens_per_message", a.maxTokensPerMessage);
+  s.beginArray("audiences");
+  for (const auto& aud : a.audiences) {
+    s.stringField("", aud);
+  }
+  s.endArray();
+  s.beginArray("issuers");
+  for (const auto& iss : a.issuers) {
+    s.stringField("", iss);
+  }
+  s.endArray();
   s.beginArray("hmac_keys");
   for (const auto& k : a.hmacKeys) {
     s.beginObject("");
@@ -243,6 +280,14 @@ inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
     // Signing secrets are never serialized — redacted at the source so no sink
     // can leak them (e.g. over the /config admin endpoint).
     s.stringField("secret", "<redacted>");
+    s.endObject();
+  }
+  s.endArray();
+  s.beginArray("es256_keys");
+  for (const auto& key : a.es256Keys) {
+    s.beginObject("");
+    s.stringField("id", key.id);
+    s.stringField("public_key_file", key.publicKeyFile);
     s.endObject();
   }
   s.endArray();
@@ -254,25 +299,7 @@ inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
       s.stringField("", auth::actionName(action));
     }
     s.endArray();
-    // null (match any namespace) must stay distinguishable from an explicit
-    // empty list, which matches only the zero-segment namespace (see
-    // Config.h's AnonymousScope).
-    if (scope.namespaceSegments) {
-      s.beginArray("namespace_segments");
-      for (const auto& seg : *scope.namespaceSegments) {
-        s.stringField("", seg);
-      }
-      s.endArray();
-    } else {
-      s.nullField("namespace_segments");
-    }
-    s.stringField("namespace_match_mode", matchRuleTypeName(scope.namespaceMatchMode));
-    if (scope.trackName) {
-      s.stringField("track_name", *scope.trackName);
-    } else {
-      s.nullField("track_name");
-    }
-    s.stringField("track_match_mode", matchRuleTypeName(scope.trackMatchMode));
+    serializeTrackScope(s, scope);
     s.endObject();
   }
   s.endArray();
@@ -339,7 +366,20 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
       s.beginObject("");
       s.stringField("name", sink.name);
       std::visit(
-          [&s](const AccessLogFileOutput& file) { s.stringField("file", file.path); },
+          folly::overload(
+              [&s](const AccessLogFileOutput& file) { s.stringField("file", file.path); },
+              [&s](const AccessLogOtlpOutput& otlp) {
+                s.beginObject("otlp");
+                s.stringField("endpoint", otlp.endpoint);
+                s.uintField("timeout_ms", otlp.timeoutMs);
+                s.beginArray("fields");
+                for (const auto& field : otlp.fields) {
+                  s.stringField("", field);
+                }
+                s.endArray();
+                s.endObject();
+              }
+          ),
           sink.output
       );
       s.beginObject("batch");
@@ -366,6 +406,47 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
     s.nullField("access_log");
   }
   s.endObject();
+}
+
+inline std::string_view fabricNodeTypeName(FabricNodeType type) {
+  switch (type) {
+  case FabricNodeType::Via:
+    return "via";
+  case FabricNodeType::Edge:
+    return "edge";
+  case FabricNodeType::Stub:
+    return "stub";
+  }
+  return "edge";
+}
+
+inline void serializeFabric(ConfigSink& s, const FabricConfig& cfg) {
+  s.stringField("node_id", cfg.nodeId);
+  s.stringField("node_type", fabricNodeTypeName(cfg.nodeType));
+  s.uintField("node_metric", cfg.nodeMetric);
+  s.uintField("listen_port", cfg.listenPort);
+  s.beginArray("peers");
+  for (const auto& peer : cfg.peers) {
+    s.beginObject("");
+    s.stringField("host", peer.host);
+    s.uintField("port", peer.port);
+    if (peer.metric) {
+      s.uintField("metric", *peer.metric);
+    } else {
+      s.nullField("metric");
+    }
+    s.endObject();
+  }
+  s.endArray();
+  s.beginObject("tls");
+  s.stringField("cert_file", cfg.tls.certFile);
+  // Path only. The private key bytes are not part of the resolved config.
+  s.stringField("key_file", cfg.tls.keyFile);
+  s.endObject();
+  s.uintField("object_ttl_ms", cfg.objectTtlMs);
+  s.uintField("check_interval_ms", cfg.checkIntervalMs);
+  s.uintField("init_queue_size", cfg.initQueueSize);
+  s.boolField("debug", cfg.debug);
 }
 
 inline void serializeUpstream(ConfigSink& s, const UpstreamConfig& u, std::string_view key) {
@@ -402,6 +483,13 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.uintField("hop_id", cfg.cluster->hopID);
   }
   s.endObject();
+  if (cfg.fabric) {
+    s.beginObject("fabric");
+    serializeFabric(s, *cfg.fabric);
+    s.endObject();
+  } else {
+    s.nullField("fabric");
+  }
 
   if (cfg.admin) {
     s.beginObject("admin");
@@ -436,7 +524,6 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.beginObject("");
     s.stringField("name", l.name);
     s.stringField("address", l.address.describe());
-    s.stringField("endpoint", l.endpoint);
     s.stringField("moqt_versions", l.moqtVersions);
     s.stringField("quic_stack", quicStackName(l.quicStack));
     serializeListenerTls(s, l.tlsMode);
@@ -470,6 +557,13 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.beginArray("upstreams");
     for (const auto& upstream : svc.upstreams) {
       serializeUpstream(s, upstream, "");
+    }
+    s.endArray();
+    s.beginArray("active_tracks");
+    for (const auto& rule : svc.activeTracks) {
+      s.beginObject("");
+      serializeTrackScope(s, rule);
+      s.endObject();
     }
     s.endArray();
     s.endObject();

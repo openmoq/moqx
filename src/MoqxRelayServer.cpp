@@ -31,17 +31,16 @@ std::vector<std::string> buildAlpns(const std::string& versions) {
   return alpns;
 }
 
-std::shared_ptr<const fizz::server::FizzServerContext>
-buildFizzContext(const config::ListenerConfig& cfg) {
-  return tls::buildFizzServerContext(cfg.tlsMode, buildAlpns(cfg.moqtVersions));
+tls::FizzContextBundle buildFizzContext(const config::ListenerConfig& cfg) {
+  return tls::buildReloadableFizzServerContext(cfg.tlsMode, buildAlpns(cfg.moqtVersions));
 }
 
 quic::TransportSettings
 buildTransportSettings(const config::QuicConfig& quic, const config::MvfstConfig& mvfst) {
   // Start with MoQServer's optimized defaults, then apply config overrides.
   quic::TransportSettings ts;
-  // WebTransport over HTTP/3 draft-16 section 3.1 requires reset_stream_at.
-  // Advertising support is safe for native MoQT peers that do not enable it.
+  // WebTransport over HTTP/3 requires reset_stream_at; native MoQT peers
+  // that do not enable it are unaffected.
   ts.advertisedReliableResetStreamSupport = true;
   ts.defaultCongestionController = quic::CongestionControlType::Copa;
   ts.pacingEnabled = mvfst.pacingEnabled;
@@ -56,6 +55,10 @@ buildTransportSettings(const config::QuicConfig& quic, const config::MvfstConfig
   ts.numGROBuffers_ = mvfst.numGROBuffers;
   ts.canIgnorePathMTU = mvfst.canIgnorePathMTU;
   ts.useAdaptiveLossTimeThresholds = mvfst.adaptiveLossTimeThreshold;
+  static_assert(config::kStatelessResetSecretBytes == quic::kStatelessResetTokenSecretLength);
+  if (quic.statelessResetSecret) {
+    ts.statelessResetTokenSecret = *quic.statelessResetSecret;
+  }
   ts.advertisedInitialConnectionFlowControlWindow = quic.maxData;
   ts.advertisedInitialBidiLocalStreamFlowControlWindow = quic.maxStreamData;
   ts.advertisedInitialBidiRemoteStreamFlowControlWindow = quic.maxStreamData;
@@ -128,9 +131,17 @@ MoqxRelayServer::MoqxRelayServer(
     std::shared_ptr<MoqxRelayContext> context,
     folly::IOThreadPoolExecutor* ioExecutor
 )
+    : MoqxRelayServer(listenerCfg, std::move(context), ioExecutor, buildFizzContext(listenerCfg)) {}
+
+MoqxRelayServer::MoqxRelayServer(
+    const config::ListenerConfig& listenerCfg,
+    std::shared_ptr<MoqxRelayContext> context,
+    folly::IOThreadPoolExecutor* ioExecutor,
+    tls::FizzContextBundle tlsContext
+)
     : MoQServer(
-          buildFizzContext(listenerCfg),
-          listenerCfg.endpoint,
+          std::move(tlsContext.context),
+          std::string(kAnyEndpoint),
           MoQServer::Options{
               .transportSettings = buildTransportSettings(listenerCfg.quic, listenerCfg.mvfst),
               .udpSendBufferBytes = listenerCfg.mvfst.udpSocketBufferBytes,
@@ -138,8 +149,9 @@ MoqxRelayServer::MoqxRelayServer(
               .txnTimeout = h3TxnTimeout(listenerCfg.mvfst),
           }
       ),
-      listenerCfg_(listenerCfg), context_(std::move(context)),
-      listenerMatcher_(context_->listenerMatcher(listenerCfg_.name)), ioExecutor_(ioExecutor) {
+      certificateManager_(std::move(tlsContext.certificateManager)), listenerCfg_(listenerCfg),
+      context_(std::move(context)), listenerMatcher_(context_->listenerMatcher(listenerCfg_.name)),
+      ioExecutor_(ioExecutor) {
   // Advertise on every listener: activation is bilateral and loop protection
   // must not vary by listener configuration.
   for (auto& extension : context_->makeServerExtensions()) {
@@ -178,6 +190,9 @@ void MoqxRelayServer::start() {
     evbs.push_back(ka.get());
   }
   ioExecutor_ = nullptr;
+  if (certificateManager_) {
+    certificateManager_->serveOn(evbs); // before the first handshake
+  }
   MoQServer::start(listenerCfg_.address, std::move(evbs));
 }
 
@@ -190,7 +205,7 @@ void MoqxRelayServer::onNewSession(std::shared_ptr<MoQSession> clientSession) {
 }
 
 void MoqxRelayServer::terminateClientSession(std::shared_ptr<MoQSession> session) {
-  context_->onSessionEnd(listenerMatcher_, session);
+  context_->onSessionEnd(session);
   MoQServer::terminateClientSession(std::move(session));
 }
 

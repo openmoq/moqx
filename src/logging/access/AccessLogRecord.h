@@ -39,6 +39,8 @@ enum class AccessLogEvent : uint8_t {
   PUBLISH_NAMESPACE_CANCEL,
   UNSUBSCRIBE_NAMESPACE,
   UNSUBSCRIBE_TRACKS,
+  SUBSCRIBE_NAMESPACE_DONE,
+  SUBSCRIBE_TRACKS_DONE,
   // request: single lines
   FETCH,
   TRACK_STATUS,
@@ -90,7 +92,8 @@ struct AccessLogRelayInfo {
 // Fields that are the same for every record of one session. Filled once at SETUP and
 // shared by that session's records.
 struct AccessLogSessionInfo {
-  std::string session;
+  // Unset on ADMIN records.
+  std::optional<uint64_t> sessionId;
   AccessLogOpenedBy openedBy{AccessLogOpenedBy::Peer};
   std::string service;
   std::string peer;
@@ -136,6 +139,9 @@ struct AccessLogRecord {
   std::optional<uint64_t> alias;
   std::shared_ptr<const moxygen::FullTrackName> ftn;
   bool namespaceOnly{false};
+  // On a tx request: the rx request that the relay was handling when it sent this one.
+  std::optional<uint64_t> parentSession;
+  std::optional<uint64_t> parentRequestID;
 
   // Outcome. errorCode is a REQUEST_ERROR, PUBLISH_DONE, close or stream reset code.
   // endReason says which.

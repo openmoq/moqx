@@ -350,6 +350,24 @@ add_library(moqx_warnings INTERFACE)
 target_compile_options(moqx_warnings INTERFACE
   -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 
+# --- moq-fabric ---
+# moq-fabric fetches its own picoquic unless a picoquic-core target exists, and
+# builds spdlog on an external fmt when fmt::fmt exists. Both come from the
+# moxygen install, so the binary carries one picoquic and one fmt.
+find_package(fmt CONFIG REQUIRED)
+find_package(picoquic CONFIG REQUIRED)
+add_library(picoquic-core ALIAS picoquic::picoquic-core)
+message(STATUS "moq-fabric: fmt ${fmt_VERSION} from ${fmt_DIR}, picoquic from ${picoquic_DIR}")
+CPMAddPackage(
+  NAME moq-fabric
+  GITHUB_REPOSITORY ${MOQ_FABRIC_REPOSITORY}
+  GIT_TAG ${MOQ_FABRIC_REV}
+  EXCLUDE_FROM_ALL YES
+  OPTIONS
+    "MOQ_FABRIC_BUILD_TESTS OFF"
+    "MOQ_FABRIC_BUILD_EXAMPLES OFF"
+)
+
 # --- Cache library (forked from moxygen) ---
 
 add_library(moqx_cache STATIC
@@ -443,6 +461,15 @@ if(MOQX_WITH_MVFSTR)
   target_link_libraries(moqx_mvfstr_transport PRIVATE moqx_warnings)
 endif()
 
+# --- C4M draft-02 bearer-token codec (no relay dependencies) ---
+
+add_library(moqx_c4m STATIC src/auth/C4m.cpp src/auth/Es256Key.cpp)
+target_include_directories(moqx_c4m PUBLIC ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(moqx_c4m
+  PUBLIC OpenSSL::Crypto catapult Folly::folly_string
+  PRIVATE moqx_warnings
+)
+
 # --- Core library ---
 
 add_library(moqx_core STATIC
@@ -459,6 +486,7 @@ add_library(moqx_core STATIC
   src/MoqxQmuxRelayServer.cpp
   src/ServiceMatcher.cpp
   src/tls/FizzContextBuilder.cpp
+  src/tls/ReloadableCertManager.cpp
   src/admin/AdminRequestLog.cpp
   src/admin/AdminServer.cpp
   src/admin/BuiltinRoutes.cpp
@@ -466,10 +494,17 @@ add_library(moqx_core STATIC
   src/admin/ConfigHandler.cpp
   src/admin/ConnectionLogsHandler.cpp
   src/admin/MetricsHandler.cpp
+  src/admin/FabricHandler.cpp
   src/admin/QLogCaptureHandler.cpp
+  src/admin/ReopenLogsHandler.cpp
   src/admin/TrackMetricsHandler.cpp
   src/admin/StateHandler.cpp
   src/admin/StateResponse.cpp
+  src/admin/ReloadHandler.cpp
+  src/fabric/FabricJson.cpp
+  src/fabric/FabricBackend.cpp
+  src/fabric/FabricParticipant.cpp
+  src/fabric/FabricObject.cpp
   src/stats/StatsRegistry.cpp
   src/stats/TrackStatsRegistry.cpp
   src/stats/MoQStatsCollector.cpp
@@ -480,6 +515,7 @@ add_library(moqx_core STATIC
   src/peering/MoqtRelayBackend.cpp
   src/relay/MoqClusterRouteCodec.cpp
   src/relay/AuthFilters.cpp
+  src/relay/DependentRequestTracker.cpp
   src/relay/Participant.cpp
   src/relay/SessionParticipant.cpp
   src/relay/TopNFilter.cpp
@@ -502,8 +538,11 @@ add_library(moqx_core STATIC
   src/logging/access/AccessLogSetup.cpp
   src/logging/access/AccessLogSink.cpp
   src/logging/access/LineSink.cpp
+  src/logging/access/OtlpSink.cpp
   src/logging/access/FileTransport.cpp
   src/stats/AccessLogPrometheus.cpp
+  src/reload/ConfigReloader.cpp
+  src/reload/CertificateReloader.cpp
 )
 
 target_include_directories(moqx_core
@@ -515,6 +554,8 @@ target_link_libraries(moqx_core PUBLIC
   moqx_access_log_format
   moqx_cache
   moqx_hmac_key
+  moq::fabric
+  moqx_config
   moxygen::moxygen_relay_moq_forwarder
   moxygen::moxygen_moq_relay_session
   moxygen::moxygen_moq_server
@@ -523,12 +564,19 @@ target_link_libraries(moqx_core PUBLIC
   moxygen::openmoq_pico_evb_sharded_server_transport
   moxygen::openmoq_extensions
   proxygen::proxygenhttpserver
+  proxygen::proxygen_http_coro_client_http_client_lib
+  proxygen::proxygen_http_coro_client_http_connpool
+  # Workaround: proxygen_utils_trace uses proxygen_utils_trace_event_types but omits this
+  # dep from its cmake config (meta/proxygen#677).
+  proxygen::proxygen_utils_trace
+  proxygen::proxygen_utils_trace_event_types
   # Workaround: wangle::wangle_acceptor_acceptor_core uses AsyncFdSocket from
   # FizzAcceptorHandshakeHelper but omits this dep from its cmake config.
   Folly::folly_io_async_fdsock_async_fd_socket
+  Folly::folly_synchronization_rcu
   moxygen::moxygen_moqclient
   OpenSSL::Crypto
-  catapult
+  moqx_c4m
   moxygen::moxygen_mlog_file_mlogger
   moxygen::moxygen_mlog_mlogger_factory
   moxygen::moxygen_mlog_sampling_mlogger_factory
@@ -536,7 +584,7 @@ target_link_libraries(moqx_core PUBLIC
 )
 
 target_link_libraries(moqx_core PRIVATE moqx_warnings)
-# PUBLIC so dependents can include moqx/Version.h.
+# PUBLIC so dependentRequests can include moqx/Version.h.
 target_link_libraries(moqx_core PUBLIC moqx_version)
 
 if(MOQX_WITH_MVFSTR)
@@ -548,20 +596,28 @@ if(MOQX_WITH_MVFSTR)
   target_sources(moqx_core PRIVATE src/stats/MvfstrStatsCollector.cpp)
 endif()
 
-# --- Config types (resolved Config structs, header-only, no rfl dependency) ---
-# Library consumers that only need the Config API link this.
+# --- Config types and planReload (no rfl/yaml-cpp dependency) ---
+# Library consumers that only need the Config API, or to diff two resolved configs, link this.
+# The Config structs are header-only; only ConfigDiff.cpp is compiled here.
 
-add_library(moqx_config INTERFACE)
+add_library(moqx_config STATIC
+  src/config/ConfigDiff.cpp
+  src/config/PeerEndpoint.cpp
+)
 
 target_include_directories(moqx_config
-  INTERFACE
+  PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
-target_link_libraries(moqx_config INTERFACE
+target_link_libraries(moqx_config PUBLIC
   Folly::folly_network_address
   Folly::folly_container_detail_f14_hash_detail
+  Folly::folly_conv
+  Folly::folly_string
 )
+
+target_link_libraries(moqx_config PRIVATE moqx_warnings)
 
 # --- Config loader (YAML parsing + validation + resolution + init) ---
 # Pulls in rfl/yaml-cpp. Consumers that only need the resolved Config types can
@@ -589,10 +645,14 @@ target_link_libraries(moqx_config_loader PUBLIC
 
 # PKCS#12 transcode (Pkcs12.cpp) + OPENSSL_cleanse in ConfigResolver.cpp;
 # folly cert utils supplies OpenSSLCertUtils::pemEncode.
+# fizz loads the fabric certificate and key the way listeners do.
+# proxygen's URL parser checks OTLP endpoints.
 target_link_libraries(moqx_config_loader PRIVATE
   moqx_access_log_format
   OpenSSL::Crypto
   Folly::folly_ssl_openssl_cert_utils
+  fizz::fizz
+  proxygen::proxygen_utils_parse_url
 )
 
 target_link_libraries(moqx_config_loader PRIVATE moqx_warnings)
@@ -618,7 +678,7 @@ endif()
 
 target_link_libraries(moqx PRIVATE moqx_core moqx_config_loader)
 
-# --- CAT4MOQ token issuer (signing) library, shared by the CLI and tests ---
+# --- C4M token issuer (signing) library, shared by the CLI and tests ---
 
 add_library(moqx_issuer_lib STATIC
   src/auth/AuthTokenIssuer.cpp
@@ -632,7 +692,7 @@ target_include_directories(moqx_issuer_lib
 target_link_libraries(moqx_issuer_lib PUBLIC
   moqx_hmac_key
   moqx_config
-  catapult
+  moqx_c4m
   moxygen::moxygen_moq_types
 )
 

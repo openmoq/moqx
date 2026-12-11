@@ -44,13 +44,12 @@ listeners:
         address: "::"
         port: ${LISTEN_PORT}
 $(moq_listener_stack_yaml "$STACK_TMPDIR")
-    endpoint: "/moq-relay"
     moqt_versions: ${MOQT_TEST_VERSIONS}
 services:
   default:
     match:
       - authority: {any: true}
-$(moq_service_path_yaml)
+        path: {prefix: "/"}
     cache:
       enabled: true
       max_tracks: 100

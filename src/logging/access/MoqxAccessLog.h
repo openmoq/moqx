@@ -126,7 +126,8 @@ private:
     AccessLogSinkMask mask{0};
   };
 
-  enum class ItemKind : uint8_t { Records, Reopen, Stop };
+  // Wake: a sink's write finished, so the writer recomputes when to flush next.
+  enum class ItemKind : uint8_t { Records, Reopen, Wake, Stop };
   struct Item {
     ItemKind kind{ItemKind::Records};
     std::vector<Entry> entries;
@@ -154,7 +155,9 @@ private:
   void noteDropped(uint64_t count = 1);
   // When the earliest sink with pending lines is due to flush.
   std::optional<std::chrono::steady_clock::time_point> nextFlush() const;
-  folly::coro::Task<void> flushDue();
+  // Each sink has at most one write in progress, so a slow output delays only its sink.
+  void startDueWrites();
+  folly::coro::Task<void> writeAndWake(size_t sink);
   folly::coro::Task<void> closeSinks();
   folly::coro::Task<void> untilStopDeadline(folly::coro::Task<void> task);
   void reportStats(AccessLogStatsVisitor& visitor);
@@ -184,7 +187,7 @@ private:
   std::atomic<uint64_t> queueDropped_{0};
   std::atomic<State> state_{State::Created};
   std::chrono::steady_clock::time_point stopDeadline_{};
-  // stop() cancels a flush that the writer started before the Stop item.
+  // Cancels the writes still in progress at the stop deadline.
   folly::CancellationSource flushCancel_;
   folly::coro::UnboundedQueue<Item, /*SingleProducer=*/false, /*SingleConsumer=*/true> queue_;
   std::optional<folly::ScopedEventBaseThread> thread_;

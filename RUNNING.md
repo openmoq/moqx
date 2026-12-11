@@ -112,6 +112,14 @@ curl http://localhost:8000/info
 # {"service":"moqx","version":"0.1.0","start_time":1754870400,"uptime_seconds":42}
 ```
 
+## Reloading Config
+
+`kill -HUP <pid>` or `curl -X POST http://localhost:8000/config/reload` re-reads `--config`,
+adds new services and reloads mvfst and QMUX listener certificates without a restart. Every
+other change is ignored until a restart.
+Check the replacement file first with `moqx validate-config --config <replacement-file>`. See
+[docs/config.md](/docs/config.md#reloading).
+
 ## Diagnosing Issues
 
 Check UDP socket health (drops indicate the relay can't keep up):

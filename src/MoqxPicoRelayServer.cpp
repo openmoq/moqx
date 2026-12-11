@@ -13,6 +13,8 @@
 #include <folly/logging/xlog.h>
 #include <moxygen/openmoq/transport/pico/PicoTransportConfig.h>
 
+#include <algorithm>
+
 using namespace moxygen;
 
 namespace openmoq::moqx {
@@ -20,7 +22,7 @@ namespace openmoq::moqx {
 namespace {
 
 moxygen::PicoTransportConfig picoTransportConfigFromQuicConfig(const config::QuicConfig& quic) {
-  return moxygen::PicoTransportConfig{
+  moxygen::PicoTransportConfig cfg{
       .maxData = quic.maxData,
       .maxStreamData = quic.maxStreamData,
       .maxUniStreams = quic.maxUniStreams,
@@ -33,6 +35,15 @@ moxygen::PicoTransportConfig picoTransportConfigFromQuicConfig(const config::Qui
       .defaultDatagramPriority = quic.defaultDatagramPriority,
       .ccAlgo = quic.ccAlgo,
   };
+  if (quic.statelessResetSecret) {
+    // picoquic takes a 16-byte seed: the first bytes of the listener's secret.
+    auto& seed = cfg.resetSeed.emplace();
+    static_assert(
+        std::tuple_size_v<std::decay_t<decltype(seed)>> <= config::kStatelessResetSecretBytes
+    );
+    std::copy_n(quic.statelessResetSecret->begin(), seed.size(), seed.begin());
+  }
+  return cfg;
 }
 
 std::string resolveCert(const config::ListenerConfig& cfg) {
@@ -73,13 +84,13 @@ MoqxPicoRelayServer::MoqxPicoRelayServer(
     : MoQPicoQuicShardedServer(
           resolveCert(listenerCfg),
           resolveKey(listenerCfg),
-          listenerCfg.endpoint,
+          std::string(kAnyEndpoint),
           listenerCfg.moqtVersions,
           picoTransportConfigFromQuicConfig(listenerCfg.quic),
           moxygen::PicoWebTransportConfig{
               .enableWebTransport = true,
               .enableQuicTransport = true,
-              .wtEndpoints = context->listenerMatcher(listenerCfg.name).exactPaths(),
+              .wtEndpoints = {std::string(kAnyEndpoint)},
               // pico doesn't support session flow control, so limit to one per connection
               .wtMaxSessions = 1,
           }
@@ -138,7 +149,7 @@ void MoqxPicoRelayServer::onNewSession(std::shared_ptr<MoQSession> clientSession
 }
 
 void MoqxPicoRelayServer::terminateClientSession(std::shared_ptr<MoQSession> session) {
-  context_->onSessionEnd(listenerMatcher_, session);
+  context_->onSessionEnd(session);
   MoQPicoQuicShardedServer::terminateClientSession(std::move(session));
 }
 

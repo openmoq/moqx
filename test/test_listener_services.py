@@ -104,21 +104,14 @@ def run(h):
         relay="A",
         ns=NAMESPACE,
         track="date",
-        timeout=TIMEOUT if h.quic_stack == "picoquic" else REJECT_TIMEOUT,
+        timeout=REJECT_TIMEOUT,
         listener="isolated",
     )
     mark = h.relay_log_mark("A")
     isolated.run()
     h.expect_nothing_received(isolated)
-    # picoquic: a listener with no bound service gets an empty WebTransport path
-    # table, so h3zero refuses the CONNECT before MOQT setup reaches moqx.
-    # moqtextclient logs the 404 but keeps its event loop running, so the 404
-    # line is the client-visible rejection.
-    if h.quic_stack == "picoquic":
-        h.expect_actor_output(isolated, r"Non-200 response: 404")
-    else:
-        h.expect_exited(isolated)
-        h.expect_relay_log("A", NO_SERVICE, since=mark)
+    h.expect_exited(isolated)
+    h.expect_relay_log("A", NO_SERVICE, since=mark)
 
     # mvfst only: rejecting SETUP over raw QUIC on picoquic leaks the
     # PicoConnectionContext and the session it holds.

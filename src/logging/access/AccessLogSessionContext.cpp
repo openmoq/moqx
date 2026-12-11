@@ -21,8 +21,17 @@ msBetween(std::chrono::steady_clock::time_point from, std::chrono::steady_clock:
   return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
 }
 
+namespace {
+
+// Sampling hashes the session ID as text.
+std::string sampleKey(const AccessLogSessionInfo& info) {
+  return info.sessionId ? folly::to<std::string>(*info.sessionId) : std::string();
+}
+
+} // namespace
+
 AccessLogSinkMask AccessLogSessionContext::periodicMask(uint64_t requestID) const {
-  return log_->periodicMask(gate_, folly::to<std::string>(info_->session, ":", requestID));
+  return log_->periodicMask(gate_, folly::to<std::string>(sampleKey(*info_), ":", requestID));
 }
 
 bool AccessLogSessionContext::schedulePeriodic(std::weak_ptr<AccessLogRequest> logRequest) {
@@ -73,7 +82,7 @@ AccessLogSessionContext::AccessLogSessionContext(
 void AccessLogSessionContext::setup(AccessLogSessionSource source, AccessLogSessionSetup setup) {
   // Records share info_, so setup() builds a new one.
   auto info = std::make_shared<AccessLogSessionInfo>(*info_);
-  info->session = std::move(source.sessionId);
+  info->sessionId = source.sessionId;
   info->upstream = std::move(source.upstream);
   if (source.peer.isInitialized()) {
     info->peer = source.peer.describe();
@@ -86,7 +95,7 @@ void AccessLogSessionContext::setup(AccessLogSessionSource source, AccessLogSess
   }
   setSetupFields(*info, std::move(setup));
   info_ = std::move(info);
-  gate_ = log_->gateSession(info_->service, info_->peerClass, info_->session);
+  gate_ = log_->gateSession(info_->service, info_->peerClass, sampleKey(*info_));
   probe_ = std::move(source.probe);
   evb_ = source.evb;
 }
@@ -95,7 +104,7 @@ void AccessLogSessionContext::update(AccessLogSessionSetup setup) {
   auto info = std::make_shared<AccessLogSessionInfo>(*info_);
   setSetupFields(*info, std::move(setup));
   info_ = std::move(info);
-  gate_ = log_->gateSession(info_->service, info_->peerClass, info_->session);
+  gate_ = log_->gateSession(info_->service, info_->peerClass, sampleKey(*info_));
 }
 
 void AccessLogSessionContext::writeSetup(

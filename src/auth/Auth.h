@@ -6,12 +6,13 @@
 
 #pragma once
 
-#include "auth/Action.h"
+#include "auth/C4m.h"
 #include "config/Config.h"
+
+#include <catapult/crypto.hpp>
 
 #include <folly/Expected.h>
 #include <folly/Unit.h>
-#include <folly/lang/Bits.h>
 #include <moxygen/MoQTypes.h>
 
 #include <chrono>
@@ -24,46 +25,6 @@
 #include <vector>
 
 namespace openmoq::moqx::auth {
-
-enum class AuthError {
-  Missing,
-  WrongTokenType,
-  Malformed,
-  BadSignature,
-  Expired,
-  Forbidden,
-  TooManyTokens,
-};
-
-struct MatchRule {
-  using Type = MatchRuleType;
-  Type type{Type::Exact};
-  std::string value;
-};
-
-struct Scope {
-  std::vector<Action> actions;
-  std::vector<MatchRule> namespaceMatches;
-  std::vector<MatchRule> trackMatches;
-};
-
-struct Grants {
-  std::chrono::system_clock::time_point expiresAt{std::chrono::system_clock::time_point::max()};
-  std::vector<Scope> scopes;
-};
-
-// Length-prefixed byte-encoding of a namespace's segments, used both as a
-// MatchRule value and as the bytes matched against it. A stable wire format:
-// signer and verifier must produce byte-identical output independently.
-inline std::string canonicalNamespace(const moxygen::TrackNamespace& ns) {
-  std::string out;
-  for (const auto& field : ns.trackNamespace) {
-    const uint32_t lenBigEndian = folly::Endian::big(static_cast<uint32_t>(field.size()));
-    out.append(reinterpret_cast<const char*>(&lenBigEndian), sizeof(lenBigEndian));
-    out.append(field);
-  }
-  return out;
-}
 
 class AuthTokenVerifier {
 public:
@@ -81,27 +42,26 @@ public:
   // when enabled().
   uint32_t maxTokensPerMessage() const { return config_.maxTokensPerMessage; }
 
-  // Statically-configured anonymous claim, applied as a floor on every
-  // request (see docs/config.md#anonymous-claim). Never covers
-  // Action::ClientSetup — it can't bypass a required setup token.
-  const Grants& anonymousGrants() const { return anonymousGrants_; }
+  bool allowsAnonymous(
+      Action action,
+      const moxygen::TrackNamespace& ns,
+      std::optional<std::string_view> trackName
+  ) const;
 
   folly::Expected<Grants, AuthError> verify(const moxygen::AuthToken& token) const;
 
 private:
-  // HMAC key material derived once at construction. keyIdIndex_ maps each
-  // configured key's id to its index in derivedKeys_, enabling O(1) key
-  // selection when a token carries a kid header. Tokens without a kid fall
-  // back to trial-verification over the full derivedKeys_ list.
-  struct DerivedKey {
+  // Key material is loaded once. ES256 entries contain only a public key;
+  // kid routing never changes the key's configured algorithm.
+  struct VerificationKey {
     std::string id;
-    std::vector<uint8_t> key;
+    std::unique_ptr<const catapult::CryptographicAlgorithm> algorithm;
   };
 
   config::AuthConfig config_;
-  std::vector<DerivedKey> derivedKeys_;
+  ClaimPolicy claimPolicy_;
+  std::vector<VerificationKey> keys_;
   std::unordered_map<std::string, std::size_t> keyIdIndex_;
-  Grants anonymousGrants_;
 };
 
 // Returns every AUTHORIZATION_TOKEN parameter matching tokenType, not just the
@@ -152,16 +112,33 @@ const char* toString(AuthError error);
 folly::Expected<std::shared_ptr<const std::vector<Grants>>, AuthError>
 authenticateSetup(const AuthTokenVerifier& verifier, const moxygen::Parameters& setupParams);
 
+// Present only when every source that authorizes an action expires and asks to be revalidated: the
+// action must end at `deadline`, the latest expiry among them. `interval` is the shortest one asked
+// for.
+struct Revalidation {
+  std::chrono::system_clock::time_point deadline;
+  std::chrono::seconds interval;
+};
+
+struct AuthDecision {
+  std::optional<Revalidation> revalidation;
+  // Only with a heldAction: a request token covers that action too, so it replaces what authorized
+  // the action before, and `revalidation` is the action's rather than the message's.
+  bool renewsHeldAction{false};
+};
+
 // Authorizes a request against session grants, or per-request token(s) when
 // allow_request_token_override is set. Permitted if any verified request
 // token, or any session grant, covers the action. Returns Unit when permitted.
-folly::Expected<folly::Unit, AuthError> authorize(
+folly::Expected<AuthDecision, AuthError> authorize(
     const AuthTokenVerifier& verifier,
     Action action,
     const moxygen::Parameters& params,
     const moxygen::TrackNamespace& ns,
     const std::vector<Grants>& sessionGrants,
-    std::optional<std::string_view> trackName = std::nullopt
+    std::optional<std::string_view> trackName = std::nullopt,
+    // The ongoing action that a REQUEST_UPDATE modifies; see AuthDecision.
+    std::optional<Action> heldAction = std::nullopt
 );
 
 } // namespace openmoq::moqx::auth

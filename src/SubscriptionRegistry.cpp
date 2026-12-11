@@ -51,7 +51,8 @@ SubscriptionRegistry::getOrCreateFromSubscribe(
     folly::FunctionRef<FilterChainResult(std::shared_ptr<moxygen::MoQForwarder>)> chainBuilder,
     folly::FunctionRef<std::optional<ForwarderRef>(const std::shared_ptr<moxygen::MoQForwarder>&)>
         refMaker,
-    std::optional<moxygen::AbsoluteLocation> largest
+    std::optional<moxygen::AbsoluteLocation> largest,
+    bool active
 ) {
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end()) {
@@ -71,6 +72,7 @@ SubscriptionRegistry::getOrCreateFromSubscribe(
     emplaceIt->second.topNFilter = topNFilter;
     emplaceIt->second.chainHead = chainHead;
     emplaceIt->second.ingest = ingest;
+    emplaceIt->second.active = active;
     return FirstSubscriber{
         forwarder,
         std::move(consumer),
@@ -134,7 +136,8 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
     std::shared_ptr<moxygen::Publisher> publisher,
     moxygen::RequestID requestID,
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
-    folly::FunctionRef<FilterChainResult()> chainBuilder
+    folly::FunctionRef<FilterChainResult()> chainBuilder,
+    bool active
 ) {
   std::optional<Evicted> evicted;
 
@@ -142,7 +145,11 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   // publishDone → onEmpty may fire during the erase.
   auto it = subscriptions_.find(ftn);
   if (it != subscriptions_.end()) {
-    evicted = Evicted{std::move(it->second.forwarder), std::move(it->second.handle)};
+    evicted = Evicted{
+        std::move(it->second.forwarder),
+        std::move(it->second.handle),
+        it->second.topNFilter
+    };
     subscriptions_.erase(it);
   }
 
@@ -158,6 +165,7 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   rsub.handle = {std::move(handle), publisherExec};
   rsub.publisher = std::move(publisher);
   rsub.isPublish = true;
+  rsub.active = active;
 
   auto [consumer, topNFilter, chainHead, ingest] = chainBuilder();
   rsub.topNFilter = topNFilter;
@@ -211,7 +219,8 @@ SubscriptionRegistry::getUpstreamView(const moxygen::FullTrackName& ftn) const {
       rsub.requestID,
       rsub.upstream ? rsub.upstream->executor : nullptr,
       rsub.isPublish,
-      rsub.promise.isFulfilled()
+      rsub.promise.isFulfilled(),
+      rsub.active
   };
 }
 
@@ -257,6 +266,14 @@ void SubscriptionRegistry::remove(const moxygen::FullTrackName& ftn) {
   subscriptions_.erase(ftn);
 }
 
+bool SubscriptionRegistry::isCurrentChain(
+    const moxygen::FullTrackName& ftn,
+    const IngestCounters* ingest
+) const {
+  auto it = subscriptions_.find(ftn);
+  return it != subscriptions_.end() && it->second.ingest.get() == ingest;
+}
+
 namespace {
 // An entry whose chain predates ingest counting reports zeros rather than
 // forcing every caller to null-check.
@@ -274,20 +291,14 @@ void SubscriptionRegistry::removeIf(folly::FunctionRef<bool(const EntryView&)> p
         it->second.upstream,
         it->second.isPublish,
         it->second.lastObjectTime,
-        ingestOr(it->second.ingest)
+        ingestOr(it->second.ingest),
+        it->second.active
     };
     if (predicate(view)) {
       it = subscriptions_.erase(it);
     } else {
       ++it;
     }
-  }
-}
-
-void SubscriptionRegistry::forEachName(folly::FunctionRef<void(const moxygen::FullTrackName&)> fn
-) const {
-  for (const auto& [ftn, rsub] : subscriptions_) {
-    fn(ftn);
   }
 }
 
@@ -299,7 +310,8 @@ void SubscriptionRegistry::forEach(folly::FunctionRef<void(const EntryView&)> fn
         rsub.upstream,
         rsub.isPublish,
         rsub.lastObjectTime,
-        ingestOr(rsub.ingest)
+        ingestOr(rsub.ingest),
+        rsub.active
     });
   }
 }

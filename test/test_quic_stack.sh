@@ -41,17 +41,6 @@ moq_listener_stack_yaml() {
     "$MOQ_QUIC_STACK" "$cert" "$key"
 }
 
-# Writes the services[].match path entry. Picoquic's WebTransport endpoint
-# table only matches exact paths; under a prefix it registers no endpoints at
-# all and rejects every connection.
-moq_service_path_yaml() {
-  if [[ "$MOQ_QUIC_STACK" = picoquic ]]; then
-    printf '        path: {exact: "/moq-relay"}\n'
-  else
-    printf '        path: {prefix: "/"}\n'
-  fi
-}
-
 # Prints the actor flag that selects raw QUIC (moqt-NN ALPNs) when the stack is
 # mvfstr, whose listener serves no WebTransport over HTTP/3; nothing otherwise.
 moq_actor_transport_flag() {

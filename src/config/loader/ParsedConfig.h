@@ -118,6 +118,12 @@ struct ParsedQuicConfig {
       "mvfstr: bbr3, cubic, newreno.",
       std::optional<std::string>>
       cc_algo;
+  rfl::Description<
+      "File holding the stateless reset secret as 64 hex digits (32 bytes), e.g. from "
+      "`openssl rand -hex 32`. Keeps stateless resets valid across restarts, so clients "
+      "notice a restart at their next packet. Default: a random secret at each start.",
+      std::optional<std::string>>
+      stateless_reset_secret_file;
 };
 
 // mvfst-specific transport tunables organised by CC algorithm.
@@ -363,7 +369,11 @@ using ParsedQuicStack = rfl::Literal<"mvfst", "picoquic", "proxygen_qmux", "mvfs
 struct ParsedListenerEntry {
   rfl::Description<"UDP/QUIC transport config", ParsedUdpConfig> udp;
   rfl::Description<"TLS configuration", ParsedListenerTlsConfig> tls;
-  rfl::Description<"WebTransport endpoint path", std::string> endpoint;
+  rfl::Description<
+      "Deprecated and ignored: listeners accept WebTransport on every path, and services' match "
+      "rules route by path",
+      std::optional<std::string>>
+      endpoint;
   rfl::Description<
       "MOQT draft versions: any of 16, 18, 22 in server preference order (empty = default 16)",
       std::optional<std::vector<uint32_t>>>
@@ -498,6 +508,61 @@ struct ParsedClusterConfig {
       hop_id;
 };
 
+using ParsedFabricNodeType = rfl::Literal<"edge", "via", "stub">;
+
+struct ParsedFabricTlsConfig {
+  rfl::Description<"PEM certificate chain this node presents", std::string> cert_file;
+  rfl::Description<"Matching unencrypted PEM private key", std::string> key_file;
+};
+
+struct ParsedFabricPeerConfig {
+  rfl::
+      Description<"Peer hostname or IP. Brackets around an IPv6 address are optional.", std::string>
+          host;
+  rfl::Description<"Peer UDP port, 1-65535", uint16_t> port;
+  rfl::Description<
+      "Session metric used when it is greater than node_metric. Omit to use node_metric.",
+      std::optional<uint64_t>>
+      metric;
+};
+
+struct ParsedFabricConfig {
+  rfl::Description<
+      "Contact label. The numeric node id is the hash of this string. Defaults to relay_id.",
+      std::optional<std::string>>
+      node_id;
+  rfl::Description<
+      "Relay role: edge, via, or stub (default: edge)",
+      std::optional<ParsedFabricNodeType>>
+      node_type;
+  rfl::Description<
+      "Cost advertised for this node. Lower path sums are preferred (default: 100).",
+      std::optional<uint64_t>>
+      node_metric;
+  rfl::Description<"UDP port for inbound peering (default: 33434)", std::optional<uint16_t>>
+      listen_port;
+  rfl::Description<
+      "Peers dialed when the process starts",
+      std::optional<std::vector<ParsedFabricPeerConfig>>>
+      peers;
+  rfl::Description<"Certificate and key this node presents", ParsedFabricTlsConfig> tls;
+  rfl::Description<
+      "TTL in milliseconds attached when a subgroup stream finishes (default: 5000)",
+      std::optional<uint32_t>>
+      object_ttl_ms;
+  rfl::Description<
+      "How often a disconnected outbound peer is dialed again, from 2000 to 10000 "
+      "(default: 5000).",
+      std::optional<uint64_t>>
+      check_interval_ms;
+  rfl::Description<
+      "Accepted by moq-fabric and not read by the current library (default: 5000)",
+      std::optional<uint32_t>>
+      init_queue_size;
+  rfl::Description<"Log extra subscriber-node-set detail (default: false)", std::optional<bool>>
+      debug;
+};
+
 struct ParsedUpstreamConfig {
   rfl::Description<"Upstream MoQ server URL (moqt://host:port/path)", std::string> url;
   rfl::Description<"TLS configuration for upstream connection", ParsedUpstreamTlsConfig> tls;
@@ -517,6 +582,11 @@ struct ParsedAuthConfig {
   struct HmacKey {
     rfl::Description<"Key identifier embedded in the token envelope", std::string> id;
     rfl::Description<"Shared HMAC secret for this key id", std::string> secret;
+  };
+  struct Es256Key {
+    rfl::Description<"Key identifier embedded in the token envelope", std::string> id;
+    rfl::Description<"PEM P-256 public key file used for ES256 verification", std::string>
+        public_key_file;
   };
 
   // A statically-granted scope applied to every request on this service,
@@ -562,7 +632,7 @@ struct ParsedAuthConfig {
     using TrackMatch = rfl::Variant<ExactTrack, PrefixTrack, SuffixTrack, ContainsTrack>;
 
     rfl::Description<
-        "CAT4MOQ action names this scope grants without any token; client_setup/server_setup are "
+        "C4M action names this scope grants without any token; setup/client_setup are "
         "rejected -- the anonymous claim never authorizes session setup",
         std::vector<std::string>>
         actions;
@@ -575,6 +645,8 @@ struct ParsedAuthConfig {
   rfl::Description<"Expected MOQT AUTHORIZATION_TOKEN token type", std::optional<uint64_t>>
       token_type;
   rfl::Description<"Accepted HMAC signing keys", std::optional<std::vector<HmacKey>>> hmac_keys;
+  rfl::Description<"Accepted ES256 public verification keys", std::optional<std::vector<Es256Key>>>
+      es256_keys;
   rfl::Description<
       "Require a valid setup token during CLIENT_SETUP (default: true)",
       std::optional<bool>>
@@ -584,9 +656,25 @@ struct ParsedAuthConfig {
       std::optional<bool>>
       allow_request_token_override;
   rfl::Description<
-      "Reject unsupported token claims instead of ignoring them (default: false)",
+      "Also reject informational CWT claims; unsupported restrictions are always rejected "
+      "(default: false)",
       std::optional<bool>>
       strict_claims;
+  rfl::Description<
+      "Smallest moqt-reval interval in seconds that tokens may request. Tokens at or above it are "
+      "honored by ending the affected action when the token expires; 0 rejects every token "
+      "carrying a nonzero moqt-reval (default: 10)",
+      std::optional<uint32_t>>
+      min_revalidation_interval_seconds;
+  rfl::Description<
+      "CWT audience values this relay accepts. When set, tokens must carry a matching aud claim; "
+      "when omitted, tokens carrying aud are rejected",
+      std::optional<std::vector<std::string>>>
+      audiences;
+  rfl::Description<
+      "CWT issuer values this relay accepts. When set, tokens must carry a matching iss claim",
+      std::optional<std::vector<std::string>>>
+      issuers;
   rfl::Description<
       "Anonymous (no-token) access grants applied to every request on this service, in "
       "addition to any verified setup/request token grants (default: none)",
@@ -678,6 +766,17 @@ struct ParsedServiceConfig {
     rfl::Description<"Path matcher", PathMatch> path;
   };
 
+  struct ActiveTrack {
+    rfl::Description<
+        "Namespace match; omit to match any namespace",
+        std::optional<ParsedAuthConfig::AnonymousScope::NamespaceMatch>>
+        namespace_match;
+    rfl::Description<
+        "Track match; omit to match any track",
+        std::optional<ParsedAuthConfig::AnonymousScope::TrackMatch>>
+        track_match;
+  };
+
   rfl::Description<"Match rules for routing", std::vector<MatchRule>> match;
   rfl::Description<
       "Names of the listeners this service is available on (absent = all listeners)",
@@ -709,6 +808,10 @@ struct ParsedServiceConfig {
       "Access log settings; sample overrides service_defaults key by key, sinks replaces its list",
       std::optional<ParsedAccessLogServiceConfig>>
       access_log;
+  rfl::Description<
+      "Tracks kept unpaused upstream until their publisher ends them (default: none)",
+      std::optional<std::vector<ActiveTrack>>>
+      active_tracks;
 };
 
 struct ParsedListenerDefaultsConfig {
@@ -780,9 +883,23 @@ struct ParsedAccessLogFormatConfig {
       event;
 };
 
+struct ParsedAccessLogOtlpConfig {
+  rfl::Description<"OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs", std::string>
+      endpoint;
+  rfl::Description<"Request timeout in ms (default 5000)", std::optional<uint32_t>> timeout_ms;
+  rfl::Description<
+      "Variables to send as attributes (default: every variable that applies)",
+      std::optional<std::vector<std::string>>>
+      fields;
+};
+
 struct ParsedAccessLogSinkConfig {
   rfl::Description<"Sink name, unique across access log sinks", std::string> name;
   rfl::Description<"Output file; \"-\" writes to stdout", std::optional<std::string>> file;
+  rfl::Description<
+      "Export to an OpenTelemetry collector over OTLP/HTTP",
+      std::optional<ParsedAccessLogOtlpConfig>>
+      otlp;
   rfl::Description<"Write batching", std::optional<ParsedAccessLogBatchConfig>> batch;
   rfl::Description<
       "Line templates (default: one per class)",
@@ -844,7 +961,16 @@ struct ParsedConfig {
       std::optional<bool>>
       mvfst_bpf_steering;
   rfl::Description<"Logging configuration", std::optional<ParsedLoggingConfig>> logging;
-  rfl::Description<"MoQ Cluster settings", std::optional<ParsedClusterConfig>> cluster;
+  rfl::Description<
+      "MoQ Cluster settings. MoQ Cluster is on unless fabric is set. Cannot be combined with "
+      "fabric.",
+      std::optional<ParsedClusterConfig>>
+      cluster;
+  rfl::Description<
+      "moq-fabric settings. Setting this block uses moq-fabric instead of MoQ Cluster. Cannot "
+      "be combined with cluster or with service upstreams.",
+      std::optional<ParsedFabricConfig>>
+      fabric;
 };
 
 } // namespace openmoq::moqx::config
