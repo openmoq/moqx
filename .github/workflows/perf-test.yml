@@ -69,12 +69,13 @@ on:
           - picoquic
         default: both
       mvfst_cc:
-        description: 'mvfst congestion control override (native preserves bbr2)'
+        description: 'mvfst congestion control override (native is bbr3)'
         type: choice
         options:
           - native
           - bbr
           - bbr2
+          - bbr3
         default: native
       compare:
         description: 'compare against the published nightly baseline and render a report'
@@ -234,8 +235,8 @@ jobs:
           esac
 
           case "$MVFST_CC" in
-            native|bbr|bbr2) ;;
-            *) echo "ERROR: mvfst_cc must be native, bbr, or bbr2" >&2; exit 1 ;;
+            native|bbr|bbr2|bbr3) ;;
+            *) echo "ERROR: mvfst_cc must be native, bbr, bbr2, or bbr3" >&2; exit 1 ;;
           esac
 
           [[ -n "$TARGET_CPU_PCT" ]] || TARGET_CPU_PCT=300

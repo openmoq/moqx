@@ -145,9 +145,9 @@ hand gets the defaults; to match what we benchmark, start from
 | `mvfst.max_conn_packets_sent_per_loop` | 48 | 16 |
 | `mvfst.max_server_recv_packets_per_loop` | 64 | 256 |
 | `mvfst.udp_socket_buffer_bytes` | 0 (1 MB) | `net.core.wmem_max` |
-| `quic.cc_algo` | `bbr` | `moqx-run.sh`: `bbr`; Docker: `bbr2` on mvfst, `bbr` on picoquic |
+| `quic.cc_algo` | `bbr` | `moqx-run.sh`: `bbr`; Docker: `bbr3` on mvfst, `bbr` on picoquic |
 
-The perf harness also passes `--no-cache --ignore-path-mtu` and uses `bbr2` on
+The perf harness also passes `--no-cache --ignore-path-mtu` and uses `bbr3` on
 mvfst. PGO training passes `--cache --ignore-path-mtu`. Field reference:
 [config.md: Threading](/docs/config.md#threading) and
 [config.md: mvfst Settings](/docs/config.md#mvfst-settings).

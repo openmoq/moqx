@@ -1,0 +1,1 @@
+- Docker image: the mvfst listener defaults to `bbr3` congestion control instead of `bbr2`. Set `MOQX_CC=bbr2` to keep the previous default.

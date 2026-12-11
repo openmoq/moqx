@@ -44,7 +44,7 @@ on:
           - "DBG3"
           - "DBG4"
       cc_mvfst:
-        description: "mvfst congestion control (default bbr2)"
+        description: "mvfst congestion control (default bbr3)"
         required: false
         default: "default"
         type: choice
@@ -53,6 +53,7 @@ on:
           - "bbr"
           - "bbr2"
           - "bbr2modular"
+          - "bbr3"
           - "copa"
           - "cubic"
           - "newreno"
