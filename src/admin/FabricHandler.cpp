@@ -11,6 +11,8 @@
 #include <utility>
 
 #include <folly/CancellationToken.h>
+#include <folly/Range.h>
+#include <folly/String.h>
 #include <folly/coro/Task.h>
 #include <folly/coro/WithCancellation.h>
 #include <folly/io/IOBuf.h>
@@ -48,15 +50,7 @@ bool contentTypeIsJson(const proxygen::HTTPMessage& req) {
   if (!req.getHeaders().exists("Content-Type")) {
     return true;
   }
-  auto type = req.getHeaders().getSingleOrEmpty("Content-Type");
-  auto semi = type.find(';');
-  if (semi != std::string::npos) {
-    type = type.substr(0, semi);
-  }
-  while (!type.empty() && type.back() == ' ') {
-    type.pop_back();
-  }
-  return type == "application/json";
+  return isJsonMediaType(req.getHeaders().getSingleOrEmpty("Content-Type"));
 }
 
 std::string readBody(const folly::IOBuf* body, bool& tooLarge) {
@@ -172,6 +166,13 @@ void logCommand(std::string_view action, const fabric::PeerCommandResult& result
 
 } // namespace
 
+bool isJsonMediaType(std::string_view contentType) {
+  folly::StringPiece type(contentType);
+  type = type.subpiece(0, type.find(';'));
+  // Media types are case-insensitive (RFC 9110, section 8.3.1).
+  return folly::trimWhitespace(type).equals("application/json", folly::AsciiCaseInsensitive());
+}
+
 void registerFabricRoutes(
     AdminServer& adminServer,
     bool fabric,
@@ -185,7 +186,7 @@ void registerFabricRoutes(
           auto /*req*/,
           auto /*body*/,
           auto* downstream,
-          auto /*cancelToken*/,
+          folly::CancellationToken cancelToken,
           const auto& /*egress*/
       ) {
         if (!fabric) {
@@ -201,12 +202,25 @@ void registerFabricRoutes(
           sendError(downstream, 503, "moq-fabric is not running");
           return;
         }
-        auto status = ctx->fabricStatus();
-        if (!status) {
-          sendError(downstream, 503, "moq-fabric is not running");
-          return;
-        }
-        sendJson(downstream, 200, fabric::fabricStatusJson(*status));
+        folly::coro::co_withCancellation(
+            cancelToken,
+            folly::coro::co_withExecutor(
+                folly::EventBaseManager::get()->getEventBase(),
+                [](auto locked, proxygen::ResponseHandler* ds, folly::CancellationToken token)
+                    -> folly::coro::Task<void> {
+                  auto status = co_await locked->fabricStatus();
+                  if (token.isCancellationRequested()) {
+                    co_return;
+                  }
+                  if (!status) {
+                    sendError(ds, 503, "moq-fabric is not running");
+                    co_return;
+                  }
+                  sendJson(ds, 200, fabric::fabricStatusJson(*status));
+                }(std::move(ctx), downstream, cancelToken)
+            )
+        )
+            .start();
       }
   );
 
