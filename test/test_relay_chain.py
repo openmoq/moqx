@@ -54,7 +54,7 @@ def run(h):
     # A carries two sessions here: the downstream peer B, and the publisher.
     # B carries none: a relay counts inbound sessions, and B's link to A is its
     # own outbound upstream. (The pyramid test pins the same rule on D.)
-    h.expect_metric("A", "moqActiveSessions", "ge", 2)
+    h.expect_metric("A", "moqActiveSessions", "ge", 1 + h.peer_sessions(1))
     h.expect_metric("B", "moqActiveSessions", "eq", 0)
 
     # ── Direction 2: publisher → B, subscriber via A ───────────────────────────
@@ -76,22 +76,24 @@ def run(h):
     # pub from direction 1 is still publishing NAMESPACE on A.
     # --jrfetch --join_start=1 fetches one group back while subscribing forward,
     # exercising both fetch and subscribe forwarding through the chain.
-    h.case("Direction 3: joining fetch via B")
+    # moq-fabric does not carry FETCH yet (Quicr/moq-fabric#31).
+    if not h.fabric:
+        h.case("Direction 3: joining fetch via B")
 
-    sub3 = h.actor(
-        "sub3",
-        "subscriber",
-        relay="B",
-        ns=NAMESPACE,
-        track="date",
-        flags="--jrfetch --join_start=1",
-        timeout=TIMEOUT,
-    )
+        sub3 = h.actor(
+            "sub3",
+            "subscriber",
+            relay="B",
+            ns=NAMESPACE,
+            track="date",
+            flags="--jrfetch --join_start=1",
+            timeout=TIMEOUT,
+        )
 
-    sub3.run()
+        sub3.run()
 
-    h.expect_received(sub3)
-    h.expect_no_errors(sub3)
+        h.expect_received(sub3)
+        h.expect_no_errors(sub3)
 
     pub.stop()
 
