@@ -184,120 +184,92 @@ protected:
     return config;
   }
 
+  // Connects a subscriber node to a publishing core, arms the core after both sides see the
+  // session, announces ftn_ from the core, and subscribes the subscriber to it.
+  void start() {
+    const uint16_t port = ephemeralUdpPort();
+    subscriber_ =
+        std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
+    subscriber_->SetDelegate(&recorder_);
+    auto config = makeConfig("publisher", ephemeralUdpPort());
+    config.peers = {{"127.0.0.1", port, std::nullopt}};
+    core_ = std::make_shared<FabricCore>(config);
+    ASSERT_TRUE(waitFor([&] { return connected(*core_) && connected(*subscriber_); }));
+    core_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase()));
+    core_->arm();
+
+    onWorker([&] { core_->announceTrack(ftn_); });
+    moq::fabric::TrackName name;
+    name.name_space = {{'n', 's'}};
+    name.name = {'t', 'r', 'a', 'c', 'k'};
+    moq::fabric::SubscribeParams params;
+    params.priority = moxygen::kDefaultPriority;
+    params.forward = 1;
+    subscriber_->Subscribe(name, params);
+  }
+
+  void stop() {
+    core_->disarm();
+    onWorker([] {});
+    subscriber_->SetDelegate(nullptr);
+    // The listener closes first: moq-fabric 0.1.3 leaks an accepted session that
+    // its peer closes.
+    subscriber_.reset();
+  }
+
+  // The core runs on its worker, as it does on a relay's I/O thread.
+  void onWorker(folly::Function<void()> fn) {
+    worker_.getEventBase()->runInEventBaseThreadAndWait(std::move(fn));
+  }
+
+  // On the worker.
+  void
+  send(const moxygen::FullTrackName& track, uint64_t group, uint64_t id, size_t bytes, bool last) {
+    FabricObject object;
+    object.group = group;
+    object.objectId = id;
+    object.priority = moxygen::kDefaultPriority;
+    object.lastInGroup = last;
+    object.payload.assign(bytes, 1);
+    core_->sendObject(track, std::move(object));
+  }
+
+  // Objects sent before the subscribe arrives are not delivered, so this sends
+  // three-object groups until one gets through. Returns the next unused group.
+  uint64_t sendUntilDelivered() {
+    uint64_t group = 0;
+    EXPECT_TRUE(waitFor([&] {
+      onWorker([&] {
+        for (uint64_t id = 0; id < 3; ++id) {
+          send(ftn_, group, id, 3, id == 2);
+        }
+      });
+      ++group;
+      return recorder_.undecodable() || recorder_.hasGroup({0, 1, 2});
+    }));
+    return group;
+  }
+
   fs::path dir_;
+  const moxygen::FullTrackName ftn_{moxygen::TrackNamespace{{"ns"}}, "track"};
+  StreamRecorder recorder_;
+  std::unique_ptr<moq::fabric::PeerManager> subscriber_;
+  // Declared before the core so it outlives the core's queued tasks.
+  folly::ScopedEventBaseThread worker_{"fabric-worker"};
+  std::shared_ptr<FabricCore> core_;
 };
 
 TEST_F(FabricSessionTest, SessionUpBeforeArmKeepsOneHeaderPerSubgroup) {
-  const uint16_t port = ephemeralUdpPort();
-  StreamRecorder recorder;
-  auto subscriber =
-      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
-  subscriber->SetDelegate(&recorder);
-
-  // The core runs on its worker, as it does on a relay's I/O thread. Declared
-  // first so it outlives the core's queued tasks.
-  folly::ScopedEventBaseThread workerThread("fabric-worker");
-  auto onWorker = [&](folly::Function<void()> fn) {
-    workerThread.getEventBase()->runInEventBaseThreadAndWait(std::move(fn));
-  };
-  auto config = makeConfig("publisher", ephemeralUdpPort());
-  config.peers = {{"127.0.0.1", port, std::nullopt}};
-  auto core = std::make_shared<FabricCore>(config);
-  ASSERT_TRUE(waitFor([&] { return connected(*core) && connected(*subscriber); }));
-
-  core->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(workerThread.getEventBase()));
-  core->arm();
-
-  const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"ns"}}, "track"};
-  onWorker([&] { core->announceTrack(ftn); });
-  moq::fabric::TrackName name;
-  name.name_space = {{'n', 's'}};
-  name.name = {'t', 'r', 'a', 'c', 'k'};
-  moq::fabric::SubscribeParams params;
-  params.priority = moxygen::kDefaultPriority;
-  params.forward = 1;
-  subscriber->Subscribe(name, params);
-
-  // Objects sent before the subscribe arrives are not delivered, so keep
-  // sending groups until one gets through.
-  uint64_t group = 0;
-  EXPECT_TRUE(waitFor([&] {
-    onWorker([&] {
-      for (uint64_t id = 0; id < 3; ++id) {
-        FabricObject object;
-        object.group = group;
-        object.objectId = id;
-        object.priority = moxygen::kDefaultPriority;
-        object.lastInGroup = id == 2;
-        object.payload = {1, 2, 3};
-        core->sendObject(ftn, std::move(object));
-      }
-    });
-    ++group;
-    return recorder.undecodable() || recorder.hasGroup({0, 1, 2});
-  }));
-  EXPECT_FALSE(recorder.undecodable());
-
-  core->disarm();
-  onWorker([] {});
-  subscriber->SetDelegate(nullptr);
-  // The listener closes first: moq-fabric 0.1.3 leaks an accepted session that
-  // its peer closes.
-  subscriber.reset();
+  ASSERT_NO_FATAL_FAILURE(start());
+  sendUntilDelivered();
+  EXPECT_FALSE(recorder_.undecodable());
+  stop();
 }
 
 // A subgroup whose object overflowed the call queue resumes on a new stream.
 TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
-  const uint16_t port = ephemeralUdpPort();
-  StreamRecorder recorder;
-  auto subscriber =
-      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
-  subscriber->SetDelegate(&recorder);
-  folly::ScopedEventBaseThread workerThread("fabric-worker");
-  auto onWorker = [&](folly::Function<void()> fn) {
-    workerThread.getEventBase()->runInEventBaseThreadAndWait(std::move(fn));
-  };
-  auto config = makeConfig("publisher", ephemeralUdpPort());
-  config.peers = {{"127.0.0.1", port, std::nullopt}};
-  auto core = std::make_shared<FabricCore>(config);
-  ASSERT_TRUE(waitFor([&] { return connected(*core) && connected(*subscriber); }));
-  core->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(workerThread.getEventBase()));
-  core->arm();
-
-  const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"ns"}}, "track"};
-  onWorker([&] { core->announceTrack(ftn); });
-  moq::fabric::TrackName name;
-  name.name_space = {{'n', 's'}};
-  name.name = {'t', 'r', 'a', 'c', 'k'};
-  moq::fabric::SubscribeParams params;
-  params.priority = moxygen::kDefaultPriority;
-  params.forward = 1;
-  subscriber->Subscribe(name, params);
-
-  auto sendOn =
-      [&](const moxygen::FullTrackName& track, uint64_t group, uint64_t id, size_t bytes, bool last
-      ) {
-        FabricObject object;
-        object.group = group;
-        object.objectId = id;
-        object.priority = moxygen::kDefaultPriority;
-        object.lastInGroup = last;
-        object.payload.assign(bytes, 1);
-        core->sendObject(track, std::move(object));
-      };
-  auto send = [&](uint64_t group, uint64_t id, size_t bytes, bool last) {
-    sendOn(ftn, group, id, bytes, last);
-  };
-  uint64_t group = 0;
-  ASSERT_TRUE(waitFor([&] {
-    onWorker([&] {
-      for (uint64_t id = 0; id < 3; ++id) {
-        send(group, id, 3, id == 2);
-      }
-    });
-    ++group;
-    return recorder.hasGroup({0, 1, 2});
-  }));
+  ASSERT_NO_FATAL_FAILURE(start());
+  const uint64_t group = sendUntilDelivered();
 
   // A subscribe saves moq-fabric's sequence file through this temporary file. As a FIFO
   // it holds the call thread until it is read. Seven 1 MiB objects on a track that has
@@ -306,23 +278,19 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
   const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
   onWorker([&] {
-    core->announceTrack(filler);
-    core->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
-    send(group, 0, 3, false);
+    core_->announceTrack(filler);
+    core_->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
+    send(ftn_, group, 0, 3, false);
     for (uint64_t id = 0; id < 7; ++id) {
-      sendOn(filler, 0, id, 1u << 20, id == 6);
+      send(filler, 0, id, 1u << 20, id == 6);
     }
-    send(group, 1, 1u << 20, false);
-    send(group, 2, 3, true);
+    send(ftn_, group, 1, 1u << 20, false);
+    send(ftn_, group, 2, 3, true);
   });
   std::ifstream(fifo).ignore(std::numeric_limits<std::streamsize>::max());
-  EXPECT_TRUE(waitFor([&] { return recorder.hasStreamStartingAt(group, 2); }));
-  EXPECT_FALSE(recorder.undecodable());
-
-  core->disarm();
-  onWorker([] {});
-  subscriber->SetDelegate(nullptr);
-  subscriber.reset();
+  EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 2); }));
+  EXPECT_FALSE(recorder_.undecodable());
+  stop();
 }
 
 } // namespace
