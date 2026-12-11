@@ -582,6 +582,7 @@ void FabricParticipant::releaseState() {
   tracks_.clear();
   auto streams = std::move(ingressStreams_);
   ingressStreams_.clear();
+  subgroupStreams_.clear();
   // An open subgroup consumer holds itself until it is closed, and through the
   // relay's forwarder it holds the relay. Dropping the reference leaks both.
   for (auto& [_, stream] : streams) {
@@ -836,6 +837,15 @@ void FabricParticipant::endInjectedPublish(const moxygen::FullTrackName& ftn, st
   }
 }
 
+FabricParticipant::IngressMap::iterator FabricParticipant::eraseIngress(IngressMap::iterator it) {
+  const auto& stream = it->second;
+  auto newest = subgroupStreams_.find(SubgroupKey{stream.ftn, stream.group, stream.subgroup});
+  if (newest != subgroupStreams_.end() && newest->second == it->first) {
+    subgroupStreams_.erase(newest);
+  }
+  return ingressStreams_.erase(it);
+}
+
 void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
   std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> open;
   for (auto it = ingressStreams_.begin(); it != ingressStreams_.end();) {
@@ -846,7 +856,7 @@ void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ft
     if (it->second.consumer) {
       open.push_back(std::move(it->second.consumer));
     }
-    it = ingressStreams_.erase(it);
+    it = eraseIngress(it);
   }
   for (const auto& subgroup : open) {
     subgroup->reset(moxygen::ResetStreamErrorCode::CANCELLED);
@@ -1283,7 +1293,7 @@ void FabricParticipant::acceptEvent(
     uint64_t streamId,
     const FabricStreamReader::Event& event
 ) {
-  const std::pair key{sessionId, streamId};
+  const StreamKey key{sessionId, streamId};
   if (event.kind == FabricStreamReader::Event::Kind::End) {
     finishIngress(ftn, sessionId, streamId, false);
     return;
@@ -1293,17 +1303,15 @@ void FabricParticipant::acceptEvent(
     finishIngress(ftn, sessionId, streamId, true);
     // This header supersedes an older stream for the same subgroup. That stream's subgroup is
     // reset before the new one begins, and its later data is ignored.
-    for (auto it = ingressStreams_.begin(); it != ingressStreams_.end();) {
-      auto& old = it->second;
-      if (old.ftn != ftn || old.group != event.object.group ||
-          old.subgroup != event.object.subgroup) {
-        ++it;
-        continue;
+    SubgroupKey subgroupKey{ftn, event.object.group, event.object.subgroup};
+    if (auto newest = subgroupStreams_.find(subgroupKey); newest != subgroupStreams_.end()) {
+      if (auto old = ingressStreams_.find(newest->second); old != ingressStreams_.end()) {
+        auto consumer = std::move(old->second.consumer);
+        eraseIngress(old);
+        if (consumer) {
+          consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+        }
       }
-      if (old.consumer) {
-        old.consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
-      }
-      it = ingressStreams_.erase(it);
     }
     IngressStream stream;
     stream.ftn = ftn;
@@ -1316,6 +1324,7 @@ void FabricParticipant::acceptEvent(
     stream.options.beginsWithFirstObject = event.options.beginsWithFirstObject;
     openIngressSubgroup(stream);
     ingressStreams_[key] = std::move(stream);
+    subgroupStreams_.insert_or_assign(std::move(subgroupKey), key);
     return;
   }
 
@@ -1350,7 +1359,9 @@ void FabricParticipant::acceptEvent(
     }
   }
   if (last) {
-    ingressStreams_.erase(key);
+    if (auto it = ingressStreams_.find(key); it != ingressStreams_.end()) {
+      eraseIngress(it);
+    }
   }
 }
 
@@ -1398,7 +1409,7 @@ void FabricParticipant::finishIngress(
     return;
   }
   auto subgroup = std::move(it->second.consumer);
-  ingressStreams_.erase(it);
+  eraseIngress(it);
   if (!subgroup) {
     return;
   }
