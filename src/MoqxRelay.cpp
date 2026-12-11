@@ -27,11 +27,11 @@
 #include <moxygen/FillFetch.h>
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
+#include <moxygen/MoQVersions.h>
+#include <thread>
 
 #include "SafeTrackName.h"
 #include "relay/SessionConfined.h"
-#include <moxygen/MoQVersions.h>
-#include <thread>
 
 namespace {
 constexpr uint8_t kDefaultUpstreamPriority = 128;

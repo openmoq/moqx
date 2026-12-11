@@ -14,9 +14,11 @@
 #include <gmock/gmock.h>
 
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace openmoq::moqx::test {
 
@@ -186,8 +188,6 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
   removeSession(second);
 }
 
-// The replacement publish is delivered before the old publishDone. The old done
-// must not withdraw the announcement the replacement is still using.
 // A replaced publication's late objects and done do not reach moq-fabric under the
 // replacement's name.
 TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
@@ -198,9 +198,7 @@ TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
     PublishRequest pub;
     pub.fullTrackName = kTestTrackName;
     pub.requestID = id;
-    auto result = peering->publish(pub, createMockSubscriptionHandle());
-    EXPECT_TRUE(result.hasValue());
-    return result->consumer;
+    return peering->publish(pub, createMockSubscriptionHandle());
   };
   auto objectOn = [](const std::shared_ptr<TrackConsumer>& consumer, uint64_t id) {
     auto subgroup = consumer->beginSubgroup(0, 0, kDefaultPriority);
@@ -208,11 +206,15 @@ TEST_P(MoQRelayTest, FabricReplacedPublishCallbacksAreIgnored) {
     EXPECT_TRUE(subgroup.value()->object(id, folly::IOBuf::copyBuffer("x")).hasValue());
   };
   auto first = publish(RequestID(1));
+  ASSERT_TRUE(first.hasValue());
   auto second = publish(RequestID(2));
+  ASSERT_TRUE(second.hasValue());
 
-  objectOn(first, 1);
-  first->publishDone(PublishDone{RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "old"});
-  objectOn(second, 2);
+  objectOn(first->consumer, 1);
+  first->consumer->publishDone(
+      PublishDone{RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "old"}
+  );
+  objectOn(second->consumer, 2);
   std::lock_guard<std::mutex> lock(announcer->mu);
   ASSERT_EQ(announcer->sent.size(), 1u);
   EXPECT_EQ(announcer->sent[0].object.objectId, 2u);
@@ -228,17 +230,17 @@ TEST_P(MoQRelayTest, FabricReplacementResetsOpenSubgroups) {
     PublishRequest pub;
     pub.fullTrackName = kTestTrackName;
     pub.requestID = id;
-    auto result = peering->publish(pub, createMockSubscriptionHandle());
-    EXPECT_TRUE(result.hasValue());
-    return result->consumer;
+    return peering->publish(pub, createMockSubscriptionHandle());
   };
   auto first = publish(RequestID(1));
-  auto open = first->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(first.hasValue());
+  auto open = first->consumer->beginSubgroup(0, 0, kDefaultPriority);
   ASSERT_TRUE(open.hasValue());
   EXPECT_TRUE(open.value()->object(1, folly::IOBuf::copyBuffer("x")).hasValue());
 
   auto second = publish(RequestID(2));
-  auto reopened = second->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(second.hasValue());
+  auto reopened = second->consumer->beginSubgroup(0, 0, kDefaultPriority);
   ASSERT_TRUE(reopened.hasValue());
   EXPECT_TRUE(reopened.value()->object(2, folly::IOBuf::copyBuffer("y")).hasValue());
 
@@ -412,35 +414,42 @@ TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
   auto consumer = createMockConsumer();
   int begins = 0;
+  std::vector<std::string> payloads;
   ON_CALL(*consumer, beginSubgroup(_, _, _, _)).WillByDefault([&](auto, auto, auto, auto) {
     ++begins;
     auto subgroup = createMockSubgroupConsumer();
-    ON_CALL(*subgroup, object(_, _, _, _))
-        .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+    ON_CALL(*subgroup, object(_, _, _, _)).WillByDefault([&](auto, Payload payload, auto, auto) {
+      payloads.push_back(payload ? payload->moveToFbString().toStdString() : "");
+      return folly::makeExpected<MoQPublishError>(folly::unit);
+    });
     return folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(subgroup)
     );
   });
   auto handle =
       folly::coro::blockingWait(peering->subscribe(makeSubscribeRequest(RequestID(1)), consumer));
   ASSERT_TRUE(handle.hasValue());
-  // Each stream stays open: a subgroup header and one object, without FIN.
-  auto openStream = [&](uint64_t streamId) {
+  // Two streams carry subgroup (3, 1). Each stays open without FIN.
+  struct Stream {
+    FabricSubgroupWriter writer{1, moxygen::kVersionDraft18};
+    FabricStreamReader reader{moxygen::kVersionDraft18};
+  };
+  std::map<uint64_t, Stream> streams;
+  auto send = [&](uint64_t streamId, uint64_t objectId, const std::string& payload) {
+    auto& stream = streams[streamId];
     FabricObject object;
     object.group = 3;
     object.subgroup = 1;
-    object.objectId = 1;
-    object.payload = {'x'};
-    FabricSubgroupWriter writer(1, moxygen::kVersionDraft18);
-    auto encoded = writer.write(object, true);
+    object.objectId = objectId;
+    object.payload.assign(payload.begin(), payload.end());
+    auto encoded = stream.writer.write(object, objectId == 1);
     ASSERT_TRUE(encoded.has_value());
-    FabricStreamReader reader(moxygen::kVersionDraft18);
-    ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), false));
-    for (const auto& event : reader.take()) {
+    ASSERT_TRUE(stream.reader.ingest(encoded->data(), encoded->size(), false));
+    for (const auto& event : stream.reader.take()) {
       peering->acceptEvent(kTestTrackName, 1, streamId, event);
     }
   };
-  openStream(11);
-  openStream(12);
+  send(11, 1, "old");
+  send(12, 1, "new");
   ASSERT_EQ(begins, 2);
 
   auto update = [&](bool forward) {
@@ -453,6 +462,11 @@ TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
   begins = 0;
   update(true);
   EXPECT_EQ(begins, 1);
+  // Only the newer stream delivers after the resume.
+  payloads.clear();
+  send(11, 2, "old");
+  send(12, 2, "new");
+  EXPECT_EQ(payloads, std::vector<std::string>{"new"});
 
   // After the newer stream ends, the older one stays retired.
   FabricStreamReader::Event end;
