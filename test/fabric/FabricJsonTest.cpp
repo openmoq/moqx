@@ -5,6 +5,7 @@
  */
 
 #include "fabric/FabricJson.h"
+#include "admin/FabricHandler.h"
 
 #include <cstdint>
 #include <limits>
@@ -105,6 +106,15 @@ TEST(FabricJson, ErrorIsAnObject) {
   const auto parsed =
       folly::parseJson(fabricErrorJson("peer host contains a character that is not allowed"));
   EXPECT_THAT(parsed["error"].asString(), HasSubstr("not allowed"));
+}
+
+TEST(FabricJson, JsonMediaTypeIgnoresCaseAndParameters) {
+  EXPECT_TRUE(admin::isJsonMediaType("application/json"));
+  EXPECT_TRUE(admin::isJsonMediaType("Application/JSON"));
+  EXPECT_TRUE(admin::isJsonMediaType(" application/json ; charset=utf-8"));
+  EXPECT_FALSE(admin::isJsonMediaType("text/plain"));
+  EXPECT_FALSE(admin::isJsonMediaType("application/jsonx"));
+  EXPECT_FALSE(admin::isJsonMediaType(""));
 }
 
 } // namespace

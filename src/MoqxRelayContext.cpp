@@ -66,11 +66,11 @@ MoqxRelayContext::~MoqxRelayContext() {
   }
 }
 
-std::optional<fabric::FabricStatus> MoqxRelayContext::fabricStatus() const {
+folly::coro::Task<std::optional<fabric::FabricStatus>> MoqxRelayContext::fabricStatus() const {
   if (!fabric_) {
-    return std::nullopt;
+    co_return std::nullopt;
   }
-  return fabric_->status();
+  co_return co_await fabric_->status();
 }
 
 folly::coro::Task<PeerAdminResult> MoqxRelayContext::executePeerAdminOp(PeerAdminOp op) {
@@ -82,7 +82,7 @@ folly::coro::Task<PeerAdminResult> MoqxRelayContext::executePeerAdminOp(PeerAdmi
         .message = "peering method is cluster"
     };
   }
-  co_return fabric_->execute(std::move(op));
+  co_return co_await fabric_->execute(std::move(op));
 }
 
 std::vector<std::shared_ptr<MoQExtension>> MoqxRelayContext::makeServerExtensions() const {
@@ -730,7 +730,7 @@ folly::coro::Task<void> MoqxRelayContext::dumpState(RelayContextVisitor& visitor
   }
   visitor.onRelayBegin(relayID_, activeSessions);
   if (fabric_) {
-    visitor.onFabric(fabricStatus());
+    visitor.onFabric(co_await fabricStatus());
   } else {
     visitor.onClusterPeering(cluster_.has_value(), getRelayHopID());
   }
