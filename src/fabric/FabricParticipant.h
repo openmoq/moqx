@@ -114,13 +114,15 @@ private:
     std::shared_ptr<PublishNamespaceHandle> publishHandle;
     // To moq-fabric. A namespace subscription's announce outlives the local tracks under it.
     enum class AnnounceState { None, ForTrack, ForSubscription } announce{AnnounceState::None};
+    // Local tracks under this namespace that are announced to moq-fabric.
+    uint32_t announcedTracks{0};
     // namespaceDoneMsg withdraws one worker turn later, unless a replacement
     // publisher's namespaceMsg arrives first.
     bool donePending{false};
 
     bool idle() const {
       return peerSources == 0 && publish == PublishState::None && announce == AnnounceState::None &&
-             !donePending;
+             announcedTracks == 0 && !donePending;
     }
   };
 

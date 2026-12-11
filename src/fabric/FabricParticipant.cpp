@@ -595,10 +595,10 @@ void FabricParticipant::releaseState() {
     }
   }
   if (auto relay = relay_.lock()) {
-    // A detach from a running relay ends each injected track, as a peer withdraw does.
-    // During ~MoqxRelay the lock fails, and the relay's teardown drops them instead.
+    // A detach from a running relay ends each injected track, as a peer withdraw does, and each
+    // subscribe routed here. During ~MoqxRelay the lock fails, and the relay's teardown drops them.
     for (auto& [_, track] : tracks) {
-      if (track.injectedPublish && track.ingress) {
+      if (track.ingress) {
         track.ingress->publishDone(moxygen::PublishDone{
             moxygen::RequestID(0),
             moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
@@ -1061,6 +1061,8 @@ void FabricParticipant::egressDone(
   if (!track) {
     return;
   }
+  // Gap in SingleThread mode: a replaced local PUBLISH can end here before its replacement
+  // arrives, so peers see the track withdrawn and announced again.
   if (track->egressFromPublish) {
     onLocalTrackDone(ftn);
     return;
@@ -1158,13 +1160,12 @@ void FabricParticipant::onLocalTrackDone(const moxygen::FullTrackName& ftn) {
   if (auto announcer = this->announcer()) {
     announcer->withdrawTrack(ftn);
   }
-  for (const auto& [other, state] : tracks_) {
-    if (state.announced && other.trackNamespace == ftn.trackNamespace) {
-      return;
-    }
-  }
   auto* ns = findNamespace(ftn.trackNamespace);
-  if (ns && ns->announce == NamespaceState::AnnounceState::ForSubscription) {
+  if (ns && ns->announcedTracks > 0) {
+    --ns->announcedTracks;
+  }
+  if (ns &&
+      (ns->announcedTracks > 0 || ns->announce == NamespaceState::AnnounceState::ForSubscription)) {
     return;
   }
   withdrawAnnouncedNamespace(ftn.trackNamespace);
@@ -1198,6 +1199,8 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> FabricParticipant::subscr
     track.ingress = callback;
     track.injectedPublish = false;
     if (sub.forward) {
+      // reopenIngress opens remembered subgroups only on a pulled track.
+      pull(sub.fullTrackName);
       reopenIngress(sub.fullTrackName);
     } else {
       unpull(sub.fullTrackName);
@@ -1250,6 +1253,7 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   // peer that still keeps only the first announcement must keep the track so objects arrive.
   // A replacement is the same name, so the first announcement stays.
   if (!std::exchange(track.announced, true)) {
+    ++namespaces_[ftn.trackNamespace].announcedTracks;
     XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(ftn);
     if (auto announcer = this->announcer()) {
       announcer->announceTrack(ftn);
