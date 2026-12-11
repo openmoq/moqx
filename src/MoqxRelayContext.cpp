@@ -190,7 +190,6 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
   );
   std::unique_ptr<PeeringBackend> peering;
   if (fabric_) {
-    fabric_->addRelay(relay);
     peering = std::make_unique<FabricBackend>(relay, fabric_);
     relay->setPeering(peering.get());
   } else {

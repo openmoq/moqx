@@ -144,6 +144,10 @@ public:
     return anyStream([&](const Stream& s) { return s.ids == ids; });
   }
 
+  bool hasStream(uint64_t group, const std::vector<uint64_t>& ids) const {
+    return anyStream([&](const Stream& s) { return s.group == group && s.ids == ids; });
+  }
+
   bool received(uint64_t group, uint64_t objectId) const {
     return anyStream([&](const Stream& s) {
       return s.group == group && std::find(s.ids.begin(), s.ids.end(), objectId) != s.ids.end();
@@ -344,6 +348,46 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
   };
   EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 2); }));
   EXPECT_FALSE(recorder_.received(group, 1));
+  EXPECT_FALSE(recorder_.undecodable());
+  stop();
+}
+
+// A datagram that overflows the call queue leaves an open subgroup 0 stream of the same group
+// in place, so the subgroup continues on that stream.
+TEST_F(FabricSessionTest, DroppedDatagramKeepsOpenSubgroup) {
+  ASSERT_NO_FATAL_FAILURE(start());
+  const uint64_t group = sendUntilDelivered();
+
+  // As in SubgroupResumesAfterQueueDrop: the FIFO holds the call thread, and the filler
+  // objects fill most of the queue, so the datagram overflows it.
+  const auto fifo = dir_ / "publisher" / "subscribe-seq-publisher.tmp";
+  ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+  const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
+  onWorker([&] {
+    core_->announceTrack(filler);
+    core_->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
+    send(ftn_, group, 0, 3, false);
+    for (uint64_t id = 0; id < 7; ++id) {
+      send(filler, 0, id, 1u << 20, id == 6);
+    }
+    FabricObject datagram;
+    datagram.datagram = true;
+    datagram.group = group;
+    datagram.objectId = 9;
+    datagram.priority = moxygen::kDefaultPriority;
+    datagram.payload.assign(1u << 20, 1);
+    core_->sendObject(ftn_, std::move(datagram));
+  });
+  const int reader = ::open(fifo.c_str(), O_RDWR);
+  ASSERT_GE(reader, 0);
+  SCOPE_EXIT {
+    ::close(reader);
+  };
+  onWorker([&] {
+    send(ftn_, group, 1, 3, false);
+    send(ftn_, group, 2, 3, true);
+  });
+  EXPECT_TRUE(waitFor([&] { return recorder_.hasStream(group, {0, 1, 2}); }));
   EXPECT_FALSE(recorder_.undecodable());
   stop();
 }

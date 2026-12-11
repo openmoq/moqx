@@ -325,8 +325,8 @@ private:
   folly::ThreadLocal<std::shared_ptr<stats::MoQStatsCollector>> tlStatsCollector_;
   folly::ThreadLocal<std::shared_ptr<const ThreadServiceView>> tlServiceView_;
   folly::EventBase* workerEvb_{nullptr};
-  // Process-wide moq-fabric state. Null when the method is cluster.
-  // The destructor disarms it while the relays in services_ are still alive.
+  // Process-wide moq-fabric state. Null when the method is cluster. main shuts it down before
+  // the relays in services_ go, so the destructor's disarm() is for a context destroyed early.
   std::shared_ptr<FabricCore> fabric_;
   // Set at startup (installServiceViews, initThreadStatsCollectors) and read only by main when
   // adding services. Raw pointers: holding keep-alives would pin the I/O pool past
