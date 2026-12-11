@@ -582,7 +582,8 @@ folly::coro::Task<PeerAdminResult> FabricCore::execute(PeerAdminOp op) {
         .message = "metric is required"
     };
   }
-  auto ran = co_await runAsync<fabric::PeerCommandResult>(
+  // GCC 12 frees a captured string twice when this lambda is a temporary in the co_await.
+  auto call =
       [kind = op.kind, metric = op.metric, target = *parsed](moq::fabric::PeerManager& manager) {
         const auto& [host, port] = target;
         switch (kind) {
@@ -596,8 +597,8 @@ folly::coro::Task<PeerAdminResult> FabricCore::execute(PeerAdminOp op) {
           return toCommand(manager.SetPeerMetric(host, port, *metric));
         }
         folly::assume_unreachable();
-      }
-  );
+      };
+  auto ran = co_await runAsync<fabric::PeerCommandResult>(std::move(call));
   if (!ran) {
     co_return PeerAdminResult{
         .error = PeerAdminResult::Error::Invalid,
