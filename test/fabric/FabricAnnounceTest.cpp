@@ -277,6 +277,134 @@ TEST_P(MoQRelayTest, FabricLocalPublishAfterRejectedInjection) {
   exec_->drive();
 }
 
+// A subscriber that joins after the peer announces a track already pulled for a local
+// subscriber still receives objects.
+TEST_P(MoQRelayTest, FabricLaterSubscriberJoinsAPulledTrack) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onNamespace(kTestNamespace, false);
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] {
+      auto publisher = relay_->findNamespacePublisher(kTestNamespace);
+      published = publisher && *publisher == announcer->sessionId();
+    });
+    return published;
+  }));
+  // A consumer that accepts every subgroup and object, and records that a subgroup began.
+  auto accepting = [&](std::atomic<bool>& began) {
+    auto consumer = createMockConsumer();
+    ON_CALL(*consumer, beginSubgroup(_, _, _, _)).WillByDefault([&](auto, auto, auto, auto) {
+      began = true;
+      auto subgroup = createMockSubgroupConsumer();
+      ON_CALL(*subgroup, object(_, _, _, _))
+          .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+      return folly::makeExpected<MoQPublishError>(
+          std::static_pointer_cast<SubgroupConsumer>(subgroup)
+      );
+    });
+    return consumer;
+  };
+  std::atomic<bool> firstGot{false};
+  std::atomic<bool> got{false};
+  auto first = createMockSession();
+  ASSERT_NE(subscribeToTrack(first, kTestTrackName, accepting(firstGot), RequestID(1)), nullptr);
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->subscribed.size() == 1u;
+  }));
+  peering->onTrack(kTestTrackName, false);
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+
+  auto second = createMockSession();
+  ASSERT_NE(subscribeToTrack(second, kTestTrackName, accepting(got), RequestID(2)), nullptr);
+  turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  FabricObject object;
+  object.group = 3;
+  object.subgroup = 1;
+  object.objectId = 8;
+  object.priority = 4;
+  object.payload = {'p'};
+  deliverPeerObject(*peering, kTestTrackName, 11, std::move(object));
+  EXPECT_TRUE(driveUntil([&] { return got.load(); }));
+  removeSession(first);
+  removeSession(second);
+  exec_->drive();
+}
+
+// After a pause, only the newer of two open streams for the same subgroup opens again.
+TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto consumer = createMockConsumer();
+  int begins = 0;
+  ON_CALL(*consumer, beginSubgroup(_, _, _, _)).WillByDefault([&](auto, auto, auto, auto) {
+    ++begins;
+    auto subgroup = createMockSubgroupConsumer();
+    ON_CALL(*subgroup, object(_, _, _, _))
+        .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+    return folly::makeExpected<MoQPublishError>(std::static_pointer_cast<SubgroupConsumer>(subgroup)
+    );
+  });
+  auto handle =
+      folly::coro::blockingWait(peering->subscribe(makeSubscribeRequest(RequestID(1)), consumer));
+  ASSERT_TRUE(handle.hasValue());
+  // Each stream stays open: a subgroup header and one object, without FIN.
+  auto openStream = [&](uint64_t streamId) {
+    FabricObject object;
+    object.group = 3;
+    object.subgroup = 1;
+    object.objectId = 1;
+    object.payload = {'x'};
+    FabricSubgroupWriter writer(1, moxygen::kVersionDraft18);
+    auto encoded = writer.write(object, true);
+    ASSERT_TRUE(encoded.has_value());
+    FabricStreamReader reader(moxygen::kVersionDraft18);
+    ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), false));
+    for (const auto& event : reader.take()) {
+      peering->acceptEvent(kTestTrackName, 1, streamId, event);
+    }
+  };
+  openStream(11);
+  openStream(12);
+  ASSERT_EQ(begins, 2);
+
+  auto update = [&](bool forward) {
+    RequestUpdate request;
+    request.requestID = RequestID(2);
+    request.forward = forward;
+    EXPECT_TRUE(folly::coro::blockingWait(handle.value()->requestUpdate(request)).hasValue());
+  };
+  update(false);
+  begins = 0;
+  update(true);
+  EXPECT_EQ(begins, 1);
+}
+
+// Detaching from a running relay ends the injected track there.
+TEST_P(MoQRelayTest, FabricDetachEndsInjectedTrack) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onTrack(kTestTrackName, false);
+  auto injected = [&] {
+    bool found = false;
+    verifyOnRelayExec([&] {
+      auto track = relay_->findPublishState(kTestTrackName);
+      found = track.publisher && *track.publisher == announcer->sessionId();
+    });
+    return found;
+  };
+  ASSERT_TRUE(driveUntil(injected));
+
+  peering->detach();
+  EXPECT_TRUE(driveUntil([&] { return !injected(); }));
+}
+
 TEST_P(MoQRelayTest, FabricReplacementPublishKeepsTrackAnnouncement) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
   auto peering = makeFabricParticipant(relay_, announcer, exec_);
