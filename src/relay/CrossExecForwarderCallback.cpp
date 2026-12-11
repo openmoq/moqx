@@ -21,12 +21,19 @@ void CrossExecForwarderCallback::onPublishDone(moxygen::MoQForwarder* forwarder)
   });
 }
 
-void CrossExecForwarderCallback::forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) {
+void CrossExecForwarderCallback::forwardChanged(
+    moxygen::MoQForwarder* forwarder,
+    bool forward,
+    moxygen::MoQForwarder::LargestPromise largest
+) {
   targetExec_->add([ftn = forwarder->fullTrackName(),
                     downstream = downstream_,
                     pin = source_,
                     source = forwarder,
-                    forward]() mutable { downstream->forwardChanged(ftn, source, forward); });
+                    forward,
+                    largest = std::move(largest)]() mutable {
+    downstream->forwardChanged(ftn, source, forward, std::move(largest));
+  });
 }
 
 void CrossExecForwarderCallback::newGroupRequested(
