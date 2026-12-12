@@ -1,0 +1,1 @@
+- Access log OTLP sinks send free text, such as `reason`, as UTF-8: only bytes that are not valid UTF-8 print as `\xHH`. Before, every byte outside printable ASCII and the backslash were escaped. See [OTLP sinks](/docs/config.md#otlp-sinks).

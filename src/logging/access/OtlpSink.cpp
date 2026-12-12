@@ -9,7 +9,6 @@
 #include <algorithm>
 
 #include <fmt/format.h>
-#include <folly/String.h>
 #include <folly/hash/SpookyHashV2.h>
 
 #include "admin/JsonWriter.h"
@@ -94,11 +93,10 @@ void writeAttribute(
           renderAccessLogVar(var, record, ctx, text);
           w.field("stringValue", text);
         } else if constexpr (!std::is_same_v<T, std::monostate>) {
-          // OTLP JSON must be UTF-8, and free text from a peer might not be.
+          // Free text from a peer might not be UTF-8.
           w.field(
               "stringValue",
-              var.form == AccessLogTextForm::Escaped ? folly::backslashify(v, /*hex_style=*/true)
-                                                     : std::string(v)
+              var.form == AccessLogTextForm::Escaped ? otlpText(v) : std::string(v)
           );
         }
       },

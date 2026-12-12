@@ -38,7 +38,7 @@ std::unique_ptr<AccessLogRecord> request(uint64_t bytes, AccessLogStatus status)
   r->time = std::chrono::system_clock::now();
   r->status = status;
   r->bytes = bytes;
-  r->reason = "caf\xc3\xa9\\";
+  r->reason = "caf\xc3\xa9\\ \xff";
   return r;
 }
 
@@ -105,8 +105,8 @@ TEST_F(OtlpSinkTest, RecordsArriveAsOtlpLogRecordsWithTypedAttributes) {
   EXPECT_TRUE(rec["timeUnixNano"].isString());
   EXPECT_EQ(attribute(rec["attributes"], "bytes")["intValue"], "1234");
   EXPECT_EQ(attribute(rec["attributes"], "seq")["intValue"], "1");
-  // Free text prints a backslash and bytes outside printable ASCII as \xHH.
-  EXPECT_EQ(attribute(rec["attributes"], "reason")["stringValue"], "caf\\xc3\\xa9\\x5c");
+  // Free text keeps valid UTF-8 and prints other bytes as \xHH.
+  EXPECT_EQ(attribute(rec["attributes"], "reason")["stringValue"], "caf\xc3\xa9\\ \\xff");
   // Relay-wide values are on the resource only.
   EXPECT_TRUE(attribute(rec["attributes"], "relay_id").isNull());
   EXPECT_TRUE(attribute(rec["attributes"], "time").isNull());

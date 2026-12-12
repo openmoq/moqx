@@ -6,10 +6,13 @@
 
 #include "logging/otlp/OtlpLogExporter.h"
 
+#include <algorithm>
+
 #include <fmt/format.h>
 #include <folly/Conv.h>
 #include <folly/FileUtil.h>
 #include <folly/IPAddress.h>
+#include <folly/Unicode.h>
 #include <folly/coro/Result.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <folly/json/json.h>
@@ -86,6 +89,27 @@ std::string otlpUnixNanos(std::chrono::system_clock::time_point time) {
   return std::to_string(
       std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count()
   );
+}
+
+std::string otlpText(std::string_view text) {
+  if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 0x80; })) {
+    return std::string(text);
+  }
+  std::string out;
+  out.reserve(text.size());
+  const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+  const auto* end = p + text.size();
+  while (p < end) {
+    const auto* start = p;
+    // On an invalid sequence, steps over one byte. A valid multi-byte sequence takes more.
+    folly::utf8ToCodePoint(p, end, /*skipOnError=*/true);
+    if (p - start == 1 && *start >= 0x80) {
+      fmt::format_to(std::back_inserter(out), "\\x{:02x}", *start);
+    } else {
+      out.append(reinterpret_cast<const char*>(start), p - start);
+    }
+  }
+  return out;
 }
 
 void writeOtlpStringAttribute(admin::JsonWriter& w, std::string_view key, std::string_view value) {

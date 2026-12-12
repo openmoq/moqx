@@ -15,13 +15,14 @@
 #include <folly/coro/Task.h>
 #include <quic/common/CircularDeque.h>
 
+#include "logging/LogOutputLimits.h"
 #include "logging/access/AccessLogTransport.h"
 #include "logging/access/AccessLogVars.h"
 
 namespace openmoq::moqx::logging {
 
 // A sink that is writing or waiting to retry keeps at most this many bytes of pending records.
-inline constexpr size_t kMaxAccessLogBacklogBytes = 64 << 20;
+inline constexpr size_t kMaxAccessLogBacklogBytes = kLogOutputBufferBytes;
 
 struct AccessLogSinkOptions {
   std::string name;
@@ -130,7 +131,7 @@ private:
   size_t inFlight_{0};
   folly::coro::Baton writeDone_{true};
   std::chrono::steady_clock::time_point retryAt_{};
-  std::chrono::milliseconds retryDelay_{0};
+  LogRetryBackoff backoff_;
 };
 
 } // namespace openmoq::moqx::logging

@@ -164,6 +164,20 @@ TEST(OtlpLogExporterMakeTest, BadOptionsFail) {
                    .hasValue());
 }
 
+TEST(OtlpLogExporterEncodingTest, TextKeepsUtf8AndEscapesOtherBytes) {
+  EXPECT_EQ(otlpText("plain \\ text\n"), "plain \\ text\n");
+  EXPECT_EQ(otlpText("caf\xc3\xa9 \xf0\x9f\x8e\xa5"), "caf\xc3\xa9 \xf0\x9f\x8e\xa5");
+  EXPECT_EQ(
+      otlpText("a\xff"
+               "b"),
+      "a\\xffb"
+  );
+  // An encoded surrogate, an overlong '/', and a sequence cut short.
+  EXPECT_EQ(otlpText("\xed\xa0\x80"), "\\xed\\xa0\\x80");
+  EXPECT_EQ(otlpText("\xc0\xaf"), "\\xc0\\xaf");
+  EXPECT_EQ(otlpText("x\xe2\x82"), "x\\xe2\\x82");
+}
+
 TEST(OtlpLogExporterEncodingTest, AttributesUseProto3Json) {
   folly::IOBufQueue queue;
   folly::io::QueueAppender app(&queue, 64);

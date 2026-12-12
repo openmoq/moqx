@@ -118,6 +118,9 @@ private:
 
 // Proto3 JSON encodings that a LogRecord uses.
 std::string otlpUnixNanos(std::chrono::system_clock::time_point time);
+// Text for an OTLP string, which must be UTF-8: valid UTF-8 is kept, and each other byte is
+// written as \xHH.
+std::string otlpText(std::string_view text);
 void writeOtlpStringAttribute(admin::JsonWriter& w, std::string_view key, std::string_view value);
 void writeOtlpIntAttribute(admin::JsonWriter& w, std::string_view key, int64_t value);
 
