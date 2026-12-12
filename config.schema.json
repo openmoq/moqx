@@ -171,6 +171,31 @@
                             "type": "null"
                         }
                     ]
+                },
+                "headers": {
+                    "description": "HTTP headers sent with every POST, such as authorization, keyed by name",
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "ca_file": {
+                    "description": "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [

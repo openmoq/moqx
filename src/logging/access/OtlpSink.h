@@ -16,6 +16,7 @@
 #include <proxygen/lib/utils/URL.h>
 
 #include "logging/access/AccessLogSink.h"
+#include "logging/otlp/OtlpHeaders.h"
 
 namespace proxygen::coro {
 class HTTPCoroSessionPool;
@@ -30,6 +31,10 @@ struct OtlpSinkOptions {
   std::chrono::milliseconds timeout{5000};
   // Variable names to send. Empty sends every variable that applies to the record's class.
   std::vector<std::string> fields;
+  // Sent with every POST. The values are never logged.
+  OtlpHeaders headers;
+  // A PEM CA bundle that replaces the system trust store for an https endpoint.
+  std::string caFile;
 };
 
 // Exports records as OpenTelemetry log records, in OTLP/HTTP JSON. Each POST carries up to
@@ -37,7 +42,7 @@ struct OtlpSinkOptions {
 // resource attributes.
 class OtlpSink : public AccessLogSink {
 public:
-  // Fails on an invalid endpoint or an unknown field.
+  // Fails on an invalid endpoint, field or header, or a CA file that does not load.
   static folly::Expected<std::unique_ptr<OtlpSink>, std::string> make(
       AccessLogSinkOptions options,
       std::shared_ptr<const AccessLogRelayInfo> relayInfo,
@@ -60,7 +65,9 @@ private:
       std::shared_ptr<const AccessLogRelayInfo> relayInfo,
       proxygen::URL url,
       std::chrono::milliseconds timeout,
-      std::vector<const AccessLogVar*> vars
+      std::vector<const AccessLogVar*> vars,
+      OtlpHeaders headers,
+      std::string caPem
   );
   folly::coro::Task<void> makePool();
   static proxygen::coro::HTTPSourceReader makeReader(Response& response);
@@ -69,6 +76,9 @@ private:
   proxygen::URL url_;
   std::chrono::milliseconds timeout_;
   std::vector<const AccessLogVar*> vars_;
+  OtlpHeaders headers_;
+  // Empty to verify against the system trust store.
+  std::string caPem_;
   // The request body up to the log records array.
   std::string bodyPrefix_;
   // One JSON LogRecord per pending record.

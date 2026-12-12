@@ -112,6 +112,10 @@ static_assert(
     "AccessLogSinkConfig changed — update serializeLogging()"
 );
 static_assert(
+    rfl::num_fields<AccessLogOtlpOutput> == 5,
+    "AccessLogOtlpOutput changed — update serializeLogging()"
+);
+static_assert(
     rfl::num_fields<AccessLogServiceConfig> == 4,
     "AccessLogServiceConfig changed — update serializeAccessLogService()"
 );
@@ -409,6 +413,26 @@ TEST(ConfigSerializerTest, SerializesEs256PublicKeyConfiguration) {
       sink.scalars["services.default.auth.es256_keys.*.public_key_file"],
       "/etc/moqx/token-public.pem"
   );
+}
+
+TEST(ConfigSerializerTest, OtlpHeaderValuesAreRedacted) {
+  Config cfg = makeFullConfig();
+  AccessLogSinkConfig otel;
+  otel.name = "otel";
+  otel.output = AccessLogOtlpOutput{
+      .endpoint = "https://collector.example:4318/v1/logs",
+      .headers = {{"authorization", "Bearer otlp-token-value"}},
+      .caFile = "/etc/moqx/collector-ca.pem",
+  };
+  cfg.logging->access->sinks.push_back(otel);
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.otlp.headers.authorization"], "<redacted>");
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.otlp.ca_file"], "/etc/moqx/collector-ca.pem");
+  for (const auto& [path, value] : sink.scalars) {
+    EXPECT_EQ(value.find("otlp-token-value"), std::string::npos) << "header leaked at " << path;
+  }
 }
 
 } // namespace

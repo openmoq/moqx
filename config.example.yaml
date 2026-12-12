@@ -157,6 +157,9 @@ logging:                    # Logging configuration (optional)
   #         endpoint: "http://localhost:4318/v1/logs"
   #         timeout_ms: 5000   # Time limit for one POST
   #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
+  #         headers:           # Sent with every POST; GET /config shows only the names
+  #           authorization: "Bearer <token>"
+  #         # ca_file: "/etc/moqx/collector-ca.pem"  # https:// only; replaces the system trust store
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 

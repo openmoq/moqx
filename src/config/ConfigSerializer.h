@@ -349,6 +349,13 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
                   s.stringField("", field);
                 }
                 s.endArray();
+                // Header values carry credentials.
+                s.beginObject("headers");
+                for (const auto& [name, value] : otlp.headers) {
+                  s.stringField(name, "<redacted>");
+                }
+                s.endObject();
+                s.stringField("ca_file", otlp.caFile);
                 s.endObject();
               }
           ),

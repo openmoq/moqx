@@ -364,7 +364,9 @@ struct AccessLogFileOutput {
 struct AccessLogOtlpOutput {
   std::string endpoint;
   uint32_t timeoutMs{5000};
-  std::vector<std::string> fields; // empty = every variable that applies
+  std::vector<std::string> fields;            // empty = every variable that applies
+  std::map<std::string, std::string> headers; // name -> value; values are secrets
+  std::string caFile;                         // empty = system trust store
   bool operator==(const AccessLogOtlpOutput&) const = default;
 };
 using AccessLogOutput = std::variant<AccessLogFileOutput, AccessLogOtlpOutput>;

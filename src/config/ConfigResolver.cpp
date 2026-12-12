@@ -23,6 +23,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/SocketAddress.h>
 #include <folly/String.h>
+#include <folly/ssl/OpenSSLCertUtils.h>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -34,6 +35,7 @@
 #include "config/Pkcs12.h"
 #include "logging/access/AccessLogTemplate.h"
 #include "logging/access/TemplateEncoder.h"
+#include "logging/otlp/OtlpHeaders.h"
 
 namespace openmoq::moqx::config {
 
@@ -997,6 +999,35 @@ void validateAccessLogTemplate(
   }
 }
 
+void validateOtlpCaFile(
+    const std::string& path,
+    const proxygen::URL& url,
+    const std::string& label,
+    std::vector<std::string>& errors
+) {
+  constexpr size_t kMaxPemFileBytes = 1024 * 1024;
+  if (url.isValid() && url.getScheme() != "https") {
+    errors.push_back(label + ": otlp.ca_file needs an https:// endpoint");
+    return;
+  }
+  std::string pem;
+  if (path.empty() || !folly::readFile(path.c_str(), pem, kMaxPemFileBytes + 1)) {
+    errors.push_back(label + ": otlp.ca_file: failed to read '" + path + "'");
+    return;
+  }
+  if (pem.size() > kMaxPemFileBytes) {
+    errors.push_back(label + ": otlp.ca_file: '" + path + "' is larger than 1MB");
+    return;
+  }
+  try {
+    if (folly::ssl::OpenSSLCertUtils::readCertsFromBuffer(folly::StringPiece(pem)).empty()) {
+      errors.push_back(label + ": otlp.ca_file: '" + path + "' holds no PEM certificate");
+    }
+  } catch (const std::exception&) {
+    errors.push_back(label + ": otlp.ca_file: '" + path + "' holds a malformed certificate");
+  }
+}
+
 const ParsedAccessLogConfig* accessLogSection(const ParsedLoggingConfig* logging) {
   if (!logging || !logging->access_log.value()) {
     return nullptr;
@@ -1067,6 +1098,14 @@ void validateAccessLog(
         if (!logging::findAccessLogVar(field)) {
           errors.push_back(label + ": otlp.fields: unknown variable '" + field + "'");
         }
+      }
+      if (const auto& headers = otlp->headers.value()) {
+        for (const auto& error : logging::otlpHeaderErrors(*headers)) {
+          errors.push_back(label + ": otlp.headers: " + error);
+        }
+      }
+      if (const auto& caFile = otlp->ca_file.value()) {
+        validateOtlpCaFile(*caFile, url, label, errors);
       }
       if (sink.format.value()) {
         errors.push_back(label + ": an otlp sink does not take a format");
@@ -1254,6 +1293,8 @@ std::optional<AccessLogConfig> resolveAccessLog(
       output.endpoint = otlp->endpoint.value();
       output.timeoutMs = otlp->timeout_ms.value().value_or(output.timeoutMs);
       output.fields = otlp->fields.value().value_or(std::vector<std::string>{});
+      output.headers = otlp->headers.value().value_or(std::map<std::string, std::string>{});
+      output.caFile = otlp->ca_file.value().value_or("");
       sink.output = std::move(output);
     } else {
       sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};
