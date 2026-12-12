@@ -8,6 +8,8 @@
 
 #include "auth/Auth.h"
 
+#include <catapult/crypto.hpp>
+#include <catapult/token.hpp>
 #include <moxygen/MoQTypes.h>
 
 #include <chrono>
@@ -38,7 +40,20 @@ struct IssuedToken {
 
 IssuedToken issueToken(const IssueTokenOptions& options);
 
-// Signs arbitrary grants into a CWT; kept out of moqx_core so the relay only verifies.
+// Signs claims into a tagged C4M CWT (COSE_Mac0 or COSE_Sign1, following the key). Kept out of
+// moqx_core so the relay only verifies. An empty keyID leaves kid out.
+std::string signClaims(
+    std::string_view keyID,
+    const catapult::CryptographicAlgorithm& key,
+    const catapult::CatToken& claims
+);
+
+// signClaims() for grants (exp, moqt and moqt-reval).
+std::string signGrants(
+    std::string_view keyID,
+    const catapult::CryptographicAlgorithm& key,
+    const Grants& grants
+);
 std::string signGrants(std::string_view keyID, std::string_view secret, const Grants& grants);
 
 config::AuthConfig::HmacKey selectHmacKey(const config::AuthConfig& auth, std::string_view keyID);

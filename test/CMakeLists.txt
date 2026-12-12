@@ -75,12 +75,7 @@ target_link_libraries(moqx_test_fixture
 # its own main or conflicting globals. Put a file-specific define on the source
 # with set_source_files_properties. ctest runs each test case in its own process.
 
-# The wire codec also runs independently under ASAN/UBSAN.
-moqx_add_gtest(moqx_c4m_test
-  SRCS C4mTest.cpp
-  LIBS moqx_c4m GTest::gtest_main
-)
-set_source_files_properties(C4mTest.cpp AuthTest.cpp AuthTokenIssuerTest.cpp PROPERTIES
+set_source_files_properties(AuthTest.cpp AuthTokenIssuerTest.cpp PROPERTIES
   COMPILE_DEFINITIONS "TEST_C4M_KEY_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
 )
 
@@ -174,6 +169,7 @@ moqx_add_gtest(moqx_relay_unit_test
     moqx_issuer_lib
     moqx_test_utils
     moqx_test_main
+    OpenSSL::Crypto
     GTest::gmock
     moxygen::moqtest_utils
     Folly::folly_coro_gtest_helpers
@@ -188,7 +184,6 @@ set_source_files_properties(fabric/FabricSessionTest.cpp PROPERTIES
 
 moqx_add_gtest(moqx_admin_stats_test
   SRCS
-    CborReaderTest.cpp
     QLogCaptureTest.cpp
     admin/AdminRequestLogTest.cpp
     admin/StateResponseTest.cpp
