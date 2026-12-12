@@ -115,6 +115,16 @@ TEST(AccessLogTemplateTest, RecordWithoutSessionRendersSessionFieldsAsDash) {
   );
 }
 
+TEST(AccessLogTemplateTest, RendersTheSessionUid) {
+  auto r = setupRecord();
+  auto session = std::make_shared<AccessLogSessionInfo>(*r.session);
+  session->sessionUid = "0123456789abcdef";
+  r.session = session;
+  EXPECT_EQ(render("$event $session $session_uid", r), "SETUP 9001 0123456789abcdef");
+  r.session = makeSession();
+  EXPECT_EQ(render("$event $session_uid", r), "SETUP -");
+}
+
 TEST(AccessLogTemplateTest, EscapesFreeText) {
   auto r = setupRecord();
   r.status = AccessLogStatus::Rejected;

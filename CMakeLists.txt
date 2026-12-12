@@ -444,6 +444,7 @@ add_library(moqx_core STATIC
   src/MoqxPicoRelayServer.cpp
   src/MoqxQmuxRelayServer.cpp
   src/ServiceMatcher.cpp
+  src/SessionUidExtension.cpp
   src/tls/FizzContextBuilder.cpp
   src/tls/ReloadableCertManager.cpp
   src/admin/AdminRequestLog.cpp
