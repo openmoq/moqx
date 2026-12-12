@@ -274,11 +274,17 @@ TEST_P(MoQRelayTest, FabricDropsPeerNamespaceOverTheTotalNameLimit) {
     return std::vector<uint8_t>(field.begin(), field.end());
   };
   core->OnPeerNamespace(
+      kFabricScope,
       {bytes("test"), bytes(half), bytes(half)},
       moq::fabric::Encoding::kMoqt18,
       false
   );
-  core->OnPeerNamespace({bytes("test"), bytes("fits")}, moq::fabric::Encoding::kMoqt18, false);
+  core->OnPeerNamespace(
+      kFabricScope,
+      {bytes("test"), bytes("fits")},
+      moq::fabric::Encoding::kMoqt18,
+      false
+  );
 
   const TrackNamespace fits{{"test", "fits"}};
   const TrackNamespace tooLong{{"test", half, half}};
@@ -288,6 +294,41 @@ TEST_P(MoQRelayTest, FabricDropsPeerNamespaceOverTheTotalNameLimit) {
     return published;
   }));
   verifyOnRelayExec([&] { EXPECT_FALSE(relay_->findNamespacePublisher(tooLong).has_value()); });
+}
+
+TEST_P(MoQRelayTest, FabricDropsPeerNamespaceFromAnotherScope) {
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
+  core->addRelay(relay_);
+  core->arm();
+  SCOPE_EXIT {
+    core->disarm();
+    exec_->drive();
+  };
+  auto bytes = [](const std::string& field) {
+    return std::vector<uint8_t>(field.begin(), field.end());
+  };
+  core->OnPeerNamespace(
+      moq::fabric::ScopeId{7},
+      {bytes("test"), bytes("other")},
+      moq::fabric::Encoding::kMoqt18,
+      false
+  );
+  core->OnPeerNamespace(
+      kFabricScope,
+      {bytes("test"), bytes("ours")},
+      moq::fabric::Encoding::kMoqt18,
+      false
+  );
+
+  const TrackNamespace ours{{"test", "ours"}};
+  const TrackNamespace other{{"test", "other"}};
+  ASSERT_TRUE(driveUntil([&] {
+    bool published = false;
+    verifyOnRelayExec([&] { published = relay_->findNamespacePublisher(ours).has_value(); });
+    return published;
+  }));
+  verifyOnRelayExec([&] { EXPECT_FALSE(relay_->findNamespacePublisher(other).has_value()); });
 }
 
 // A replaced publication's late objects and done do not reach moq-fabric under the
