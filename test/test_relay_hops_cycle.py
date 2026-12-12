@@ -48,7 +48,9 @@ def run(h):
     h.expect_relay_alive("C")
 
     pub.stop()
-    for name in ("A", "B", "C"):
+    # Under fabric, B and C reach the cycle only through fabric peers, so only A,
+    # where the publisher connects, serves a connection on its listener.
+    for name in ("A",) if h.fabric else ("A", "B", "C"):
         h.expect_mvfstr_served(name)
 
 
