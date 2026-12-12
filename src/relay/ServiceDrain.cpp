@@ -100,7 +100,7 @@ ServiceDrain::beginOnThread(std::shared_ptr<DrainPolicy> policy, Clock::time_poi
 }
 
 folly::SemiFuture<folly::Unit> ServiceDrain::drained() {
-  return folly::collectAll(std::exchange(threadsDrained_, {})).unit();
+  return folly::collect(std::exchange(threadsDrained_, {})).unit();
 }
 
 folly::coro::Task<ServiceDrain::Status> ServiceDrain::status() {

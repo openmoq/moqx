@@ -1306,7 +1306,10 @@ class Harness:
             self._fail(f"[{name} /drain] not valid JSON")
             print(body, file=sys.stderr)
             return
-        if got is not None and _cmp(got, op, want):
+        if isinstance(got, bool) or not isinstance(got, (int, float)):
+            self._fail(f"[{name} /drain] {service}.{field}={got!r}, want a number")
+            print(body, file=sys.stderr)
+        elif _cmp(got, op, want):
             self._pass(f"[{name} /drain] {service}.{field}={got} ({op} {want})")
         else:
             self._fail(f"[{name} /drain] {service}.{field}={got}, want {op} {want}")
@@ -1333,6 +1336,10 @@ class Harness:
                 raise HarnessError(
                     f"relay {name}: cannot read the drain status"
                 ) from None
+            if status is not None and not isinstance(status, dict):
+                self._fail(f"[{name} /drain] {service} is not an object")
+                print(body, file=sys.stderr)
+                raise HarnessError(f"relay {name}: cannot read the drain status")
             if status and want.items() <= status.items():
                 return status
         self._dump_relay_log(name)

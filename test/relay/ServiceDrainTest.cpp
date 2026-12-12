@@ -226,24 +226,29 @@ TEST_F(ServiceDrainTest, RepeatedBeginChangesNothing) {
   end(io1_, session);
 }
 
-// At the deadline a session closes itself, with GOAWAY_TIMEOUT if it has requests open and
-// NO_ERROR if it only waits for acks. Both count as forced.
-TEST_F(ServiceDrainTest, CountsSessionsClosedAtTheDeadline) {
+// At the deadline a session closes itself: GOAWAY_TIMEOUT with requests open.
+TEST_F(ServiceDrainTest, CountsAGoawayTimeoutCloseAsForced) {
   auto withRequests = arrive(io1_).first;
-  auto flushing = arrive(io1_).first;
   auto leaves = arrive(io2_).first;
-  begin(200ms);
-  ASSERT_EQ(withRequests->goaways.size(), 1u);
-  EXPECT_LE(withRequests->goaways[0].timeout, 200u);
+  begin();
   end(io2_, leaves);
   run(io1_, [&] { withRequests->close(SessionCloseErrorCode::GOAWAY_TIMEOUT); });
   end(io1_, withRequests);
+  EXPECT_EQ(status().state, State::Drained);
   EXPECT_EQ(status().forced, 1u);
-  std::this_thread::sleep_for(250ms);
+}
+
+// NO_ERROR while it only waits for acks, which counts as forced once the deadline has passed.
+TEST_F(ServiceDrainTest, CountsAnyCloseAfterTheDeadlineAsForced) {
+  auto flushing = arrive(io1_).first;
+  begin(100ms);
+  ASSERT_EQ(flushing->goaways.size(), 1u);
+  EXPECT_LE(flushing->goaways[0].timeout, 100u);
+  std::this_thread::sleep_for(150ms);
   run(io1_, [&] { flushing->close(SessionCloseErrorCode::NO_ERROR); });
   end(io1_, flushing);
   EXPECT_EQ(status().state, State::Drained);
-  EXPECT_EQ(status().forced, 2u);
+  EXPECT_EQ(status().forced, 1u);
 }
 
 TEST_F(ServiceDrainTest, PolicyChoosesPerSession) {

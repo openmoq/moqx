@@ -16,6 +16,7 @@
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
+#include <folly/synchronization/Baton.h>
 #include <moxygen/MoQTypes.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
@@ -1090,6 +1091,29 @@ TEST_F(MoqxRelayContextDrainTest, ShutdownWaitsForAnEarlierDrain) {
   EXPECT_FALSE(done.isReady());
   end(a);
   finish(std::move(done));
+}
+
+// Teardown may free the context once stop() returns, so a drain that resumes later ends.
+TEST_F(MoqxRelayContextDrainTest, StopEndsADrainThatIsStillStarting) {
+  folly::Baton<> release;
+  io_.getEventBase()->runInEventBaseThread([&] { release.wait(); });
+  auto done = folly::coro::co_withExecutor(&main_, ctx_.drainForShutdown(drainRequest())).start();
+  main_.drain();
+  ctx_.stop();
+  release.post();
+  EXPECT_THROW(
+      std::move(done).via(&main_).getVia(&main_, std::chrono::seconds(5)),
+      folly::OperationCancelled
+  );
+
+  // The first service switched before the drain ended; the second never started.
+  size_t refused = 0;
+  for (const auto* authority : {"a.example.com", "b.example.com"}) {
+    auto session = std::make_shared<GoawaySession>(exec_);
+    refused += setup(session, authority).hasError() ? 1 : 0;
+    end(session);
+  }
+  EXPECT_EQ(refused, 1u);
 }
 
 TEST_F(MoqxRelayContextDrainTest, NoServiceIsAddedWhileTheRelayDrains) {

@@ -24,6 +24,7 @@
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
+#include <folly/coro/Error.h>
 #include <folly/coro/Task.h>
 #include <folly/futures/Future.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
@@ -44,12 +45,15 @@ ServiceDrain& drainOf(const MoqxRelayContext::ServiceEntry& entry) {
 
 // Sorted by name.
 folly::coro::Task<std::vector<MoqxRelayContext::DrainStatus>>
-statusOf(std::vector<MoqxRelayContext::ServiceEntry*> services) {
+statusOf(std::vector<MoqxRelayContext::ServiceEntry*> services, folly::CancellationToken stopped) {
   std::vector<MoqxRelayContext::DrainStatus> out;
   out.reserve(services.size());
   for (const auto* entry : services) {
     auto read = drainOf(*entry).status();
     auto status = co_await std::move(read);
+    if (stopped.isCancellationRequested()) {
+      co_yield folly::coro::co_stopped_may_throw;
+    }
     out.push_back({entry->name, status});
   }
   std::ranges::sort(out, {}, &MoqxRelayContext::DrainStatus::service);
@@ -282,6 +286,7 @@ void MoqxRelayContext::initUpstreams(folly::EventBase* workerEvb) {
 }
 
 void MoqxRelayContext::stop() {
+  stopping_.requestCancellation();
   for (auto* entry : entries()) {
     entry->peering->stop();
   }
@@ -348,9 +353,13 @@ void MoqxRelayContext::drainExecs(
 
 folly::coro::Task<void>
 MoqxRelayContext::beginDrain(std::vector<ServiceEntry*> services, DrainRequest request) {
+  const auto stopped = stopping_.getToken();
   for (auto* entry : services) {
     auto begun = drainOf(*entry).begin(ioEvbs_, request);
     co_await std::move(begun);
+    if (stopped.isCancellationRequested()) {
+      co_yield folly::coro::co_stopped_may_throw;
+    }
   }
 }
 
@@ -367,7 +376,7 @@ MoqxRelayContext::drain(std::string serviceName, DrainRequest request) {
   }
   auto begun = beginDrain(selected, std::move(request));
   co_await std::move(begun);
-  auto read = statusOf(std::move(selected));
+  auto read = statusOf(std::move(selected), stopping_.getToken());
   co_return co_await std::move(read);
 }
 
@@ -391,7 +400,7 @@ folly::coro::Task<void> MoqxRelayContext::drainForShutdown(DrainRequest request)
 
 folly::coro::Task<std::vector<MoqxRelayContext::DrainStatus>>
 MoqxRelayContext::drainStatus() const {
-  return statusOf(entries());
+  return statusOf(entries(), stopping_.getToken());
 }
 
 folly::coro::Task<folly::Expected<size_t, MoqxRelayContext::PurgeError>>

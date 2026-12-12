@@ -22,6 +22,7 @@
 #include <moxygen/MoQServerBase.h>
 #include <moxygen/MoQSession.h>
 
+#include <folly/CancellationToken.h>
 #include <folly/Expected.h>
 #include <folly/Synchronized.h>
 #include <folly/ThreadLocal.h>
@@ -162,7 +163,8 @@ public:
   folly::coro::Task<void> dumpState(RelayContextVisitor& visitor) const;
 
   // Signals all relay upstreams to stop. Call before destroying servers so
-  // reconnect coroutines can exit before worker EVBs are drained.
+  // reconnect coroutines can exit before worker EVBs are drained. A drain or drain status read
+  // that resumes after this throws OperationCancelled instead of touching the context.
   void stop();
 
   // Runs a barrier across ioEvbs and every relay executor, waiting for each
@@ -349,6 +351,8 @@ private:
   folly::Synchronized<ServiceTable> services_;
   // Set once the whole relay drains. On main only.
   std::optional<DrainRequest> relayDrain_;
+  // Cancelled by stop(). Teardown can free the context and the I/O threads while a drain waits.
+  folly::CancellationSource stopping_;
   std::string relayID_;
   std::optional<config::ClusterConfig> cluster_;
   // One dedicated thread per service, each with its own executor, isolating relay state from

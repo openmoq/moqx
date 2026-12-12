@@ -61,7 +61,7 @@ public:
   folly::coro::Task<void> begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request);
 
   // On main, once begin() has completed. Completes when the last session open at the start has
-  // ended. Call once.
+  // ended, and fails if an I/O thread exits first. Call once.
   folly::SemiFuture<folly::Unit> drained();
 
   // On main. Reads each I/O thread's counts on that thread.
