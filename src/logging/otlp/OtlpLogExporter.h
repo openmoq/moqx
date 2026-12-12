@@ -15,6 +15,7 @@
 
 #include <folly/Expected.h>
 #include <folly/coro/Task.h>
+#include <folly/ssl/OpenSSLPtrTypes.h>
 #include <proxygen/lib/utils/URL.h>
 
 #include "admin/JsonWriter.h"
@@ -32,10 +33,11 @@ struct OtlpExporterOptions {
   std::string endpoint;
   // Time limit for one POST, including the connection.
   std::chrono::milliseconds timeout{5000};
-  // Sent with every POST. The values are never logged.
+  // Sent with every POST. The caller checks them with otlpHeaderErrors(); the values are never
+  // logged.
   OtlpHeaders headers;
   // A PEM CA bundle that replaces the system trust store for an https endpoint.
-  std::string caFile;
+  std::string caCert;
 };
 
 // The resource and scope of every record that one exporter sends.
@@ -70,7 +72,7 @@ struct OtlpExportResult {
 // call after make().
 class OtlpLogExporter {
 public:
-  // Fails on an invalid endpoint or header, or a CA file that does not load.
+  // Fails on an invalid endpoint, or a CA bundle that does not load.
   static folly::Expected<std::unique_ptr<OtlpLogExporter>, std::string>
   make(OtlpExporterOptions options);
   ~OtlpLogExporter();
@@ -89,7 +91,7 @@ public:
       }
       body += records[i];
     }
-    body += kBodySuffix;
+    body += bodySuffix_;
     return sendBody(std::move(body), count);
   }
 
@@ -97,9 +99,12 @@ public:
 
 private:
   struct Response;
-  static constexpr std::string_view kBodySuffix = "]}]}]}";
 
-  OtlpLogExporter(OtlpExporterOptions options, proxygen::URL url, std::string caPem);
+  OtlpLogExporter(
+      OtlpExporterOptions options,
+      proxygen::URL url,
+      std::vector<folly::ssl::X509UniquePtr> caCerts
+  );
   folly::coro::Task<OtlpExportResult> sendBody(std::string body, size_t count);
   folly::coro::Task<void> makePool();
   static proxygen::coro::HTTPSourceReader makeReader(Response& response);
@@ -108,10 +113,11 @@ private:
   proxygen::URL url_;
   std::chrono::milliseconds timeout_;
   OtlpHeaders headers_;
-  // Empty to verify against the system trust store.
-  std::string caPem_;
-  // The request body up to the log records array.
+  // Parsed once, and added to the trust store of each TLS context. Empty for the system store.
+  std::vector<folly::ssl::X509UniquePtr> caCerts_;
+  // The request body up to the log records array, and after it.
   std::string bodyPrefix_;
+  std::string bodySuffix_;
   // Made by the first send whose name lookup succeeds. The pool reconnects to that address.
   std::unique_ptr<proxygen::coro::HTTPCoroSessionPool> pool_;
 };

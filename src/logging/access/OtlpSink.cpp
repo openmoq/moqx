@@ -142,7 +142,7 @@ folly::Expected<std::unique_ptr<OtlpSink>, std::string> OtlpSink::make(
       .endpoint = otlp.endpoint,
       .timeout = otlp.timeout,
       .headers = std::move(otlp.headers),
-      .caFile = otlp.caCert,
+      .caCert = otlp.caCert,
   });
   if (exporter.hasError()) {
     return folly::makeUnexpected(std::move(exporter.error()));

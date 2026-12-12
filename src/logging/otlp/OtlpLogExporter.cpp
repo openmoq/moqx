@@ -10,7 +10,6 @@
 
 #include <fmt/format.h>
 #include <folly/Conv.h>
-#include <folly/FileUtil.h>
 #include <folly/IPAddress.h>
 #include <folly/Unicode.h>
 #include <folly/coro/Result.h>
@@ -18,11 +17,11 @@
 #include <folly/json/json.h>
 #include <folly/logging/xlog.h>
 #include <folly/portability/OpenSSL.h>
-#include <folly/ssl/OpenSSLCertUtils.h>
 #include <proxygen/lib/http/coro/client/CoroDNSResolver.h>
 #include <proxygen/lib/http/coro/client/HTTPClient.h>
 #include <proxygen/lib/http/coro/client/HTTPCoroSessionPool.h>
 
+#include "config/CaCertFile.h"
 #include "config/PeerEndpoint.h"
 
 namespace openmoq::moqx::logging {
@@ -30,7 +29,6 @@ namespace openmoq::moqx::logging {
 namespace {
 
 constexpr size_t kMaxResponseBody = 64 << 10;
-constexpr size_t kMaxCaFileBytes = 1024 * 1024;
 
 std::string toString(folly::IOBufQueue& queue) {
   auto buf = queue.move();
@@ -54,24 +52,6 @@ size_t rejectedRecords(const std::string& body) {
   } catch (const std::exception&) {
     return 0;
   }
-}
-
-folly::Expected<std::string, std::string> readCaFile(const std::string& path) {
-  std::string pem;
-  if (!folly::readFile(path.c_str(), pem, kMaxCaFileBytes + 1)) {
-    return folly::makeUnexpected("cannot read ca_file '" + path + "'");
-  }
-  if (pem.size() > kMaxCaFileBytes) {
-    return folly::makeUnexpected("ca_file '" + path + "' is larger than 1MB");
-  }
-  try {
-    if (folly::ssl::OpenSSLCertUtils::readCertsFromBuffer(folly::StringPiece(pem)).empty()) {
-      return folly::makeUnexpected("ca_file '" + path + "' holds no PEM certificate");
-    }
-  } catch (const std::exception&) {
-    return folly::makeUnexpected("ca_file '" + path + "' holds a malformed certificate");
-  }
-  return folly::makeExpected<std::string>(std::move(pem));
 }
 
 // The URL's host without the brackets of an IPv6 literal.
@@ -149,28 +129,29 @@ OtlpLogExporter::make(OtlpExporterOptions options) {
       (url.getScheme() != "http" && url.getScheme() != "https")) {
     return folly::makeUnexpected("invalid OTLP endpoint '" + options.endpoint + "'");
   }
-  if (auto errors = otlpHeaderErrors(options.headers); !errors.empty()) {
-    return folly::makeUnexpected("headers: " + errors.front());
-  }
-  std::string caPem;
-  if (!options.caFile.empty()) {
+  std::vector<folly::ssl::X509UniquePtr> caCerts;
+  if (!options.caCert.empty()) {
     if (!url.isSecure()) {
-      return folly::makeUnexpected(std::string("ca_file needs an https:// endpoint"));
+      return folly::makeUnexpected(std::string("ca_cert needs an https:// endpoint"));
     }
-    auto pem = readCaFile(options.caFile);
-    if (pem.hasError()) {
-      return folly::makeUnexpected(std::move(pem.error()));
+    auto certs = config::loadCaCertFile(options.caCert);
+    if (certs.hasError()) {
+      return folly::makeUnexpected("ca_cert: " + certs.error());
     }
-    caPem = std::move(*pem);
+    caCerts = std::move(*certs);
   }
   return std::unique_ptr<OtlpLogExporter>(
-      new OtlpLogExporter(std::move(options), std::move(url), std::move(caPem))
+      new OtlpLogExporter(std::move(options), std::move(url), std::move(caCerts))
   );
 }
 
-OtlpLogExporter::OtlpLogExporter(OtlpExporterOptions options, proxygen::URL url, std::string caPem)
+OtlpLogExporter::OtlpLogExporter(
+    OtlpExporterOptions options,
+    proxygen::URL url,
+    std::vector<folly::ssl::X509UniquePtr> caCerts
+)
     : url_(std::move(url)), timeout_(options.timeout), headers_(std::move(options.headers)),
-      caPem_(std::move(caPem)) {}
+      caCerts_(std::move(caCerts)) {}
 
 OtlpLogExporter::~OtlpLogExporter() = default;
 
@@ -207,6 +188,18 @@ void OtlpLogExporter::setEnvelope(const OtlpEnvelope& envelope) {
   w.key("logRecords");
   w.beginArray();
   bodyPrefix_ = toString(queue);
+
+  // Closes what the prefix opened, from logRecords out.
+  folly::IOBufQueue tail;
+  folly::io::QueueAppender tailApp(&tail, 16);
+  admin::JsonWriter closer(tailApp);
+  closer.endArray();
+  closer.endObject();
+  closer.endArray();
+  closer.endObject();
+  closer.endArray();
+  closer.endObject();
+  bodySuffix_ = toString(tail);
 }
 
 folly::coro::Task<OtlpExportResult> OtlpLogExporter::sendBody(std::string body, size_t count) {
@@ -268,12 +261,11 @@ folly::coro::Task<void> OtlpLogExporter::makePool() {
         proxygen::coro::HTTPCoroConnector::defaultTLSParams()
     );
     // Each connection takes the context's verify mode and its expected name or IP.
-    if (caPem_.empty()) {
+    if (caCerts_.empty()) {
       SSL_CTX_set_default_verify_paths(sslContext->getSSLCtx());
     } else {
       auto* store = SSL_CTX_get_cert_store(sslContext->getSSLCtx());
-      for (const auto& cert :
-           folly::ssl::OpenSSLCertUtils::readCertsFromBuffer(folly::StringPiece(caPem_))) {
+      for (const auto& cert : caCerts_) {
         X509_STORE_add_cert(store, cert.get());
       }
     }
