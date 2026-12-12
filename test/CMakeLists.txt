@@ -228,8 +228,11 @@ moqx_add_gtest(moqx_logging_test
     logging/access/FieldSinkTest.cpp
     logging/access/OtlpSinkTest.cpp
     logging/access/AccessLogRequestTest.cpp
+    logging/otlp/OtlpLogExporterTest.cpp
   LIBS moqx_core moqx_test_main GTest::gmock Folly::folly_executors_manual_executor
 )
+# For logging/otlp/FakeOtlpCollector.h.
+target_include_directories(moqx_logging_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Registers an integration test once per QUIC stack. The mvfst run keeps the
 # plain name; the picoquic run gets a _picoquic suffix and selects the stack
