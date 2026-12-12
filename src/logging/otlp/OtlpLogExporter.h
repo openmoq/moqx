@@ -69,8 +69,8 @@ struct OtlpExportResult {
 };
 
 // Sends batches of OTLP/HTTP JSON log records to one collector. Each POST carries one batch,
-// with the envelope's resource and scope. Not thread-safe: one EventBase thread makes every
-// call after make().
+// with the envelope's resource and scope. Not thread-safe: one thread at a time makes every call
+// after make(), and every send runs on the same EventBase.
 class OtlpLogExporter {
 public:
   // Fails on an invalid endpoint, or a CA bundle that does not load.

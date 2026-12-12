@@ -23,6 +23,7 @@
 #include "config/loader/ConfigInit.h"
 #include "fabric/FabricBackend.h"
 #include "logging/LogSetup.h"
+#include "logging/ProcessInfo.h"
 #include "logging/access/AccessLogSetup.h"
 #include "logging/otlp/OtlpLogHandler.h"
 #include "moqx/Version.h"
@@ -198,6 +199,9 @@ int main(int argc, char* argv[]) {
     google::ShowUsageWithFlags(argv[0]);
     return 1;
   }
+
+  // Joins stderr, crash dumps included, to the access log and the OTLP records of this run.
+  XLOG(INFO) << "relay_id=" << config.relayID << " boot_id=" << logging::bootId();
 
   // === 2. Set up logging/observability ===
   // folly logging is initialized by folly::Init above using the

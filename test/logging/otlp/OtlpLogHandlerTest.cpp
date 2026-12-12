@@ -6,10 +6,14 @@
 
 #include "logging/otlp/OtlpLogHandler.h"
 
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
-#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
+#include <thread>
 
 #include <folly/FileUtil.h>
 #include <folly/logging/LogConfigParser.h>
@@ -41,6 +45,10 @@ message(folly::LogLevel level, std::string text, std::string_view category = "mo
   );
 }
 
+std::string record(folly::LogLevel level, std::string text) {
+  return encodeOtlpLogRecord(message(level, std::move(text)));
+}
+
 OtlpEnvelope testEnvelope() {
   return otlpLogEnvelope({.relayId = "edge-1", .vars = {{"region", "us-east-1"}}});
 }
@@ -54,22 +62,32 @@ const folly::dynamic* findAttribute(const folly::dynamic& attributes, std::strin
   return nullptr;
 }
 
-class OtlpLogHandlerTest : public ::testing::Test {
+// A port on 127.0.0.1 that nothing listens on, so a connection is refused at once.
+uint16_t closedPort() {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+  socklen_t len = sizeof(addr);
+  ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+  ::close(fd);
+  return ntohs(addr.sin_port);
+}
+
+class OtlpLogWriterTest : public ::testing::Test {
 protected:
-  std::shared_ptr<OtlpLogHandler> makeHandler(folly::LogHandlerFactory::Options extra = {}) {
-    folly::LogHandlerFactory::Options options{{"endpoint", collector_.endpoint()}};
-    for (auto& [k, v] : extra) {
-      options[k] = v;
-    }
-    auto parsed = parseOtlpLogHandlerOptions(options);
-    EXPECT_TRUE(parsed.hasValue()) << parsed.error();
-    auto exporter = OtlpLogExporter::make(parsed->exporter);
+  std::shared_ptr<OtlpLogWriter> makeWriter(
+      OtlpLogWriterOptions options = {},
+      std::string endpoint = {},
+      std::chrono::milliseconds timeout = 1000ms
+  ) {
+    auto exporter = OtlpLogExporter::make({
+        .endpoint = endpoint.empty() ? collector_.endpoint() : std::move(endpoint),
+        .timeout = timeout,
+    });
     EXPECT_TRUE(exporter.hasValue());
-    return std::make_shared<OtlpLogHandler>(
-        std::move(*parsed),
-        std::move(*exporter),
-        folly::LogHandlerConfig("otlp", options)
-    );
+    return std::make_shared<OtlpLogWriter>(std::move(*exporter), options);
   }
 
   // Every log record the collector received, in order.
@@ -102,8 +120,9 @@ TEST(OtlpLogRecordTest, SeverityFollowsTheFollyLevel) {
 }
 
 TEST(OtlpLogRecordTest, ARecordCarriesTheMessageAndWhereItWasLogged) {
+  OtlpLogFormatter formatter;
   auto json = folly::parseJson(
-      encodeOtlpLogRecord(message(folly::LogLevel::WARN, "line one\ncaf\xc3\xa9 \xff"))
+      formatter.formatMessage(message(folly::LogLevel::WARN, "line one\ncaf\xc3\xa9 \xff"), nullptr)
   );
   EXPECT_EQ(json["severityNumber"], 13);
   EXPECT_EQ(json["severityText"], "WARN");
@@ -118,160 +137,201 @@ TEST(OtlpLogRecordTest, ARecordCarriesTheMessageAndWhereItWasLogged) {
   EXPECT_EQ((*findAttribute(attrs, "log.category"))["stringValue"], "moqx_otlp_test");
 }
 
-TEST(OtlpLogHandlerOptionsTest, OptionsAreChecked) {
-  auto parse = [](folly::LogHandlerFactory::Options options) {
-    return parseOtlpLogHandlerOptions(options, [](const char* name) -> const char* {
-      if (std::string_view(name) == "OTLP_HEADERS") {
-        return "authorization=Bearer%20abc, x-tenant = t1";
-      }
-      if (std::string_view(name) == "BAD_HEADERS") {
-        return "authorization=Bearer secret%0d%0aX-Injected: 1";
-      }
-      return nullptr;
-    });
-  };
-  auto ok = parse(
-      {{"endpoint", "http://c:4318/v1/logs"},
-       {"headers_env", "OTLP_HEADERS"},
-       {"timeout_ms", "250"},
-       {"batch_records", "10"},
-       {"flush_ms", "20"},
-       {"queue_limit", "30"},
-       {"level", "WARN"}}
-  );
-  ASSERT_TRUE(ok.hasValue()) << ok.error();
-  EXPECT_EQ(ok->exporter.headers.at("authorization"), "Bearer abc");
-  EXPECT_EQ(ok->exporter.headers.at("x-tenant"), "t1");
-  EXPECT_EQ(ok->exporter.timeout, 250ms);
-  EXPECT_EQ(ok->batchRecords, 10u);
-  EXPECT_EQ(ok->flushInterval, 20ms);
-  EXPECT_EQ(ok->queueLimit, 30u);
-  EXPECT_EQ(ok->level, folly::LogLevel::WARN);
-
-  EXPECT_THAT(parse({}).error(), HasSubstr("endpoint is required"));
-  EXPECT_THAT(
-      parse({{"endpoint", "http://c/"}, {"color", "red"}}).error(),
-      HasSubstr("unknown option 'color'")
-  );
-  EXPECT_THAT(
-      parse({{"endpoint", "http://c/"}, {"timeout_ms", "0"}}).error(),
-      HasSubstr("timeout_ms")
-  );
-  EXPECT_THAT(parse({{"endpoint", "http://c/"}, {"level", "LOUD"}}).error(), HasSubstr("level"));
-  EXPECT_THAT(
-      parse({{"endpoint", "http://c/"}, {"headers_env", "UNSET"}}).error(),
-      HasSubstr("UNSET is not set")
-  );
-  auto bad = parse({{"endpoint", "http://c/"}, {"headers_env", "BAD_HEADERS"}});
-  ASSERT_TRUE(bad.hasError());
-  EXPECT_THAT(bad.error(), HasSubstr("contains CR, LF"));
-  EXPECT_THAT(bad.error(), ::testing::Not(HasSubstr("secret")));
+TEST(OtlpLogHeadersTest, TheHeaderListIsPercentDecoded) {
+  auto headers = parseOtlpHeaderList("authorization=Bearer%20abc, x-tenant = a+b ,");
+  ASSERT_TRUE(headers.hasValue()) << headers.error();
+  EXPECT_EQ(headers->at("authorization"), "Bearer abc");
+  // + is not a space in this format.
+  EXPECT_EQ(headers->at("x-tenant"), "a+b");
   EXPECT_TRUE(parseOtlpHeaderList("novalue").hasError());
   EXPECT_TRUE(parseOtlpHeaderList("a=%zz").hasError());
+  auto injected = parseOtlpHeaderList("authorization=Bearer secret%0d%0aX-Injected: 1");
+  ASSERT_TRUE(injected.hasError());
+  EXPECT_THAT(injected.error(), HasSubstr("contains CR, LF"));
+  EXPECT_THAT(injected.error(), ::testing::Not(HasSubstr("secret")));
 }
 
-TEST(OtlpLogHandlerFactoryTest, ABadOptionFailsTheHandler) {
+TEST(OtlpLogHandlerFactoryTest, OptionsAreChecked) {
   OtlpLogHandlerFactory factory;
-  EXPECT_THROW(factory.createHandler({{"endpoint", "ftp://x/"}}), std::invalid_argument);
-  EXPECT_THROW(
-      factory.createHandler({{"endpoint", "http://x/"}, {"nope", "1"}}),
-      std::invalid_argument
+  auto error = [&](folly::LogHandlerFactory::Options options) -> std::string {
+    try {
+      factory.createHandler(options);
+    } catch (const std::invalid_argument& e) {
+      return e.what();
+    }
+    return {};
+  };
+  const std::string endpoint = "http://127.0.0.1:" + std::to_string(closedPort()) + "/v1/logs";
+  EXPECT_THAT(error({}), HasSubstr("endpoint is required"));
+  EXPECT_THAT(error({{"endpoint", "ftp://x/"}}), HasSubstr("invalid OTLP endpoint"));
+  EXPECT_THAT(error({{"endpoint", endpoint}, {"color", "red"}}), HasSubstr("unknown option"));
+  EXPECT_THAT(error({{"endpoint", endpoint}, {"timeout_ms", "0"}}), HasSubstr("timeout_ms"));
+  EXPECT_THAT(error({{"endpoint", endpoint}, {"level", "LOUD"}}), HasSubstr("level"));
+  EXPECT_THAT(error({{"endpoint", endpoint}, {"sync_level", "WARN"}}), HasSubstr("sync_level"));
+  EXPECT_THAT(error({{"endpoint", endpoint}, {"formatter", "glog"}}), HasSubstr("formatter"));
+  ::unsetenv("MOQX_TEST_OTLP_UNSET");
+  EXPECT_THAT(
+      error({{"endpoint", endpoint}, {"headers_env", "MOQX_TEST_OTLP_UNSET"}}),
+      HasSubstr("environment variable 'MOQX_TEST_OTLP_UNSET' (headers_env) is not set")
   );
+  ::setenv("MOQX_TEST_OTLP_BAD", "authorization=a%0ab", 1);
+  EXPECT_THAT(
+      error({{"endpoint", endpoint}, {"headers_env", "MOQX_TEST_OTLP_BAD"}}),
+      HasSubstr("contains CR, LF")
+  );
+  ::setenv("MOQX_TEST_OTLP_GOOD", "authorization=Bearer%20abc", 1);
+  EXPECT_EQ(
+      error(
+          {{"endpoint", endpoint},
+           {"headers_env", "MOQX_TEST_OTLP_GOOD"},
+           {"level", "WARN"},
+           {"batch_records", "10"},
+           {"flush_ms", "20"},
+           {"max_buffer_size", "4096"}}
+      ),
+      ""
+  );
+  shutdownOtlpLogHandlers();
 }
 
-TEST_F(OtlpLogHandlerTest, MessagesWaitForTheResourceAndArriveAsLogRecords) {
-  auto handler = makeHandler();
-  handler->handleMessage(message(folly::LogLevel::INFO, "before start"), nullptr);
-  handler->flush();
+TEST_F(OtlpLogWriterTest, MessagesWaitForTheResourceThenArriveAsLogRecords) {
+  auto writer = makeWriter();
+  writer->writeMessage(record(folly::LogLevel::INFO, "before the resource"));
+  std::this_thread::sleep_for(100ms);
   EXPECT_TRUE(collector_.requests().empty());
-  handler->start(testEnvelope());
-  handler->handleMessage(message(folly::LogLevel::ERR, "after start"), nullptr);
-  handler->flush();
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::ERR, "after the resource"));
+  writer->flush();
   auto requests = collector_.requests();
-  ASSERT_EQ(requests.size(), 1u);
+  ASSERT_GE(requests.size(), 1u);
   const auto& resourceLogs = requests[0]["resourceLogs"][0];
   const auto& resource = resourceLogs["resource"]["attributes"];
-  EXPECT_EQ((*findAttribute(resource, "service.name"))["stringValue"], "moqx");
   EXPECT_EQ((*findAttribute(resource, "service.instance.id"))["stringValue"], "edge-1");
   EXPECT_EQ((*findAttribute(resource, "region"))["stringValue"], "us-east-1");
   EXPECT_NE(findAttribute(resource, "moqx.boot_id"), nullptr);
   EXPECT_EQ(resourceLogs["scopeLogs"][0]["scope"]["name"], "moqx.log");
   auto recs = records();
   ASSERT_EQ(recs.size(), 2u);
-  EXPECT_EQ(recs[0]["body"]["stringValue"], "before start");
-  EXPECT_EQ(recs[1]["body"]["stringValue"], "after start");
-  EXPECT_EQ(recs[1]["severityText"], "ERROR");
+  EXPECT_EQ(recs[0]["body"]["stringValue"], "before the resource");
+  EXPECT_EQ(recs[1]["body"]["stringValue"], "after the resource");
 }
 
-TEST_F(OtlpLogHandlerTest, AFullQueueDropsAndAReportCountsTheDrops) {
-  auto handler = makeHandler({{"queue_limit", "2"}});
-  for (int i = 0; i < 5; ++i) {
-    handler->handleMessage(message(folly::LogLevel::INFO, fmt::format("m{}", i)), nullptr);
+TEST_F(OtlpLogWriterTest, AFlushBeforeTheResourceSendsWithoutTheRelayId) {
+  auto writer = makeWriter();
+  writer->writeMessage(record(folly::LogLevel::CRITICAL, "early"));
+  writer->flush();
+  auto requests = collector_.requests();
+  ASSERT_EQ(requests.size(), 1u);
+  const auto& resource = requests[0]["resourceLogs"][0]["resource"]["attributes"];
+  EXPECT_EQ(findAttribute(resource, "service.instance.id"), nullptr);
+  EXPECT_EQ(records()[0]["body"]["stringValue"], "early");
+}
+
+TEST_F(OtlpLogWriterTest, AFullQueueDiscardsAndAReportCountsTheDiscards) {
+  auto writer = makeWriter({.maxBufferSize = 4096});
+  // The writer thread waits for the resource while the queue fills.
+  constexpr int kMessages = 200;
+  for (int i = 0; i < kMessages; ++i) {
+    writer->writeMessage(record(folly::LogLevel::INFO, fmt::format("m{}", i)));
   }
-  EXPECT_EQ(handler->dropped(), 3u);
-  handler->start(testEnvelope());
-  handler->flush();
+  writer->setEnvelope(testEnvelope());
+  writer->flush();
   auto recs = records();
-  ASSERT_EQ(recs.size(), 3u);
-  EXPECT_EQ(recs[0]["severityText"], "WARN");
-  EXPECT_EQ((*findAttribute(recs[0]["attributes"], "moqx.dropped_messages"))["intValue"], "3");
-  EXPECT_EQ(recs[1]["body"]["stringValue"], "m0");
-  EXPECT_EQ(recs[2]["body"]["stringValue"], "m1");
+  ASSERT_FALSE(recs.empty());
+  uint64_t reported = 0;
+  size_t delivered = 0;
+  for (const auto& rec : recs) {
+    if (const auto* count = findAttribute(rec["attributes"], "moqx.dropped_messages")) {
+      EXPECT_EQ(rec["severityText"], "WARN");
+      reported += folly::to<uint64_t>((*count)["intValue"].asString());
+    } else {
+      ++delivered;
+    }
+  }
+  EXPECT_GT(reported, 0u);
+  EXPECT_EQ(reported + delivered, uint64_t(kMessages));
 }
 
-TEST_F(OtlpLogHandlerTest, TheLevelOptionFiltersMessages) {
-  auto handler = makeHandler({{"level", "WARN"}});
-  handler->start(testEnvelope());
-  handler->handleMessage(message(folly::LogLevel::INFO, "quiet"), nullptr);
-  handler->handleMessage(message(folly::LogLevel::WARN, "loud"), nullptr);
-  handler->flush();
-  auto recs = records();
-  ASSERT_EQ(recs.size(), 1u);
-  EXPECT_EQ(recs[0]["body"]["stringValue"], "loud");
+TEST_F(OtlpLogWriterTest, ARefusedBatchIsCountedInTheNextReport) {
+  collector_.script(test::Reply{.status = 400});
+  auto writer = makeWriter();
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::INFO, "refused"));
+  // The flush's next pass reports the refused message on its own.
+  writer->flush();
+  writer->writeMessage(record(folly::LogLevel::INFO, "accepted"));
+  writer->flush();
+  auto requests = collector_.requests();
+  ASSERT_EQ(requests.size(), 3u);
+  const auto& report = requests[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+  ASSERT_EQ(report.size(), 1u);
+  EXPECT_EQ((*findAttribute(report[0]["attributes"], "moqx.dropped_messages"))["intValue"], "1");
+  const auto& last = requests[2]["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+  ASSERT_EQ(last.size(), 1u);
+  EXPECT_EQ(last[0]["body"]["stringValue"], "accepted");
 }
 
-TEST_F(OtlpLogHandlerTest, MessagesFromTheExportThreadAreNotSent) {
-  auto handler = makeHandler();
-  handler->start(testEnvelope());
-  handler->runOnExportThread([&] {
-    handler->handleMessage(message(folly::LogLevel::WARN, "from the export thread"), nullptr);
-  });
-  handler->handleMessage(message(folly::LogLevel::WARN, "from a relay thread"), nullptr);
-  handler->flush();
+TEST_F(OtlpLogWriterTest, AFlushDoesNotWaitForAnUnreachableCollector) {
+  auto writer = makeWriter(
+      {},
+      "http://127.0.0.1:" + std::to_string(closedPort()) + "/v1/logs",
+      /*timeout=*/500ms
+  );
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::WARN, "lost"));
+  // Let the writer thread fail once and start waiting to retry.
+  std::this_thread::sleep_for(200ms);
+  auto start = std::chrono::steady_clock::now();
+  writer->flush();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+}
+
+TEST_F(OtlpLogWriterTest, MessagesFromTheExportThreadAreNotSent) {
+  auto writer = makeWriter();
+  writer->setEnvelope(testEnvelope());
+  {
+    OtlpExportThreadScope exportThread;
+    writer->writeMessage(record(folly::LogLevel::WARN, "from export work"));
+  }
+  writer->writeMessage(record(folly::LogLevel::WARN, "from a relay thread"));
+  writer->flush();
   auto recs = records();
   ASSERT_EQ(recs.size(), 1u);
   EXPECT_EQ(recs[0]["body"]["stringValue"], "from a relay thread");
-  EXPECT_EQ(handler->dropped(), 0u);
 }
 
-TEST_F(OtlpLogHandlerTest, ARefusedBatchIsDroppedAndReported) {
-  collector_.script(test::Reply{.status = 400});
-  auto handler = makeHandler();
-  handler->start(testEnvelope());
-  handler->handleMessage(message(folly::LogLevel::INFO, "refused"), nullptr);
-  handler->flush();
-  EXPECT_EQ(handler->dropped(), 1u);
-}
-
-TEST_F(OtlpLogHandlerTest, ShutdownSendsWhatIsQueued) {
-  auto handler = makeHandler({{"flush_ms", "60000"}});
-  handler->start(testEnvelope());
-  handler->handleMessage(message(folly::LogLevel::INFO, "last words"), nullptr);
-  handler->shutdown();
+TEST_F(OtlpLogWriterTest, ShutdownSendsWhatIsQueuedAndThenDrops) {
+  auto writer = makeWriter({.flushInterval = 60s});
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::INFO, "last words"));
+  writer->shutdown();
+  writer->writeMessage(record(folly::LogLevel::INFO, "after shutdown"));
+  writer->flush();
   auto recs = records();
   ASSERT_EQ(recs.size(), 1u);
   EXPECT_EQ(recs[0]["body"]["stringValue"], "last words");
 }
 
+TEST_F(OtlpLogWriterTest, TheDestructorSendsWhatIsQueued) {
+  auto writer = makeWriter({.flushInterval = 60s});
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::INFO, "on the way out"));
+  writer.reset();
+  auto recs = records();
+  ASSERT_EQ(recs.size(), 1u);
+  EXPECT_EQ(recs[0]["body"]["stringValue"], "on the way out");
+}
+
 // Through folly's logging config, as --log-handler and --logging set it.
-TEST_F(OtlpLogHandlerTest, ALoggingConfigStringAddsAnOtlpHandler) {
+TEST_F(OtlpLogWriterTest, ALoggingConfigStringAddsAnOtlpHandler) {
   registerLogHandlerFactories();
   folly::LoggerDB::get().updateConfig(folly::parseLogConfig(fmt::format(
-      "moqx_otlp_config=INFO:otel;otel=otlp:endpoint={},flush_ms=20",
+      "moqx_otlp_config=INFO:otel;otel=otlp:endpoint={},flush_ms=20,level=WARN",
       collector_.endpoint()
   )));
   setOtlpLogResource({.relayId = "edge-2"});
   folly::Logger logger("moqx_otlp_config");
+  FB_LOG(logger, INFO) << "below the handler's level";
   FB_LOG(logger, WARN) << "through the config";
   folly::LoggerDB::get().flushAllHandlers();
   folly::LoggerDB::get().updateConfig(folly::parseLogConfig("moqx_otlp_config=INFO:"));
