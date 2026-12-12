@@ -37,6 +37,8 @@ Relay tuning (templated into the config; CLI > .env > default):
       --relay-thread / --no-relay-thread   dedicated relay exec thread (default: on)
       --ignore-path-mtu     send full-size pkts, skip PMTU discovery (default: off)
       --bpf-steering        mvfst CID reuseport steering, Linux+mvfst (default: off)
+      --batch-writes        mvfst: send many connections' GSO batches per sendmmsg,
+                            Linux only (default: off)
 
 Listener (templated into the config; CLI > .env > default):
       --quic-stack STACK    listener quic stack: mvfst|picoquic|proxygen_qmux (default mvfst)
@@ -73,7 +75,7 @@ Environment overrides (via .env or shell):
   MOQX_BIN, MOQX_CONFIG, MOQX_ENV_FILE, MOQX_SUBCMD, MOQX_USE_SUDO, DOMAIN
   MOQX_VERBOSE, MOQX_LOG_LEVEL, GLOG_vmodule, MOQX_JEMALLOC
   MOQX_THREADS, MOQX_UDP_BUFFER, MOQX_RECV_PKTS, MOQX_SEND_PKTS, MOQX_CC,
-  MOQX_LOCAL_FWD, MOQX_CACHE, MOQX_BPF_STEERING, MOQX_IGNORE_PATH_MTU,
+  MOQX_LOCAL_FWD, MOQX_CACHE, MOQX_BPF_STEERING, MOQX_IGNORE_PATH_MTU, MOQX_BATCH_WRITES,
   MOQX_RELAY_THREAD, MOQX_STACK, MOQX_MOQT_VERSIONS, MOQX_BIND_ADDR, MOQX_PORT, MOQX_ADMIN_PORT, MOQX_ENDPOINT,
   MOQX_INSECURE, MOQX_CERT, MOQX_KEY, MOQX_MAX_TRACKS, MOQX_MAX_GROUPS,
   MOQX_RELAY_ID, MOQX_RESOLVED_CONFIG  (env-only; no CLI flag)
@@ -109,7 +111,7 @@ CLI_USE_SUDO=""   # "" = unset; "0"/"1" set
 CLI_JEMALLOC=""   # "" = unset; "auto" or explicit path
 CLI_THREADS="" CLI_UDP_BUFFER="" CLI_RECV_PKTS="" CLI_SEND_PKTS="" CLI_CC=""
 CLI_LOCAL_FWD="" CLI_CACHE="" CLI_RELAY_THREAD="" CLI_INSECURE=""   # tri-state booleans
-CLI_IGNORE_PMTU="" CLI_BPF=""   # tri-state booleans
+CLI_IGNORE_PMTU="" CLI_BPF="" CLI_BATCH_WRITES=""   # tri-state booleans
 CLI_STACK="" CLI_MOQT_VERSIONS="" CLI_BIND="" CLI_PORT="" CLI_ADMIN_PORT="" CLI_ENDPOINT="" CLI_CERT="" CLI_KEY=""
 CHECK_SYSCTL=0 DRY_RUN=0
 PASSTHRU=()
@@ -133,6 +135,7 @@ while (($#)); do
     --no-relay-thread) CLI_RELAY_THREAD=false; shift ;;
     --ignore-path-mtu) CLI_IGNORE_PMTU=true; shift ;;
     --bpf-steering)    CLI_BPF=true;         shift ;;
+    --batch-writes)    CLI_BATCH_WRITES=true; shift ;;
     --quic-stack)    CLI_STACK="$2"; shift 2 ;;
     --moqt-versions) CLI_MOQT_VERSIONS="$2"; shift 2 ;;
     --bind)          CLI_BIND="$2"; shift 2 ;;
@@ -196,14 +199,15 @@ export MOQX_CC="${CLI_CC:-${MOQX_CC:-bbr}}"
 MOQX_LOCAL_FWD="$(norm_bool "${CLI_LOCAL_FWD:-${MOQX_LOCAL_FWD:-true}}")"
 MOQX_CACHE="$(norm_bool "${CLI_CACHE:-${MOQX_CACHE:-true}}")"
 MOQX_RELAY_THREAD="$(norm_bool "${CLI_RELAY_THREAD:-${MOQX_RELAY_THREAD:-true}}")"
-# bpf steering and ignore_path_mtu are experimental (Linux+mvfst); default off.
+# bpf steering, ignore_path_mtu and batch writes are experimental (Linux+mvfst); default off.
 MOQX_BPF_STEERING="$(norm_bool "${CLI_BPF:-${MOQX_BPF_STEERING:-false}}")"
 MOQX_IGNORE_PATH_MTU="$(norm_bool "${CLI_IGNORE_PMTU:-${MOQX_IGNORE_PATH_MTU:-false}}")"
-for b in MOQX_LOCAL_FWD MOQX_CACHE MOQX_RELAY_THREAD MOQX_BPF_STEERING MOQX_IGNORE_PATH_MTU; do
+MOQX_BATCH_WRITES="$(norm_bool "${CLI_BATCH_WRITES:-${MOQX_BATCH_WRITES:-false}}")"
+for b in MOQX_LOCAL_FWD MOQX_CACHE MOQX_RELAY_THREAD MOQX_BPF_STEERING MOQX_IGNORE_PATH_MTU MOQX_BATCH_WRITES; do
   [[ "${!b}" == INVALID ]] && { echo "invalid boolean for $b (want true/false)" >&2; exit 2; }
 done
 export MOQX_LOCAL_FWD MOQX_CACHE MOQX_RELAY_THREAD
-export MOQX_BPF_STEERING MOQX_IGNORE_PATH_MTU
+export MOQX_BPF_STEERING MOQX_IGNORE_PATH_MTU MOQX_BATCH_WRITES
 
 # ── Listener knobs (CLI > .env/env > default), exported for envsubst ──────
 export MOQX_STACK="${CLI_STACK:-${MOQX_STACK:-mvfst}}"
@@ -304,7 +308,7 @@ if (( DRY_RUN )); then
   echo "relay_id=$MOQX_RELAY_ID stack=$MOQX_STACK moqt_versions=$MOQX_MOQT_VERSIONS bind=$MOQX_BIND_ADDR port=$MOQX_PORT admin_port=$MOQX_ADMIN_PORT endpoint=$MOQX_ENDPOINT insecure=$MOQX_INSECURE"
   echo "resolved_config=$RESOLVED_CONFIG"
   echo "threads=$MOQX_THREADS relay_thread=$MOQX_RELAY_THREAD local_fwd=$MOQX_LOCAL_FWD bpf_steering=$MOQX_BPF_STEERING cache=$MOQX_CACHE"
-  echo "cc=$MOQX_CC send_pkts=$MOQX_SEND_PKTS recv_pkts=$MOQX_RECV_PKTS udp_buffer=$MOQX_UDP_BUFFER ignore_path_mtu=$MOQX_IGNORE_PATH_MTU"
+  echo "cc=$MOQX_CC send_pkts=$MOQX_SEND_PKTS recv_pkts=$MOQX_RECV_PKTS udp_buffer=$MOQX_UDP_BUFFER ignore_path_mtu=$MOQX_IGNORE_PATH_MTU batch_writes=$MOQX_BATCH_WRITES"
   echo "# resolved env"
   echo "GLOG_minloglevel=$GLOG_minloglevel GLOG_v=$GLOG_v"
   echo "GLOG_vmodule=$GLOG_vmodule"
