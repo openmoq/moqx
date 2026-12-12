@@ -2383,6 +2383,17 @@
                             "type": "null"
                         }
                     ]
+                },
+                "scope_id": {
+                    "description": "The service's moq-fabric scope; no two services may use the same one. A service without one does not peer over fabric",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [

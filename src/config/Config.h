@@ -327,6 +327,7 @@ struct ServiceConfig {
   uint32_t maxSubscriptionBufferKb{0};   // 0 = unlimited
   AccessLogServiceConfig accessLog;
   std::vector<ActiveTrackRule> activeTracks;
+  std::optional<uint64_t> scopeId; // unset: the service does not peer over fabric
   bool operator==(const ServiceConfig&) const = default;
 };
 
