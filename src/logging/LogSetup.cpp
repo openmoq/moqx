@@ -9,9 +9,13 @@
 #include <filesystem>
 
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
+#include <folly/logging/FileHandlerFactory.h>
+#include <folly/logging/LoggerDB.h>
 #include <folly/logging/xlog.h>
 #include <moxygen/mlog/FileMLoggerFactory.h>
 #include <moxygen/mlog/SamplingMLoggerFactory.h>
+
+#include "logging/otlp/OtlpLogHandler.h"
 
 namespace openmoq::moqx::logging {
 
@@ -68,6 +72,17 @@ folly::Expected<const config::QLogConfig*, int> setupQLog(const config::Config& 
   }
 
   return &qcfg;
+}
+
+void registerLogHandlerFactories() {
+  // Only the command line and the environment set the logging config, so a file handler writes
+  // only where the relay's user may.
+  auto& db = folly::LoggerDB::get();
+  db.registerHandlerFactory(
+      std::make_unique<folly::FileHandlerFactory>(),
+      /*replaceExisting=*/true
+  );
+  db.registerHandlerFactory(std::make_unique<OtlpLogHandlerFactory>(), /*replaceExisting=*/true);
 }
 
 } // namespace openmoq::moqx::logging

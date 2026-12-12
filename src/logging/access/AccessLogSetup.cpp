@@ -6,14 +6,12 @@
 
 #include "logging/access/AccessLogSetup.h"
 
-#include <unistd.h>
-
 #include <algorithm>
 
 #include <fmt/format.h>
-#include <folly/Random.h>
 #include <folly/logging/xlog.h>
 
+#include "logging/ProcessInfo.h"
 #include "logging/access/FileTransport.h"
 #include "logging/access/LineSink.h"
 #include "logging/access/OtlpSink.h"
@@ -26,16 +24,6 @@ namespace openmoq::moqx::logging {
 namespace {
 
 constexpr size_t kEventCount = size_t(AccessLogEvent::LOG_DROPPED) + 1;
-
-std::string hostName() {
-  // The POSIX limit. macOS does not define HOST_NAME_MAX.
-  constexpr size_t kHostNameMax = 255;
-  char buf[kHostNameMax + 1] = {};
-  if (::gethostname(buf, sizeof(buf) - 1) != 0) {
-    return {};
-  }
-  return buf;
-}
 
 } // namespace
 
@@ -116,7 +104,7 @@ makeAccessLog(const config::Config& config) {
 
   auto relay = std::make_shared<const AccessLogRelayInfo>(AccessLogRelayInfo{
       .relayId = config.relayID,
-      .bootId = fmt::format("{:016x}", folly::Random::rand64()),
+      .bootId = bootId(),
       .host = hostName(),
       .moqxVersion = std::string(kVersion),
       .vars = access.vars,
