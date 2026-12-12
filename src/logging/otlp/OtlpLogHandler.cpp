@@ -7,6 +7,7 @@
 #include "logging/otlp/OtlpLogHandler.h"
 
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 
 #include <fmt/format.h>
@@ -16,6 +17,8 @@
 #include <folly/Synchronized.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Result.h>
+#include <folly/coro/Sleep.h>
+#include <folly/coro/WithCancellation.h>
 #include <folly/logging/LogCategory.h>
 #include <folly/logging/LogMessage.h>
 #include <folly/logging/StandardLogHandler.h>
@@ -62,6 +65,8 @@ std::string encodeDropReport(uint64_t count) {
   w.field("observedTimeUnixNano", now);
   w.field("severityNumber", int64_t(13));
   w.field("severityText", std::string_view("WARN"));
+  // The access log's LOG_DROPPED record has the same event name and count attribute.
+  w.field("eventName", std::string_view("LOG_DROPPED"));
   w.key("body");
   w.beginObject();
   w.field(
@@ -76,7 +81,7 @@ std::string encodeDropReport(uint64_t count) {
   w.key("attributes");
   w.beginArray();
   writeOtlpStringAttribute(w, "log.category", kCategory);
-  writeOtlpIntAttribute(w, "moqx.dropped_messages", int64_t(count));
+  writeOtlpIntAttribute(w, "dropped", int64_t(count));
   w.endArray();
   w.endObject();
   return toString(queue);
@@ -281,24 +286,133 @@ OtlpExportThreadScope::~OtlpExportThreadScope() {
   tExportThread = previous_;
 }
 
+OtlpSender::OtlpSender(
+    folly::EventBase& evb,
+    std::unique_ptr<OtlpLogExporter> exporter,
+    OtlpLogWriterOptions options
+)
+    : evb_(evb), exporter_(std::move(exporter)), options_(options) {}
+
+folly::coro::Task<void>
+OtlpSender::send(const std::vector<std::string>& records, size_t discarded) {
+  evb_.dcheckIsInEventBaseThread();
+  lost_ += discarded;
+  if (closed_) {
+    co_return;
+  }
+  if (!flushWaiting() && records.size() < options_.batchRecords) {
+    // The next records gather in folly's other buffer meanwhile.
+    co_await pause(options_.flushInterval);
+  }
+  if (!exporter_->hasEnvelope()) {
+    co_await waitForEnvelope();
+    if (!exporter_->hasEnvelope()) {
+      exporter_->setEnvelope(otlpLogEnvelope({}));
+    }
+  }
+  // flush() adds empty entries to mark its place.
+  size_t next = 0;
+  for (;;) {
+    std::string report;
+    std::vector<std::string_view> batch;
+    const uint64_t reported = lost_;
+    if (reported > 0) {
+      report = encodeDropReport(reported);
+      batch.push_back(report);
+      lost_ = 0;
+    }
+    for (; next < records.size() && batch.size() < options_.batchRecords; ++next) {
+      if (!records[next].empty()) {
+        batch.push_back(records[next]);
+      }
+    }
+    if (batch.empty()) {
+      break;
+    }
+    const size_t messages = batch.size() - (reported > 0 ? 1 : 0);
+    for (;;) {
+      if (flushGaveUp_ && flushWaiting()) {
+        lost_ += messages + reported;
+        break;
+      }
+      auto result = co_await folly::coro::co_awaitTry(exporter_->send(batch, batch.size()));
+      if (result.hasValue() && result->status == OtlpExportStatus::Ok) {
+        lost_ += result->rejected;
+        backoff_.reset();
+        break;
+      }
+      const bool refused = result.hasValue() && result->status == OtlpExportStatus::Failed;
+      if (flushWaiting() || !result.hasValue() || refused) {
+        // A refused batch does not stop the others. One that timed out or could not connect
+        // does, while the flush waits, so the flush takes about one timeout_ms.
+        flushGaveUp_ = flushGaveUp_ || (flushWaiting() && !refused);
+        lost_ += messages + reported;
+        break;
+      }
+      co_await pause(backoff_.next(result->retryAfter));
+    }
+    if (next >= records.size()) {
+      break;
+    }
+  }
+}
+
+void OtlpSender::setEnvelope(const OtlpEnvelope& envelope) {
+  exporter_->setEnvelope(envelope);
+  envelopeReady_.post();
+}
+
+void OtlpSender::addFlushWaiter() {
+  ++flushWaiters_;
+  wake_.requestCancellation();
+  // coro::Baton is not cancellation-aware, so a flush posts it too.
+  envelopeReady_.post();
+}
+
+void OtlpSender::removeFlushWaiter() {
+  if (--flushWaiters_ == 0) {
+    wake_ = folly::CancellationSource();
+    flushGaveUp_ = false;
+  }
+}
+
+void OtlpSender::close() {
+  if (!closed_) {
+    closed_ = true;
+    exporter_->close();
+  }
+}
+
+folly::coro::Task<void> OtlpSender::pause(std::chrono::milliseconds delay) {
+  if (flushWaiting()) {
+    co_return;
+  }
+  co_await folly::coro::co_awaitTry(
+      folly::coro::co_withCancellation(wake_.getToken(), folly::coro::sleep(delay))
+  );
+}
+
+folly::coro::Task<void> OtlpSender::waitForEnvelope() {
+  if (!flushWaiting()) {
+    co_await envelopeReady_;
+  }
+}
+
 OtlpLogWriter::OtlpLogWriter(
     std::unique_ptr<OtlpLogExporter> exporter,
     OtlpLogWriterOptions options
 )
-    : options_(options), exporter_(std::move(exporter)) {
-  setMaxBufferSize(options_.maxBufferSize);
+    : thread_("moqx-otlp-log") {
+  setMaxBufferSize(options.maxBufferSize);
+  evb()->runInEventBaseThreadAndWait([&] {
+    tExportThread = true;
+    sender_ = std::make_unique<OtlpSender>(*evb(), std::move(exporter), options);
+  });
 }
 
 OtlpLogWriter::~OtlpLogWriter() {
-  {
-    std::lock_guard lock(mutex_);
-    stopping_ = true;
-  }
-  wake_.notify_all();
-  // Stops folly's writer thread, then sends what is left from this thread.
-  cleanup();
-  OtlpExportThreadScope exportThread;
-  closeExporter();
+  shutdown();
+  evb()->runInEventBaseThreadAndWait([this] { sender_.reset(); });
 }
 
 void OtlpLogWriter::writeMessage(std::string&& buffer, uint32_t flags) {
@@ -308,157 +422,47 @@ void OtlpLogWriter::writeMessage(std::string&& buffer, uint32_t flags) {
 }
 
 void OtlpLogWriter::flush() {
-  // folly flushes on FATAL; flushing from the writer thread would wait for itself.
+  // Covers the export EventBase and folly's writer thread, which flush() would wait for.
   if (tExportThread) {
     return;
   }
-  {
-    std::lock_guard lock(mutex_);
-    ++flushesWaiting_;
+  bool shutDown = false;
+  evb()->runInEventBaseThreadAndWait([&] {
+    shutDown = shutDown_;
+    if (!shutDown) {
+      sender_->addFlushWaiter();
+    }
+  });
+  if (shutDown) {
+    return;
   }
-  wake_.notify_all();
   folly::AsyncLogWriter::flush();
-  std::lock_guard lock(mutex_);
-  --flushesWaiting_;
+  evb()->runInEventBaseThreadAndWait([&] { sender_->removeFlushWaiter(); });
 }
 
 void OtlpLogWriter::setEnvelope(OtlpEnvelope envelope) {
-  {
-    std::lock_guard lock(mutex_);
-    envelope_ = std::move(envelope);
-    envelopeChanged_ = true;
-  }
-  wake_.notify_all();
+  evb()->runInEventBaseThread([this, envelope = std::move(envelope)] {
+    sender_->setEnvelope(envelope);
+  });
 }
 
 void OtlpLogWriter::shutdown() {
-  flush();
-  {
-    std::lock_guard lock(mutex_);
-    stopping_ = true;
-  }
-  wake_.notify_all();
-  // A pass that sees stopping_ closes the connection.
-  folly::AsyncLogWriter::flush();
+  // The flush waiter is never removed.
+  evb()->runInEventBaseThreadAndWait([&] {
+    shutDown_ = true;
+    sender_->addFlushWaiter();
+  });
+  // Stops folly's writer thread and sends what is left through performIO(). A second call sends
+  // nothing, since the sender is closed by then.
+  cleanup();
+  evb()->runInEventBaseThreadAndWait([&] { sender_->close(); });
 }
 
 void OtlpLogWriter::performIO(const std::vector<std::string>& records, size_t numDiscarded) {
   OtlpExportThreadScope exportThread;
-  if (stopped_) {
-    return;
-  }
-  lost_ += numDiscarded;
-  // flush() adds empty entries to mark its place.
-  std::vector<std::string_view> pending;
-  for (const auto& record : records) {
-    if (!record.empty()) {
-      pending.push_back(record);
-    }
-  }
-  if (!pending.empty() || lost_ > 0) {
-    applyEnvelope();
-    // A pass without messages sends one report-only batch.
-    size_t next = 0;
-    do {
-      std::string report;
-      std::vector<std::string_view> batch;
-      uint64_t reported = lost_;
-      if (reported > 0) {
-        report = encodeDropReport(reported);
-        batch.push_back(report);
-        lost_ = 0;
-      }
-      while (batch.size() < options_.batchRecords && next < pending.size()) {
-        batch.push_back(pending[next++]);
-      }
-      if (!sendBatch(batch)) {
-        // The batch's messages and the losses its report counted go in the next report.
-        lost_ += batch.size() - (reported > 0 ? 1 : 0) + reported;
-        bool hurry;
-        {
-          std::lock_guard lock(mutex_);
-          hurry = hurryLocked();
-        }
-        if (hurry) {
-          lost_ += pending.size() - next;
-          break;
-        }
-        if (next < pending.size()) {
-          waitFor(backoff_.next());
-        }
-      }
-    } while (next < pending.size());
-    if (pending.size() < options_.batchRecords) {
-      waitFor(options_.flushInterval);
-    }
-  }
-  bool stopping;
-  {
-    std::lock_guard lock(mutex_);
-    stopping = stopping_;
-  }
-  if (stopping) {
-    closeExporter();
-  }
-}
-
-void OtlpLogWriter::applyEnvelope() {
-  std::optional<OtlpEnvelope> envelope;
-  {
-    std::unique_lock lock(mutex_);
-    wake_.wait(lock, [&] { return envelope_.has_value() || hurryLocked(); });
-    if (envelopeChanged_) {
-      envelope = envelope_;
-      envelopeChanged_ = false;
-    }
-  }
-  if (envelope) {
-    exporter_->setEnvelope(*envelope);
-    envelopeApplied_ = true;
-  } else if (!envelopeApplied_ && !exporter_->hasEnvelope()) {
-    exporter_->setEnvelope(otlpLogEnvelope({}));
-  }
-}
-
-bool OtlpLogWriter::sendBatch(const std::vector<std::string_view>& batch) {
-  for (;;) {
-    auto result = folly::coro::blockingWait(
-        folly::coro::co_awaitTry(exporter_->send(batch, batch.size())),
-        &evb_
-    );
-    if (result.hasException()) {
-      return false;
-    }
-    if (result->status == OtlpExportStatus::Ok) {
-      backoff_.reset();
-      lost_ += result->rejected;
-      return true;
-    }
-    if (result->status == OtlpExportStatus::Failed) {
-      return false;
-    }
-    {
-      std::lock_guard lock(mutex_);
-      if (hurryLocked()) {
-        return false;
-      }
-    }
-    waitFor(backoff_.next(result->retryAfter));
-  }
-}
-
-void OtlpLogWriter::waitFor(std::chrono::milliseconds delay) {
-  std::unique_lock lock(mutex_);
-  wake_.wait_for(lock, delay, [&] { return hurryLocked(); });
-}
-
-void OtlpLogWriter::closeExporter() {
-  if (stopped_) {
-    return;
-  }
-  stopped_ = true;
-  exporter_->close();
-  evb_.loop();
+  folly::coro::blockingWait(
+      folly::coro::co_withExecutor(evb(), sender_->send(records, numDiscarded))
+  );
 }
 
 std::shared_ptr<folly::LogHandler> OtlpLogHandlerFactory::createHandler(const Options& options) {

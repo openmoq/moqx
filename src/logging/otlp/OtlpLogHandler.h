@@ -7,19 +7,20 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <folly/CancellationToken.h>
 #include <folly/Expected.h>
+#include <folly/coro/Baton.h>
+#include <folly/coro/Task.h>
 #include <folly/io/async/EventBase.h>
+#include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/AsyncLogWriter.h>
 #include <folly/logging/LogFormatter.h>
 #include <folly/logging/LogHandlerFactory.h>
@@ -80,16 +81,67 @@ private:
 
 struct OtlpLogWriterOptions {
   size_t batchRecords{512};
-  // After a pass of fewer than batchRecords records, the wait before the next pass.
+  // Before a pass of fewer than batchRecords records, the wait for more.
   std::chrono::milliseconds flushInterval{1000};
   size_t maxBufferSize{kLogOutputBufferBytes};
 };
 
-// Sends OTLP log records to a collector from folly's async log writer thread. writeMessage()
-// only queues: folly bounds the queue at maxBufferSize bytes and counts what it discards. The
-// writer thread drives the exporter on its own EventBase and, while the collector is down,
-// retries a batch with backoff. When messages were lost since the last report, a pass starts
-// with a WARN record that counts them.
+// Sends the records of one OtlpLogWriter. Every call runs on the EventBase given to the
+// constructor, so it needs no locks.
+class OtlpSender {
+public:
+  OtlpSender(
+      folly::EventBase& evb,
+      std::unique_ptr<OtlpLogExporter> exporter,
+      OtlpLogWriterOptions options
+  );
+
+  // Sends records, skipping empty ones, in batches, with a drop report first when messages were
+  // lost. Retries a batch with backoff, except while a flush waits. records must outlive the call.
+  folly::coro::Task<void> send(const std::vector<std::string>& records, size_t discarded);
+  void setEnvelope(const OtlpEnvelope& envelope);
+  // While a flush or shutdown waits, pauses end at once and a batch gets one attempt.
+  void addFlushWaiter();
+  void removeFlushWaiter();
+  // Closes the connection; later sends drop their records.
+  void close();
+
+private:
+  bool flushWaiting() const { return flushWaiters_ > 0; }
+  // A sleep that a flush cuts short.
+  folly::coro::Task<void> pause(std::chrono::milliseconds delay);
+  folly::coro::Task<void> waitForEnvelope();
+
+  folly::EventBase& evb_;
+  std::unique_ptr<OtlpLogExporter> exporter_;
+  const OtlpLogWriterOptions options_;
+  LogRetryBackoff backoff_;
+  // Messages lost since the last report: discarded, refused by the collector, or given up on.
+  uint64_t lost_{0};
+  // Posted by setEnvelope(), and by a flush, which sends with the default envelope.
+  folly::coro::Baton envelopeReady_;
+  // Cancelled while a flush waits, to cut pauses short.
+  folly::CancellationSource wake_;
+  size_t flushWaiters_{0};
+  // An attempt failed while this flush waited: the collector is down, so the rest are dropped.
+  bool flushGaveUp_{false};
+  bool closed_{false};
+};
+
+// Sends OTLP log records to a collector. writeMessage() only queues: folly bounds the queue at
+// maxBufferSize bytes and counts what it discards. folly's writer thread hands each batch of
+// queued records to an OtlpSender on the writer's own export EventBase and waits; that wait is the
+// back-pressure.
+//
+// The export EventBase is dedicated, and not main's or the access log's:
+// - Deadlock: a thread that runs the export EventBase and calls flush(), for example through
+//   XLOG(FATAL), would wait for performIO(), which waits for that EventBase. So the EventBase runs
+//   on a thread marked as an export thread, where flush() returns at once.
+// - Lost logs: an export thread's own messages are dropped. Marking main's thread or the access
+//   log's would drop their messages from OTLP.
+// - Lifetime: the handler is made inside folly::Init, before the config loads, and outlives main's
+//   EventBase and the access log, so it can send their shutdown messages.
+// - Cost: two sleeping threads per otlp handler, and a deployment usually has one.
 class OtlpLogWriter : public folly::AsyncLogWriter {
 public:
   OtlpLogWriter(std::unique_ptr<OtlpLogExporter> exporter, OtlpLogWriterOptions options);
@@ -97,44 +149,27 @@ public:
 
   using folly::AsyncLogWriter::writeMessage;
   void writeMessage(std::string&& buffer, uint32_t flags = 0) override;
-  // While a flush waits, a pass does not wait for the resource or a retry delay, and gives up on
-  // its batches after one failed attempt.
+  // Cuts pauses short and gives each batch one attempt; a POST that is running finishes.
   void flush() override;
   bool ttyOutput() const override { return false; }
 
-  // Until this is called, the writer holds messages, except that a flush sends them without the
-  // relay ID.
+  // Until this is called, the writer holds messages, except that a flush sends them with the
+  // default envelope.
   void setEnvelope(OtlpEnvelope envelope);
-  // Flushes, then closes the connection. Later messages are dropped.
+  // A final flush: stops folly's writer thread, sends what is left and closes the connection.
+  // Later messages are dropped. The destructor calls it; calling it again does nothing more.
   void shutdown();
 
 private:
   void performIO(const std::vector<std::string>& records, size_t numDiscarded) override;
-  void applyEnvelope();
-  bool sendBatch(const std::vector<std::string_view>& batch);
-  // True when a flush is waiting or the writer is stopping.
-  bool hurryLocked() const { return flushesWaiting_ > 0 || stopping_; }
-  void waitFor(std::chrono::milliseconds delay);
-  void closeExporter();
+  folly::EventBase* evb() { return thread_.getEventBase(); }
 
-  const OtlpLogWriterOptions options_;
-  // The writer thread's: folly's, or the destructor's in cleanup().
-  folly::EventBase evb_;
-  std::unique_ptr<OtlpLogExporter> exporter_;
-  LogRetryBackoff backoff_;
-  // Messages lost since the last report: refused by the collector, or given up on.
-  uint64_t lost_{0};
-  bool envelopeApplied_{false};
-  bool stopped_{false};
-
-  // Guards the state below, which flush(), setEnvelope() and shutdown() share with the writer
-  // thread. Taken per pass and per wait, not per message.
-  std::mutex mutex_;
-  std::condition_variable wake_;
-  std::optional<OtlpEnvelope> envelope_;
-  bool envelopeChanged_{false};
-  size_t flushesWaiting_{0};
-  bool stopping_{false};
+  folly::ScopedEventBaseThread thread_;
+  // Made, used and destroyed on thread_'s EventBase.
+  std::unique_ptr<OtlpSender> sender_;
+  // Set on the EventBase. After shutdown(), folly's writer thread is gone, so flush() must not
+  // wait for it.
+  bool shutDown_{false};
 };
 
 // The `otlp` handler type: a folly StandardLogHandler with OtlpLogFormatter and OtlpLogWriter.

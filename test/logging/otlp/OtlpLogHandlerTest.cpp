@@ -236,8 +236,7 @@ TEST_F(OtlpLogWriterTest, AFullQueueDiscardsAndAReportCountsTheDiscards) {
   uint64_t reported = 0;
   size_t delivered = 0;
   for (const auto& rec : recs) {
-    if (auto count = test::otlpAttribute(rec["attributes"], "moqx.dropped_messages");
-        !count.isNull()) {
+    if (auto count = test::otlpAttribute(rec["attributes"], "dropped"); !count.isNull()) {
       EXPECT_EQ(rec["severityText"], "WARN");
       reported += folly::to<uint64_t>(count["intValue"].asString());
     } else {
@@ -261,10 +260,7 @@ TEST_F(OtlpLogWriterTest, ARefusedBatchIsCountedInTheNextReport) {
   ASSERT_EQ(requests.size(), 3u);
   const auto& report = requests[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
   ASSERT_EQ(report.size(), 1u);
-  EXPECT_EQ(
-      test::requireOtlpAttribute(report[0]["attributes"], "moqx.dropped_messages")["intValue"],
-      "1"
-  );
+  EXPECT_EQ(test::requireOtlpAttribute(report[0]["attributes"], "dropped")["intValue"], "1");
   const auto& last = requests[2]["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
   ASSERT_EQ(last.size(), 1u);
   EXPECT_EQ(last[0]["body"]["stringValue"], "accepted");
@@ -283,6 +279,53 @@ TEST_F(OtlpLogWriterTest, AFlushDoesNotWaitForAnUnreachableCollector) {
   auto start = std::chrono::steady_clock::now();
   writer->flush();
   EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+}
+
+TEST_F(OtlpLogWriterTest, AConnectionTheCollectorClosedWhileIdleIsNotReused) {
+  collector_.script(test::Reply{.close = true});
+  auto writer = makeWriter();
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::INFO, "first"));
+  writer->flush();
+  // The export EventBase keeps running, so the pool sees the close before the next send.
+  std::this_thread::sleep_for(200ms);
+  auto start = std::chrono::steady_clock::now();
+  writer->writeMessage(record(folly::LogLevel::INFO, "second"));
+  writer->flush();
+  // A send on the dead connection would retry after at least 1 s.
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 900ms);
+  auto recs = records();
+  ASSERT_EQ(recs.size(), 2u);
+  EXPECT_EQ(recs[0]["body"]["stringValue"], "first");
+  EXPECT_EQ(recs[1]["body"]["stringValue"], "second");
+  EXPECT_EQ(collector_.connections(), 2u);
+}
+
+TEST_F(OtlpLogWriterTest, AFlushDuringABackoffTakesAboutOneTimeout) {
+  // A collector that never answers: each POST times out, and the first is retried after 1 s.
+  for (int i = 0; i < 8; ++i) {
+    collector_.script(test::Reply{.hang = true});
+  }
+  auto writer = makeWriter({.flushInterval = 10ms}, {}, /*timeout=*/500ms);
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::WARN, "lost"));
+  // The first POST times out after 500 ms and the backoff starts.
+  std::this_thread::sleep_for(700ms);
+  auto start = std::chrono::steady_clock::now();
+  writer->flush();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1200ms);
+}
+
+TEST_F(OtlpLogWriterTest, ShutdownThenTheDestructorSendsOnce) {
+  auto writer = makeWriter({.flushInterval = 60s});
+  writer->setEnvelope(testEnvelope());
+  writer->writeMessage(record(folly::LogLevel::INFO, "once"));
+  writer->shutdown();
+  ASSERT_EQ(collector_.requests().size(), 1u);
+  writer.reset();
+  auto recs = records();
+  ASSERT_EQ(recs.size(), 1u);
+  EXPECT_EQ(recs[0]["body"]["stringValue"], "once");
 }
 
 TEST_F(OtlpLogWriterTest, MessagesFromTheExportThreadAreNotSent) {
