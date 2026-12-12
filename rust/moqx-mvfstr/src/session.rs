@@ -750,6 +750,7 @@ impl QuicSession for Session {
                 self.push(MOQX_MVFSTR_EVENT_STREAM_CREDIT, raw, limit, 0);
             }
             StreamReady::Progress => self.progress(conn, id),
+            StreamReady::Sent => {}
             StreamReady::Closed => {
                 self.streams.remove(&raw);
                 self.push(MOQX_MVFSTR_EVENT_STREAM_CLOSED, raw, 0, 0);

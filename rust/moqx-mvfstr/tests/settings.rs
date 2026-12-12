@@ -23,10 +23,12 @@ use moqx_mvfstr::settings::SteeringMode;
 use moqx_mvfstr::settings::Txtime;
 use mvfstr_io::MmsgOptions;
 use mvfstr_proto::CongestionControl;
+use mvfstr_proto::ConnectionId;
 use mvfstr_proto::DatagramSize;
 use mvfstr_proto::Dir;
 use mvfstr_proto::Initiator;
 use mvfstr_proto::TransportConfig;
+use mvfstr_proto::reset_token;
 use support::client::Cmd;
 use support::lab::Lab;
 use support::lab::LabOptions;
@@ -311,6 +313,7 @@ fn each_cc_algo_byte_selects_its_congestion_controller() {
     ] {
         let mut settings = base_settings();
         settings.cc_algo = algo;
+        settings.pacing = true;
         let decoded = decode(&settings);
         assert_eq!(decoded.cc_algo, algo, "the byte decodes");
         let transport = decoded.transport_config().expect("the settings translate");
@@ -487,6 +490,42 @@ fn the_stateless_reset_secret_crosses_the_abi_and_is_the_endpoints_reset_key() {
             field: "has_stateless_reset_secret",
             value: 2
         })
+    );
+}
+
+/// Two workers of a listener draw different random keys, but with the listener's stateless reset
+/// secret they derive the same reset token for a connection ID, so a reset from either of them
+/// verifies at the client. Without the secret the tokens differ. Each config is the one mvfstr's
+/// driver builds for worker `index` of 2 (`EndpointDriverBuilder::worker`).
+#[test]
+fn two_workers_with_the_listeners_secret_derive_the_same_reset_token_for_a_connection_id() {
+    let cid =
+        ConnectionId::new(&[0x3c, 0x01, 0x9e, 0x47, 0xd2, 0x58, 0xa6, 0x0b]).expect("8 bytes");
+    let worker = |settings: &Settings, index: u16, random_key: [u8; 32]| {
+        let config = settings
+            .endpoint_config(random_key)
+            .expect("the settings translate")
+            .to_builder()
+            .worker(index, 2)
+            .build()
+            .expect("a worker of 2");
+        assert_eq!(config.worker(), (index, 2));
+        config
+    };
+    let mut settings = base_settings();
+    settings.stateless_reset_secret = Some([0x5a; 32]);
+    let decoded = decode(&settings);
+    assert_eq!(
+        reset_token(&worker(&decoded, 0, [1; 32]), &cid),
+        reset_token(&worker(&decoded, 1, [2; 32]), &cid),
+        "one secret, one token"
+    );
+
+    let decoded = decode(&base_settings());
+    assert_ne!(
+        reset_token(&worker(&decoded, 0, [1; 32]), &cid),
+        reset_token(&worker(&decoded, 1, [2; 32]), &cid),
+        "each worker's own random key"
     );
 }
 

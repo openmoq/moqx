@@ -235,8 +235,8 @@ fn eight_threads_release_1_000_000_ingress_tokens_while_the_owner_pumps_each_fre
             (count, odd)
         }));
     }
-    // 16-byte chunks on 100 streams, so packets carry many small STREAM frames and the worker hands
-    // out many segments.
+    // 16-byte chunks on 100 streams, one per stream for each `WakeDrips`, so packets carry many
+    // small STREAM frames and the worker hands out a segment for each.
     lab.clients[0].command(Cmd::OpenDrips {
         count: STREAMS,
         chunk: 16,
@@ -299,8 +299,16 @@ fn eight_threads_release_1_000_000_ingress_tokens_while_the_owner_pumps_each_fre
     }
     assert_eq!(released, lab.tokens, "every token delivered was released");
     assert!(released >= TOKENS, "{released} tokens, at least {TOKENS}");
+    let (bytes, segments) = lab
+        .ingress
+        .values()
+        .fold((0, 0), |(b, s), i| (b + i.len, s + i.segments));
+    assert!(
+        bytes <= 32 * segments,
+        "{bytes} bytes in {segments} segments: at most two 16-byte chunks a segment on average"
+    );
     println!(
-        "debug_assertions: {}; tokens: {released}",
+        "debug_assertions: {}; tokens: {released}; bytes: {bytes}",
         cfg!(debug_assertions)
     );
 }

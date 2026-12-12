@@ -67,7 +67,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "ferroxygen_bufqueue"
 version = "0.1.0"
-source = "git+https://github.com/facebookincubator/roxygen.git?branch=main#db2dbaadbe7777ab7cd4e09c37a5f7879f966e50"
+source = "git+https://github.com/facebookincubator/roxygen.git?branch=main#bc61a71b64bc95c914bf293633f4221d9dbcf19e"
 dependencies = [
  "bytes",
  "thiserror",
@@ -76,7 +76,7 @@ dependencies = [
 [[package]]
 name = "ferroxygen_runtime"
 version = "0.1.0"
-source = "git+https://github.com/facebookincubator/roxygen.git?branch=main#db2dbaadbe7777ab7cd4e09c37a5f7879f966e50"
+source = "git+https://github.com/facebookincubator/roxygen.git?branch=main#bc61a71b64bc95c914bf293633f4221d9dbcf19e"
 dependencies = [
  "thiserror",
  "tokio",
@@ -160,7 +160,7 @@ dependencies = [
 [[package]]
 name = "mvfstr_crypto"
 version = "0.1.0"
-source = "git+https://github.com/meta/mvfst?rev=372dd94a6a232f4c6736ea3f4c1f6d4ec4545577#372dd94a6a232f4c6736ea3f4c1f6d4ec4545577"
+source = "git+https://github.com/meta/mvfst?rev=62f25aa6995d18660de6e7e76bf83aef5397a6a8#62f25aa6995d18660de6e7e76bf83aef5397a6a8"
 dependencies = [
  "aws-lc-rs",
  "mvfstr_wire",
@@ -170,7 +170,7 @@ dependencies = [
 [[package]]
 name = "mvfstr_driver"
 version = "0.1.0"
-source = "git+https://github.com/meta/mvfst?rev=372dd94a6a232f4c6736ea3f4c1f6d4ec4545577#372dd94a6a232f4c6736ea3f4c1f6d4ec4545577"
+source = "git+https://github.com/meta/mvfst?rev=62f25aa6995d18660de6e7e76bf83aef5397a6a8#62f25aa6995d18660de6e7e76bf83aef5397a6a8"
 dependencies = [
  "bytes",
  "ferroxygen_runtime",
@@ -182,7 +182,7 @@ dependencies = [
 [[package]]
 name = "mvfstr_io"
 version = "0.1.0"
-source = "git+https://github.com/meta/mvfst?rev=372dd94a6a232f4c6736ea3f4c1f6d4ec4545577#372dd94a6a232f4c6736ea3f4c1f6d4ec4545577"
+source = "git+https://github.com/meta/mvfst?rev=62f25aa6995d18660de6e7e76bf83aef5397a6a8#62f25aa6995d18660de6e7e76bf83aef5397a6a8"
 dependencies = [
  "libc",
  "mvfstr_proto",
@@ -193,7 +193,7 @@ dependencies = [
 [[package]]
 name = "mvfstr_proto"
 version = "0.1.0"
-source = "git+https://github.com/meta/mvfst?rev=372dd94a6a232f4c6736ea3f4c1f6d4ec4545577#372dd94a6a232f4c6736ea3f4c1f6d4ec4545577"
+source = "git+https://github.com/meta/mvfst?rev=62f25aa6995d18660de6e7e76bf83aef5397a6a8#62f25aa6995d18660de6e7e76bf83aef5397a6a8"
 dependencies = [
  "bytes",
  "ferroxygen_bufqueue",
@@ -206,7 +206,7 @@ dependencies = [
 [[package]]
 name = "mvfstr_tls"
 version = "0.1.0"
-source = "git+https://github.com/meta/mvfst?rev=372dd94a6a232f4c6736ea3f4c1f6d4ec4545577#372dd94a6a232f4c6736ea3f4c1f6d4ec4545577"
+source = "git+https://github.com/meta/mvfst?rev=62f25aa6995d18660de6e7e76bf83aef5397a6a8#62f25aa6995d18660de6e7e76bf83aef5397a6a8"
 dependencies = [
  "bytes",
  "mvfstr_crypto",
@@ -217,7 +217,7 @@ dependencies = [
 [[package]]
 name = "mvfstr_wire"
 version = "0.1.0"
-source = "git+https://github.com/meta/mvfst?rev=372dd94a6a232f4c6736ea3f4c1f6d4ec4545577#372dd94a6a232f4c6736ea3f4c1f6d4ec4545577"
+source = "git+https://github.com/meta/mvfst?rev=62f25aa6995d18660de6e7e76bf83aef5397a6a8#62f25aa6995d18660de6e7e76bf83aef5397a6a8"
 dependencies = [
  "bytes",
 ]
@@ -337,9 +337,9 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "syn"
-version = "3.0.9"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",

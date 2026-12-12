@@ -73,7 +73,7 @@ pub struct StreamState {
     pub finish: bool,
     /// Whether the send half was finished.
     pub finished: bool,
-    /// Bytes pushed per poll in drip mode (0: off).
+    /// Bytes pushed per wake in drip mode (0: off).
     pub drip: usize,
 }
 
@@ -90,12 +90,12 @@ pub enum Cmd {
         /// Whether to finish after them.
         fin: bool,
     },
-    /// Open `count` unidirectional streams in drip mode: `chunk` bytes per poll, without end.
+    /// Open `count` unidirectional streams in drip mode: `chunk` bytes per wake, without end.
     #[allow(dead_code)]
     OpenDrips {
         /// Streams.
         count: usize,
-        /// Bytes per poll.
+        /// Bytes per wake.
         chunk: usize,
     },
     /// Queue `len` more pattern bytes on stream `id`.
@@ -397,25 +397,20 @@ impl QuicSession for ClientSession {
         if entry.finished {
             return Poll::Pending;
         }
-        let mut progressed = false;
         if entry.drip > 0 && !entry.finish {
             if sink.allowance() >= entry.drip {
                 let chunk = Bytes::from(pattern(entry.queued_end, entry.drip));
                 entry.queued_end += entry.drip as u64;
                 if sink.push(chunk).is_ok() {
                     entry.pushed += entry.drip as u64;
-                    progressed = true;
                 }
             }
-            // One chunk per poll. `Ready` keeps the stream on the pull-ready list, so the driver
-            // polls it again for its next packet; with no room it waits for a credit edge or the
-            // next `WakeDrips`.
-            return if progressed {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            };
+            // One chunk per wake: the producer parks until the next `WakeDrips` or credit edge.
+            // mvfstr hands a stream's in-order bytes to the worker once per receive batch, so a
+            // producer left ready would put many chunks into one segment.
+            return Poll::Pending;
         }
+        let mut progressed = false;
         while let Some(front) = entry.outgoing.front_mut() {
             let room = sink.allowance();
             if room == 0 {

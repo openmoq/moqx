@@ -29,10 +29,10 @@ bytes = "1.12.1"
 # bump-mvfstr.py moves that commit with the mvfst rev. It becomes a rev when mvfstr's does.
 ferroxygen_runtime = { version = "0.1.0", git = "https://github.com/facebookincubator/roxygen.git", branch = "main" }
 libc = "0.2.186"
-mvfstr_driver = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
-mvfstr_io = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
-mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
-mvfstr_tls = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "372dd94a6a232f4c6736ea3f4c1f6d4ec4545577" }
+mvfstr_driver = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "62f25aa6995d18660de6e7e76bf83aef5397a6a8" }
+mvfstr_io = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "62f25aa6995d18660de6e7e76bf83aef5397a6a8" }
+mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "62f25aa6995d18660de6e7e76bf83aef5397a6a8" }
+mvfstr_tls = { version = "0.1.0", git = "https://github.com/meta/mvfst", rev = "62f25aa6995d18660de6e7e76bf83aef5397a6a8" }
 rustls = { version = "0.23.46", features = ["aws-lc-rs", "std"], default-features = false }
 
 [features]
