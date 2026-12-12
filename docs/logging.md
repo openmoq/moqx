@@ -213,7 +213,8 @@ StandardError=append:/var/log/moqx.log              # systemd unit
 ### OTLP handler
 
 An `otlp` handler sends each message as an OpenTelemetry log record, in batches of OTLP/HTTP
-JSON POSTs.
+JSON POSTs. It is a folly `StandardLogHandler` whose writer is an async log writer: logging
+threads queue the formatted record, and the writer's own thread sends.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -222,12 +223,15 @@ JSON POSTs.
 | `ca_file` | system trust store | PEM CA bundle that verifies an `https://` collector instead of the system trust store. |
 | `timeout_ms` | `5000` | Time limit for one POST, including the connection. |
 | `batch_records` | `512` | Most records in one POST. |
-| `flush_ms` | `1000` | Longest a message waits before a POST. A full batch is sent at once. |
-| `queue_limit` | `16384` | Messages waiting to be sent. |
-| `level` | none | The least severe level this handler sends, such as `WARN`. The category levels still apply. |
+| `flush_ms` | `1000` | After a POST that sent fewer than `batch_records` records, how long the handler waits for more before the next. |
+| `max_buffer_size` | `67108864` (64 MB) | Bytes of records waiting to be sent, as for folly's `file` handler. |
+| `level` | none | folly's handler option: the least severe level this handler sends, such as `WARN`. The category levels still apply. |
 
 An unknown option, a missing `endpoint`, an unset `headers_env` variable or a CA file that does
-not load stops the relay at startup with an error.
+not load stops the relay at startup with an error. The handler refuses `sync_level`, which on
+folly handlers writes messages at or above a level synchronously: here that would make the
+logging thread wait for the collector. It also refuses `formatter`, since it writes its own
+records.
 
 Each record has:
 
@@ -244,16 +248,37 @@ The scope is `moqx.log`. The resource carries `service.name` (`moqx`), `service.
 streams can be joined on `moqx.boot_id`.
 
 The relay ID and `vars` are known only once the config file is loaded, after the logging config.
-Until then the handler queues messages and sends nothing. If the relay exits before that, for
-example on a config error, it sends what it queued without `service.instance.id`.
+Until then the handler holds messages and sends nothing. A flush sends them without
+`service.instance.id`, as happens when the relay exits before the config loads, for example on a
+config error.
 
-Logging never waits for the collector. A message that arrives while `queue_limit` messages, or
-64 MB of them, are waiting is dropped. While the collector is unreachable or answers `429`, `502`, `503` or `504`,
-the handler retries the batch, after 1 s and then doubling to 30 s, or after `Retry-After`.
-Another error response drops the batch. A `WARN` record in the handler's own output, with
-`log.category` `moqx.logging.otlp` and attribute `moqx.dropped_messages`, counts the messages
-dropped since the last one. Messages that the handler's own thread logs, such as the HTTP
-client's, are not sent through it. At shutdown the handler waits up to 2 s to send what is left.
+Logging never waits for the collector. A message that arrives while `max_buffer_size` bytes of
+records are waiting is dropped. While the collector is unreachable or answers `429`, `502`, `503`
+or `504`, the handler retries the batch, after 1 s and then doubling to 30 s, or after
+`Retry-After`. Another error response drops the batch. A `WARN` record in the handler's own
+output, with `log.category` `moqx.logging.otlp` and attribute `moqx.dropped_messages`, counts the
+messages dropped since the last one. Messages that the handler's own sending logs, such as the
+HTTP client's, are not sent through it.
+
+A flush, which folly runs on `FATAL`, and shutdown do not wait for retries: a batch that fails
+once is dropped, so a flush takes at most about twice `timeout_ms` when the collector is down.
+
+### Shipping stderr
+
+Some lines never reach an `otlp` handler: the fatal signal handler's crash dump, which it writes
+straight to stderr, and anything logged before the handler starts or after it stops. Keep
+stderr, and let an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) ship it
+alongside the OTLP records:
+
+- Under systemd, stderr goes to the journal, and the Collector's `journald` receiver reads it
+  (`units: [moqx.service]`).
+- With stderr redirected to a file, or in a container whose runtime writes logs to files, the
+  `filelog` receiver reads it. A crash dump is many lines, so set `multiline.line_start_pattern`
+  to the start of a log line, such as `'^[VIWECF]\d{4} '`, to keep each dump with the line
+  before it.
+
+At startup the relay logs one `INFO` line with its `relay_id` and `boot_id`. Join stderr to the
+access log and the OTLP records on those.
 
 ## qlog (separately, for structured QUIC analysis)
 

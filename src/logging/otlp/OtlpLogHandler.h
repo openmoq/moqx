@@ -6,55 +6,36 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
-#include <cstdlib>
-#include <deque>
-#include <functional>
+#include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
-#include <folly/CancellationToken.h>
 #include <folly/Expected.h>
-#include <folly/MPMCQueue.h>
-#include <folly/coro/Task.h>
-#include <folly/logging/LogHandler.h>
-#include <folly/logging/LogHandlerConfig.h>
+#include <folly/io/async/EventBase.h>
+#include <folly/logging/AsyncLogWriter.h>
+#include <folly/logging/LogFormatter.h>
 #include <folly/logging/LogHandlerFactory.h>
 #include <folly/logging/LogLevel.h>
 
+#include "logging/LogOutputLimits.h"
 #include "logging/otlp/OtlpLogExporter.h"
 
 namespace folly {
-class AsyncTimeout;
-class EventBase;
+class LogCategory;
 class LogMessage;
-class ScopedEventBaseThread;
 } // namespace folly
 
 namespace openmoq::moqx::logging {
 
-struct OtlpLogHandlerOptions {
-  OtlpExporterOptions exporter;
-  size_t batchRecords{512};
-  std::chrono::milliseconds flushInterval{1000};
-  size_t queueLimit{16384};
-  // Messages below this level are not sent.
-  folly::LogLevel level{folly::LogLevel::MIN_LEVEL};
-};
-
-using GetEnv = std::function<const char*(const char*)>;
-
-// Parses an `otlp` handler's options. headers_env names the variable that getEnv reads.
-folly::Expected<OtlpLogHandlerOptions, std::string> parseOtlpLogHandlerOptions(
-    const folly::LogHandlerFactory::Options& options,
-    const GetEnv& getEnv = [](const char* name) { return std::getenv(name); }
-);
-
-// Parses `k=v,k2=v2`, the OTEL_EXPORTER_OTLP_HEADERS format: keys and values are trimmed and
+// Parses `k=v,k2=v2`, the OTEL_EXPORTER_OTLP_HEADERS format: names and values are trimmed and
 // percent-decoded. An error never quotes a value.
 folly::Expected<OtlpHeaders, std::string> parseOtlpHeaderList(std::string_view text);
 
@@ -64,6 +45,13 @@ std::pair<int64_t, std::string_view> otlpSeverity(folly::LogLevel level);
 // A message as an OTLP JSON LogRecord.
 std::string encodeOtlpLogRecord(const folly::LogMessage& message);
 
+class OtlpLogFormatter : public folly::LogFormatter {
+public:
+  std::string formatMessage(const folly::LogMessage& message, const folly::LogCategory*) override {
+    return encodeOtlpLogRecord(message);
+  }
+};
+
 // The relay's identity on the text log's resource, known once the config is loaded.
 struct OtlpLogResource {
   std::string relayId;
@@ -72,80 +60,84 @@ struct OtlpLogResource {
 
 OtlpEnvelope otlpLogEnvelope(const OtlpLogResource& resource);
 
-// Starts the exports of every otlp handler that the factory made, and of those it makes later.
+// Lets every otlp handler that the factory made, or makes later, send with this resource.
 void setOtlpLogResource(OtlpLogResource resource);
-// Flushes the otlp handlers that the factory made and stops their exports. A handler that has
-// not started sends what it holds first, without the relay ID.
+// Flushes the otlp handlers that the factory made, then stops their sending.
 void shutdownOtlpLogHandlers();
 
-// Sends log messages to an OTLP/HTTP collector. handleMessage() encodes the message and queues
-// it, and never waits for the network. A thread of its own sends the queue in batches, once
-// start() gives it the resource. Messages that arrive while the queue is full are dropped, and
-// a WARN record in the handler's own output counts them.
-class OtlpLogHandler : public folly::LogHandler {
+// Marks the thread as doing export work while it lives. An OtlpLogWriter drops the messages
+// that such a thread logs, so a failing export cannot feed itself.
+class OtlpExportThreadScope {
 public:
-  OtlpLogHandler(
-      OtlpLogHandlerOptions options,
-      std::unique_ptr<OtlpLogExporter> exporter,
-      folly::LogHandlerConfig config
-  );
-  ~OtlpLogHandler() override;
-
-  void handleMessage(const folly::LogMessage& message, const folly::LogCategory* handlerCategory)
-      override;
-  // Waits up to 2 s for the queued messages to be sent.
-  void flush() override;
-  folly::LogHandlerConfig getConfig() const override { return config_; }
-
-  // Starts the exports once. Not thread-safe with itself or shutdown().
-  void start(const OtlpEnvelope& envelope);
-  bool started() const { return evb_.load(std::memory_order_acquire) != nullptr; }
-  bool hasQueued() const { return !queue_.isEmpty(); }
-  // Flushes, then stops the exports. Later messages are queued until the queue is full.
-  void shutdown();
-
-  // Messages dropped because the queue was full or the collector lost them.
-  uint64_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
-  // Runs fn on the export thread and waits. For tests.
-  void runOnExportThread(const std::function<void()>& fn);
+  OtlpExportThreadScope();
+  ~OtlpExportThreadScope();
+  OtlpExportThreadScope(const OtlpExportThreadScope&) = delete;
+  OtlpExportThreadScope& operator=(const OtlpExportThreadScope&) = delete;
 
 private:
-  void onTimer() noexcept;
-  void kick();
-  folly::coro::Task<void> exportLoop();
-  void fillPending();
-  void losePending(size_t lost);
-
-  const OtlpLogHandlerOptions options_;
-  const folly::LogHandlerConfig config_;
-  folly::MPMCQueue<std::string> queue_;
-  // Producers on any logging thread count and bound the queue and wake the export thread.
-  std::atomic<size_t> queuedBytes_{0};
-  std::atomic<uint64_t> dropped_{0};
-  // Set once by start(). Valid until the destructor, so a producer can always wake it.
-  std::atomic<folly::EventBase*> evb_{nullptr};
-  std::unique_ptr<folly::ScopedEventBaseThread> thread_;
-
-  // The rest is used on the export thread only.
-  std::unique_ptr<OtlpLogExporter> exporter_;
-  std::unique_ptr<folly::AsyncTimeout> timer_;
-  folly::CancellationSource cancel_;
-  // The batch being sent, oldest first.
-  std::deque<std::string> pending_;
-  // The drop count in the report at pending_.front(), or 0.
-  uint64_t pendingReport_{0};
-  uint64_t reported_{0};
-  bool exporting_{false};
-  bool stopped_{false};
-  // Set by the thread that calls shutdown().
-  bool shutDown_{false};
-  std::chrono::steady_clock::time_point retryAt_{};
-  std::chrono::milliseconds retryDelay_{0};
-  uint64_t flushRequested_{0};
-  uint64_t flushDone_{0};
+  bool previous_;
 };
 
-// The `otlp` handler type. Handlers it makes start when setOtlpLogResource() is called.
+struct OtlpLogWriterOptions {
+  size_t batchRecords{512};
+  // After a pass of fewer than batchRecords records, the wait before the next pass.
+  std::chrono::milliseconds flushInterval{1000};
+  size_t maxBufferSize{kLogOutputBufferBytes};
+};
+
+// Sends OTLP log records to a collector from folly's async log writer thread. writeMessage()
+// only queues: folly bounds the queue at maxBufferSize bytes and counts what it discards. The
+// writer thread drives the exporter on its own EventBase and, while the collector is down,
+// retries a batch with backoff. When messages were lost since the last report, a pass starts
+// with a WARN record that counts them.
+class OtlpLogWriter : public folly::AsyncLogWriter {
+public:
+  OtlpLogWriter(std::unique_ptr<OtlpLogExporter> exporter, OtlpLogWriterOptions options);
+  ~OtlpLogWriter() override;
+
+  using folly::AsyncLogWriter::writeMessage;
+  void writeMessage(std::string&& buffer, uint32_t flags = 0) override;
+  // While a flush waits, a pass does not wait for the resource or a retry delay, and gives up on
+  // its batches after one failed attempt.
+  void flush() override;
+  bool ttyOutput() const override { return false; }
+
+  // Until this is called, the writer holds messages, except that a flush sends them without the
+  // relay ID.
+  void setEnvelope(OtlpEnvelope envelope);
+  // Flushes, then closes the connection. Later messages are dropped.
+  void shutdown();
+
+private:
+  void performIO(const std::vector<std::string>& records, size_t numDiscarded) override;
+  void applyEnvelope();
+  bool sendBatch(const std::vector<std::string_view>& batch);
+  // True when a flush is waiting or the writer is stopping.
+  bool hurryLocked() const { return flushesWaiting_ > 0 || stopping_; }
+  void waitFor(std::chrono::milliseconds delay);
+  void closeExporter();
+
+  const OtlpLogWriterOptions options_;
+  // The writer thread's: folly's, or the destructor's in cleanup().
+  folly::EventBase evb_;
+  std::unique_ptr<OtlpLogExporter> exporter_;
+  LogRetryBackoff backoff_;
+  // Messages lost since the last report: refused by the collector, or given up on.
+  uint64_t lost_{0};
+  bool envelopeApplied_{false};
+  bool stopped_{false};
+
+  // Guards the state below, which flush(), setEnvelope() and shutdown() share with the writer
+  // thread. Taken per pass and per wait, not per message.
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::optional<OtlpEnvelope> envelope_;
+  bool envelopeChanged_{false};
+  size_t flushesWaiting_{0};
+  bool stopping_{false};
+};
+
+// The `otlp` handler type: a folly StandardLogHandler with OtlpLogFormatter and OtlpLogWriter.
 class OtlpLogHandlerFactory : public folly::LogHandlerFactory {
 public:
   folly::StringPiece getType() const override { return "otlp"; }
