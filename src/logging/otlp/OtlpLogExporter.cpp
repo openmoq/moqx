@@ -12,7 +12,6 @@
 #include <folly/Conv.h>
 #include <folly/IPAddress.h>
 #include <folly/Unicode.h>
-#include <folly/coro/CurrentExecutor.h>
 #include <folly/coro/Result.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <folly/json/json.h>
@@ -239,11 +238,7 @@ folly::coro::Task<OtlpExportResult> OtlpLogExporter::sendBody(std::string body, 
 }
 
 folly::coro::Task<void> OtlpLogExporter::makePool() {
-  // The EventBase that runs this send: a thread's own, or one that a blockingWait drives.
-  auto* evb = dynamic_cast<folly::EventBase*>(co_await folly::coro::co_current_executor);
-  if (!evb) {
-    evb = folly::EventBaseManager::get()->getExistingEventBase();
-  }
+  auto* evb = folly::EventBaseManager::get()->getExistingEventBase();
   XCHECK(evb);
   folly::SocketAddress address;
   auto ip = folly::IPAddress::tryFromString(hostName(url_));

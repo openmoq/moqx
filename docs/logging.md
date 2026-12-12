@@ -214,7 +214,8 @@ StandardError=append:/var/log/moqx.log              # systemd unit
 
 An `otlp` handler sends each message as an OpenTelemetry log record, in batches of OTLP/HTTP
 JSON POSTs. It is a folly `StandardLogHandler` whose writer is an async log writer: logging
-threads queue the formatted record, and the writer's own thread sends.
+threads queue the formatted record, folly's writer thread hands what has queued to the handler's
+own export thread, and that thread sends, one POST at a time.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -256,12 +257,16 @@ Logging never waits for the collector. A message that arrives while `max_buffer_
 records are waiting is dropped. While the collector is unreachable or answers `429`, `502`, `503`
 or `504`, the handler retries the batch, after 1 s and then doubling to 30 s, or after
 `Retry-After`. Another error response drops the batch. A `WARN` record in the handler's own
-output, with `log.category` `moqx.logging.otlp` and attribute `moqx.dropped_messages`, counts the
-messages dropped since the last one. Messages that the handler's own sending logs, such as the
-HTTP client's, are not sent through it.
+output counts the messages dropped since the last one. It has `eventName` `LOG_DROPPED`,
+`log.category` `moqx.logging.otlp` and the count in the attribute `dropped`, the same event name
+and attribute as the access log's [`LOG_DROPPED`](config.md#otlp-sinks) records, so one
+collector rule can match both. Messages that the handler's own sending logs, such as the HTTP
+client's, are not sent through it.
 
-A flush, which folly runs on `FATAL`, and shutdown do not wait for retries: a batch that fails
-once is dropped, so a flush takes at most about twice `timeout_ms` when the collector is down.
+A flush, which folly runs on `FATAL`, and shutdown cut every wait short, but let a POST that is
+already running finish, up to `timeout_ms`. A batch that then fails is dropped. If it failed
+because the collector timed out or could not be reached, the other batches of that flush are
+dropped without a POST, so a flush takes at most about `timeout_ms` when the collector is down.
 
 ### Shipping stderr
 
