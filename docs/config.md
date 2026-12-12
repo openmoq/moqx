@@ -467,9 +467,9 @@ rejected.
 `iss`/`sub`/`iat`/`cti` are informational and do not authenticate identities.
 Tokens must be strict, definite-length CBOR of at most 3,200 bytes, COSE
 envelope and signature included (catapult's CTA-5007-B limit). `exp` and `nbf`
-must fall before 11 April 2262. A token may carry at most 100 `moqt` scopes, 32
-actions per scope, 32 namespace fields per scope and 100 audiences. Unsupported
-encodings are rejected.
+must be at most 9223372036 (2262-04-11 23:47:16 UTC). A token may carry at most
+100 `moqt` scopes, 32 actions per scope, 32 namespace fields per scope and 100
+audiences. Unsupported encodings are rejected.
 
 HMAC keys are derived from configured secrets using the existing HKDF-SHA256
 scheme (`salt=moqx-catapult-v1`, `info=moqx-catapult-hmac-token-verify`, 32 output
