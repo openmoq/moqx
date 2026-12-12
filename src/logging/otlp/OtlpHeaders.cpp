@@ -22,8 +22,11 @@ std::vector<std::string> otlpHeaderErrors(const OtlpHeaders& headers) {
   std::vector<std::string> errors;
   std::set<std::string> seen;
   for (const auto& [name, value] : headers) {
+    std::string lower = name;
+    folly::toLowerAscii(lower);
+    // The strict mode takes a lowercase token, as HTTP/2 sends it.
     if (!proxygen::CodecUtil::validateHeaderName(
-            folly::ByteRange(folly::StringPiece(name)),
+            folly::ByteRange(folly::StringPiece(lower)),
             proxygen::CodecUtil::HEADER_NAME_STRICT
         )) {
       std::string shown;
@@ -33,8 +36,6 @@ std::vector<std::string> otlpHeaderErrors(const OtlpHeaders& headers) {
       errors.push_back("invalid header name '" + shown + "'");
       continue;
     }
-    std::string lower = name;
-    folly::toLowerAscii(lower);
     if (std::find(std::begin(kReserved), std::end(kReserved), lower) != std::end(kReserved)) {
       errors.push_back("'" + name + "' is set by the relay");
     } else if (!seen.insert(lower).second) {
