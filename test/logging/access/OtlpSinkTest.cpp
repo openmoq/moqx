@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "logging/otlp/FakeOtlpCollector.h"
+#include "logging/otlp/OtlpTestUtils.h"
 
 namespace openmoq::moqx::logging {
 namespace {
@@ -20,6 +21,7 @@ namespace {
 using namespace std::chrono_literals;
 
 using FakeCollector = test::FakeOtlpCollector;
+using test::otlpAttribute;
 using test::Reply;
 using test::TestPki;
 
@@ -75,16 +77,6 @@ protected:
   folly::ScopedEventBaseThread evb_;
 };
 
-// The attribute's typed value, keyed by the value type, such as intValue.
-folly::dynamic attribute(const folly::dynamic& attributes, std::string_view key) {
-  for (const auto& attr : attributes) {
-    if (attr["key"].asString() == key) {
-      return attr["value"];
-    }
-  }
-  return nullptr;
-}
-
 TEST_F(OtlpSinkTest, RecordsArriveAsOtlpLogRecordsWithTypedAttributes) {
   auto sink = makeSink();
   sink->append(*request(1234, AccessLogStatus::Error), 0);
@@ -93,9 +85,9 @@ TEST_F(OtlpSinkTest, RecordsArriveAsOtlpLogRecordsWithTypedAttributes) {
   ASSERT_EQ(requests.size(), 1u);
   const auto& resourceLogs = requests[0]["resourceLogs"][0];
   const auto& resource = resourceLogs["resource"]["attributes"];
-  EXPECT_EQ(attribute(resource, "service.instance.id")["stringValue"], "edge-1");
-  EXPECT_EQ(attribute(resource, "host.name")["stringValue"], "host-a");
-  EXPECT_EQ(attribute(resource, "region")["stringValue"], "us-east-1");
+  EXPECT_EQ(otlpAttribute(resource, "service.instance.id")["stringValue"], "edge-1");
+  EXPECT_EQ(otlpAttribute(resource, "host.name")["stringValue"], "host-a");
+  EXPECT_EQ(otlpAttribute(resource, "region")["stringValue"], "us-east-1");
   const auto& logRecords = resourceLogs["scopeLogs"][0]["logRecords"];
   ASSERT_EQ(logRecords.size(), 1u);
   const auto& rec = logRecords[0];
@@ -103,13 +95,13 @@ TEST_F(OtlpSinkTest, RecordsArriveAsOtlpLogRecordsWithTypedAttributes) {
   EXPECT_EQ(rec["severityText"], "ERROR");
   EXPECT_EQ(rec["severityNumber"], 17);
   EXPECT_TRUE(rec["timeUnixNano"].isString());
-  EXPECT_EQ(attribute(rec["attributes"], "bytes")["intValue"], "1234");
-  EXPECT_EQ(attribute(rec["attributes"], "seq")["intValue"], "1");
+  EXPECT_EQ(otlpAttribute(rec["attributes"], "bytes")["intValue"], "1234");
+  EXPECT_EQ(otlpAttribute(rec["attributes"], "seq")["intValue"], "1");
   // Free text keeps valid UTF-8 and prints other bytes as \xHH.
-  EXPECT_EQ(attribute(rec["attributes"], "reason")["stringValue"], "caf\xc3\xa9\\ \\xff");
+  EXPECT_EQ(otlpAttribute(rec["attributes"], "reason")["stringValue"], "caf\xc3\xa9\\ \\xff");
   // Relay-wide values are on the resource only.
-  EXPECT_TRUE(attribute(rec["attributes"], "relay_id").isNull());
-  EXPECT_TRUE(attribute(rec["attributes"], "time").isNull());
+  EXPECT_TRUE(otlpAttribute(rec["attributes"], "relay_id").isNull());
+  EXPECT_TRUE(otlpAttribute(rec["attributes"], "time").isNull());
   EXPECT_EQ(resourceLogs["scopeLogs"][0]["scope"]["name"], "moqx.access");
   close(*sink);
 }
@@ -136,11 +128,11 @@ TEST_F(OtlpSinkTest, ThePathWithItsQueryIsSentOnlyWhenListed) {
   ASSERT_EQ(requests.size(), 2u);
   const auto& defaults =
       requests[0]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"];
-  EXPECT_EQ(attribute(defaults, "path")["stringValue"], "/moq");
-  EXPECT_TRUE(attribute(defaults, "path_raw").isNull());
+  EXPECT_EQ(otlpAttribute(defaults, "path")["stringValue"], "/moq");
+  EXPECT_TRUE(otlpAttribute(defaults, "path_raw").isNull());
   const auto& selected =
       requests[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"];
-  EXPECT_EQ(attribute(selected, "path_raw")["stringValue"], "/moq?token=secret");
+  EXPECT_EQ(otlpAttribute(selected, "path_raw")["stringValue"], "/moq?token=secret");
 }
 
 TEST_F(OtlpSinkTest, ARequestAndTheRequestsThatItCausedShareATrace) {
@@ -384,7 +376,7 @@ TEST_F(OtlpSinkTest, ABadCaCertFails) {
   EXPECT_TRUE(make(OtlpSinkOptions{
                        .endpoint = "https://127.0.0.1:4318/v1/logs",
                        .caCert = pki.caFile(),
-  })
+                   })
                   .hasValue());
 }
 

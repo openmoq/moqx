@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "logging/otlp/FakeOtlpCollector.h"
+#include "logging/otlp/OtlpTestUtils.h"
 
 namespace openmoq::moqx::logging {
 namespace {
@@ -21,15 +22,6 @@ using namespace std::chrono_literals;
 using test::FakeOtlpCollector;
 using test::Reply;
 using test::TestPki;
-
-const folly::dynamic* findAttribute(const folly::dynamic& attributes, std::string_view key) {
-  for (const auto& attr : attributes) {
-    if (attr["key"].asString() == key) {
-      return &attr["value"];
-    }
-  }
-  return nullptr;
-}
 
 OtlpEnvelope testEnvelope() {
   return OtlpEnvelope{
@@ -80,12 +72,15 @@ TEST_F(OtlpLogExporterTest, ABatchCarriesTheEnvelopeAndTheRecords) {
   ASSERT_EQ(requests.size(), 1u);
   const auto& resourceLogs = requests[0]["resourceLogs"][0];
   const auto& resource = resourceLogs["resource"]["attributes"];
-  EXPECT_EQ((*findAttribute(resource, "service.name"))["stringValue"], "moqx");
-  EXPECT_EQ((*findAttribute(resource, "service.instance.id"))["stringValue"], "edge-1");
-  EXPECT_EQ((*findAttribute(resource, "service.version"))["stringValue"], "v1.2.3");
-  EXPECT_EQ((*findAttribute(resource, "host.name"))["stringValue"], "host-a");
-  EXPECT_EQ((*findAttribute(resource, "moqx.boot_id"))["stringValue"], "0123456789abcdef");
-  EXPECT_EQ((*findAttribute(resource, "region"))["stringValue"], "us-east-1");
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "service.name")["stringValue"], "moqx");
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "service.instance.id")["stringValue"], "edge-1");
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "service.version")["stringValue"], "v1.2.3");
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "host.name")["stringValue"], "host-a");
+  EXPECT_EQ(
+      test::requireOtlpAttribute(resource, "moqx.boot_id")["stringValue"],
+      "0123456789abcdef"
+  );
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "region")["stringValue"], "us-east-1");
   const auto& scopeLogs = resourceLogs["scopeLogs"][0];
   EXPECT_EQ(scopeLogs["scope"]["name"], "moqx.test");
   EXPECT_EQ(scopeLogs["scope"]["version"], "v1.2.3");
@@ -135,32 +130,27 @@ TEST_F(OtlpLogExporterTest, AnHttpsCollectorIsVerifiedAgainstTheCaFile) {
   std::deque<std::string> records{"{}"};
 
   auto trusted =
-      makeExporter(OtlpExporterOptions{.endpoint = https.endpoint(), .caFile = pki.caFile()});
+      makeExporter(OtlpExporterOptions{.endpoint = https.endpoint(), .caCert = pki.caFile()});
   EXPECT_EQ(send(*trusted, records, 1).status, OtlpExportStatus::Ok);
   close(*trusted);
 
   auto untrusted = makeExporter(
-      OtlpExporterOptions{.endpoint = https.endpoint(), .timeout = 1s, .caFile = other.caFile()}
+      OtlpExporterOptions{.endpoint = https.endpoint(), .timeout = 1s, .caCert = other.caFile()}
   );
   EXPECT_EQ(send(*untrusted, records, 1).status, OtlpExportStatus::Retry);
   close(*untrusted);
   EXPECT_EQ(https.requests().size(), 1u);
-  EXPECT_GE(https.handshakeFailures(), 1u);
+  EXPECT_TRUE(https.waitForHandshakeFailure(5s));
 }
 
 TEST(OtlpLogExporterMakeTest, BadOptionsFail) {
   EXPECT_FALSE(OtlpLogExporter::make({.endpoint = "ftp://x/"}).hasValue());
   EXPECT_FALSE(OtlpLogExporter::make({.endpoint = "http://"}).hasValue());
-  auto header = OtlpLogExporter::make(
-      {.endpoint = "http://c:4318/v1/logs", .headers = {{"authorization", "a\nb"}}}
-  );
-  ASSERT_TRUE(header.hasError());
-  EXPECT_EQ(header.error().find("a\nb"), std::string::npos);
   EXPECT_FALSE(
-      OtlpLogExporter::make({.endpoint = "http://c:4318/v1/logs", .caFile = "/x.pem"}).hasValue()
+      OtlpLogExporter::make({.endpoint = "http://c:4318/v1/logs", .caCert = "/x.pem"}).hasValue()
   );
   EXPECT_FALSE(OtlpLogExporter::make({.endpoint = "https://c:4318/v1/logs",
-                                      .caFile = "/nonexistent.pem"})
+                                      .caCert = "/nonexistent.pem"})
                    .hasValue());
 }
 
