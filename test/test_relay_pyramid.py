@@ -64,8 +64,8 @@ def run(h):
     # Session accounting across the tree: A holds B, C and the publisher; B
     # holds only D. A relay counts its inbound peers, not its own outbound
     # upstream.
-    h.expect_metric("A", "moqActiveSessions", "ge", 3)
-    h.expect_metric("B", "moqActiveSessions", "ge", 1)
+    h.expect_metric("A", "moqActiveSessions", "ge", 1 + h.peer_sessions(2))
+    h.expect_metric("B", "moqActiveSessions", "ge", h.peer_sessions(1))
     h.expect_metric("D", "moqActiveSessions", "eq", 0)
 
     # ── Containment ────────────────────────────────────────────────────────────

@@ -786,7 +786,7 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
   auto handle = std::make_shared<FabricPullHandle>(weak_from_this(), ftn, pub.requestID, false);
   auto published = relaySub->publish(std::move(pub), handle);
   if (published.hasError()) {
-    XLOG(INFO) << "moq-fabric track not injected ftn=" << safeName(ftn)
+    XLOG(DBG1) << "moq-fabric track not injected ftn=" << safeName(ftn)
                << " reason=" << published.error().reasonPhrase;
     releaseAttempt();
     co_return;
@@ -797,7 +797,7 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     injected.injectedPublish = true;
     handle->setConsumer(published->consumer);
   }
-  XLOG(INFO) << "moq-fabric injected track ftn=" << safeName(ftn);
+  XLOG(DBG1) << "moq-fabric injected track ftn=" << safeName(ftn);
   auto reply = co_await std::move(published->reply);
   if (released_) {
     if (reply.hasValue()) {
@@ -882,14 +882,14 @@ void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ft
 }
 
 void FabricParticipant::onSubscribe(const moxygen::FullTrackName& ftn) {
-  XLOG(INFO) << "moq-fabric subscribe ftn=" << safeName(ftn);
+  XLOG(DBG1) << "moq-fabric subscribe ftn=" << safeName(ftn);
   tracks_[ftn].peerSubscribed = true;
   setEgressForward(ftn, true);
   subscribeThroughRelay(ftn);
 }
 
 void FabricParticipant::onUnsubscribe(const moxygen::FullTrackName& ftn) {
-  XLOG(INFO) << "moq-fabric unsubscribe ftn=" << safeName(ftn);
+  XLOG(DBG1) << "moq-fabric unsubscribe ftn=" << safeName(ftn);
   if (auto* track = findTrack(ftn)) {
     track->peerSubscribed = false;
   }
@@ -904,7 +904,7 @@ void FabricParticipant::pull(const moxygen::FullTrackName& ftn) {
     return;
   }
   track.pulled = true;
-  XLOG(INFO) << "moq-fabric subscribe track ftn=" << safeName(ftn);
+  XLOG(DBG1) << "moq-fabric subscribe track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
     announcer->subscribeTrack(ftn);
   }
@@ -917,7 +917,7 @@ void FabricParticipant::unpull(const moxygen::FullTrackName& ftn) {
   }
   track->pulled = false;
   eraseIfIdle(ftn);
-  XLOG(INFO) << "moq-fabric unsubscribe track ftn=" << safeName(ftn);
+  XLOG(DBG1) << "moq-fabric unsubscribe track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
     announcer->unsubscribeTrack(ftn);
   }
@@ -948,7 +948,7 @@ void FabricParticipant::subscribeThroughRelay(const moxygen::FullTrackName& ftn)
   auto consumer = std::make_shared<FabricEgressTrack>(weak_from_this(), ftn);
   track->egressFromPublish = false;
   track->egressConsumer = consumer.get();
-  XLOG(INFO) << "moq-fabric subscribe local publisher ftn=" << safeName(ftn);
+  XLOG(DBG1) << "moq-fabric subscribe local publisher ftn=" << safeName(ftn);
   spawn(runRelaySubscribe(ftn, std::move(consumer)));
 }
 
@@ -1085,7 +1085,7 @@ void FabricParticipant::announceNamespace(
   if (previous != NamespaceState::AnnounceState::None) {
     return;
   }
-  XLOG(INFO) << "moq-fabric announce namespace ns=" << safeName(ns);
+  XLOG(DBG1) << "moq-fabric announce namespace ns=" << safeName(ns);
   if (auto announcer = this->announcer()) {
     announcer->announceNamespace(ns);
   }
@@ -1101,7 +1101,7 @@ void FabricParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNamespace
   if (previous == NamespaceState::AnnounceState::None) {
     return;
   }
-  XLOG(INFO) << "moq-fabric withdraw namespace ns=" << safeName(ns);
+  XLOG(DBG1) << "moq-fabric withdraw namespace ns=" << safeName(ns);
   if (auto announcer = this->announcer()) {
     announcer->withdrawNamespace(ns);
   }
@@ -1156,7 +1156,7 @@ void FabricParticipant::onLocalTrackDone(const moxygen::FullTrackName& ftn) {
   if (!announced) {
     return;
   }
-  XLOG(INFO) << "moq-fabric withdraw track ftn=" << safeName(ftn);
+  XLOG(DBG1) << "moq-fabric withdraw track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
     announcer->withdrawTrack(ftn);
   }
@@ -1254,7 +1254,7 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   // A replacement is the same name, so the first announcement stays.
   if (!std::exchange(track.announced, true)) {
     ++namespaces_[ftn.trackNamespace].announcedTracks;
-    XLOG(INFO) << "moq-fabric announce track ftn=" << safeName(ftn);
+    XLOG(DBG1) << "moq-fabric announce track ftn=" << safeName(ftn);
     if (auto announcer = this->announcer()) {
       announcer->announceTrack(ftn);
     }

@@ -28,7 +28,12 @@ struct RecordingTrackEventCallback : public TrackEventCallback {
     onEmptySource = source;
   }
 
-  void forwardChanged(const FullTrackName& ftn, const MoQForwarder* source, bool forward) override {
+  void forwardChanged(
+      const FullTrackName& ftn,
+      const MoQForwarder* source,
+      bool forward,
+      MoQForwarder::LargestPromise
+  ) override {
     forwardChangedSource = source;
     forwardChangedFtn = ftn;
     lastForward = forward;
@@ -90,7 +95,9 @@ TEST_F(CrossExecForwarderCallbackTest, QueuedEventsKeepTheSourceAddressFromBeing
   const std::pair<const char*, Fire> cases[] = {
       {"onEmpty", [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.onEmpty(f); }},
       {"forwardChanged",
-       [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.forwardChanged(f, true); }},
+       [](CrossExecForwarderCallback& cb, MoQForwarder* f) {
+         cb.forwardChanged(f, true, MoQForwarder::LargestPromise());
+       }},
       {"newGroupRequested",
        [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.newGroupRequested(f, 7); }}
   };
@@ -119,7 +126,9 @@ TEST_F(CrossExecForwarderCallbackTest, QueuedEventsCarryTheNameNotTheForwarder) 
   const std::pair<const char*, Fire> cases[] = {
       {"onEmpty", [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.onEmpty(f); }},
       {"forwardChanged",
-       [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.forwardChanged(f, true); }},
+       [](CrossExecForwarderCallback& cb, MoQForwarder* f) {
+         cb.forwardChanged(f, true, MoQForwarder::LargestPromise());
+       }},
       {"newGroupRequested",
        [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.newGroupRequested(f, 7); }},
       {"onPublishDone", [](CrossExecForwarderCallback& cb, MoQForwarder* f) { cb.onPublishDone(f); }
@@ -159,7 +168,7 @@ TEST_F(CrossExecForwarderCallbackTest, DeliveryIsDeferredToTheTargetExecutor) {
   EXPECT_TRUE(downstream_->onEmptyFtn.has_value());
   EXPECT_EQ(downstream_->onEmptySource, forwarder.get());
 
-  cb_->forwardChanged(forwarder.get(), true);
+  cb_->forwardChanged(forwarder.get(), true, MoQForwarder::LargestPromise());
   cb_->newGroupRequested(forwarder.get(), 7);
   EXPECT_EQ(target_.run(), 2);
   EXPECT_EQ(downstream_->forwardChangedSource, forwarder.get());

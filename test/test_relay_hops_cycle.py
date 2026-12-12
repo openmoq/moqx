@@ -40,9 +40,9 @@ def run(h):
     # Each relay in the cycle holds exactly one peer session; A also has the
     # publisher. Anything higher would mean the cycle re-dialed and stacked up
     # duplicate sessions.
-    h.expect_metric("A", "moqActiveSessions", "eq", 2)
-    h.expect_metric("B", "moqActiveSessions", "eq", 1)
-    h.expect_metric("C", "moqActiveSessions", "eq", 1)
+    h.expect_metric("A", "moqActiveSessions", "eq", 1 + h.peer_sessions(1))
+    h.expect_metric("B", "moqActiveSessions", "eq", h.peer_sessions(1))
+    h.expect_metric("C", "moqActiveSessions", "eq", h.peer_sessions(1))
     h.expect_relay_alive("A")
     h.expect_relay_alive("B")
     h.expect_relay_alive("C")

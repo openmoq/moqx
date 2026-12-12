@@ -523,7 +523,7 @@ TEST_P(MoQRelayTest, UpstreamUpdatesFromAReplacedForwarderAreDropped) {
   MoQForwarder stale(kTestTrackName);
   verifyOnRelayExec([&] {
     MoQForwarder::Callback& callback = *relay_;
-    callback.forwardChanged(&stale, false);
+    callback.forwardChanged(&stale, false, MoQForwarder::LargestPromise());
     callback.newGroupRequested(&stale, 7);
   });
   for (int i = 0; i < 20; ++i) {

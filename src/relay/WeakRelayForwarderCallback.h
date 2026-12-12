@@ -29,10 +29,15 @@ public:
 
   void onEmpty(moxygen::MoQForwarder* forwarder) override;
   void onPublishDone(moxygen::MoQForwarder* forwarder) override;
-  // The two-argument override handles the change. This one stays empty so the
-  // track-name overload does not hide it.
+  // The three-argument override handles the change. These stay empty so the
+  // track-name overload does not hide them.
   void forwardChanged(moxygen::MoQForwarder* /*forwarder*/) override {}
-  void forwardChanged(moxygen::MoQForwarder* forwarder, bool forward) override;
+  void forwardChanged(moxygen::MoQForwarder* /*forwarder*/, bool /*forward*/) override {}
+  void forwardChanged(
+      moxygen::MoQForwarder* forwarder,
+      bool forward,
+      moxygen::MoQForwarder::LargestPromise largest
+  ) override;
   void newGroupRequested(moxygen::MoQForwarder* forwarder, uint64_t group) override;
   void fillRequested(
       moxygen::MoQForwarder* forwarder,
@@ -44,7 +49,8 @@ public:
   void forwardChanged(
       const moxygen::FullTrackName& ftn,
       const moxygen::MoQForwarder* source,
-      bool forward
+      bool forward,
+      moxygen::MoQForwarder::LargestPromise largest
   ) override;
   void newGroupRequested(
       const moxygen::FullTrackName& ftn,
