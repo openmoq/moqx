@@ -2,8 +2,9 @@ name: deploy relay
 
 # Ops controls for the CI relay (moqx-main.ci.openmoq.org), or for a relay on
 # moqx-001 (input `host`). Restart, redeploy with a specific image tag, or change
-# the log level, congestion control or qlog sampling. Overrides on moqx-main last
-# until the next main-push deploy; only this workflow deploys to moqx-001.
+# the log level, congestion control, write batching or qlog sampling. Overrides
+# on moqx-main last until the next main-push deploy; only this workflow deploys
+# to moqx-001.
 
 on:
   workflow_dispatch:
@@ -77,6 +78,11 @@ on:
         required: false
         type: boolean
         default: true
+      batch_writes:
+        description: "mvfst: send many connections' GSO batches per sendmmsg (default off)"
+        required: false
+        type: boolean
+        default: false
       qlog_sample_rate:
         description: "mvfst qlog: fraction of new connections logged (1.0 is heavy)"
         required: false
@@ -232,6 +238,7 @@ jobs:
           MOQX_CC: ${{ inputs.cc_mvfst != 'default' && inputs.cc_mvfst || '' }}
           MOQX_PICO_CC: ${{ inputs.cc_pico != 'default' && inputs.cc_pico || '' }}
           MOQX_BBR_SKIP_PROBE_RTT: ${{ inputs.bbr_skip_probe_rtt }}
+          MOQX_BATCH_WRITES: ${{ inputs.batch_writes }}
           MOQX_QLOG_SAMPLE: ${{ inputs.qlog_sample_rate != 'off' && inputs.qlog_sample_rate || '' }}
           STATS_USER: ${{ secrets.STATS_USER }}
           STATS_PASSWORD: ${{ secrets.STATS_PASSWORD }}
@@ -299,6 +306,7 @@ jobs:
           CC_MVFST: ${{ inputs.cc_mvfst }}
           CC_PICO: ${{ inputs.cc_pico }}
           SKIP_PROBE_RTT: ${{ inputs.bbr_skip_probe_rtt }}
+          BATCH_WRITES: ${{ inputs.batch_writes }}
           QLOG: ${{ inputs.qlog_sample_rate }}
         run: |
           SHORT="${GITHUB_SHA:0:7}"
@@ -309,6 +317,7 @@ jobs:
           [ "$CC_MVFST" != "default" ] && OV+=" cc_mvfst=${CC_MVFST}"
           [ "$CC_PICO" != "default" ] && OV+=" cc_pico=${CC_PICO}"
           [ "$SKIP_PROBE_RTT" != "true" ] && OV+=" bbr_skip_probe_rtt=false"
+          [ "$BATCH_WRITES" = "true" ] && OV+=" batch_writes=true"
           [ "$QLOG" != "off" ] && OV+=" qlog=${QLOG}"
           [ -n "$OV" ] && [ "${{ inputs.restart_only }}" != "true" ] && TEXT+=" (overrides:${OV})"
           curl -sf -X POST "$SLACK_WEBHOOK_URL" \
