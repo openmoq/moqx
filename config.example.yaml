@@ -159,7 +159,7 @@ logging:                    # Logging configuration (optional)
   #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
   #         headers:           # Sent with every POST; GET /config shows only the names
   #           authorization: "Bearer <token>"
-  #         # ca_file: "/etc/moqx/collector-ca.pem"  # https:// only; replaces the system trust store
+  #         # ca_cert: "/etc/moqx/collector-ca.pem"  # https:// only; replaces the system trust store
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 

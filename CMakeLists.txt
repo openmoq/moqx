@@ -415,6 +415,7 @@ add_library(moqx_access_log_format STATIC
   src/logging/access/AccessLogTemplate.cpp
   src/logging/access/AccessLogVars.cpp
   src/logging/access/TemplateEncoder.cpp
+  src/logging/otlp/OtlpHeaders.cpp
 )
 
 target_include_directories(moqx_access_log_format
@@ -426,6 +427,9 @@ target_link_libraries(moqx_access_log_format PUBLIC
   moxygen::moxygen_moq_types
   Folly::folly_expected
 )
+
+# proxygen's header name check, for OtlpHeaders.
+target_link_libraries(moqx_access_log_format PRIVATE proxygen::proxygen_http_codec_util)
 
 target_link_libraries(moqx_access_log_format PRIVATE moqx_warnings)
 
@@ -552,6 +556,7 @@ target_link_libraries(moqx_core PUBLIC moqx_version)
 # The Config structs are header-only; only ConfigDiff.cpp is compiled here.
 
 add_library(moqx_config STATIC
+  src/config/CaCertFile.cpp
   src/config/ConfigDiff.cpp
   src/config/PeerEndpoint.cpp
 )
@@ -566,6 +571,9 @@ target_link_libraries(moqx_config PUBLIC
   Folly::folly_container_detail_f14_hash_detail
   Folly::folly_conv
   Folly::folly_string
+  # CaCertFile: reading and parsing PEM CA bundles.
+  Folly::folly_file_util
+  Folly::folly_ssl_openssl_cert_utils
 )
 
 target_link_libraries(moqx_config PRIVATE moqx_warnings)

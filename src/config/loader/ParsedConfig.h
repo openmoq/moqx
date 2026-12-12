@@ -821,7 +821,7 @@ struct ParsedAccessLogOtlpConfig {
   rfl::Description<
       "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
       std::optional<std::string>>
-      ca_file;
+      ca_cert;
 };
 
 struct ParsedAccessLogSinkConfig {

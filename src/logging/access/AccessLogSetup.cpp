@@ -141,7 +141,7 @@ makeAccessLog(const config::Config& config) {
               .timeout = std::chrono::milliseconds(otlp->timeoutMs),
               .fields = otlp->fields,
               .headers = otlp->headers,
-              .caFile = otlp->caFile,
+              .caCert = otlp->caCertFile,
           }
       );
       if (sink.hasError()) {

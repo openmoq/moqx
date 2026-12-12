@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -185,7 +186,15 @@ public:
 
   size_t connections() const { return connections_; }
   // TLS connections whose handshake failed.
-  size_t handshakeFailures() const { return handshakeFailures_; }
+  size_t handshakeFailures() {
+    std::lock_guard g(mutex_);
+    return handshakeFailures_;
+  }
+  // Waits up to limit for a failed handshake, which the server sees after the client gives up.
+  bool waitForHandshakeFailure(std::chrono::milliseconds limit) {
+    std::unique_lock g(mutex_);
+    return handshakeFailed_.wait_for(g, limit, [&] { return handshakeFailures_ > 0; });
+  }
 
   std::vector<folly::dynamic> requests() {
     std::lock_guard g(mutex_);
@@ -216,7 +225,11 @@ private:
         conn.ssl = SSL_new(tls_);
         SSL_set_fd(conn.ssl, fd);
         if (SSL_accept(conn.ssl) != 1) {
-          handshakeFailures_++;
+          {
+            std::lock_guard g(mutex_);
+            handshakeFailures_++;
+          }
+          handshakeFailed_.notify_all();
           SSL_free(conn.ssl);
           ::close(fd);
           continue;
@@ -306,8 +319,9 @@ private:
   uint16_t port_{0};
   std::atomic<bool> stopping_{false};
   std::atomic<size_t> connections_{0};
-  std::atomic<size_t> handshakeFailures_{0};
   std::mutex mutex_;
+  std::condition_variable handshakeFailed_;
+  size_t handshakeFailures_{0};
   std::deque<Reply> script_;
   std::vector<folly::dynamic> requests_;
   std::vector<std::map<std::string, std::string>> requestHeaders_;
@@ -656,41 +670,35 @@ TEST_F(OtlpSinkTest, EveryPostCarriesTheConfiguredHeaders) {
   close(*sink);
 }
 
-TEST_F(OtlpSinkTest, ABadHeaderOrCaFileFails) {
+TEST_F(OtlpSinkTest, ABadCaCertFails) {
   auto make = [&](OtlpSinkOptions otlp) {
     if (otlp.endpoint.empty()) {
       otlp.endpoint = collector_.endpoint();
     }
     return OtlpSink::make({}, testRelayInfo(), std::move(otlp));
   };
-  auto newline = make(OtlpSinkOptions{.headers = {{"authorization", "Bearer a\r\nX-Evil: 1"}}});
-  ASSERT_TRUE(newline.hasError());
-  EXPECT_EQ(newline.error().find("Bearer"), std::string::npos) << newline.error();
-  EXPECT_TRUE(make(OtlpSinkOptions{.headers = {{"bad name", "v"}}}).hasError());
-  EXPECT_TRUE(make(OtlpSinkOptions{.headers = {{"Content-Type", "text/plain"}}}).hasError());
-
   TestPki pki;
-  // A CA file needs https.
-  EXPECT_TRUE(make(OtlpSinkOptions{.caFile = pki.caFile()}).hasError());
+  // A CA bundle needs https.
+  EXPECT_TRUE(make(OtlpSinkOptions{.caCert = pki.caFile()}).hasError());
   auto missing = make(OtlpSinkOptions{
       .endpoint = "https://127.0.0.1:4318/v1/logs",
-      .caFile = "/nonexistent/ca.pem",
+      .caCert = "/nonexistent/ca.pem",
   });
   ASSERT_TRUE(missing.hasError());
   EXPECT_NE(missing.error().find("/nonexistent/ca.pem"), std::string::npos);
   EXPECT_TRUE(make(OtlpSinkOptions{
                        .endpoint = "https://127.0.0.1:4318/v1/logs",
-                       .caFile = pki.caFile(),
+                       .caCert = pki.caFile(),
                    })
                   .hasValue());
 }
 
-TEST_F(OtlpSinkTest, AnHttpsCollectorIsVerifiedAgainstTheCaFile) {
+TEST_F(OtlpSinkTest, AnHttpsCollectorIsVerifiedAgainstTheCaCert) {
   TestPki pki;
   FakeCollector https(pki.serverContext());
   auto sink = makeSinkFor(
       https,
-      OtlpSinkOptions{.headers = {{"authorization", "Bearer abc"}}, .caFile = pki.caFile()}
+      OtlpSinkOptions{.headers = {{"authorization", "Bearer abc"}}, .caCert = pki.caFile()}
   );
   sink->append(*request(1, AccessLogStatus::Ok), 0);
   EXPECT_EQ(flush(*sink), AccessLogWriteStatus::Ok);
@@ -700,30 +708,30 @@ TEST_F(OtlpSinkTest, AnHttpsCollectorIsVerifiedAgainstTheCaFile) {
   close(*sink);
 }
 
-TEST_F(OtlpSinkTest, AnHttpsCollectorThatTheCaFileDidNotSignIsRefused) {
+TEST_F(OtlpSinkTest, AnHttpsCollectorThatTheCaCertDidNotSignIsRefused) {
   TestPki pki;
   TestPki other;
   FakeCollector https(pki.serverContext());
-  auto sink = makeSinkFor(https, OtlpSinkOptions{.timeout = 1s, .caFile = other.caFile()});
+  auto sink = makeSinkFor(https, OtlpSinkOptions{.timeout = 1s, .caCert = other.caFile()});
   sink->append(*request(1, AccessLogStatus::Ok), 0);
   EXPECT_EQ(flush(*sink), AccessLogWriteStatus::Retry);
   EXPECT_TRUE(sink->hasPending());
   EXPECT_TRUE(https.requests().empty());
-  EXPECT_GE(https.handshakeFailures(), 1u);
+  EXPECT_TRUE(https.waitForHandshakeFailure(5s));
   auto closeBy = [&]() -> folly::coro::Task<void> {
     co_await folly::coro::co_awaitTry(folly::coro::timeout(sink->close(0), 1s));
   };
   folly::coro::blockingWait(folly::coro::co_withExecutor(evb_.getEventBase(), closeBy()));
 }
 
-TEST_F(OtlpSinkTest, WithoutACaFileAnHttpsCollectorIsCheckedAgainstTheSystemTrustStore) {
+TEST_F(OtlpSinkTest, WithoutACaCertAnHttpsCollectorIsCheckedAgainstTheSystemTrustStore) {
   TestPki pki;
   FakeCollector https(pki.serverContext());
   auto sink = makeSinkFor(https, OtlpSinkOptions{.timeout = 1s});
   sink->append(*request(1, AccessLogStatus::Ok), 0);
   EXPECT_EQ(flush(*sink), AccessLogWriteStatus::Retry);
   // The client reached the handshake and refused the test CA's certificate.
-  EXPECT_GE(https.handshakeFailures(), 1u);
+  EXPECT_TRUE(https.waitForHandshakeFailure(5s));
   EXPECT_TRUE(https.requests().empty());
   auto closeBy = [&]() -> folly::coro::Task<void> {
     co_await folly::coro::co_awaitTry(folly::coro::timeout(sink->close(0), 1s));

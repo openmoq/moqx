@@ -10,7 +10,6 @@
 
 #include <fmt/format.h>
 #include <folly/Conv.h>
-#include <folly/FileUtil.h>
 #include <folly/IPAddress.h>
 #include <folly/String.h>
 #include <folly/coro/Result.h>
@@ -19,12 +18,12 @@
 #include <folly/json/json.h>
 #include <folly/logging/xlog.h>
 #include <folly/portability/OpenSSL.h>
-#include <folly/ssl/OpenSSLCertUtils.h>
 #include <proxygen/lib/http/coro/client/CoroDNSResolver.h>
 #include <proxygen/lib/http/coro/client/HTTPClient.h>
 #include <proxygen/lib/http/coro/client/HTTPCoroSessionPool.h>
 
 #include "admin/JsonWriter.h"
+#include "config/CaCertFile.h"
 #include "config/PeerEndpoint.h"
 
 #include "relay/SessionConfined.h"
@@ -174,26 +173,6 @@ size_t rejectedRecords(const std::string& body) {
   }
 }
 
-constexpr size_t kMaxCaFileBytes = 1024 * 1024;
-
-folly::Expected<std::string, std::string> readCaFile(const std::string& path) {
-  std::string pem;
-  if (!folly::readFile(path.c_str(), pem, kMaxCaFileBytes + 1)) {
-    return folly::makeUnexpected("cannot read ca_file '" + path + "'");
-  }
-  if (pem.size() > kMaxCaFileBytes) {
-    return folly::makeUnexpected("ca_file '" + path + "' is larger than 1MB");
-  }
-  try {
-    if (folly::ssl::OpenSSLCertUtils::readCertsFromBuffer(folly::StringPiece(pem)).empty()) {
-      return folly::makeUnexpected("ca_file '" + path + "' holds no PEM certificate");
-    }
-  } catch (const std::exception&) {
-    return folly::makeUnexpected("ca_file '" + path + "' holds a malformed certificate");
-  }
-  return folly::makeExpected<std::string>(std::move(pem));
-}
-
 // The URL's host without the brackets of an IPv6 literal.
 std::string hostName(const proxygen::URL& url) {
   return std::string(config::stripIpv6Brackets(url.getHost()));
@@ -244,19 +223,16 @@ folly::Expected<std::unique_ptr<OtlpSink>, std::string> OtlpSink::make(
       vars.push_back(var);
     }
   }
-  if (auto errors = otlpHeaderErrors(otlp.headers); !errors.empty()) {
-    return folly::makeUnexpected("headers: " + errors.front());
-  }
-  std::string caPem;
-  if (!otlp.caFile.empty()) {
+  std::vector<folly::ssl::X509UniquePtr> caCerts;
+  if (!otlp.caCert.empty()) {
     if (!url.isSecure()) {
-      return folly::makeUnexpected(std::string("ca_file needs an https:// endpoint"));
+      return folly::makeUnexpected(std::string("ca_cert needs an https:// endpoint"));
     }
-    auto pem = readCaFile(otlp.caFile);
-    if (pem.hasError()) {
-      return folly::makeUnexpected(std::move(pem.error()));
+    auto certs = config::loadCaCertFile(otlp.caCert);
+    if (certs.hasError()) {
+      return folly::makeUnexpected("ca_cert: " + certs.error());
     }
-    caPem = std::move(*pem);
+    caCerts = std::move(*certs);
   }
   return std::unique_ptr<OtlpSink>(new OtlpSink(
       std::move(options),
@@ -265,7 +241,7 @@ folly::Expected<std::unique_ptr<OtlpSink>, std::string> OtlpSink::make(
       otlp.timeout,
       std::move(vars),
       std::move(otlp.headers),
-      std::move(caPem)
+      std::move(caCerts)
   ));
 }
 
@@ -276,11 +252,11 @@ OtlpSink::OtlpSink(
     std::chrono::milliseconds timeout,
     std::vector<const AccessLogVar*> vars,
     OtlpHeaders headers,
-    std::string caPem
+    std::vector<folly::ssl::X509UniquePtr> caCerts
 )
     : AccessLogSink(std::move(options), std::move(relayInfo)), url_(std::move(url)),
       timeout_(timeout), vars_(std::move(vars)), headers_(std::move(headers)),
-      caPem_(std::move(caPem)) {
+      caCerts_(std::move(caCerts)) {
   folly::IOBufQueue queue;
   folly::io::QueueAppender app(&queue, 512);
   admin::JsonWriter w(app);
@@ -423,12 +399,11 @@ folly::coro::Task<void> OtlpSink::makePool() {
         proxygen::coro::HTTPCoroConnector::defaultTLSParams()
     );
     // Each connection takes the context's verify mode and its expected name or IP.
-    if (caPem_.empty()) {
+    if (caCerts_.empty()) {
       SSL_CTX_set_default_verify_paths(sslContext->getSSLCtx());
     } else {
       auto* store = SSL_CTX_get_cert_store(sslContext->getSSLCtx());
-      for (const auto& cert :
-           folly::ssl::OpenSSLCertUtils::readCertsFromBuffer(folly::StringPiece(caPem_))) {
+      for (const auto& cert : caCerts_) {
         X509_STORE_add_cert(store, cert.get());
       }
     }

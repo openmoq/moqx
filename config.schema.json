@@ -186,7 +186,7 @@
                         }
                     ]
                 },
-                "ca_file": {
+                "ca_cert": {
                     "description": "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
                     "anyOf": [
                         {

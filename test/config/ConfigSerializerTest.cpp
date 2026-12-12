@@ -422,14 +422,14 @@ TEST(ConfigSerializerTest, OtlpHeaderValuesAreRedacted) {
   otel.output = AccessLogOtlpOutput{
       .endpoint = "https://collector.example:4318/v1/logs",
       .headers = {{"authorization", "Bearer otlp-token-value"}},
-      .caFile = "/etc/moqx/collector-ca.pem",
+      .caCertFile = "/etc/moqx/collector-ca.pem",
   };
   cfg.logging->access->sinks.push_back(otel);
   RecordingSink sink;
   serializeConfig(cfg, sink);
 
   EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.otlp.headers.authorization"], "<redacted>");
-  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.otlp.ca_file"], "/etc/moqx/collector-ca.pem");
+  EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.otlp.ca_cert"], "/etc/moqx/collector-ca.pem");
   for (const auto& [path, value] : sink.scalars) {
     EXPECT_EQ(value.find("otlp-token-value"), std::string::npos) << "header leaked at " << path;
   }

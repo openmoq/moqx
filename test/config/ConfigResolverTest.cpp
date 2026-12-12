@@ -3485,13 +3485,13 @@ TEST(ResolveConfig, AccessLogResolvesOtlpHeadersAndCaFile) {
   auto sink = makeOtlpSink("https://collector:4318/v1/logs");
   sink.otlp.value()->headers =
       std::map<std::string, std::string>{{"authorization", "Bearer secret-token"}};
-  sink.otlp.value()->ca_file = kTestCaFile;
+  sink.otlp.value()->ca_cert = kTestCaFile;
   auto result = resolveConfig(withAccessSinks({std::move(sink)}));
   ASSERT_TRUE(result.hasValue()) << result.error();
   const auto& output =
       std::get<AccessLogOtlpOutput>(result.value().config.logging->access->sinks[0].output);
   EXPECT_EQ(output.headers.at("authorization"), "Bearer secret-token");
-  EXPECT_EQ(output.caFile, kTestCaFile);
+  EXPECT_EQ(output.caCertFile, kTestCaFile);
 }
 
 TEST(ResolveConfig, AccessLogRejectsBadOtlpHeaders) {
@@ -3514,20 +3514,20 @@ TEST(ResolveConfig, AccessLogRejectsBadOtlpHeaders) {
 
 TEST(ResolveConfig, AccessLogRejectsABadOtlpCaFile) {
   auto plain = makeOtlpSink("http://collector:4318/v1/logs");
-  plain.otlp.value()->ca_file = kTestCaFile;
+  plain.otlp.value()->ca_cert = kTestCaFile;
   auto result = resolveConfig(withAccessSinks({std::move(plain)}));
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("otlp.ca_file needs an https:// endpoint"));
+  EXPECT_THAT(result.error(), HasSubstr("otlp.ca_cert needs an https:// endpoint"));
 
   auto missing = makeOtlpSink("https://collector:4318/v1/logs");
-  missing.otlp.value()->ca_file = std::string("/nonexistent/ca.pem");
+  missing.otlp.value()->ca_cert = std::string("/nonexistent/ca.pem");
   result = resolveConfig(withAccessSinks({std::move(missing)}));
   ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("otlp.ca_file: failed to read '/nonexistent/ca.pem'"));
+  EXPECT_THAT(result.error(), HasSubstr("otlp.ca_cert: failed to read '/nonexistent/ca.pem'"));
 
   const auto notPem = test::TempFile("not a certificate\n", ".pem");
   auto garbage = makeOtlpSink("https://collector:4318/v1/logs");
-  garbage.otlp.value()->ca_file = notPem.path();
+  garbage.otlp.value()->ca_cert = notPem.path();
   result = resolveConfig(withAccessSinks({std::move(garbage)}));
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("holds no PEM certificate"));
