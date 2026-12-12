@@ -5,8 +5,11 @@
  */
 
 #include "config/loader/ConfigResolver.h"
+#include "config/loader/ConfigInit.h"
+#include "config/loader/Loader.h"
 
 #include "Pkcs12TestUtils.h"
+#include "TestUtils.h"
 #include "auth/Action.h"
 
 #include <gmock/gmock.h>
@@ -24,6 +27,7 @@
 namespace openmoq::moqx::config {
 namespace {
 
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
@@ -3508,6 +3512,870 @@ TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
   auto result = resolveConfig(withAccessSinks({std::move(sink)}));
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("does not exist"));
+}
+
+// --- mvfstr stack: quic_stack "mvfstr" ---
+//
+// These go through the YAML loader in strict mode, so they also cover the "mvfstr" literal and the
+// `mvfstr:` block of the parsed config.
+
+constexpr std::string_view kMvfstrRealTls = R"(    tls:
+      insecure: false
+      cert_file: /some/cert.pem
+      key_file: /some/key.pem
+)";
+
+// One listener "main" with quic_stack: mvfstr. tls is the listener's tls block (4-space indent),
+// listenerExtra more listener lines (4-space indent), topExtra more top-level lines.
+std::string mvfstrConfigYaml(
+    std::string_view tls,
+    std::string_view listenerExtra = "",
+    std::string_view topExtra = ""
+) {
+  std::string yaml = R"(listeners:
+  main:
+    udp:
+      socket:
+        address: "::"
+        port: 9668
+    quic_stack: mvfstr
+)";
+  yaml += tls;
+  yaml += listenerExtra;
+  yaml += R"(services:
+  default:
+    match:
+      - authority: {any: true}
+        path: {prefix: "/"}
+    cache:
+      enabled: true
+      max_tracks: 100
+      max_groups_per_track: 3
+    max_subscription_buffer_kb: 51200
+admin:
+  port: 9669
+  address: "::1"
+  plaintext: true
+)";
+  yaml += topExtra;
+  return yaml;
+}
+
+folly::Expected<ResolvedConfig, std::string> resolveYaml(const std::string& yaml) {
+  test::TempYamlFile file(yaml);
+  return resolveConfig(loadConfig(file.path(), /*strict=*/true));
+}
+
+std::string ccAlgoBlock(std::string_view algo) {
+  return "    quic:\n      cc_algo: " + std::string(algo) + "\n";
+}
+
+TEST(ResolveConfig, MvfstrQuicStackLiteralParses) {
+  auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock("bbr3")));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  ASSERT_EQ(result.value().config.listeners.size(), 1u);
+  const auto& listener = result.value().config.listeners[0];
+  EXPECT_EQ(listener.quicStack, QuicStack::Mvfstr);
+  ASSERT_TRUE(std::holds_alternative<TlsConfig>(listener.tlsMode));
+  EXPECT_EQ(std::get<TlsConfig>(listener.tlsMode).certFile, "/some/cert.pem");
+  EXPECT_EQ(std::get<TlsConfig>(listener.tlsMode).keyFile, "/some/key.pem");
+}
+
+TEST(ResolveConfig, MvfstrInsecureRejected) {
+  auto result = resolveYaml(mvfstrConfigYaml(
+      R"(    tls:
+      insecure: true
+)",
+      ccAlgoBlock("bbr3")
+  ));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("mvfstr"));
+  EXPECT_THAT(result.error(), HasSubstr("insecure"));
+}
+
+TEST(ResolveConfig, MvfstrPkcs12Rejected) {
+  auto der = test::makeSelfSignedPkcs12Der("s3cret");
+  test::TempFile p12(der, ".p12");
+  test::TempFile pwFile("s3cret", ".txt");
+
+  auto result = resolveYaml(mvfstrConfigYaml(
+      "    tls:\n      insecure: false\n      pkcs12_file: " + p12.path() +
+          "\n      pkcs12_password_file: " + pwFile.path() + "\n",
+      ccAlgoBlock("bbr3")
+  ));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("mvfstr"));
+  EXPECT_THAT(result.error(), HasSubstr("pkcs12_file"));
+}
+
+TEST(ResolveConfig, MvfstrCcAlgoAcceptsBbr3CubicNewreno) {
+  for (std::string algo : {"bbr3", "cubic", "newreno"}) {
+    auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock(algo)));
+    ASSERT_TRUE(result.hasValue()) << algo << ": " << result.error();
+    EXPECT_EQ(result.value().config.listeners[0].quic.ccAlgo, algo);
+  }
+}
+
+// mvfst's "bbr" is BBRv1, so on mvfstr it is refused with a pointer to bbr3.
+TEST(ResolveConfig, MvfstrCcAlgoBbrRejectedWithPointerToBbr3) {
+  auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock("bbr")));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("cc_algo"));
+  EXPECT_THAT(result.error(), HasSubstr("bbr3"));
+}
+
+TEST(ResolveConfig, MvfstrCcAlgoRejectsTheOtherStacksAlgos) {
+  // mvfst-only (bbr2, copa) and picoquic-only (prague, dcubic) names.
+  for (std::string algo : {"bbr2", "copa", "prague", "dcubic"}) {
+    auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock(algo)));
+    ASSERT_TRUE(result.hasError()) << algo << " was accepted on mvfstr";
+    EXPECT_THAT(result.error(), HasSubstr("cc_algo"));
+    EXPECT_THAT(result.error(), HasSubstr(algo));
+  }
+}
+
+// mvfstr's own default: a listener that sets no cc_algo runs bbr3.
+TEST(ResolveConfig, MvfstrCcAlgoDefaultsToBbr3) {
+  auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.listeners[0].quic.ccAlgo, "bbr3");
+}
+
+// The `mvfstr:` defaults.
+TEST(ResolveConfig, MvfstrBlockDefaults) {
+  auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock("bbr3")));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& m = result.value().config.listeners[0].mvfstr;
+  EXPECT_EQ(m.txtime, MvfstrTxtime::Auto);
+  EXPECT_EQ(m.buildHorizonUs, 2000u);
+  EXPECT_TRUE(m.pacing);
+  EXPECT_EQ(m.steering, MvfstrSteering::Cid);
+  EXPECT_EQ(m.workBudgetUs, 250u);
+  EXPECT_EQ(m.udpSocketBufferBytes, 16777216u);
+  EXPECT_FALSE(m.ignorePathMtu);
+  EXPECT_EQ(m.txBatch, 64u);
+  EXPECT_EQ(m.txSlots, 2048u);
+  EXPECT_EQ(m.maxUnsentKb, 128u);
+  EXPECT_EQ(m.rxBatch, 32u);
+  EXPECT_TRUE(m.gso);
+  EXPECT_FALSE(m.gro);
+  EXPECT_EQ(m.maxCwndInMss, 860000u);
+  EXPECT_EQ(m.inlineCopyThreshold, 256u);
+  EXPECT_EQ(m.releaseHoldUs, 0u) << "the release hold is off by default";
+}
+
+// A listener's `mvfstr:` block overrides listener_defaults.mvfstr field by field; a field neither
+// sets keeps its default.
+TEST(ResolveConfig, MvfstrBlockInheritsListenerDefaultsAndKeepsTheRest) {
+  auto result = resolveYaml(mvfstrConfigYaml(
+      kMvfstrRealTls,
+      ccAlgoBlock("bbr3") + R"(    mvfstr:
+      txtime: "off"
+      steering: tuple
+      work_budget_us: 0
+)",
+      R"(listener_defaults:
+  mvfstr:
+    work_budget_us: 1000
+    gro: true
+    ignore_path_mtu: true
+)"
+  ));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& m = result.value().config.listeners[0].mvfstr;
+  EXPECT_EQ(m.txtime, MvfstrTxtime::Off);
+  EXPECT_EQ(m.steering, MvfstrSteering::Tuple);
+  EXPECT_EQ(m.workBudgetUs, 0u);
+  EXPECT_TRUE(m.gro);
+  EXPECT_TRUE(m.ignorePathMtu);
+  EXPECT_EQ(m.buildHorizonUs, 2000u);
+  EXPECT_TRUE(m.pacing);
+  EXPECT_EQ(m.udpSocketBufferBytes, 16777216u);
+  EXPECT_EQ(m.txBatch, 64u);
+  EXPECT_EQ(m.txSlots, 2048u);
+  EXPECT_EQ(m.maxUnsentKb, 128u);
+  EXPECT_EQ(m.rxBatch, 32u);
+  EXPECT_TRUE(m.gso);
+  EXPECT_EQ(m.maxCwndInMss, 860000u);
+  EXPECT_EQ(m.inlineCopyThreshold, 256u);
+}
+
+// release_hold_us is a key of the `mvfstr:` block, in listener_defaults.mvfstr and on each
+// listener, and a listener's value overrides the default's.
+TEST(ResolveConfig, MvfstrReleaseHoldParsesAndInheritsListenerDefaults) {
+  const auto topExtra = R"(listener_defaults:
+  mvfstr:
+    release_hold_us: 100
+)";
+  {
+    auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock("bbr3"), topExtra));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    const auto& m = result.value().config.listeners[0].mvfstr;
+    EXPECT_EQ(m.releaseHoldUs, 100u) << "inherited from listener_defaults";
+    EXPECT_EQ(m.buildHorizonUs, 2000u);
+  }
+  {
+    auto result = resolveYaml(mvfstrConfigYaml(
+        kMvfstrRealTls,
+        ccAlgoBlock("bbr3") + R"(    mvfstr:
+      release_hold_us: 50
+)",
+        topExtra
+    ));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_EQ(result.value().config.listeners[0].mvfstr.releaseHoldUs, 50u)
+        << "the listener's value overrides the default's";
+  }
+}
+
+// release_hold_us takes 0 (off) up to 1,000,000 us; above that the config is rejected, as the
+// mvfstr stack refuses a build horizon past 1 s.
+TEST(ResolveConfig, MvfstrReleaseHoldAbove1000000Rejected) {
+  auto yaml = [](uint64_t us) {
+    return mvfstrConfigYaml(
+        kMvfstrRealTls,
+        ccAlgoBlock("bbr3") + "    mvfstr:\n      release_hold_us: " + std::to_string(us) + "\n"
+    );
+  };
+  for (uint64_t us : {0ull, 1ull, 1000000ull}) {
+    auto result = resolveYaml(yaml(us));
+    ASSERT_TRUE(result.hasValue()) << us << ": " << result.error();
+    EXPECT_EQ(result.value().config.listeners[0].mvfstr.releaseHoldUs, us);
+  }
+  auto result = resolveYaml(yaml(1000001));
+  ASSERT_TRUE(result.hasError()) << "a release hold of 1000001 us is accepted";
+  EXPECT_THAT(result.error(), HasSubstr("main"));
+  EXPECT_THAT(result.error(), HasSubstr("release_hold_us"));
+  EXPECT_THAT(result.error(), HasSubstr("1000000"));
+}
+
+// build_horizon_us takes 1 up to 1,000,000 us, the longest horizon the mvfstr stack accepts; above
+// that the config is rejected, not left to fail at the listener's start.
+TEST(ResolveConfig, MvfstrBuildHorizonAbove1000000Rejected) {
+  auto yaml = [](uint64_t us) {
+    return mvfstrConfigYaml(
+        kMvfstrRealTls,
+        ccAlgoBlock("bbr3") + "    mvfstr:\n      build_horizon_us: " + std::to_string(us) + "\n"
+    );
+  };
+  for (uint64_t us : {1ull, 2000ull, 1000000ull}) {
+    auto result = resolveYaml(yaml(us));
+    ASSERT_TRUE(result.hasValue()) << us << ": " << result.error();
+    EXPECT_EQ(result.value().config.listeners[0].mvfstr.buildHorizonUs, us);
+  }
+  for (uint64_t us : {0ull, 1000001ull, 4294967295ull}) {
+    auto result = resolveYaml(yaml(us));
+    ASSERT_TRUE(result.hasError()) << "a build horizon of " << us << " us is accepted";
+    EXPECT_THAT(result.error(), HasSubstr("main"));
+    EXPECT_THAT(result.error(), HasSubstr("build_horizon_us"));
+    EXPECT_THAT(result.error(), HasSubstr("1000000"));
+  }
+}
+
+// An `mvfst:` block on an mvfstr listener is ignored, with a warning: neither validated (a
+// max_cwnd_in_mss of 0 is an error on mvfst listeners) nor applied.
+TEST(ResolveConfig, MvfstrIgnoresMvfstBlockWithWarning) {
+  auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock("bbr3") + R"(    mvfst:
+      max_cwnd_in_mss: 0
+)"));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(
+      result.value().warnings,
+      ::testing::Contains(AllOf(HasSubstr("main"), HasSubstr("mvfst"), HasSubstr("ignored")))
+  );
+}
+
+TEST(ResolveConfig, MvfstrIgnoresMvfstBpfSteeringWithWarning) {
+  auto result = resolveYaml(
+      mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock("bbr3"), "mvfst_bpf_steering: true\n")
+  );
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(
+      result.value().warnings,
+      ::testing::Contains(AllOf(HasSubstr("mvfst_bpf_steering"), HasSubstr("ignored")))
+  );
+}
+
+// A valid mvfstr config passes --strict_config, which refuses a config that loads with unknown
+// fields or resolves with any warning: loaded in strict mode, it resolves with no warning. That
+// the listener serves raw QUIC only is said at startup, at INFO, not as a config warning.
+TEST(ResolveConfig, MvfstrValidConfigPassesStrictConfig) {
+  const std::vector<std::pair<std::string, std::string>> cases{
+      {"no mvfstr: block", mvfstrConfigYaml(kMvfstrRealTls)},
+      {"mvfstr: blocks at both levels",
+       mvfstrConfigYaml(
+           kMvfstrRealTls,
+           ccAlgoBlock("bbr3") + "    mvfstr:\n      steering: tuple\n",
+           "listener_defaults:\n  mvfstr:\n    work_budget_us: 1000\n"
+       )},
+  };
+  for (const auto& [label, yaml] : cases) {
+    SCOPED_TRACE(label);
+    auto result = resolveYaml(yaml);
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_THAT(result.value().warnings, IsEmpty());
+  }
+}
+
+// One listener named `name` on `port` with the real TLS block; an empty `stack` leaves quic_stack
+// unset (mvfst). `extra` adds listener lines (4-space indent).
+std::string listenerYaml(
+    std::string_view name,
+    uint32_t port,
+    std::string_view stack,
+    std::string_view extra = ""
+) {
+  std::string yaml = "  " + std::string(name) +
+                     ":\n    udp:\n      socket:\n        address: \"::\"\n" +
+                     "        port: " + std::to_string(port) + "\n" + std::string(kMvfstrRealTls);
+  if (!stack.empty()) {
+    yaml += "    quic_stack: " + std::string(stack) + "\n";
+  }
+  yaml += extra;
+  return yaml;
+}
+
+// A config with the given listener blocks, one service on every listener and a plaintext admin;
+// topExtra adds top-level lines.
+std::string listenersConfigYaml(std::string_view listeners, std::string_view topExtra = "") {
+  std::string yaml = "listeners:\n" + std::string(listeners) + R"(services:
+  default:
+    match:
+      - authority: {any: true}
+        path: {prefix: "/"}
+    cache:
+      enabled: true
+      max_tracks: 100
+      max_groups_per_track: 3
+    max_subscription_buffer_kb: 51200
+admin:
+  port: 9669
+  address: "::1"
+  plaintext: true
+)";
+  yaml += topExtra;
+  return yaml;
+}
+
+// listener_defaults.mvfst and mvfst_bpf_steering: mvfst settings, which an mvfst listener uses.
+constexpr std::string_view kMvfstSettings = R"(listener_defaults:
+  mvfst:
+    pacing_enabled: true
+mvfst_bpf_steering: true
+)";
+
+// In a config with an mvfst listener next to the mvfstr one, listener_defaults.mvfst and
+// mvfst_bpf_steering are there for the mvfst listener: no warning about either, and none about
+// the mvfstr listener serving raw QUIC only.
+TEST(ResolveConfig, MvfstrMixedStackConfigDoesNotWarnAboutTheMvfstListenersSettings) {
+  auto result = resolveYaml(listenersConfigYaml(
+      listenerYaml("edge", 9668, "") + listenerYaml("fast", 9670, "mvfstr"),
+      kMvfstSettings
+  ));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().warnings, IsEmpty());
+}
+
+// The same mixed config, with an `mvfst:` block on the mvfstr listener itself: that block is the
+// one ignored setting, so it gives the one warning, naming the mvfstr listener.
+TEST(ResolveConfig, MvfstrMixedStackConfigWarnsOnlyForAnMvfstBlockOnTheMvfstrListener) {
+  auto result = resolveYaml(listenersConfigYaml(
+      listenerYaml("edge", 9668, "") +
+          listenerYaml("fast", 9670, "mvfstr", "    mvfst:\n      max_cwnd_in_mss: 0\n"),
+      kMvfstSettings
+  ));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(
+      result.value().warnings,
+      ElementsAre(AllOf(
+          HasSubstr("'fast'"),
+          HasSubstr("mvfst"),
+          HasSubstr("ignored"),
+          Not(HasSubstr("listener_defaults")),
+          Not(HasSubstr("edge"))
+      ))
+  );
+}
+
+// With no mvfst listener in the config, listener_defaults.mvfst and mvfst_bpf_steering apply to
+// nothing: each gives one warning, and it is the config's only one.
+TEST(ResolveConfig, MvfstrOnlyConfigWarnsOnceForEachIgnoredMvfstSetting) {
+  const auto listeners = listenerYaml("fast", 9670, "mvfstr");
+  {
+    SCOPED_TRACE("listener_defaults.mvfst");
+    auto result = resolveYaml(
+        listenersConfigYaml(listeners, "listener_defaults:\n  mvfst:\n    pacing_enabled: true\n")
+    );
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_THAT(
+        result.value().warnings,
+        ElementsAre(AllOf(HasSubstr("listener_defaults.mvfst"), HasSubstr("ignored")))
+    );
+  }
+  {
+    SCOPED_TRACE("mvfst_bpf_steering");
+    auto result = resolveYaml(listenersConfigYaml(listeners, "mvfst_bpf_steering: true\n"));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_THAT(
+        result.value().warnings,
+        ElementsAre(AllOf(HasSubstr("mvfst_bpf_steering"), HasSubstr("ignored")))
+    );
+  }
+}
+
+// An mvfstr listener derives its stateless reset secret from the file as an mvfst listener on the
+// same address and port does, with no warning, whether listener_defaults or the listener's own
+// quic: block names the file. A missing file fails the load, as on the other stacks.
+TEST(ResolveConfig, MvfstrStatelessResetSecretDerivedAsOnMvfst) {
+  test::TempFile file(kResetSecretHex, ".key");
+  const std::string defaults =
+      "listener_defaults:\n  quic:\n    stateless_reset_secret_file: " + file.path() + "\n";
+  auto mvfst = resolveYaml(listenersConfigYaml(listenerYaml("main", 9668, ""), defaults));
+  auto mvfstr = resolveYaml(listenersConfigYaml(listenerYaml("main", 9668, "mvfstr"), defaults));
+  ASSERT_TRUE(mvfst.hasValue()) << mvfst.error();
+  ASSERT_TRUE(mvfstr.hasValue()) << mvfstr.error();
+  const auto& listener = mvfstr.value().config.listeners.at(0);
+  ASSERT_EQ(listener.quicStack, QuicStack::Mvfstr);
+  EXPECT_EQ(secretHex(listener.quic), secretHex(mvfst.value().config.listeners.at(0).quic));
+  EXPECT_EQ(secretHex(listener.quic), kDerivedSecretHex9668);
+  EXPECT_THAT(
+      mvfstr.value().warnings,
+      Not(::testing::Contains(HasSubstr("stateless_reset_secret_file")))
+  );
+
+  const std::string ownBlock =
+      "    quic:\n      stateless_reset_secret_file: " + file.path() + "\n";
+  auto own = resolveYaml(listenersConfigYaml(listenerYaml("main", 9668, "mvfstr", ownBlock)));
+  ASSERT_TRUE(own.hasValue()) << own.error();
+  EXPECT_EQ(secretHex(own.value().config.listeners.at(0).quic), kDerivedSecretHex9668);
+  EXPECT_THAT(own.value().warnings, IsEmpty());
+
+  auto missing = resolveYaml(listenersConfigYaml(listenerYaml(
+      "main",
+      9668,
+      "mvfstr",
+      "    quic:\n      stateless_reset_secret_file: /nonexistent/moqx-reset.key\n"
+  )));
+  ASSERT_TRUE(missing.hasError());
+  EXPECT_THAT(missing.error(), HasSubstr("failed to read stateless_reset_secret_file"));
+}
+
+// A process serves at most 61 mvfstr listeners: each puts one socket on the host of every IO
+// thread, and a host's ready mask has 61 socket bits. The resolver refuses a 62nd mvfstr listener
+// and names the limit; listeners of the other stacks do not count against it.
+TEST(ResolveConfig, MvfstrSixtySecondListenerRejected) {
+  auto yaml = [](size_t mvfstr, size_t mvfst) {
+    std::string listeners;
+    uint32_t port = 10000;
+    for (size_t i = 0; i < mvfstr; ++i) {
+      listeners += listenerYaml("r" + std::to_string(i), port++, "mvfstr");
+    }
+    for (size_t i = 0; i < mvfst; ++i) {
+      listeners += listenerYaml("m" + std::to_string(i), port++, "");
+    }
+    return listenersConfigYaml(listeners);
+  };
+  {
+    auto result = resolveYaml(yaml(61, 0));
+    ASSERT_TRUE(result.hasValue()) << "61 mvfstr listeners: " << result.error();
+    EXPECT_EQ(result.value().config.listeners.size(), 61u);
+  }
+  {
+    auto result = resolveYaml(yaml(61, 1));
+    ASSERT_TRUE(result.hasValue()) << "61 mvfstr listeners and an mvfst one: " << result.error();
+    EXPECT_EQ(result.value().config.listeners.size(), 62u);
+  }
+  auto result = resolveYaml(yaml(62, 0));
+  ASSERT_TRUE(result.hasError()) << "62 mvfstr listeners are accepted";
+  EXPECT_THAT(result.error(), HasSubstr("mvfstr"));
+  // The limit itself, not a listener name or port that holds the digits.
+  EXPECT_THAT(result.error(), ::testing::ContainsRegex("(^|[^0-9A-Za-z_])61([^0-9]|$)"));
+}
+
+// The mvfstr listeners of an IO thread share one work budget, sized by the first of them that
+// starts there. mvfstr listeners that set different nonzero work_budget_us get one warning, which
+// names each listener's value; equal values, and 0 (no limit) beside another value, get none.
+TEST(ResolveConfig, MvfstrListenersWithDifferentWorkBudgetsWarn) {
+  auto yaml = [](uint32_t a, uint32_t b) {
+    auto budget = [](uint32_t us) {
+      return "    mvfstr:\n      work_budget_us: " + std::to_string(us) + "\n";
+    };
+    return listenersConfigYaml(
+        listenerYaml("a", 9668, "mvfstr", budget(a)) + listenerYaml("b", 9670, "mvfstr", budget(b))
+    );
+  };
+  for (const auto& [a, b] : std::vector<std::pair<uint32_t, uint32_t>>{{250, 250}, {250, 0}}) {
+    SCOPED_TRACE(std::to_string(a) + " and " + std::to_string(b));
+    auto result = resolveYaml(yaml(a, b));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_THAT(result.value().warnings, IsEmpty());
+  }
+  auto result = resolveYaml(yaml(250, 1000));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(
+      result.value().warnings,
+      ElementsAre(AllOf(HasSubstr("work_budget_us"), HasSubstr("a: 250"), HasSubstr("b: 1000")))
+  );
+}
+
+// The config loader's listener check: in a build without the mvfstr stack, a listener
+// whose resolved quic_stack is mvfstr is refused with the server factory's message; in a build with
+// it, nothing is refused. mvfst, picoquic and proxygen_qmux listeners pass in both builds.
+TEST(ResolveConfig, CheckListenerStacksRefusesMvfstrOnlyWithoutTheMvfstrStack) {
+  auto mvfstr = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls));
+  ASSERT_TRUE(mvfstr.hasValue()) << mvfstr.error();
+  ASSERT_EQ(mvfstr.value().config.listeners.at(0).quicStack, QuicStack::Mvfstr);
+  EXPECT_EQ(
+      checkListenerStacks(mvfstr.value().config, /*withMvfstr=*/false),
+      std::optional<std::string>(
+          "listener 'main': quic_stack mvfstr: this moqx does not include the mvfstr server"
+      )
+  );
+  EXPECT_EQ(checkListenerStacks(mvfstr.value().config, /*withMvfstr=*/true), std::nullopt);
+
+  auto mvfst = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(mvfst.hasValue()) << mvfst.error();
+  ASSERT_EQ(mvfst.value().config.listeners.at(0).quicStack, QuicStack::Mvfst);
+  auto pico = resolveConfig(makeMinimalPicoConfig());
+  ASSERT_TRUE(pico.hasValue()) << pico.error();
+  ASSERT_EQ(pico.value().config.listeners.at(0).quicStack, QuicStack::Picoquic);
+  for (const bool withMvfstr : {false, true}) {
+    SCOPED_TRACE(withMvfstr ? "with mvfstr" : "without mvfstr");
+    EXPECT_EQ(checkListenerStacks(mvfst.value().config, withMvfstr), std::nullopt);
+    EXPECT_EQ(checkListenerStacks(pico.value().config, withMvfstr), std::nullopt);
+  }
+
+  // Every listener is checked, not only the first: an mvfstr listener after three listeners of
+  // the other stacks is the one refused.
+  Config mixed;
+  for (const auto& [name, stack] : std::vector<std::pair<std::string, QuicStack>>{
+           {"a", QuicStack::Mvfst},
+           {"b", QuicStack::Picoquic},
+           {"c", QuicStack::ProxygenQmux},
+           {"d", QuicStack::Mvfstr},
+       }) {
+    ListenerConfig listener;
+    listener.name = name;
+    listener.quicStack = stack;
+    mixed.listeners.push_back(std::move(listener));
+  }
+  EXPECT_EQ(
+      checkListenerStacks(mixed, /*withMvfstr=*/false),
+      std::optional<std::string>(
+          "listener 'd': quic_stack mvfstr: this moqx does not include the mvfstr server"
+      )
+  );
+  EXPECT_EQ(checkListenerStacks(mixed, /*withMvfstr=*/true), std::nullopt);
+  mixed.listeners.pop_back();
+  EXPECT_EQ(checkListenerStacks(mixed, /*withMvfstr=*/false), std::nullopt);
+}
+
+// The lines of a resolver error: "Config validation failed:" and then one "  - " line per error.
+std::vector<std::string> errorLines(const std::string& error) {
+  std::vector<std::string> lines;
+  const std::string sep = "\n  - ";
+  size_t pos = error.find(sep);
+  while (pos != std::string::npos) {
+    const size_t start = pos + sep.size();
+    const size_t next = error.find(sep, start);
+    lines.push_back(
+        error.substr(start, next == std::string::npos ? std::string::npos : next - start)
+    );
+    pos = next;
+  }
+  return lines;
+}
+
+// A listener `quic:` block (4-space indent) with these `key: value` lines.
+std::string quicBlock(const std::vector<std::pair<std::string, std::string>>& fields) {
+  std::string block = "    quic:\n";
+  for (const auto& [key, value] : fields) {
+    block += "      " + key + ": " + value + "\n";
+  }
+  return block;
+}
+
+// The merged `quic:` values of an mvfstr listener stay inside what the mvfstr stack accepts, so a
+// config the resolver passes does not fail when the listener starts: max_ack_delay_us at most
+// 16,383,000 (advertised in whole milliseconds, below 2^14 ms), max_uni_streams and
+// max_bidi_streams at most 2^60 (RFC 9000), and max_data, max_stream_data and idle_timeout_ms below
+// 2^62 (a QUIC varint). Each is accepted at its limit and refused one past it, set on the listener
+// or inherited from listener_defaults; each refusal is an error of its own that names the listener,
+// the field and the limit. mvfst ignores max_ack_delay_us, so an mvfst listener still takes any
+// value.
+TEST(ResolveConfig, MvfstrQuicValuesPastTheMvfstrLimitsRejected) {
+  constexpr std::string_view kAckDelayLimit = "16383000";
+  constexpr std::string_view kStreamsLimit = "1152921504606846976"; // 2^60
+  constexpr std::string_view kWindowLimit = "4611686018427387903";  // 2^62 - 1
+  {
+    SCOPED_TRACE("every field at its limit");
+    auto result = resolveYaml(mvfstrConfigYaml(
+        kMvfstrRealTls,
+        quicBlock({
+            {"max_ack_delay_us", std::string(kAckDelayLimit)},
+            {"max_uni_streams", std::string(kStreamsLimit)},
+            {"max_bidi_streams", std::string(kStreamsLimit)},
+            {"max_data", std::string(kWindowLimit)},
+            {"max_stream_data", std::string(kWindowLimit)},
+            {"idle_timeout_ms", std::string(kWindowLimit)},
+        })
+    ));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    const auto& quic = result.value().config.listeners.at(0).quic;
+    EXPECT_EQ(quic.maxAckDelayUs, 16'383'000u);
+    EXPECT_EQ(quic.maxUniStreams, 1ull << 60);
+    EXPECT_EQ(quic.maxBidiStreams, 1ull << 60);
+    EXPECT_EQ(quic.maxData, (1ull << 62) - 1);
+    EXPECT_EQ(quic.maxStreamData, (1ull << 62) - 1);
+    EXPECT_EQ(quic.idleTimeoutMs, (1ull << 62) - 1);
+  }
+
+  struct Refused {
+    std::string label;
+    std::string yaml;
+    std::string field;
+    // The limit as the error may write it: in digits, or as a power of two.
+    std::string limit;
+  };
+  const std::string kAckDelay = "16383000";
+  const std::string kStreams = "(1152921504606846976|2\\^60)";
+  const std::string kWindow = "(4611686018427387903|4611686018427387904|2\\^62)";
+  const std::vector<Refused> refused{
+      {"max_ack_delay_us one past",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_ack_delay_us", "16383001"}})),
+       "max_ack_delay_us",
+       kAckDelay},
+      {"max_ack_delay_us one past, from listener_defaults",
+       mvfstrConfigYaml(
+           kMvfstrRealTls,
+           "",
+           "listener_defaults:\n  quic:\n    max_ack_delay_us: 16383001\n"
+       ),
+       "max_ack_delay_us",
+       kAckDelay},
+      {"max_uni_streams one past",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_uni_streams", "1152921504606846977"}})),
+       "max_uni_streams",
+       kStreams},
+      {"max_bidi_streams one past",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_bidi_streams", "1152921504606846977"}})),
+       "max_bidi_streams",
+       kStreams},
+      {"max_data at 2^62",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_data", "4611686018427387904"}})),
+       "max_data",
+       kWindow},
+      {"max_stream_data at 2^62",
+       mvfstrConfigYaml(
+           kMvfstrRealTls,
+           quicBlock(
+               {{"max_data", std::string(kWindowLimit)}, {"max_stream_data", "4611686018427387904"}}
+           )
+       ),
+       "max_stream_data",
+       kWindow},
+      {"idle_timeout_ms at 2^62",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"idle_timeout_ms", "4611686018427387904"}})),
+       "idle_timeout_ms",
+       kWindow},
+      {"idle_timeout_ms at 2^62, from listener_defaults",
+       mvfstrConfigYaml(
+           kMvfstrRealTls,
+           "",
+           "listener_defaults:\n  quic:\n    idle_timeout_ms: 4611686018427387904\n"
+       ),
+       "idle_timeout_ms",
+       kWindow},
+  };
+  for (const auto& c : refused) {
+    SCOPED_TRACE(c.label);
+    auto result = resolveYaml(c.yaml);
+    if (!result.hasError()) {
+      ADD_FAILURE() << c.field << " past the mvfstr limit is accepted";
+      continue;
+    }
+    // max_stream_data above max_data is refused by the ordering rule already; the limit's error is
+    // another one.
+    EXPECT_THAT(
+        errorLines(result.error()),
+        ::testing::Contains(AllOf(
+            HasSubstr("main"),
+            HasSubstr(c.field),
+            ::testing::ContainsRegex(c.limit),
+            Not(HasSubstr(">= max_stream_data"))
+        ))
+    ) << result.error();
+  }
+
+  auto mvfst = resolveYaml(listenersConfigYaml(
+      listenerYaml("edge", 9668, "", quicBlock({{"max_ack_delay_us", "16383001"}}))
+  ));
+  ASSERT_TRUE(mvfst.hasValue()) << "an mvfst listener: " << mvfst.error();
+  EXPECT_EQ(mvfst.value().config.listeners.at(0).quic.maxAckDelayUs, 16'383'001u);
+}
+
+// mvfstr ignores min_ack_delay_us, so an mvfstr listener's max_ack_delay_us below it, the default
+// 1000 or one inherited from listener_defaults, is no error; an mvfst listener keeps the ordering
+// rule (QuicMaxAckDelayLessThanMinIsError).
+TEST(ResolveConfig, MvfstrMaxAckDelayBelowTheIgnoredMinimumAccepted) {
+  const std::vector<std::pair<std::string, std::string>> accepted{
+      {"max_ack_delay_us 0, minimum unset",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_ack_delay_us", "0"}}))},
+      {"max_ack_delay_us 500, minimum unset",
+       mvfstrConfigYaml(kMvfstrRealTls, quicBlock({{"max_ack_delay_us", "500"}}))},
+      {"minimum 2000 from listener_defaults",
+       mvfstrConfigYaml(
+           kMvfstrRealTls,
+           quicBlock({{"max_ack_delay_us", "1500"}}),
+           "listener_defaults:\n  quic:\n    min_ack_delay_us: 2000\n"
+       )},
+  };
+  for (const auto& [label, yaml] : accepted) {
+    SCOPED_TRACE(label);
+    auto result = resolveYaml(yaml);
+    ASSERT_TRUE(result.hasValue()) << result.error();
+  }
+}
+
+// mvfstr's BBRv3 paces, as mvfst's BBR family must: `mvfstr: pacing: false` is refused with
+// cc_algo bbr3, whether the listener sets it or takes it by default, and with pacing off inherited
+// from listener_defaults; the error names the listener, pacing and bbr3. cubic and newreno may run
+// unpaced.
+TEST(ResolveConfig, MvfstrPacingOffRefusedWithBbr3) {
+  const std::string kPacingOff = "    mvfstr:\n      pacing: false\n";
+  const std::vector<std::pair<std::string, std::string>> refused{
+      {"cc_algo bbr3", mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock("bbr3") + kPacingOff)},
+      {"cc_algo unset (bbr3)", mvfstrConfigYaml(kMvfstrRealTls, kPacingOff)},
+      {"pacing off from listener_defaults",
+       mvfstrConfigYaml(
+           kMvfstrRealTls,
+           ccAlgoBlock("bbr3"),
+           "listener_defaults:\n  mvfstr:\n    pacing: false\n"
+       )},
+  };
+  for (const auto& [label, yaml] : refused) {
+    SCOPED_TRACE(label);
+    auto result = resolveYaml(yaml);
+    if (!result.hasError()) {
+      ADD_FAILURE() << "pacing: false with bbr3 is accepted";
+      continue;
+    }
+    EXPECT_THAT(
+        errorLines(result.error()),
+        ::testing::Contains(AllOf(HasSubstr("main"), HasSubstr("pacing"), HasSubstr("bbr3")))
+    ) << result.error();
+  }
+  for (std::string algo : {"cubic", "newreno"}) {
+    SCOPED_TRACE(algo);
+    auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, ccAlgoBlock(algo) + kPacingOff));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    const auto& listener = result.value().config.listeners.at(0);
+    EXPECT_EQ(listener.quic.ccAlgo, algo);
+    EXPECT_FALSE(listener.mvfstr.pacing);
+  }
+}
+
+// work_budget_us takes 0 (none) to 1,000,000 us, inline_copy_threshold 0 to 65,527 bytes (the
+// largest UDP payload), and udp_socket_buffer_bytes 0 (the 16 MiB default) to INT_MAX, the most a
+// socket buffer option takes; one past each is refused, naming the listener, the field and the
+// limit.
+TEST(ResolveConfig, MvfstrWorkBudgetInlineCopyThresholdAndSocketBufferRanges) {
+  auto yaml = [](const std::string& field, uint64_t value) {
+    return mvfstrConfigYaml(
+        kMvfstrRealTls,
+        "    mvfstr:\n      " + field + ": " + std::to_string(value) + "\n"
+    );
+  };
+  struct Range {
+    std::string field;
+    std::vector<uint64_t> accepted;
+    std::vector<uint64_t> refused;
+    std::string limit;
+  };
+  const std::vector<Range> ranges{
+      {"work_budget_us", {0, 1, 1'000'000}, {1'000'001, 4'294'967'295}, "1000000"},
+      {"inline_copy_threshold", {0, 256, 65'527}, {65'528, 4'294'967'295}, "65527"},
+      {"udp_socket_buffer_bytes", {1, 2'147'483'647}, {2'147'483'648, 4'294'967'296}, "2147483647"},
+  };
+  for (const auto& r : ranges) {
+    for (uint64_t value : r.accepted) {
+      SCOPED_TRACE(r.field + ": " + std::to_string(value));
+      auto result = resolveYaml(yaml(r.field, value));
+      ASSERT_TRUE(result.hasValue()) << result.error();
+      const auto& m = result.value().config.listeners.at(0).mvfstr;
+      const uint64_t got = r.field == "work_budget_us"          ? m.workBudgetUs
+                           : r.field == "inline_copy_threshold" ? m.inlineCopyThreshold
+                                                                : m.udpSocketBufferBytes;
+      EXPECT_EQ(got, value);
+    }
+    for (uint64_t value : r.refused) {
+      SCOPED_TRACE(r.field + ": " + std::to_string(value));
+      auto result = resolveYaml(yaml(r.field, value));
+      if (!result.hasError()) {
+        ADD_FAILURE() << r.field << " " << value << " is accepted";
+        continue;
+      }
+      EXPECT_THAT(
+          errorLines(result.error()),
+          ::testing::Contains(AllOf(HasSubstr("main"), HasSubstr(r.field), HasSubstr(r.limit)))
+      ) << result.error();
+    }
+  }
+  // 0 keeps the default socket buffer size.
+  auto zero = resolveYaml(yaml("udp_socket_buffer_bytes", 0));
+  ASSERT_TRUE(zero.hasValue()) << zero.error();
+  EXPECT_EQ(zero.value().config.listeners.at(0).mvfstr.udpSocketBufferBytes, 16'777'216u);
+}
+
+// mvfstr numbers its workers in 8 bits, one per IO thread, so a config with an mvfstr listener
+// takes at most 256 threads; the error names threads and the limit. Without an mvfstr listener,
+// threads keeps its own rule.
+TEST(ResolveConfig, MvfstrListenerRefusesMoreThan256Threads) {
+  {
+    auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, "", "threads: 256\n"));
+    ASSERT_TRUE(result.hasValue()) << "256 threads: " << result.error();
+    EXPECT_EQ(result.value().config.threads, 256u);
+  }
+  auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, "", "threads: 257\n"));
+  if (result.hasError()) {
+    EXPECT_THAT(
+        errorLines(result.error()),
+        ::testing::Contains(AllOf(
+            HasSubstr("threads"),
+            HasSubstr("mvfstr"),
+            ::testing::ContainsRegex("(^|[^0-9])256([^0-9]|$)")
+        ))
+    ) << result.error();
+  } else {
+    ADD_FAILURE() << "257 threads with an mvfstr listener are accepted";
+  }
+
+  auto mvfst = resolveYaml(listenersConfigYaml(listenerYaml("edge", 9668, ""), "threads: 257\n"));
+  ASSERT_TRUE(mvfst.hasValue()) << "257 threads without an mvfstr listener: " << mvfst.error();
+  EXPECT_EQ(mvfst.value().config.threads, 257u);
+}
+
+// mvfstr has no minimum ACK delay to advertise and no default stream or datagram priority, so an
+// explicit min_ack_delay_us, default_stream_priority or default_datagram_priority in an mvfstr
+// listener's `quic:` block gives one warning, which names the listener and the field. The same
+// block on an mvfst listener gives none.
+TEST(ResolveConfig, MvfstrExplicitQuicFieldsItDoesNotUseWarn) {
+  const std::vector<std::pair<std::string, std::string>> fields{
+      {"min_ack_delay_us", "500"},
+      {"default_stream_priority", "3"},
+      {"default_datagram_priority", "2"},
+  };
+  for (const auto& [field, value] : fields) {
+    SCOPED_TRACE(field);
+    const auto block = quicBlock({{field, value}});
+    auto result = resolveYaml(mvfstrConfigYaml(kMvfstrRealTls, block));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_THAT(result.value().warnings, ElementsAre(AllOf(HasSubstr("main"), HasSubstr(field))));
+
+    auto mvfst = resolveYaml(listenersConfigYaml(listenerYaml("edge", 9668, "", block)));
+    ASSERT_TRUE(mvfst.hasValue()) << "an mvfst listener: " << mvfst.error();
+    EXPECT_THAT(mvfst.value().warnings, IsEmpty());
+  }
 }
 
 } // namespace

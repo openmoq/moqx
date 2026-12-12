@@ -8,7 +8,7 @@
 # With --cert/--key the admin section uses plaintext: false and includes TLS config.
 #
 # --tmpdir gives the listener's generated cert somewhere to live; it is only
-# consulted when MOQ_HARNESS_QUIC_STACK selects picoquic.
+# consulted when MOQ_HARNESS_QUIC_STACK selects picoquic or mvfstr.
 
 set -euo pipefail
 

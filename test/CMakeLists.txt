@@ -207,6 +207,10 @@ moqx_add_gtest(moqx_admin_stats_test
     Folly::folly_executors_manual_executor
 )
 target_include_directories(moqx_admin_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+# The mvfstr stack's collector, only in a build with MOQX_WITH_MVFSTR=ON.
+if(MOQX_WITH_MVFSTR)
+  target_sources(moqx_admin_stats_test PRIVATE stats/MvfstrStatsCollectorTest.cpp)
+endif()
 
 moqx_add_gtest(moqx_config_test
   SRCS
@@ -239,7 +243,9 @@ moqx_add_gtest(moqx_logging_test
 # Registers an integration test once per QUIC stack. The mvfst run keeps the
 # plain name; the picoquic run gets a _picoquic suffix and selects the stack
 # through MOQ_HARNESS_QUIC_STACK, which the Python harness and the shell tests
-# both read. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
+# both read, and builds with the mvfstr stack (MOQX_WITH_MVFSTR) add an _mvfstr run the same
+# way, unless NO_MVFSTR is given: mvfstr listeners serve raw QUIC only, so a test of WebTransport
+# itself has no mvfstr run. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
 # that pins the clients through MOQ_HARNESS_MOQT_VERSION. PEERING lists the
 # interconnects to run the topology over: cluster (the default), fabric. Each
 # one after the first adds a _<peering> suffix.
@@ -249,12 +255,16 @@ moqx_add_gtest(moqx_logging_test
 # each variant gets its own block of the test's ports through
 # MOQ_HARNESS_PORT_SLOT, so the variants run in parallel.
 function(moqx_add_dual_stack_test name)
-  cmake_parse_arguments(ARG "PORT_SLOTS" "TIMEOUT" "COMMAND;ENVIRONMENT;MOQT_VERSIONS;PEERING" ${ARGN})
+  cmake_parse_arguments(ARG "PORT_SLOTS;NO_MVFSTR" "TIMEOUT" "COMMAND;ENVIRONMENT;MOQT_VERSIONS;PEERING" ${ARGN})
   if(NOT ARG_TIMEOUT)
     set(ARG_TIMEOUT ${MOQX_TEST_TIMEOUT})
   endif()
   if(NOT ARG_MOQT_VERSIONS)
     set(ARG_MOQT_VERSIONS 16)
+  endif()
+  set(stacks mvfst picoquic)
+  if(MOQX_WITH_MVFSTR AND NOT ARG_NO_MVFSTR)
+    list(APPEND stacks mvfstr)
   endif()
   if(NOT ARG_PEERING)
     set(ARG_PEERING cluster)
@@ -263,7 +273,7 @@ function(moqx_add_dual_stack_test name)
   set(slot 0)
   foreach(peering ${ARG_PEERING})
     foreach(version ${ARG_MOQT_VERSIONS})
-      foreach(stack mvfst picoquic)
+      foreach(stack ${stacks})
         set(test_name "${name}")
         if(NOT version STREQUAL "16")
           string(APPEND test_name "_d${version}")
@@ -382,10 +392,12 @@ moqx_add_dual_stack_test(listener_services
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+# WebTransport sessions route by authority and path.
 moqx_add_dual_stack_test(service_routing
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_service_routing.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+  NO_MVFSTR
 )
 
 # QMUX is a TCP transport, not a QUIC stack, so this one sweeps drafts only.
@@ -420,6 +432,26 @@ add_test(
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
 )
 set_tests_properties(validate_config PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
+
+# The mvfstr stack's bench knobs in scripts/moqx-run.sh: dry runs render the bench template, and
+# moqx validates the result; binds no port and runs no stack.
+add_test(
+  NAME moqx_run_mvfstr_knobs
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_moqx_run.sh $<TARGET_FILE:moqx>
+          $<BOOL:${MOQX_WITH_MVFSTR}>
+)
+# The script exits 77 when envsubst, which moqx-run.sh renders with, is not installed.
+set_tests_properties(
+  moqx_run_mvfstr_knobs PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT ${MOQX_TEST_TIMEOUT}
+)
+
+# The scenarios scripts/pgo/train.sh trains, mvfstr's only for a build with the stack: dry runs
+# on stand-in build directories, which start nothing.
+add_test(
+  NAME pgo_train_scenarios
+  COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_pgo_train.sh
+)
+set_tests_properties(pgo_train_scenarios PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 moqx_add_dual_stack_test(admin_info_endpoint
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_info.sh $<TARGET_FILE:moqx>
@@ -456,6 +488,13 @@ moqx_add_dual_stack_test(admin_cache_purge_concurrency_test
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+# Session and QUIC connection gauges follow the clients alike on every stack, and only the mvfstr
+# stack exports moqx_mvfstr_* series.
+moqx_add_dual_stack_test(relay_session_metrics
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_session_metrics.py $<TARGET_FILE:moqx>
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 # TrackFilterLoadTest: requires a live relay process.
 # Run manually: ./track_filter_load_test --relay_url=https://localhost:9668/moq-relay
 # Build it on demand (`ninja track_filter_load_test`); the default build and
@@ -474,3 +513,8 @@ target_link_libraries(track_filter_load_test PRIVATE
   moxygen::moxygen_moq_relay_session
   moxygen::moxygen_util_insecure_verifier_dangerous_do_not_use_in_production
 )
+
+# mvfstr stack tests (test/transport/mvfstr), registered only when the stack is built.
+if(MOQX_WITH_MVFSTR)
+  add_subdirectory(transport/mvfstr)
+endif()

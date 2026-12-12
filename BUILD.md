@@ -194,6 +194,110 @@ runs these steps for linux-amd64 and linux-arm64. arm64 builds with gcc-12, sinc
 gcc-11 fails on the stack at `-O3` there; set `CC`, `CXX` and, for `train.sh`,
 `GCOV_DUMP=gcov-dump-12` to match.
 
+With the [mvfstr stack](#mvfstr-stack-optional) (`-DMOQX_WITH_MVFSTR=ON` on both
+configures), both settings reach the Rust crate too. `MOQX_LTO=ON` builds it
+with fat LTO in one codegen unit, so LLVM optimizes the crate, mvfstr, Roxygen
+and Rust's standard library as one module. GCC cannot read LLVM bitcode, so no
+LTO crosses between the C++ and the Rust code. `MOQX_PGO=generate` instruments
+every crate cargo builds (`-Cprofile-generate`) and links Rust's profiler
+runtime. `train.sh` then also trains on mvfstr over raw QUIC and merges the Rust
+counters into `build/pgo-profile/rust/mvfstr.profdata`, which the use pass reads
+with `-Cprofile-use`; its configure stops when the file is missing. The merge
+needs `llvm-profdata` from the same toolchain: `rustup component add llvm-tools`,
+or set `LLVM_PROFDATA`. The profile flags reach cargo in `CARGO_ENCODED_RUSTFLAGS`,
+after any `RUSTFLAGS` from the environment, so these builds ignore the rustflags
+of cargo config files and `CARGO_BUILD_RUSTFLAGS`: pass extra ones in `RUSTFLAGS`.
+Both passes also run cargo with `RUSTC` set to the `rustc` configure found
+(`RUSTC` or `CARGO_BUILD_RUSTC` from the environment, else the one beside
+`cargo`), so a `build.rustc` in a cargo config file does not apply.
+
+## mvfstr stack (optional)
+
+`quic_stack: mvfstr` listeners ([docs/config.md](/docs/config.md#mvfstr-settings))
+need a moqx built with `-DMOQX_WITH_MVFSTR=ON`. The option is off by default, and
+a default build has no Rust code and needs no Rust toolchain.
+[mvfstr](https://github.com/meta/mvfst/tree/main/mvfstr) is a QUIC
+implementation in Rust from the mvfst repository, under the MIT license. Its
+endpoint driver runs on the runtime of
+[Roxygen](https://github.com/facebookincubator/roxygen), Meta's HTTP library for
+Rust, also under the MIT license. cargo builds both, with moqx's own crate
+(`moqx_mvfstr` in [`rust/moqx-mvfstr`](/rust/moqx-mvfstr), "the crate"
+below), into a static library that moqx links.
+
+The stack builds on Linux only (configure stops on other systems), and needs:
+
+- **Rust** 1.95 or newer with cargo (edition 2024). CI pins 1.98.1, with rustfmt
+  and clippy.
+- **A C compiler and CMake** for `aws-lc-sys`, the TLS crypto library that
+  rustls uses.
+- **binutils** (`nm`, `ld`, `objcopy`, `ar`, `readelf`): the build makes every
+  symbol of the library local except its C ABI, so the Rust runtime inside it
+  cannot stand in for the libm and libgcc functions that the rest of moqx calls,
+  and removes the LLVM bitcode that Rust's standard library embeds.
+
+```bash
+scripts/configure.sh --moxygen prebuilt-with-fallback -DMOQX_WITH_MVFSTR=ON
+scripts/build.sh
+scripts/test.sh
+```
+
+The crate takes the four mvfstr crates it uses from github.com/meta/mvfst at the
+commit `rust/moqx-mvfstr/Cargo.toml` pins, Roxygen from GitHub at the commit
+`Cargo.lock` pins, and every other crate from crates.io at its locked version,
+and CMake runs cargo with `--locked`. The pinned mvfst commit follows the one
+moxygen pins for the C++ stack: the daily moxygen sync runs
+`scripts/dev/bump-mvfstr.py`, which moves the rev forward to moxygen's mvfst
+commit and regenerates `Cargo.lock` from mvfstr's own lock, with Roxygen at the
+commit exported together with that mvfst commit. To build with newer mvfstr than
+moxygen pins, run `scripts/dev/bump-mvfstr.py --to <mvfst commit>`. cargo
+fetches these sources during the build, so the build needs network access, or a
+cargo cache that already holds them: point `CARGO_HOME` at it and set
+`CARGO_NET_OFFLINE=true` to build offline. cargo's build output stays under the
+build directory (`build/<profile>/cargo-target`). `MOQX_CARGO_JOBS` sets cargo's
+job count (default: the environment's `CARGO_BUILD_JOBS`, else
+`CMAKE_BUILD_PARALLEL_LEVEL`, else 8).
+
+For development, `-DMOQX_MVFSTR_SOURCE=<mvfst checkout>` replaces the pinned
+mvfstr crates with that checkout's `mvfstr/crates/`. The build then resolves
+without `--locked`, into a copy of `Cargo.lock` in the build directory, so the
+committed lock stays as it is. This override needs cargo 1.97 or newer, the
+first release that honours `resolver.lockfile-path`, and configure stops on an
+older one. `MOQX_MVFSTR_ROXYGEN_SOURCE` likewise replaces Roxygen's git source
+with a checkout at the locked commit, to build against a Roxygen checkout; cargo
+still reads Roxygen's git source while it resolves.
+
+The crate names Roxygen exactly as mvfstr does, so cargo links one Roxygen
+runtime for both; a test fails if the lock holds two. `bump-mvfstr.py` writes a
+lock that follows mvfstr's own. For a lock edited by hand,
+`cmake --build <dir> --target mvfstr_lock_sync` (in a build with tests on)
+checks the crate's lock: both Roxygen packages are locked under mvfstr's source
+spec at one commit, the mvfstr packages come from the URL and commit that
+`Cargo.toml` names, and every package that mvfstr's own lock also holds matches
+it, the mvfstr and Roxygen packages by version and every other one by version,
+source and checksum. The check reads mvfstr's lock from
+`MOQX_MVFSTR_REFERENCE_LOCK` (by default the one in `MOQX_MVFSTR_SOURCE`, else
+the one at the pinned commit). Since a dependency update on either side alone
+fails it, it is neither part of the default build nor a test.
+
+With tests on (`MOQX_BUILD_TESTS`, the default), the build also makes a second
+library with test-only code: the `host-probe` cargo feature adds the probes that
+the EventBase host and WebTransport contract tests in `test/transport/mvfstr`
+call, and only those test programs link it. moqx links the library without
+probes, as it does in a build with tests off. The crate's own test programs are
+built with the rest of the build, so the tests only run them.
+
+The stack's wall-clock and long-running tests carry the ctest label
+`mvfstr_timing`: the timer lateness bound on a pinned core, the bound on how
+long a wake from another thread takes to end the host's blocked epoll wait (in
+the gtest and in the crate), the ramp of 2096 connections from 8 client
+threads, the bounds on how long a listener takes to stop, the crate's test that
+the release hold batches connections due together, and the minute of cargo
+checks that swaps each pair of adjacent fields in the crate's Rust mirror of
+the C ABI. The wall-clock tests expect an otherwise idle machine. On a shared
+one, leave them out as CI does, with
+`scripts/test.sh default --label-exclude mvfstr_timing` (or
+`ctest -LE mvfstr_timing`).
+
 ## Custom presets
 
 Profiles are CMake presets. Add your own in `CMakeUserPresets.json`

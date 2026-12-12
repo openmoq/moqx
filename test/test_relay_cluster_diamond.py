@@ -61,6 +61,8 @@ def run(h):
     for name in ("A", "B", "D", "E"):
         h.expect_relay_alive(name)
     pub.stop()
+    for name in ("A", "D"):
+        h.expect_mvfstr_served(name)
 
 
 main(run, base_port_key="cluster")

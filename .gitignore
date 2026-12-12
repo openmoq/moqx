@@ -31,6 +31,10 @@ _CPack_Packages/
 # Python bytecode from the integration-test harness (test/lib/).
 __pycache__/
 
+# cargo's default target dir, from a cargo run in the mvfstr crate without --target-dir (CMake
+# builds it under the build dir).
+/rust/moqx-mvfstr/target/
+
 # OS
 .DS_Store
 

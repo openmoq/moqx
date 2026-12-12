@@ -33,7 +33,7 @@ trap cleanup EXIT
 "$(dirname "$0")/make_test_config.sh" "$LISTEN_PORT" "$ADMIN_PORT" --tmpdir "$TMPDIR" > "$TMPDIR/config.yaml"
 
 # Start moqx with the generated config in the background.
-"$BINARY" --config="$TMPDIR/config.yaml" &
+moq_exec_relay_logged "$TMPDIR/relay.log" "$BINARY" --config="$TMPDIR/config.yaml" &
 MOQX_PID=$!
 
 # Wait for the admin server to become ready (up to 5 s).
@@ -72,10 +72,10 @@ if ! grep -q '"name":"main"' <<<"$RESPONSE"; then
   exit 1
 fi
 
-# The dump must report the listener's real TLS mode. Picoquic rejects
+# The dump must report the listener's real TLS mode. Picoquic and mvfstr reject
 # `insecure: true`, so under that stack the listener serves a generated cert and
 # the dump has to name it.
-if [[ "$MOQ_QUIC_STACK" = picoquic ]]; then
+if [[ "$MOQ_QUIC_STACK" = picoquic || "$MOQ_QUIC_STACK" = mvfstr ]]; then
   if ! grep -q '"insecure":false' <<<"$RESPONSE"; then
     echo "FAIL: expected insecure:false for the cert-bearing listener" >&2
     exit 1
@@ -150,5 +150,7 @@ if [[ -z "$RELAY_ID_BEFORE" || "$RELAY_ID_BEFORE" != "$RELAY_ID_AFTER" ]]; then
   echo "FAIL: relay_id changed across the reload: '$RELAY_ID_BEFORE' -> '$RELAY_ID_AFTER'" >&2
   exit 1
 fi
+
+moq_expect_mvfstr_listener "$TMPDIR/relay.log"
 
 echo "PASS"

@@ -149,6 +149,7 @@ Release notes open with the version's [CHANGELOG.md](/CHANGELOG.md) section; see
 | check-format | ubuntu-latest (trixie) | clang-format-19 check; ruff lint + format check (via uv) |
 | linux | ubuntu-22.04 | Build + test (prebuilt tarball, from-source fallback) |
 | asan debug | self-hosted (build) | ASan/UBSan on moqx TUs, build + test |
+| linux mvfstr | ubuntu-22.04 | Build + test with the optional mvfstr stack (`-DMOQX_WITH_MVFSTR=ON`, Rust 1.98.1); `cargo fmt --check` and clippy on `rust/moqx-mvfstr`; skips the `mvfstr_timing` tests |
 
 Format check must pass before build runs. The asan lane sanitizes moqx's own
 TUs over the uninstrumented prebuilt deps; instrumenting the full stack needs
@@ -174,6 +175,8 @@ check-format + build ──► publish (Docker) ──► release ──► depl
 
 - Checks for blocking `sync-moxygen/*` PR (one at a time)
 - Bumps `MOXYGEN_REV` in `cmake/dependencies.cmake` to the dispatched SHA
+- Moves the mvfstr crate's mvfst rev to the mvfst commit that moxygen pins, when
+  that commit is newer, and regenerates its `Cargo.lock` (`scripts/dev/bump-mvfstr.py`)
 - Creates PR with dual identity (bot creates, PAT approves)
 - Notifies on block or failure
 

@@ -5,7 +5,8 @@
 #
 #   versions — "16", "18", or "16,18" (default: the relay's default versions)
 #   Q        — literal "Q" to use raw QUIC transport (default: WebTransport)
-#   stack    — "mvfst" (default) or "pico" — selects the relay's QUIC stack
+#   stack    — "mvfst" (default), "pico" or "mvfstr" — selects the relay's QUIC
+#              stack; mvfstr serves raw QUIC only, so it implies Q
 #
 # Args are positional but order-independent: each is identified by content.
 #
@@ -80,6 +81,9 @@ for arg in "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"; do
     pico|picoquic)
       QUIC_STACK="picoquic"
       ;;
+    mvfstr)
+      QUIC_STACK="mvfstr"
+      ;;
     Q)
       SERVER_TRANSPORT_FLAG=(--quic_transport=true)
       DOWNSTREAM_ARGS+=("$arg")
@@ -93,6 +97,12 @@ for arg in "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"; do
       ;;
   esac
 done
+
+# The mvfstr listener serves no WebTransport over HTTP/3: force raw QUIC.
+if [[ "$QUIC_STACK" = mvfstr && ${#SERVER_TRANSPORT_FLAG[@]} -eq 0 ]]; then
+  SERVER_TRANSPORT_FLAG=(--quic_transport=true)
+  DOWNSTREAM_ARGS+=(Q)
+fi
 
 # Pick a random port range to avoid collisions with parallel runs
 RELAY_PORT=$((19700 + RANDOM % 100))

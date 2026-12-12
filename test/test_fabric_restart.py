@@ -51,6 +51,9 @@ def run(h):
 
     for name in ("A", "B", "C"):
         h.expect_relay_alive(name)
+    # B has no client of its own, only fabric peers, so its listener serves nothing.
+    for name in ("A", "C"):
+        h.expect_mvfstr_served(name)
     pub.stop()
 
 

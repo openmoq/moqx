@@ -54,6 +54,7 @@ def run(h):
     h.expect_relay_alive("A")
 
     pub.stop()
+    h.expect_mvfstr_served("A")
 
 
 main(run, base_port_key="reopen_logs")

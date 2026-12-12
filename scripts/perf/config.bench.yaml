@@ -9,7 +9,7 @@
 #
 # Tunable via env / CLI (defaults live in moqx-run.sh):
 #   MOQX_RELAY_ID      relay identity string in logs/metrics (default moqx-000)
-#   MOQX_STACK         quic stack for the listener: mvfst | picoquic (--quic-stack)
+#   MOQX_STACK         quic stack for the listener: mvfst | picoquic | mvfstr (--quic-stack)
 #   MOQX_MOQT_VERSIONS advertised MoQT drafts, YAML inline list, server-preference
 #                      order (default [16, 18]; first listed wins)
 #   MOQX_PORT          UDP listen port
@@ -24,7 +24,14 @@
 #   MOQX_SEND_PKTS     mvfst max_conn_packets_sent_per_loop
 #   MOQX_RECV_PKTS     mvfst max_server_recv_packets_per_loop
 #   MOQX_UDP_BUFFER    relay UDP socket buffer bytes; 0 = moxygen 1 MB default
-#   MOQX_CC            congestion control; bbr works on both stacks (bbr|bbr2|cubic|...)
+#   MOQX_CC            congestion control; bbr works on mvfst and picoquic (bbr|bbr2|cubic|...);
+#                      mvfstr takes bbr3|cubic|newreno (default bbr3)
+#   MOQX_MVFSTR_TXTIME    mvfstr kernel release: auto | on | off
+#   MOQX_MVFSTR_STEERING  mvfstr steering: cid | tuple
+#   MOQX_MVFSTR_RELEASE_HOLD_US   mvfstr release hold, us; 0 = off (0..1000000)
+#   MOQX_MVFSTR_WORK_BUDGET_US    mvfstr driver time per loop iteration, us; 0 = no limit
+#   MOQX_MVFSTR_BUILD_HORIZON_US  mvfstr build horizon under kernel release, us (1..1000000)
+#   MOQX_MVFSTR_TX_SLOTS          mvfstr transmit slots per worker (>= 1)
 #   MOQX_CACHE         relay object cache enabled (true|false)
 #   MOQX_MAX_TRACKS    cache max tracks (when cache enabled)
 #   MOQX_MAX_GROUPS    cache max groups per track (when cache enabled)
@@ -57,9 +64,20 @@ listener_defaults:
       exit_startup_on_loss: true
       enable_recovery_in_startup: true
       enable_recovery_in_probe_states: true
+  # mvfstr listeners ignore the mvfst: block, so the two settings they share
+  # are repeated here; the rest select the per-cell variants and sweeps.
+  mvfstr:
+    ignore_path_mtu: ${MOQX_IGNORE_PATH_MTU}
+    udp_socket_buffer_bytes: ${MOQX_UDP_BUFFER}
+    txtime: "${MOQX_MVFSTR_TXTIME}"
+    steering: "${MOQX_MVFSTR_STEERING}"
+    release_hold_us: ${MOQX_MVFSTR_RELEASE_HOLD_US}
+    work_budget_us: ${MOQX_MVFSTR_WORK_BUDGET_US}
+    build_horizon_us: ${MOQX_MVFSTR_BUILD_HORIZON_US}
+    tx_slots: ${MOQX_MVFSTR_TX_SLOTS}
 
 # Single listener; switch stacks with MOQX_STACK / --quic-stack. The mvfst
-# tuning under listener_defaults is a no-op when the picoquic stack is selected.
+# tuning under listener_defaults applies to mvfst only, and the mvfstr block to mvfstr only.
 listeners:
   relay:
     quic_stack: ${MOQX_STACK}

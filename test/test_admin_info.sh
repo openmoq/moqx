@@ -4,6 +4,8 @@ set -euo pipefail
 BINARY="${1:-$(dirname "$0")/../build/default/moqx}"
 # shellcheck source=test_ports.sh
 source "$(dirname "$0")/test_ports.sh"
+# shellcheck source=test_quic_stack.sh
+source "$(dirname "$0")/test_quic_stack.sh"
 # shellcheck source=test_relay_lifecycle.sh
 source "$(dirname "$0")/test_relay_lifecycle.sh"
 LISTEN_PORT=$TEST_ADMIN_INFO_LISTEN
@@ -31,7 +33,7 @@ trap cleanup EXIT
 "$(dirname "$0")/make_test_config.sh" "$LISTEN_PORT" "$ADMIN_PORT" --tmpdir "$TMPDIR" > "$TMPDIR/config.yaml"
 
 # Start moqx with the generated config in the background.
-"$BINARY" --config="$TMPDIR/config.yaml" 2> >(tee "$TMPDIR/moqx.log" >&2) &
+moq_exec_relay_logged "$TMPDIR/moqx.log" "$BINARY" --config="$TMPDIR/config.yaml" &
 MOQX_PID=$!
 
 # Wait for the admin server to become ready (up to 5 s).
@@ -83,5 +85,7 @@ for i in $(seq 1 20); do
     exit 1
   fi
 done
+
+moq_expect_mvfstr_listener "$TMPDIR/moqx.log"
 
 echo "PASS"

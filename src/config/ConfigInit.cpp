@@ -13,8 +13,19 @@
 
 #include <iostream>
 #include <string>
+#include <utility>
 
 namespace openmoq::moqx::config {
+
+namespace {
+
+#if MOQX_WITH_MVFSTR
+constexpr bool kWithMvfstr = true;
+#else
+constexpr bool kWithMvfstr = false;
+#endif
+
+} // namespace
 
 std::string configSubcommandUsage() {
   return "  validate-config      Load and validate config, then exit\n"
@@ -60,6 +71,19 @@ folly::Expected<ResolvedConfig, int> handleConfigSubcommand(
   return std::move(result.value());
 }
 
+std::optional<std::string> checkListenerStacks(const Config& config, bool withMvfstr) {
+  if (withMvfstr) {
+    return std::nullopt;
+  }
+  for (const auto& listener : config.listeners) {
+    if (listener.quicStack == QuicStack::Mvfstr) {
+      return "listener '" + listener.name +
+             "': quic_stack mvfstr: this moqx does not include the mvfstr server";
+    }
+  }
+  return std::nullopt;
+}
+
 folly::Expected<ResolvedConfig, std::vector<std::string>>
 loadAndResolveConfig(std::string_view configPath, bool strictConfig) {
   ParsedConfig parsed;
@@ -72,6 +96,9 @@ loadAndResolveConfig(std::string_view configPath, bool strictConfig) {
   auto result = resolveConfig(parsed);
   if (result.hasError()) {
     return folly::makeUnexpected(std::vector<std::string>{result.error()});
+  }
+  if (auto error = checkListenerStacks(result.value().config, kWithMvfstr)) {
+    return folly::makeUnexpected(std::vector<std::string>{std::move(*error)});
   }
 
   if (strictConfig && !result.value().warnings.empty()) {
