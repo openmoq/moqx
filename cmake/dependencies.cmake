@@ -18,7 +18,7 @@ set(MOXYGEN_REPOSITORY "openmoq/moxygen")
 set(MOXYGEN_REV "23223772504a00d98c2eba74d802bda704508a87")
 
 set(CATAPULT_REPOSITORY "Quicr/catapult")
-set(CATAPULT_REV "2bbf479fe2e65e425624316d335443a8c0fc0507")
+set(CATAPULT_REV "dd2066d316c920f94a91afe1b3ce930df1a9a4c6")
 
 # Release tags, not shas — these projects publish stable tagged releases.
 set(YAMLCPP_VERSION "yaml-cpp-0.9.0")

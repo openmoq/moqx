@@ -121,6 +121,105 @@ TEST(AuthTokenIssuerTest, IssuesSetupAndPublishTokenAcceptedByVerifier) {
   ));
 }
 
+TEST(AuthTokenIssuerTest, IssuedNamespaceSubscriptionsAreAcceptedByTheVerifier) {
+  const std::string secret = "operator-test-secret-with-enough-entropy";
+  auto issued = issueToken(IssueTokenOptions{
+      .keyID = "cat-dev",
+      .secret = secret,
+      .actions = {Action::SubscribeNamespace, Action::SubscribeTracks, Action::PublishNamespace},
+      .trackNamespace = TrackNamespace{{"live"}},
+      .ttl = std::chrono::seconds(3600),
+      .now = std::chrono::system_clock::now(),
+  });
+  AuthTokenVerifier verifier(config::AuthConfig{
+      .enabled = true,
+      .tokenType = 1,
+      .hmacKeys = {config::AuthConfig::HmacKey{.id = "cat-dev", .secret = secret}},
+  });
+  auto grants = verifier.verify(AuthToken{
+      .tokenType = 1,
+      .tokenValue = issued.tokenValue,
+      .alias = AuthToken::DontRegister,
+  });
+  ASSERT_TRUE(grants.hasValue());
+  const TrackNamespace live{{"live"}};
+  const TrackNamespace liveSports{{"live", "sports"}};
+  // The prefix subscriptions cover the namespace and everything under it.
+  for (const auto action : {Action::SubscribeNamespace, Action::SubscribeTracks}) {
+    SCOPED_TRACE(static_cast<int>(action));
+    EXPECT_TRUE(allows(grants.value(), action, live));
+    EXPECT_TRUE(allows(grants.value(), action, liveSports));
+    EXPECT_FALSE(allows(grants.value(), action, TrackNamespace{{"vod"}}));
+  }
+  // An announcement stays exactly the namespace given.
+  EXPECT_TRUE(allows(grants.value(), Action::PublishNamespace, live));
+  EXPECT_FALSE(allows(grants.value(), Action::PublishNamespace, liveSports));
+}
+
+TEST(AuthTokenIssuerTest, RequestUpdateReachesWhatAPrefixSubscriptionReaches) {
+  const std::string secret = "operator-test-secret-with-enough-entropy";
+  auto issued = issueToken(IssueTokenOptions{
+      .keyID = "cat-dev",
+      .secret = secret,
+      .actions = {Action::SubscribeNamespace, Action::Subscribe, Action::RequestUpdate},
+      .trackNamespace = TrackNamespace{{"live"}},
+      .ttl = std::chrono::seconds(3600),
+      .now = std::chrono::system_clock::now(),
+  });
+  AuthTokenVerifier verifier(config::AuthConfig{
+      .enabled = true,
+      .tokenType = 1,
+      .hmacKeys = {config::AuthConfig::HmacKey{.id = "cat-dev", .secret = secret}},
+  });
+  auto grants = verifier.verify(AuthToken{
+      .tokenType = 1,
+      .tokenValue = issued.tokenValue,
+      .alias = AuthToken::DontRegister,
+  });
+  ASSERT_TRUE(grants.hasValue());
+  const TrackNamespace liveSports{{"live", "sports"}};
+  EXPECT_TRUE(allows(grants.value(), Action::SubscribeNamespace, liveSports));
+  EXPECT_TRUE(allows(grants.value(), Action::RequestUpdate, liveSports));
+  EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, TrackNamespace{{"vod"}}));
+  // The prefix scope does not widen the ordinary track subscription.
+  EXPECT_TRUE(
+      allows(grants.value(), Action::Subscribe, FullTrackName{TrackNamespace{{"live"}}, "video"})
+  );
+  EXPECT_FALSE(allows(grants.value(), Action::Subscribe, FullTrackName{liveSports, "video"}));
+}
+
+TEST(AuthTokenIssuerTest, RequestUpdateStaysTrackRestrictedWithPrefixSubscriptions) {
+  const std::string secret = "operator-test-secret-with-enough-entropy";
+  AuthTokenVerifier verifier(config::AuthConfig{
+      .enabled = true,
+      .tokenType = 1,
+      .hmacKeys = {config::AuthConfig::HmacKey{.id = "cat-dev", .secret = secret}},
+  });
+  const TrackNamespace live{{"live"}};
+  const TrackNamespace liveSports{{"live", "sports"}};
+  for (const auto action : {Action::SubscribeNamespace, Action::SubscribeTracks}) {
+    SCOPED_TRACE(actionName(action));
+    const auto issued = issueToken(IssueTokenOptions{
+        .keyID = "cat-dev",
+        .secret = secret,
+        .actions = {action, Action::Subscribe, Action::RequestUpdate},
+        .trackNamespace = live,
+        .trackName = "video",
+    });
+    auto grants = verifier.verify(AuthToken{
+        .tokenType = 1,
+        .tokenValue = issued.tokenValue,
+        .alias = AuthToken::DontRegister,
+    });
+    ASSERT_TRUE(grants.hasValue());
+    EXPECT_TRUE(allows(grants.value(), action, liveSports));
+    EXPECT_TRUE(allows(grants.value(), Action::RequestUpdate, FullTrackName{live, "video"}));
+    EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, FullTrackName{live, "audio"}));
+    EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, FullTrackName{liveSports, "video"}));
+    EXPECT_FALSE(allows(grants.value(), Action::RequestUpdate, liveSports));
+  }
+}
+
 TEST(AuthTokenIssuerTest, ParsesOperatorActionNames) {
   auto actions = parseActions("client_setup,publish_namespace,publish");
 
@@ -194,4 +293,27 @@ TEST(AuthTokenIssuerTest, RefusesValuesTheRelayWouldReject) {
     badReval.revalidateEvery = std::chrono::seconds(seconds);
     EXPECT_THROW(issueToken(badReval), std::invalid_argument) << seconds;
   }
+  auto oversized = options();
+  oversized.issuer = std::string(4000, 'i');
+  EXPECT_THROW(issueToken(oversized), std::invalid_argument);
+  // Small enough, but past catapult's decoder limits.
+  auto deepNamespace = options();
+  deepNamespace.actions = {Action::PublishNamespace};
+  deepNamespace.trackNamespace.trackNamespace.assign(33, "n");
+  EXPECT_THROW(issueToken(deepNamespace), std::invalid_argument);
+  const auto audiences = [](int count) {
+    std::vector<std::string> names;
+    for (int i = 0; i < count; ++i) {
+      names.push_back("aud" + std::to_string(i));
+    }
+    return names;
+  };
+  auto manyAudiences = options();
+  manyAudiences.audiences = audiences(101);
+  EXPECT_THROW(issueToken(manyAudiences), std::invalid_argument);
+  auto atTheLimits = options();
+  atTheLimits.actions = {Action::PublishNamespace};
+  atTheLimits.trackNamespace.trackNamespace.assign(32, "n");
+  atTheLimits.audiences = audiences(100);
+  EXPECT_NO_THROW(issueToken(atTheLimits));
 }
