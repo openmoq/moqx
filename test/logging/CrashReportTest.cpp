@@ -18,6 +18,7 @@
 
 #include <fmt/format.h>
 #include <folly/FileUtil.h>
+#include <folly/Portability.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -62,9 +63,18 @@ constexpr std::string_view kDump =
     "(code: address not mapped to object), stack trace: ***\n"
     "    @ 0000000000001234 openmoq::moqx::MoqxRelay::subscribe()\n";
 
-// The child dies by the signal, and the fatal signal handler that folly::Init installed copies
-// its output to the crash file.
-std::string crashChild(int signal, const fs::path& file) {
+struct Crash {
+  int status{0};
+  std::string file;
+};
+
+bool diedBy(int status, int signal) {
+  return WIFSIGNALED(status) && WTERMSIG(status) == signal;
+}
+
+// A child that raises the signal, with the fatal signal handler that folly::Init installed
+// copying its output to the crash file.
+Crash crashChild(int signal, const fs::path& file) {
   pid_t pid = ::fork();
   if (pid == 0) {
     int devnull = ::open("/dev/null", O_WRONLY);
@@ -79,24 +89,32 @@ std::string crashChild(int signal, const fs::path& file) {
     ::raise(signal);
     ::_exit(4);
   }
-  int status = 0;
-  EXPECT_EQ(::waitpid(pid, &status, 0), pid);
-  EXPECT_TRUE(WIFSIGNALED(status)) << "status " << status;
-  if (WIFSIGNALED(status)) {
-    EXPECT_EQ(WTERMSIG(status), signal);
-  }
-  return readFile(file);
+  Crash crash;
+  EXPECT_EQ(::waitpid(pid, &crash.status, 0), pid);
+  crash.file = readFile(file);
+  return crash;
 }
 
 TEST(CrashReportTest, AFatalSignalWritesTheCrashFile) {
   TempDir dir;
   auto segv = crashChild(SIGSEGV, dir.path() / "segv.crash");
-  EXPECT_THAT(segv, HasSubstr("*** Aborted at "));
-  EXPECT_THAT(segv, HasSubstr("*** Signal 11 (SIGSEGV)"));
-  EXPECT_THAT(segv, HasSubstr("AFatalSignalWritesTheCrashFile"));
+  if (folly::kIsSanitizeAddress) {
+    // folly's handler passes SIGSEGV on to ASan's, which ends the child: with abort() under
+    // abort_on_error=1, else with exit code 1.
+    EXPECT_TRUE(
+        diedBy(segv.status, SIGABRT) || (WIFEXITED(segv.status) && WEXITSTATUS(segv.status) == 1)
+    ) << "status "
+      << segv.status;
+  } else {
+    EXPECT_TRUE(diedBy(segv.status, SIGSEGV)) << "status " << segv.status;
+  }
+  EXPECT_THAT(segv.file, HasSubstr("*** Aborted at "));
+  EXPECT_THAT(segv.file, HasSubstr("*** Signal 11 (SIGSEGV)"));
+  EXPECT_THAT(segv.file, HasSubstr("AFatalSignalWritesTheCrashFile"));
 
   auto abrt = crashChild(SIGABRT, dir.path() / "abrt.crash");
-  EXPECT_THAT(abrt, HasSubstr("*** Signal 6 (SIGABRT)"));
+  EXPECT_TRUE(diedBy(abrt.status, SIGABRT)) << "status " << abrt.status;
+  EXPECT_THAT(abrt.file, HasSubstr("*** Signal 6 (SIGABRT)"));
 }
 
 TEST(CrashReportTest, EarlierCrashFilesAreReportedRenamedAndRotated) {
