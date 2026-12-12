@@ -224,7 +224,7 @@ protected:
     core_->arm();
     ASSERT_TRUE(waitFor([&] { return connected(*core_) && connected(*subscriber_); }));
 
-    onWorker([&] { core_->announceTrack(ftn_); });
+    onWorker([&] { core_->announceTrack({}, ftn_); });
     moq::fabric::TrackName name;
     name.name_space = {{'n', 's'}};
     name.name = {'t', 'r', 'a', 'c', 'k'};
@@ -257,7 +257,7 @@ protected:
     object.priority = moxygen::kDefaultPriority;
     object.lastInGroup = last;
     object.payload.assign(bytes, 1);
-    core_->sendObject(track, std::move(object));
+    core_->sendObject({}, track, std::move(object));
   }
 
   // Objects sent before the subscribe arrives are not delivered, so this sends
@@ -331,7 +331,7 @@ TEST_F(FabricSessionTest, PeerTrackAnnouncedBeforeStartReachesRelay) {
   auto config = makeConfig("publisher", ephemeralUdpPort());
   config.peers = {{"127.0.0.1", port, std::nullopt}};
   core_ = std::make_shared<FabricCore>(config);
-  core_->addRelay(relay);
+  core_->addRelay(relay, {});
   // As main() builds the services before the peering backends start.
   std::this_thread::sleep_for(500ms);
   core_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase()));
@@ -358,8 +358,8 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
   const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
   onWorker([&] {
-    core_->announceTrack(filler);
-    core_->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
+    core_->announceTrack({}, filler);
+    core_->subscribeTrack({}, moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
     send(ftn_, group, 0, 3, false);
     for (uint64_t id = 0; id < 7; ++id) {
       send(filler, 0, id, 1u << 20, id == 6);
@@ -392,8 +392,8 @@ TEST_F(FabricSessionTest, DroppedDatagramKeepsOpenSubgroup) {
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
   const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
   onWorker([&] {
-    core_->announceTrack(filler);
-    core_->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
+    core_->announceTrack({}, filler);
+    core_->subscribeTrack({}, moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
     send(ftn_, group, 0, 3, false);
     for (uint64_t id = 0; id < 7; ++id) {
       send(filler, 0, id, 1u << 20, id == 6);
@@ -404,7 +404,7 @@ TEST_F(FabricSessionTest, DroppedDatagramKeepsOpenSubgroup) {
     datagram.objectId = 9;
     datagram.priority = moxygen::kDefaultPriority;
     datagram.payload.assign(1u << 20, 1);
-    core_->sendObject(ftn_, std::move(datagram));
+    core_->sendObject({}, ftn_, std::move(datagram));
   });
   const int reader = ::open(fifo.c_str(), O_RDWR);
   ASSERT_GE(reader, 0);
@@ -451,7 +451,7 @@ TEST_F(FabricSessionTest, ResetSubgroupsStartsNewStreams) {
   const uint64_t group = sendUntilDelivered();
   onWorker([&] {
     send(ftn_, group, 0, 3, false);
-    core_->resetSubgroups(ftn_);
+    core_->resetSubgroups({}, ftn_);
     send(ftn_, group, 1, 3, true);
   });
   EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 1); }));

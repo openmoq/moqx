@@ -29,6 +29,7 @@
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 using namespace moxygen;
@@ -70,7 +71,20 @@ folly::coro::Task<std::optional<fabric::FabricStatus>> MoqxRelayContext::fabricS
   if (!fabric_) {
     co_return std::nullopt;
   }
-  co_return co_await fabric_->status();
+  auto status = co_await fabric_->status();
+  if (!status) {
+    co_return std::nullopt;
+  }
+  {
+    auto table = services_.rlock();
+    for (const auto& [name, entry] : *table) {
+      status->services.push_back({name, entry->config.scopeId});
+    }
+  }
+  std::sort(status->services.begin(), status->services.end(), [](const auto& a, const auto& b) {
+    return a.service < b.service;
+  });
+  co_return status;
 }
 
 folly::coro::Task<PeerAdminResult> MoqxRelayContext::executePeerAdminOp(PeerAdminOp op) {
@@ -209,7 +223,14 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
   );
   std::unique_ptr<PeeringBackend> peering;
   if (fabric_) {
-    peering = std::make_unique<FabricBackend>(relay, fabric_);
+    if (svc.scopeId) {
+      XLOG(INFO) << "service " << name << " peers over fabric in scope " << *svc.scopeId;
+    } else {
+      XLOG(INFO) << "service " << name << " has no scope_id and does not peer over fabric";
+    }
+  }
+  if (fabric_ && svc.scopeId) {
+    peering = std::make_unique<FabricBackend>(relay, fabric_, FabricAnnouncer::Scope{*svc.scopeId});
     relay->setPeering(peering.get());
   } else {
     auto moqt = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());

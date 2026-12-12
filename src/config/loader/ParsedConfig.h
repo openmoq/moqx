@@ -739,6 +739,11 @@ struct ParsedServiceConfig {
       "Tracks kept unpaused upstream until their publisher ends them (default: none)",
       std::optional<std::vector<ActiveTrack>>>
       active_tracks;
+  rfl::Description<
+      "The service's moq-fabric scope; no two services may use the same one. A service "
+      "without one does not peer over fabric",
+      std::optional<uint64_t>>
+      scope_id;
 };
 
 struct ParsedListenerDefaultsConfig {

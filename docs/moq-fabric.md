@@ -20,7 +20,14 @@ fabric:
   tls:
     cert_file: /etc/moqx/cert.pem
     key_file: /etc/moqx/key.pem
+
+services:
+  live:
+    scope_id: 1             # peers over fabric in scope 1
+    match: [ ... ]
 ```
+
+A service peers over fabric only when it sets a [`scope_id`](config.md#scope-id).
 
 A config that sets `fabric` and gives any service an `upstream` or `upstreams`
 entry is rejected at load. MoQ Cluster upstream links are how a cluster mesh is
@@ -161,16 +168,16 @@ from a peer are read in the draft its announcement carries: `moqt-16`,
 to a track under a `PUBLISH_NAMESPACE`, the relay that received it subscribes
 that track from the client, and does not forward the `PUBLISH_NAMESPACE`.
 Withdrawing either message withdraws the
-announcement. A peer's namespace announcement is published into every service
-relay, so a local `SUBSCRIBE_NAMESPACE` receives it. A peer's track
+announcement. A peer's namespace announcement is published into the service
+relay in its scope, so a local `SUBSCRIBE_NAMESPACE` receives it. A peer's track
 announcement is published as a `PUBLISH` alone, so a local `SUBSCRIBE_TRACKS`
 receives it, and other tracks in its namespace do not route to the peer. Names
 learned from a peer are not announced back.
 
-Services share one track namespace on the fabric. A track that is announced or
-published in one service is reachable from every service on every node. moqx
-peers in moq-fabric scope 0 and ignores announcements, subscribes, and objects
-in other scopes.
+Each service with a [`scope_id`](config.md#scope-id) peers in the moq-fabric
+scope it names. A track announced or published in a service is reachable only
+from services with the same `scope_id` on other nodes. Two services on one node
+cannot share a scope. A service without a `scope_id` does not peer.
 
 Objects use that same split. When a peer subscribes to a locally published
 track, each object the publisher writes is sent on the peering session with
@@ -199,7 +206,8 @@ with MoQ Cluster.
 ### Read state
 
 `GET /fabric` returns the method this process started and, for fabric,
-the local node and every session from `PeerManager::Peers`.
+the local node, every session from `PeerManager::Peers`, and each service's
+scope.
 
 ```bash
 curl --fail 'http://[::1]:8080/fabric'
@@ -232,6 +240,10 @@ curl --fail 'http://[::1]:8080/fabric'
       "publishes": 3,
       "active_streams": 4
     }
+  ],
+  "services": [
+    {"service": "live", "scope_id": 1},
+    {"service": "local-only", "scope_id": null}
   ]
 }
 ```
@@ -241,6 +253,7 @@ is `dialed` or `accepted`. `status` is `connecting`, `connected`, or
 `disconnected`. `srtt_us` is the smoothed round trip in microseconds.
 `subscribe_tracks`, `publishes`, and `active_streams` are the session's open
 counts. `identified` is false until the peer has presented its node id.
+A service's `scope_id` is `null` when it does not peer over fabric.
 Values that do not fit in a signed 64-bit integer are decimal strings.
 
 `GET /state` is the same peering object, plus relay sessions, the namespace

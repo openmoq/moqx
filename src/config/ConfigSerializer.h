@@ -537,6 +537,11 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
       s.endObject();
     }
     s.endArray();
+    if (svc.scopeId) {
+      s.uintField("scope_id", *svc.scopeId);
+    } else {
+      s.nullField("scope_id");
+    }
     s.endObject();
   }
   s.endObject();
