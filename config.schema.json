@@ -1786,6 +1786,17 @@
                         }
                     ]
                 },
+                "batch_writes_across_connections": {
+                    "description": "Send the GSO batches of a worker's connections together with sendmmsg (default: false). Linux only; needs enable_gso.",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "bbr": {
                     "description": "BBR congestion control tunables. conservative_recovery also applies to BBR2.",
                     "anyOf": [

@@ -184,6 +184,11 @@ struct ParsedMvfstConfig {
       "lost and throttles the congestion controller.",
       std::optional<bool>>
       adaptive_loss_time_threshold;
+  rfl::Description<
+      "Send the GSO batches of a worker's connections together with sendmmsg "
+      "(default: false). Linux only; needs enable_gso.",
+      std::optional<bool>>
+      batch_writes_across_connections;
 
   // BBR (BBR1) congestion control tunables.
   // conservative_recovery is shared with BBR2 — set it here when using either.

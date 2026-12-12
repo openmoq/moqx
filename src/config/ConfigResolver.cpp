@@ -1361,6 +1361,8 @@ void applyMvfstOverride(MvfstConfig& base, const ParsedMvfstConfig& overlay) {
     base.canIgnorePathMTU = *v;
   if (auto v = overlay.adaptive_loss_time_threshold.value())
     base.adaptiveLossTimeThreshold = *v;
+  if (auto v = overlay.batch_writes_across_connections.value())
+    base.batchWritesAcrossConnections = *v;
   if (const auto& b = overlay.bbr.value()) {
     if (auto v = b->conservative_recovery.value())
       base.bbr.conservativeRecovery = *v;
