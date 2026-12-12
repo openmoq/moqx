@@ -45,7 +45,8 @@ public:
   FabricParticipant(
       std::shared_ptr<FabricAnnouncer> announcer,
       std::shared_ptr<MoqxRelay> relay,
-      std::shared_ptr<folly::Executor> worker
+      std::shared_ptr<folly::Executor> worker,
+      FabricAnnouncer::Scope scope
   );
   ~FabricParticipant();
 
@@ -59,6 +60,7 @@ public:
   bool released() const { return released_; }
 
   std::shared_ptr<MoqxRelay> relay() const { return relay_.lock(); }
+  FabricAnnouncer::Scope scope() const { return scope_; }
 
   // The participant behind a Participant::subscriber, or null for anyone else.
   static std::shared_ptr<FabricParticipant>
@@ -248,6 +250,7 @@ private:
   std::weak_ptr<FabricAnnouncer> announcer_;
   std::weak_ptr<MoqxRelay> relay_;
   std::shared_ptr<folly::Executor> worker_;
+  FabricAnnouncer::Scope scope_;
   std::shared_ptr<const ParticipantInfo> info_;
   bool crossExec_{false};
   bool ready_{false};

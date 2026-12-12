@@ -67,6 +67,19 @@ TEST(FabricJson, StatusCarriesPeerStateAndMetrics) {
   EXPECT_EQ(item["active_streams"].asInt(), 4);
 }
 
+TEST(FabricJson, StatusListsEachServiceScope) {
+  FabricStatus status;
+  status.services.push_back({"local", std::nullopt});
+  status.services.push_back({"tenant", 7});
+
+  const auto parsed = folly::parseJson(fabricStatusJson(status));
+  ASSERT_EQ(parsed["services"].size(), 2);
+  EXPECT_EQ(parsed["services"][0]["service"].asString(), "local");
+  EXPECT_TRUE(parsed["services"][0]["scope_id"].isNull());
+  EXPECT_EQ(parsed["services"][1]["service"].asString(), "tenant");
+  EXPECT_EQ(parsed["services"][1]["scope_id"].asInt(), 7);
+}
+
 TEST(FabricJson, FailedCommandKeepsLibraryMessage) {
   PeerCommandResult result;
   result.ok = false;

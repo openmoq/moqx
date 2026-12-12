@@ -79,6 +79,7 @@ services:
     #   sample: { session: 1.0 }
     # active_tracks:              # Optional: tracks kept unpaused upstream until their publisher ends them
     #   - namespace_match: {prefix: ["contrib"]}
+    # scope_id: 1                 # Optional: the service's moq-fabric scope, unique per service; without it the service does not peer
     # upstream:                   # Optional: enable relay chaining for this service
     #   url: "moqt://origin.example.com:4433/moq-relay"
     #   tls:

@@ -558,6 +558,8 @@ class Harness:
         if peering not in ("cluster", "fabric"):
             raise HarnessError(f"MOQ_HARNESS_PEERING={peering}: want cluster or fabric")
         self.fabric = peering == "fabric"
+        # Every relay gives a service name the same scope_id.
+        self._scope_ids: dict[str, int] = {}
         self.relays: dict[str, Relay] = {}
         self.actors: dict[str, Actor] = {}
         self.failures = 0
@@ -762,6 +764,9 @@ class Harness:
             line = ""
             if listeners is not None:
                 line = f"    listeners: {json.dumps(listeners)}\n"
+            if self.fabric:
+                scope = self._scope_ids.setdefault(name, len(self._scope_ids) + 1)
+                line += f"    scope_id: {scope}\n"
             rules = relay.service_matches.get(name)
             if rules is None:
                 match_lines = _DEFAULT_MATCH
