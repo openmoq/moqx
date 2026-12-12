@@ -1171,6 +1171,34 @@
                 "services"
             ]
         },
+        "openmoq__moqx__config__ParsedCrashConfig": {
+            "type": "object",
+            "properties": {
+                "dir": {
+                    "description": "Directory for crash files, logged at the next start (empty or absent = off)",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "keep": {
+                    "description": "Reported crash files to keep (default 10)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
+        },
         "openmoq__moqx__config__ParsedDeprecatedListenerListEntry": {
             "type": "object",
             "properties": {
@@ -1652,6 +1680,17 @@
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedAccessLogConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "crash": {
+                    "description": "Crash reports: the fatal signal handler's output, logged at CRITICAL at the next start",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedCrashConfig"
                         },
                         {
                             "type": "null"

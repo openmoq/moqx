@@ -223,6 +223,7 @@ set_source_files_properties(config/ConfigResolverTest.cpp PROPERTIES COMPILE_DEF
 moqx_add_gtest(moqx_logging_test
   SRCS
     LoggingMultiFlagTest.cpp
+    logging/CrashReportTest.cpp
     logging/access/AccessLogTemplateTest.cpp
     logging/access/MoqxAccessLogTest.cpp
     logging/access/FieldSinkTest.cpp

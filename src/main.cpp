@@ -21,7 +21,9 @@
 #include "bpf/QuicReuseportSteering.h"
 #include "config/loader/ConfigInit.h"
 #include "fabric/FabricBackend.h"
+#include "logging/CrashReport.h"
 #include "logging/LogSetup.h"
+#include "logging/ProcessInfo.h"
 #include "logging/access/AccessLogSetup.h"
 #include "moqx/Version.h"
 #include "reload/CertificateReloader.h"
@@ -165,6 +167,21 @@ int main(int argc, char* argv[]) {
     std::cerr << "Unknown subcommand: " << subcommand << "\n";
     google::ShowUsageWithFlags(argv[0]);
     return 1;
+  }
+
+  // Reports the crashes of earlier runs, then copies this run's fatal signal output to a file.
+  std::unique_ptr<logging::CrashReporter> crashReporter;
+  if (config.logging && config.logging->crash) {
+    auto started = logging::CrashReporter::start(
+        config.logging->crash->dir,
+        config.logging->crash->keep,
+        logging::bootId()
+    );
+    if (!started) {
+      std::cerr << "Error: crash reports: " << started.error() << "\n";
+      return 1;
+    }
+    crashReporter = std::move(*started);
   }
 
   // === 2. Set up logging/observability ===

@@ -389,10 +389,17 @@ struct AccessLogConfig {
   bool operator==(const AccessLogConfig&) const = default;
 };
 
+struct CrashConfig {
+  std::string dir;
+  uint32_t keep{10}; // reported crash files kept
+  bool operator==(const CrashConfig&) const = default;
+};
+
 struct LoggingConfig {
   std::optional<MLogConfig> mlog;
   std::optional<QLogConfig> qlog;
   std::optional<AccessLogConfig> access;
+  std::optional<CrashConfig> crash; // unset when off
   bool operator==(const LoggingConfig&) const = default;
 };
 

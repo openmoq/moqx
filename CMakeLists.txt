@@ -486,6 +486,7 @@ add_library(moqx_core STATIC
   src/relay/WeakRelayForwarderCallback.cpp
   src/relay/PublisherCrossExecFilter.cpp
   src/relay/SubscriberCrossExecFilter.cpp
+  src/logging/CrashReport.cpp
   src/logging/LogSetup.cpp
   src/logging/QLogCapture.cpp
   src/logging/access/MoqxAccessLog.cpp
@@ -541,6 +542,8 @@ target_link_libraries(moqx_core PUBLIC
   moxygen::moxygen_mlog_mlogger_factory
   moxygen::moxygen_mlog_sampling_mlogger_factory
   mvfst::mvfst_logging_file_qlogger
+  # setFatalSignalOutputSink, for crash reports.
+  Folly::folly_debugging_symbolizer_signal_handler
 )
 
 target_link_libraries(moqx_core PRIVATE moqx_warnings)

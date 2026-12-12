@@ -842,11 +842,23 @@ struct ParsedAccessLogConfig {
   rfl::Description<"Access log sinks", std::optional<std::vector<ParsedAccessLogSinkConfig>>> sinks;
 };
 
+struct ParsedCrashConfig {
+  rfl::Description<
+      "Directory for crash files, logged at the next start (empty or absent = off)",
+      std::optional<std::string>>
+      dir;
+  rfl::Description<"Reported crash files to keep (default 10)", std::optional<uint32_t>> keep;
+};
+
 struct ParsedLoggingConfig {
   rfl::Description<"MoQ-level (mlog) per-session logging", std::optional<ParsedMLogConfig>> mlog;
   rfl::Description<"QUIC-level (qlog) per-connection logging", std::optional<ParsedQLogConfig>>
       qlog;
   rfl::Description<"Operator-facing access log", std::optional<ParsedAccessLogConfig>> access_log;
+  rfl::Description<
+      "Crash reports: the fatal signal handler's output, logged at CRITICAL at the next start",
+      std::optional<ParsedCrashConfig>>
+      crash;
 };
 
 struct ParsedConfig {

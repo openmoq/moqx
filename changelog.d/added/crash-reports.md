@@ -1,0 +1,1 @@
+- [`logging.crash`](/docs/config.md#loggingcrash) keeps the fatal signal handler's banner and stack trace in `<dir>/moqx-<boot_id>.crash`, and the next start logs each crash file at `CRITICAL` with the crashed run's boot ID and signal, then keeps the newest `keep` reported files. See [Crash reports](/docs/logging.md#crash-reports).
