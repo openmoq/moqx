@@ -1001,7 +1001,7 @@ not take a `format`.
   `rejected` and `LOG_DROPPED`, and `ERROR` for `error` and `aborted`.
 - Each variable in `fields` that applies to the record is an attribute with the variable's
   name. Counts are `intValue`, flags are `boolValue`, and the rest are `stringValue`. Free
-  text prints a backslash and bytes outside printable ASCII as `\xHH`.
+  text keeps valid UTF-8, and a byte that is not part of a UTF-8 sequence prints as `\xHH`.
 - The resource carries `service.name` (`moqx`), `service.instance.id` (the relay ID),
   `service.version`, `host.name`, `moqx.boot_id`, `moqx.schema` and the `vars`.
 

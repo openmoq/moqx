@@ -17,8 +17,6 @@ namespace openmoq::moqx::logging {
 
 namespace {
 
-constexpr std::chrono::milliseconds kMinRetry{1000};
-constexpr std::chrono::milliseconds kMaxRetry{30000};
 constexpr std::chrono::milliseconds kDrainRetry{10};
 
 } // namespace
@@ -136,7 +134,7 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
   stats_.dropped += result.lost;
   switch (result.status) {
   case AccessLogWriteStatus::Ok:
-    retryDelay_ = {};
+    backoff_.reset();
     if (!lostOnlySummaries) {
       reportDrops();
     }
@@ -149,11 +147,10 @@ folly::coro::Task<AccessLogWriteStatus> AccessLogSink::flush() {
     stats_.writeErrors++;
     if (result.status == AccessLogWriteStatus::Retry && result.progressed) {
       // A write that sent bytes shows that the reader is draining the output.
-      retryDelay_ = {};
+      backoff_.reset();
       retryAt_ = std::chrono::steady_clock::now() + kDrainRetry;
     } else {
-      retryDelay_ = std::min(std::max({result.retryAfter, kMinRetry, retryDelay_ * 2}), kMaxRetry);
-      retryAt_ = std::chrono::steady_clock::now() + retryDelay_;
+      retryAt_ = std::chrono::steady_clock::now() + backoff_.next(result.retryAfter);
     }
     dropBacklog();
     break;
