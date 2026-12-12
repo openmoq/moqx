@@ -94,8 +94,7 @@ static std::vector<Extension> makeAllArrayShapeOne(int count, uint64_t typeBase)
 
 void BM_ExtensionsSerialize(folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = makeExtensions(n);
   folly::IOBufQueue buf;
   susp.dismiss();
@@ -119,8 +118,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsSerialize, _1000, 1000)
 
 void BM_ExtensionsSerializeArray(folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = makeArrayExtensions(n);
   folly::IOBufQueue buf;
   susp.dismiss();
@@ -143,8 +141,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsSerializeArray, _100, 100)
 
 void BM_ExtensionsDeserialize(folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = makeExtensions(n);
 
   // Serialize once to get wire format
@@ -157,8 +154,7 @@ void BM_ExtensionsDeserialize(folly::UserCounters& counters, unsigned iters, int
   // Hoist parser: parseExtensionKvPairs self-resets previousExtensionType_=0
   // at the top of each call (delta decoding for v16+), so per-iter state
   // doesn't carry. Avoids the per-iter MoQFrameParser construction.
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   susp.dismiss();
 
   for (unsigned i = 0; i < iters; ++i) {
@@ -188,8 +184,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsDeserialize, _1000, 1000)
 
 void BM_ExtensionsRoundTrip(folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = makeExtensions(n);
 
   // Serialize once to get wire format
@@ -199,8 +194,7 @@ void BM_ExtensionsRoundTrip(folly::UserCounters& counters, unsigned iters, int n
   writer.writeExtensions(writeBuf, exts, sz, err);
   auto wireData = writeBuf.move();
   const size_t wireSize = wireData->computeChainDataLength();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   folly::IOBufQueue outBuf;
   susp.dismiss();
 
@@ -277,8 +271,7 @@ static Extensions buildAllArrayShape(int count) {
 void BM_ExtensionsSerialize_LibquicrShape(
     folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = buildLibquicrShape(n);
   folly::IOBufQueue buf;
   susp.dismiss();
@@ -302,8 +295,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsSerialize_LibquicrShape, _1000, 1000
 void BM_ExtensionsSerialize_LikeLibquicrAllArray(
     folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = buildAllArrayShape(n);
   folly::IOBufQueue buf;
   susp.dismiss();
@@ -329,8 +321,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsSerialize_LikeLibquicrAllArray, _100
 void BM_ExtensionsDeserialize_LibquicrShape(
     folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = buildLibquicrShape(n);
   folly::IOBufQueue writeBuf;
   size_t sz = 0;
@@ -338,8 +329,7 @@ void BM_ExtensionsDeserialize_LibquicrShape(
   writer.writeExtensions(writeBuf, exts, sz, err);
   auto wireData = writeBuf.move();
   const size_t wireSize = wireData->computeChainDataLength();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   susp.dismiss();
   for (unsigned i = 0; i < iters; ++i) {
     folly::io::Cursor cursor(wireData.get());
@@ -361,8 +351,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsDeserialize_LibquicrShape, _1000, 10
 void BM_ExtensionsDeserialize_LikeLibquicrAllArray(
     folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = buildAllArrayShape(n);
   folly::IOBufQueue writeBuf;
   size_t sz = 0;
@@ -370,8 +359,7 @@ void BM_ExtensionsDeserialize_LikeLibquicrAllArray(
   writer.writeExtensions(writeBuf, exts, sz, err);
   auto wireData = writeBuf.move();
   const size_t wireSize = wireData->computeChainDataLength();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   susp.dismiss();
   for (unsigned i = 0; i < iters; ++i) {
     folly::io::Cursor cursor(wireData.get());
@@ -395,8 +383,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsDeserialize_LikeLibquicrAllArray, _1
 void BM_ExtensionsRoundTrip_LibquicrShape(
     folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = buildLibquicrShape(n);
   folly::IOBufQueue writeBuf;
   size_t sz = 0;
@@ -404,8 +391,7 @@ void BM_ExtensionsRoundTrip_LibquicrShape(
   writer.writeExtensions(writeBuf, exts, sz, err);
   auto wireData = writeBuf.move();
   const size_t wireSize = wireData->computeChainDataLength();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   folly::IOBufQueue outBuf;
   susp.dismiss();
   for (unsigned i = 0; i < iters; ++i) {
@@ -434,8 +420,7 @@ BENCHMARK_COUNTERS_NAMED_PARAM(BM_ExtensionsRoundTrip_LibquicrShape, _1000, 1000
 void BM_ExtensionsRoundTrip_LikeLibquicrAllArray(
     folly::UserCounters& counters, unsigned iters, int n) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto exts = buildAllArrayShape(n);
   folly::IOBufQueue writeBuf;
   size_t sz = 0;
@@ -443,8 +428,7 @@ void BM_ExtensionsRoundTrip_LikeLibquicrAllArray(
   writer.writeExtensions(writeBuf, exts, sz, err);
   auto wireData = writeBuf.move();
   const size_t wireSize = wireData->computeChainDataLength();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   folly::IOBufQueue outBuf;
   susp.dismiss();
   for (unsigned i = 0; i < iters; ++i) {
