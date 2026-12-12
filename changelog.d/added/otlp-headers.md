@@ -1,0 +1,1 @@
+- Access log OTLP sinks take `sinks[].otlp.headers`, sent with every POST, such as an `authorization` token for a hosted collector, and `sinks[].otlp.ca_file`, a CA bundle that verifies an `https://` collector instead of the system trust store. `GET /config` shows only the header names. See [Sinks](/docs/config.md#sinks).

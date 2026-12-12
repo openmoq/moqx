@@ -140,6 +140,8 @@ makeAccessLog(const config::Config& config) {
               .endpoint = otlp->endpoint,
               .timeout = std::chrono::milliseconds(otlp->timeoutMs),
               .fields = otlp->fields,
+              .headers = otlp->headers,
+              .caFile = otlp->caFile,
           }
       );
       if (sink.hasError()) {

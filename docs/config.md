@@ -917,6 +917,7 @@ logging:
           endpoint: http://otel-collector:4318/v1/logs
           timeout_ms: 5000
           fields: [session, peer, req, ftn, status, latency_ms, bytes]
+          headers: { authorization: "Bearer <token>" }
 
 service_defaults:
   access_log:
@@ -951,6 +952,8 @@ services:
 | `sinks[].otlp.endpoint` | `string` | one output required | Export records to an OpenTelemetry collector, as OTLP/HTTP JSON POSTs to this `http://` or `https://` logs endpoint. See [OTLP sinks](#otlp-sinks). |
 | `sinks[].otlp.timeout_ms` | `uint32` | `5000` | Time limit for one POST, including the connection. A POST that runs out of time is retried. |
 | `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except two kinds. `path_raw` is left out because its query can include a token. `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
+| `sinks[].otlp.headers` | `{string: string}` | none | HTTP headers sent with every POST, such as `authorization` for a hosted collector. A name is an HTTP token, and a value must not contain CR, LF or other control bytes. The relay sets `Content-Type`, `Content-Length`, `Host`, `Connection` and `Transfer-Encoding` itself. [`GET /config`](#admin-server) shows the names with the values replaced by `<redacted>`, and the relay never logs the values. |
+| `sinks[].otlp.ca_file` | `string` | system trust store | A PEM file of CA certificates. The collector's certificate is checked against these instead of the system trust store. Requires an `https://` endpoint, and the file must load when the config is loaded. |
 | `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
 | `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
 | `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
@@ -1001,6 +1004,10 @@ not take a `format`.
   text prints a backslash and bytes outside printable ASCII as `\xHH`.
 - The resource carries `service.name` (`moqx`), `service.instance.id` (the relay ID),
   `service.version`, `host.name`, `moqx.boot_id`, `moqx.schema` and the `vars`.
+
+An `https://` endpoint's certificate must be valid for the host or IP address in the URL and
+chain to the system trust store, or to `ca_file` when it is set. Every POST carries the
+`headers`.
 
 Each POST carries at most `batch.records` records. A `429`, `502`, `503` or `504` response,
 a timeout or a connection error retries the batch, after a `Retry-After` delay in seconds

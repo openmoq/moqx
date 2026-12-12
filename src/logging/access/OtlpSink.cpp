@@ -10,6 +10,7 @@
 
 #include <fmt/format.h>
 #include <folly/Conv.h>
+#include <folly/FileUtil.h>
 #include <folly/IPAddress.h>
 #include <folly/String.h>
 #include <folly/coro/Result.h>
@@ -18,6 +19,7 @@
 #include <folly/json/json.h>
 #include <folly/logging/xlog.h>
 #include <folly/portability/OpenSSL.h>
+#include <folly/ssl/OpenSSLCertUtils.h>
 #include <proxygen/lib/http/coro/client/CoroDNSResolver.h>
 #include <proxygen/lib/http/coro/client/HTTPClient.h>
 #include <proxygen/lib/http/coro/client/HTTPCoroSessionPool.h>
@@ -172,8 +174,24 @@ size_t rejectedRecords(const std::string& body) {
   }
 }
 
-proxygen::coro::HTTPClient::RequestHeaderMap jsonHeaders() {
-  return {{"Content-Type", "application/json"}};
+constexpr size_t kMaxCaFileBytes = 1024 * 1024;
+
+folly::Expected<std::string, std::string> readCaFile(const std::string& path) {
+  std::string pem;
+  if (!folly::readFile(path.c_str(), pem, kMaxCaFileBytes + 1)) {
+    return folly::makeUnexpected("cannot read ca_file '" + path + "'");
+  }
+  if (pem.size() > kMaxCaFileBytes) {
+    return folly::makeUnexpected("ca_file '" + path + "' is larger than 1MB");
+  }
+  try {
+    if (folly::ssl::OpenSSLCertUtils::readCertsFromBuffer(folly::StringPiece(pem)).empty()) {
+      return folly::makeUnexpected("ca_file '" + path + "' holds no PEM certificate");
+    }
+  } catch (const std::exception&) {
+    return folly::makeUnexpected("ca_file '" + path + "' holds a malformed certificate");
+  }
+  return folly::makeExpected<std::string>(std::move(pem));
 }
 
 // The URL's host without the brackets of an IPv6 literal.
@@ -226,12 +244,28 @@ folly::Expected<std::unique_ptr<OtlpSink>, std::string> OtlpSink::make(
       vars.push_back(var);
     }
   }
+  if (auto errors = otlpHeaderErrors(otlp.headers); !errors.empty()) {
+    return folly::makeUnexpected("headers: " + errors.front());
+  }
+  std::string caPem;
+  if (!otlp.caFile.empty()) {
+    if (!url.isSecure()) {
+      return folly::makeUnexpected(std::string("ca_file needs an https:// endpoint"));
+    }
+    auto pem = readCaFile(otlp.caFile);
+    if (pem.hasError()) {
+      return folly::makeUnexpected(std::move(pem.error()));
+    }
+    caPem = std::move(*pem);
+  }
   return std::unique_ptr<OtlpSink>(new OtlpSink(
       std::move(options),
       std::move(relayInfo),
       std::move(url),
       otlp.timeout,
-      std::move(vars)
+      std::move(vars),
+      std::move(otlp.headers),
+      std::move(caPem)
   ));
 }
 
@@ -240,10 +274,13 @@ OtlpSink::OtlpSink(
     std::shared_ptr<const AccessLogRelayInfo> relayInfo,
     proxygen::URL url,
     std::chrono::milliseconds timeout,
-    std::vector<const AccessLogVar*> vars
+    std::vector<const AccessLogVar*> vars,
+    OtlpHeaders headers,
+    std::string caPem
 )
     : AccessLogSink(std::move(options), std::move(relayInfo)), url_(std::move(url)),
-      timeout_(timeout), vars_(std::move(vars)) {
+      timeout_(timeout), vars_(std::move(vars)), headers_(std::move(headers)),
+      caPem_(std::move(caPem)) {
   folly::IOBufQueue queue;
   folly::io::QueueAppender app(&queue, 512);
   admin::JsonWriter w(app);
@@ -378,17 +415,23 @@ folly::coro::Task<void> OtlpSink::makePool() {
   params.connectTimeout = timeout_;
   auto connParams = proxygen::coro::HTTPCoroConnector::defaultConnectionParams();
   if (url_.isSecure()) {
-    // SNI must be a host name, not an IP address.
-    connParams = proxygen::coro::HTTPClient::getConnParams(
-        proxygen::coro::HTTPClient::SecureTransportImpl::TLS,
-        ip ? std::string() : url_.getHost()
-    );
-    // Check the collector's certificate against the system trust store and its name or IP.
+    // HTTPClient::getConnParams() would load a CA file from a fixed path that Debian and Ubuntu
+    // lack. SNI must be a host name, not an IP address.
+    connParams.serverName = ip ? std::string() : url_.getHost();
+    // Check the collector's certificate against the trust store and its name or IP.
     auto sslContext = proxygen::coro::HTTPCoroConnector::makeSSLContext(
         proxygen::coro::HTTPCoroConnector::defaultTLSParams()
     );
     // Each connection takes the context's verify mode and its expected name or IP.
-    SSL_CTX_set_default_verify_paths(sslContext->getSSLCtx());
+    if (caPem_.empty()) {
+      SSL_CTX_set_default_verify_paths(sslContext->getSSLCtx());
+    } else {
+      auto* store = SSL_CTX_get_cert_store(sslContext->getSSLCtx());
+      for (const auto& cert :
+           folly::ssl::OpenSSLCertUtils::readCertsFromBuffer(folly::StringPiece(caPem_))) {
+        X509_STORE_add_cert(store, cert.get());
+      }
+    }
     auto* param = SSL_CTX_get0_param(sslContext->getSSLCtx());
     auto host = hostName(url_);
     if (!(ip ? X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str())
@@ -452,7 +495,8 @@ folly::coro::Task<OtlpSink::Response> OtlpSink::post(std::string body) {
   auto session = co_await pool_->getSessionWithReservation();
   Response response;
   auto reader = makeReader(response);
-  auto headers = jsonHeaders();
+  proxygen::coro::HTTPClient::RequestHeaderMap headers(headers_.begin(), headers_.end());
+  headers.emplace("Content-Type", "application/json");
   std::optional<std::string> requestBody(std::move(body));
   co_await proxygen::coro::HTTPClient::request(
       std::move(session.session),

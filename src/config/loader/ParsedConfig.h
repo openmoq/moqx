@@ -814,6 +814,14 @@ struct ParsedAccessLogOtlpConfig {
       "Variables to send as attributes (default: every variable that applies)",
       std::optional<std::vector<std::string>>>
       fields;
+  rfl::Description<
+      "HTTP headers sent with every POST, such as authorization, keyed by name",
+      std::optional<std::map<std::string, std::string>>>
+      headers;
+  rfl::Description<
+      "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
+      std::optional<std::string>>
+      ca_file;
 };
 
 struct ParsedAccessLogSinkConfig {
