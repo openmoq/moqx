@@ -39,4 +39,8 @@ folly::Expected<MLogSetup, int> setupMLog(const config::Config& config);
  */
 folly::Expected<const config::QLogConfig*, int> setupQLog(const config::Config& config);
 
+// Registers folly's `file` log handler type and the `otlp` type with folly's LoggerDB. Call
+// before folly::Init parses the logging config.
+void registerLogHandlerFactories();
+
 } // namespace openmoq::moqx::logging
