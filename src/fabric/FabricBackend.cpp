@@ -344,7 +344,7 @@ bool FabricCore::postSend(
   if (calls->queuedBytes + size > kMaxQueuedObjectBytes) {
     if (type == moq::fabric::DataType::kExistingStream) {
       callExec_->add([this, hash, group, subgroup] {
-        manager_->EndSubgroup(hash, group, subgroup, true);
+        manager_->EndSubgroup(kFabricScope, hash, group, subgroup, true);
       });
     }
     return false;
@@ -354,7 +354,7 @@ bool FabricCore::postSend(
   callExec_->add(
       [this, hash, priority, ttl, type, group, subgroup, size, bytes = std::move(bytes)] {
         calls_.wlock()->queuedBytes -= size;
-        manager_->SendData(hash, priority, ttl, type, group, subgroup, bytes);
+        manager_->SendData(kFabricScope, hash, priority, ttl, type, group, subgroup, bytes);
       }
   );
   return true;
@@ -362,7 +362,7 @@ bool FabricCore::postSend(
 
 void FabricCore::postEndSubgroup(uint64_t hash, uint64_t group, uint64_t subgroup, bool reset) {
   post([hash, group, subgroup, reset](moq::fabric::PeerManager& manager) {
-    manager.EndSubgroup(hash, group, subgroup, reset);
+    manager.EndSubgroup(kFabricScope, hash, group, subgroup, reset);
   });
 }
 
@@ -896,7 +896,9 @@ void FabricCore::unsubscribeTrack(const moxygen::FullTrackName& ftn) {
   pulls_.erase(it);
   // Peers stop opening streams for the track. A stream already arriving keeps its
   // reader until it ends, so forwarding that resumes can open its subgroup again.
-  post([hash = *hash](moq::fabric::PeerManager& manager) { manager.Unsubscribe(hash); });
+  post([hash = *hash](moq::fabric::PeerManager& manager) {
+    manager.Unsubscribe(kFabricScope, hash);
+  });
 }
 
 void FabricCore::OnPeerUp(std::uint64_t sessionId) {
@@ -965,10 +967,14 @@ void FabricCore::handlePeerDown(std::uint64_t sessionId) {
 }
 
 void FabricCore::OnPeerNamespace(
+    moq::fabric::ScopeId scope,
     const std::vector<std::vector<uint8_t>>& nameSpace,
     moq::fabric::Encoding encoding,
     bool withdrawn
 ) {
+  if (scope != kFabricScope) {
+    return;
+  }
   auto parsed = namespaceFromBytes(nameSpace);
   if (!parsed) {
     XLOG(WARNING) << "moq-fabric dropped a namespace that exceeds name limits";
@@ -991,6 +997,9 @@ void FabricCore::OnPeerTrack(
     moq::fabric::Encoding encoding,
     bool withdrawn
 ) {
+  if (name.scope_id != kFabricScope) {
+    return;
+  }
   auto parsed = namespaceFromBytes(name.name_space, name.name.size());
   if (!parsed) {
     XLOG(WARNING) << "moq-fabric dropped a track that exceeds name limits";
@@ -1016,6 +1025,9 @@ void FabricCore::OnPeerSubscribe(
     std::uint64_t trackHash,
     const moq::fabric::SubscribeParams& /*params*/
 ) {
+  if (name.scope_id != kFabricScope) {
+    return;
+  }
   auto parsed = namespaceFromBytes(name.name_space, name.name.size());
   if (!parsed) {
     XLOG(WARNING) << "moq-fabric dropped a subscribe that exceeds name limits";
@@ -1095,8 +1107,12 @@ void FabricCore::onSubscribe(
   dispatch([ftn](FabricParticipant& participant) { participant.onSubscribe(ftn); });
 }
 
-void FabricCore::OnPeerUnsubscribe(std::uint64_t trackHash, bool subscribersRemain) {
-  if (subscribersRemain) {
+void FabricCore::OnPeerUnsubscribe(
+    moq::fabric::ScopeId scope,
+    std::uint64_t trackHash,
+    bool subscribersRemain
+) {
+  if (scope != kFabricScope || subscribersRemain) {
     return;
   }
   onWorker(executorFor(trackHash), [trackHash](FabricCore& core) {
@@ -1117,12 +1133,13 @@ void FabricCore::handlePeerUnsubscribe(std::uint64_t trackHash) {
 
 void FabricCore::OnPeerData(
     std::uint64_t sessionId,
+    moq::fabric::ScopeId scope,
     std::uint64_t trackHash,
     bool isNewStream,
     std::optional<std::uint64_t> streamId,
     std::shared_ptr<const std::vector<uint8_t>> data
 ) {
-  if (!data || data->empty()) {
+  if (scope != kFabricScope || !data || data->empty()) {
     return;
   }
   if (data->size() > kMaxObjectBytes) {
@@ -1216,10 +1233,14 @@ void FabricCore::ingestStream(
 
 void FabricCore::OnPeerStreamClosed(
     std::uint64_t sessionId,
+    moq::fabric::ScopeId scope,
     std::uint64_t trackHash,
     std::uint64_t streamId,
     bool reset
 ) {
+  if (scope != kFabricScope) {
+    return;
+  }
   onWorker(executorFor(trackHash), [sessionId, trackHash, streamId, reset](FabricCore& core) {
     core.handlePeerStreamClosed(sessionId, trackHash, streamId, reset);
   });
