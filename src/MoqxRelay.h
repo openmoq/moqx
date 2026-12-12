@@ -247,6 +247,10 @@ public:
   // True while relay state still holds a handle that a session owns. Run on the relay executor.
   bool holdsSessionHandles() const { return registry_.holdsHandles(); }
 
+  // Drops what sessions left in the namespace table and returns how many entries that was. For
+  // shutdown, on the relay executor, while the session executors still run.
+  size_t releaseNamespaceEntries();
+
   // Releases per-session relay state. The context calls it on the relay executor as a session
   // tears down.
   void onSessionEnd(moxygen::SessionId session);

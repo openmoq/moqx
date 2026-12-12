@@ -9,6 +9,7 @@
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
+#include <functional>
 #include <tuple>
 
 #include "relay/SessionConfined.h"
@@ -323,6 +324,26 @@ NamespaceTree::removeNamespaceSubscriber(const TrackNamespace& ns, SessionId ses
   NodeMutationGuard guard(*this, *node, ns);
   node->subscribers_.erase(it);
   return folly::unit;
+}
+
+size_t NamespaceTree::releaseAll() {
+  size_t released = 0;
+  std::function<void(NamespaceNode&)> release = [&](NamespaceNode& node) {
+    released += node.routes_.size() + node.publishes_.size() + node.subscribers_.size();
+    node.routes_.clear();
+    node.publishes_.clear();
+    node.subscribers_.clear();
+    node.advertisements_.clear();
+    // Emptied, not only unlinked: another holder may keep the node alive.
+    for (auto& [_, child] : node.children_) {
+      release(*child);
+      child->parent_ = nullptr;
+    }
+    node.children_.clear();
+    node.activeChildCount_ = 0;
+  };
+  release(root_);
+  return released;
 }
 
 std::shared_ptr<NamespaceTree::NamespaceNode> NamespaceTree::findNode(

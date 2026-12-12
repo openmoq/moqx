@@ -167,7 +167,8 @@ public:
   // Runs a barrier across ioEvbs and every relay executor, waiting for each
   // round to finish everywhere before posting the next.
   // This is an expedient fixup to ensure the threads live long enough without holding
-  // KeepAlive tokens throughout.
+  // KeepAlive tokens throughout. Then releases what sessions left in each relay's namespace
+  // table, while their executors still run.
   void drainExecs(const std::vector<folly::Executor::KeepAlive<folly::EventBase>>& ioEvbs);
 
   // Stops the peering backends' own threads. Call after drainExecs().

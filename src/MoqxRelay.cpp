@@ -2101,6 +2101,11 @@ bool MoqxRelay::publishedByPeer(SessionId publisher, const std::string& peerID) 
   return !peerID.empty() && reciprocal_ && reciprocal_->peerIdOf(publisher) == peerID;
 }
 
+size_t MoqxRelay::releaseNamespaceEntries() {
+  XDCHECK(onRelayExec());
+  return namespaceTree_.releaseAll();
+}
+
 void MoqxRelay::onSessionEnd(SessionId session) {
   XDCHECK(onRelayExec());
   if (reciprocal_ && reciprocal_->peerIdOf(session)) {

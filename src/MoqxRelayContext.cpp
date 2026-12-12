@@ -277,14 +277,17 @@ void MoqxRelayContext::drainExecs(
     }
   }
 
-  for (int round = 0; round < kShutdownDrainRounds; ++round) {
-    std::vector<folly::SemiFuture<folly::Unit>> pending;
-    pending.reserve(execs.size());
-    for (auto* exec : execs) {
-      pending.push_back(folly::via(exec, [] {}).semi());
+  auto drain = [&] {
+    for (int round = 0; round < kShutdownDrainRounds; ++round) {
+      std::vector<folly::SemiFuture<folly::Unit>> pending;
+      pending.reserve(execs.size());
+      for (auto* exec : execs) {
+        pending.push_back(folly::via(exec, [] {}).semi());
+      }
+      folly::collectAll(std::move(pending)).get();
     }
-    folly::collectAll(std::move(pending)).get();
-  }
+  };
+  drain();
 
   // Once the IO threads stop, releasing a leftover handle would post to a freed executor.
   if constexpr (folly::kIsDebug) {
@@ -301,6 +304,23 @@ void MoqxRelayContext::drainExecs(
           }
       ).get();
     }
+  }
+
+  // Namespace entries hold handles bound to their sessions' executors. Release what closed
+  // sessions left while those executors still run, then drain the releases.
+  size_t released = 0;
+  for (auto* entry : services) {
+    auto release = [relay = entry->relay] { return relay->releaseNamespaceEntries(); };
+    auto* exec = entry->relay->getRelayExec();
+    if (!exec && execs.empty()) {
+      released += release();
+      continue;
+    }
+    released += folly::via(exec ? exec : execs.front(), std::move(release)).get();
+  }
+  if (released > 0) {
+    XLOG(WARNING) << "Released " << released << " namespace entries left by closed sessions";
+    drain();
   }
 }
 
