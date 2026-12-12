@@ -1,0 +1,1 @@
+- Docker image: the mvfst listener defaults to [`bbr3` congestion control](/docs/tuning.md#relay-config) instead of `bbr2`, which `MOQX_CC=bbr2` restores.

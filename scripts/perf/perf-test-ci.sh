@@ -27,7 +27,7 @@
 #   --profile-rate-mbps N Nominal profile throughput per subscriber
 #   --first-object-size N Profile's first object size in bytes
 #   --other-object-size N Profile's other object size in bytes
-#   --cc ALGO             Congestion control (default: bbr2 on mvfst, bbr on picoquic)
+#   --cc ALGO             Congestion control (default: bbr3 on mvfst, bbr on picoquic)
 #   --cert PATH           TLS cert PEM, path on the relay VM (picoquic only;
 #                         default: mint a throwaway self-signed pair there)
 #   --key PATH            TLS key PEM, path on the relay VM (picoquic only)
@@ -143,7 +143,7 @@ RELAY_BIND_ADDR="0.0.0.0"
 # Each stack spells BBR differently and the relay rejects the other's name.
 if [[ -z "$CC" ]]; then
   case "$QUIC_STACK" in
-    mvfst)    CC="bbr2" ;;
+    mvfst)    CC="bbr3" ;;
     picoquic) CC="bbr"  ;;
   esac
 fi
