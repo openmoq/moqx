@@ -29,39 +29,39 @@ class RecordingAnnouncer : public FabricAnnouncer {
 public:
   RecordingAnnouncer() : session(makeSessionId()) {}
 
-  void announceNamespace(const TrackNamespace& ns) override {
+  void announceNamespace(Scope, const TrackNamespace& ns) override {
     std::lock_guard<std::mutex> lock(mu);
     namespaces.push_back(ns);
   }
-  void withdrawNamespace(const TrackNamespace& ns) override {
+  void withdrawNamespace(Scope, const TrackNamespace& ns) override {
     std::lock_guard<std::mutex> lock(mu);
     withdrawnNamespaces.push_back(ns);
   }
-  void announceTrack(const FullTrackName& ftn) override {
+  void announceTrack(Scope, const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     tracks.push_back(ftn);
   }
-  void withdrawTrack(const FullTrackName& ftn) override {
+  void withdrawTrack(Scope, const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     withdrawnTracks.push_back(ftn);
   }
-  void sendObject(const FullTrackName& ftn, FabricObject object) override {
+  void sendObject(Scope, const FullTrackName& ftn, FabricObject object) override {
     std::lock_guard<std::mutex> lock(mu);
     sent.push_back(SentObject{ftn, std::move(object)});
   }
-  void endSubgroup(const FullTrackName&, uint64_t, uint64_t, bool reset) override {
+  void endSubgroup(Scope, const FullTrackName&, uint64_t, uint64_t, bool reset) override {
     std::lock_guard<std::mutex> lock(mu);
     endedResets.push_back(reset);
   }
-  void resetSubgroups(const FullTrackName& ftn) override {
+  void resetSubgroups(Scope, const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     resetTracks.push_back({ftn, sent.size()});
   }
-  void subscribeTrack(const FullTrackName& ftn) override {
+  void subscribeTrack(Scope, const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     subscribed.push_back(ftn);
   }
-  void unsubscribeTrack(const FullTrackName& ftn) override {
+  void unsubscribeTrack(Scope, const FullTrackName& ftn) override {
     std::lock_guard<std::mutex> lock(mu);
     unsubscribed.push_back(ftn);
   }
@@ -117,8 +117,12 @@ std::shared_ptr<FabricParticipant> makeFabricParticipant(
     const std::shared_ptr<TestMoQExecutor>& exec,
     std::vector<folly::Function<void()>>& teardowns
 ) {
-  auto participant =
-      std::make_shared<FabricParticipant>(std::move(announcer), relay, sessionWorker(exec));
+  auto participant = std::make_shared<FabricParticipant>(
+      std::move(announcer),
+      relay,
+      sessionWorker(exec),
+      FabricAnnouncer::Scope{}
+  );
   participant->attach();
   teardowns.emplace_back([weak = std::weak_ptr<FabricParticipant>(participant)] {
     if (auto participant = weak.lock()) {
@@ -201,7 +205,7 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
 TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   auto core = std::make_shared<FabricCore>();
   core->setWorker(sessionWorker(exec_));
-  core->addRelay(relay_);
+  core->addRelay(relay_, {});
   core->arm();
   std::shared_ptr<MoqxRelay> added;
   // The participants detach on the worker before their relays go, even after a failed assertion.
@@ -212,9 +216,9 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
 
   const TrackNamespace withdrawn{{"test", "withdrawn"}};
   const TrackNamespace addedLater{{"test", "later"}};
-  core->onNamespace(std::vector<std::string>(kTestNamespace.trackNamespace), 18, false);
-  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, false);
-  core->onNamespace(std::vector<std::string>(withdrawn.trackNamespace), 18, true);
+  core->onNamespace({}, std::vector<std::string>(kTestNamespace.trackNamespace), 18, false);
+  core->onNamespace({}, std::vector<std::string>(withdrawn.trackNamespace), 18, false);
+  core->onNamespace({}, std::vector<std::string>(withdrawn.trackNamespace), 18, true);
 
   ASSERT_TRUE(driveUntil([&] {
     bool published = false;
@@ -230,7 +234,7 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   }
   added = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "added", std::move(relayExec));
   added->setAllowedNamespacePrefix(kAllowedPrefix);
-  core->addRelay(added);
+  core->addRelay(added, {});
   // The added relay gets the active name, and not the withdrawn one, from the replay.
   ASSERT_TRUE(driveUntil([&] {
     bool published = false;
@@ -243,7 +247,7 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   }));
 
   // A name announced after the replay reaches both relays live.
-  core->onNamespace(std::vector<std::string>(addedLater.trackNamespace), 18, false);
+  core->onNamespace({}, std::vector<std::string>(addedLater.trackNamespace), 18, false);
   ASSERT_TRUE(driveUntil([&] {
     bool both = false;
     verifyOnRelayExec([&] {
@@ -258,12 +262,51 @@ TEST_P(MoQRelayTest, FabricReplaysActiveNamespacesOnRelayAdd) {
   });
 }
 
+// A peer name reaches only the relays in its scope, live and in the replay to a relay added later.
+TEST_P(MoQRelayTest, FabricPeerNamespaceStaysInItsScope) {
+  const FabricAnnouncer::Scope scope{1};
+  const FabricAnnouncer::Scope otherScope{2};
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(sessionWorker(exec_));
+  core->addRelay(relay_, scope);
+  core->arm();
+  std::shared_ptr<MoqxRelay> added;
+  SCOPE_EXIT {
+    core->disarm();
+    exec_->drive();
+  };
+
+  const TrackNamespace other{{"test", "other"}};
+  core->onNamespace(scope, std::vector<std::string>(kTestNamespace.trackNamespace), 18, false);
+  core->onNamespace(otherScope, std::vector<std::string>(other.trackNamespace), 18, false);
+
+  std::shared_ptr<folly::Executor> relayExec;
+  if (relayEvb_) {
+    relayExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(relayEvb_);
+  }
+  added = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "added", std::move(relayExec));
+  added->setAllowedNamespacePrefix(kAllowedPrefix);
+  core->addRelay(added, otherScope);
+  ASSERT_TRUE(driveUntil([&] {
+    bool both = false;
+    verifyOnRelayExec([&] {
+      both = relay_->findNamespacePublisher(kTestNamespace).has_value() &&
+             added->findNamespacePublisher(other).has_value();
+    });
+    return both;
+  }));
+  verifyOnRelayExec([&] {
+    EXPECT_FALSE(relay_->findNamespacePublisher(other).has_value());
+    EXPECT_FALSE(added->findNamespacePublisher(kTestNamespace).has_value());
+  });
+}
+
 // A peer namespace whose fields each fit 4,096 bytes but together exceed MoQT's limit on a
 // name is dropped.
 TEST_P(MoQRelayTest, FabricDropsPeerNamespaceOverTheTotalNameLimit) {
   auto core = std::make_shared<FabricCore>();
   core->setWorker(sessionWorker(exec_));
-  core->addRelay(relay_);
+  core->addRelay(relay_, {});
   core->arm();
   SCOPE_EXIT {
     core->disarm();
@@ -274,17 +317,12 @@ TEST_P(MoQRelayTest, FabricDropsPeerNamespaceOverTheTotalNameLimit) {
     return std::vector<uint8_t>(field.begin(), field.end());
   };
   core->OnPeerNamespace(
-      kFabricScope,
+      {},
       {bytes("test"), bytes(half), bytes(half)},
       moq::fabric::Encoding::kMoqt18,
       false
   );
-  core->OnPeerNamespace(
-      kFabricScope,
-      {bytes("test"), bytes("fits")},
-      moq::fabric::Encoding::kMoqt18,
-      false
-  );
+  core->OnPeerNamespace({}, {bytes("test"), bytes("fits")}, moq::fabric::Encoding::kMoqt18, false);
 
   const TrackNamespace fits{{"test", "fits"}};
   const TrackNamespace tooLong{{"test", half, half}};
@@ -294,41 +332,6 @@ TEST_P(MoQRelayTest, FabricDropsPeerNamespaceOverTheTotalNameLimit) {
     return published;
   }));
   verifyOnRelayExec([&] { EXPECT_FALSE(relay_->findNamespacePublisher(tooLong).has_value()); });
-}
-
-TEST_P(MoQRelayTest, FabricDropsPeerNamespaceFromAnotherScope) {
-  auto core = std::make_shared<FabricCore>();
-  core->setWorker(sessionWorker(exec_));
-  core->addRelay(relay_);
-  core->arm();
-  SCOPE_EXIT {
-    core->disarm();
-    exec_->drive();
-  };
-  auto bytes = [](const std::string& field) {
-    return std::vector<uint8_t>(field.begin(), field.end());
-  };
-  core->OnPeerNamespace(
-      moq::fabric::ScopeId{7},
-      {bytes("test"), bytes("other")},
-      moq::fabric::Encoding::kMoqt18,
-      false
-  );
-  core->OnPeerNamespace(
-      kFabricScope,
-      {bytes("test"), bytes("ours")},
-      moq::fabric::Encoding::kMoqt18,
-      false
-  );
-
-  const TrackNamespace ours{{"test", "ours"}};
-  const TrackNamespace other{{"test", "other"}};
-  ASSERT_TRUE(driveUntil([&] {
-    bool published = false;
-    verifyOnRelayExec([&] { published = relay_->findNamespacePublisher(ours).has_value(); });
-    return published;
-  }));
-  verifyOnRelayExec([&] { EXPECT_FALSE(relay_->findNamespacePublisher(other).has_value()); });
 }
 
 // A replaced publication's late objects and done do not reach moq-fabric under the
@@ -1245,12 +1248,13 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeMovesToTheNextPublisher) {
 TEST_P(MoQRelayTest, FabricPeerSubscribeBeforeArmReachesRelay) {
   auto core = std::make_shared<FabricCore>();
   core->setWorker(sessionWorker(exec_));
-  core->addRelay(relay_);
+  core->addRelay(relay_, {});
   auto publisher = createMockSession();
   auto probe = expectRelaySubscribe(*publisher);
   doPublishNamespace(publisher, kTestNamespace);
 
   core->onSubscribe(
+      {},
       std::vector<std::string>(kTestTrackName.trackNamespace.trackNamespace),
       kTestTrackName.trackName,
       1

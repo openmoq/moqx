@@ -1,0 +1,1 @@
+- A service's [`scope_id`](/docs/config.md#scope-id) is its moq-fabric scope. A service reaches only the services with the same `scope_id` on other nodes, and a service without one does not peer over fabric. Two services on one node cannot share a `scope_id` while `fabric` is set.

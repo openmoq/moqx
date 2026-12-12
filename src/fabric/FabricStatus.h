@@ -35,6 +35,12 @@ struct PeerInfo {
   uint64_t activeStreams{0};
 };
 
+struct ServiceScope {
+  std::string service;
+  // Unset for a service that does not peer over fabric.
+  std::optional<uint64_t> scopeId;
+};
+
 struct FabricStatus {
   std::string nodeId;
   std::string contact;
@@ -42,6 +48,7 @@ struct FabricStatus {
   uint64_t nodeMetric{0};
   uint16_t listenPort{0};
   std::vector<PeerInfo> peers;
+  std::vector<ServiceScope> services;
 };
 
 struct PeerCommandResult {

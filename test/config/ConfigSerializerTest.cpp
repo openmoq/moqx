@@ -65,7 +65,7 @@ static_assert(
     "MvfstConfig::L4S changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::num_fields<ServiceConfig> == 9,
+    rfl::num_fields<ServiceConfig> == 10,
     "ServiceConfig changed — update serializeConfig()"
 );
 static_assert(

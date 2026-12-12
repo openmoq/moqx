@@ -466,9 +466,10 @@ FabricParticipant::fromSubscriber(const std::shared_ptr<moxygen::Subscriber>& su
 FabricParticipant::FabricParticipant(
     std::shared_ptr<FabricAnnouncer> announcer,
     std::shared_ptr<MoqxRelay> relay,
-    std::shared_ptr<folly::Executor> worker
+    std::shared_ptr<folly::Executor> worker,
+    FabricAnnouncer::Scope scope
 )
-    : announcer_(std::move(announcer)), relay_(relay), worker_(std::move(worker)) {}
+    : announcer_(std::move(announcer)), relay_(relay), worker_(std::move(worker)), scope_(scope) {}
 
 FabricParticipant::~FabricParticipant() = default;
 
@@ -623,16 +624,15 @@ void FabricParticipant::releaseState() {
   if (auto peer = announcer()) {
     for (const auto& [ftn, track] : tracks) {
       if (track.announced) {
-        peer->withdrawTrack(ftn);
+        peer->withdrawTrack(scope_, ftn);
       }
-      // The core counts each pull, so another service's pulls of the same track stay.
       if (track.pulled) {
-        peer->unsubscribeTrack(ftn);
+        peer->unsubscribeTrack(scope_, ftn);
       }
     }
     for (const auto& [ns, state] : namespaces_) {
       if (state.announce != NamespaceState::AnnounceState::None) {
-        peer->withdrawNamespace(ns);
+        peer->withdrawNamespace(scope_, ns);
       }
     }
   }
@@ -906,7 +906,7 @@ void FabricParticipant::pull(const moxygen::FullTrackName& ftn) {
   track.pulled = true;
   XLOG(DBG1) << "moq-fabric subscribe track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
-    announcer->subscribeTrack(ftn);
+    announcer->subscribeTrack(scope_, ftn);
   }
 }
 
@@ -919,7 +919,7 @@ void FabricParticipant::unpull(const moxygen::FullTrackName& ftn) {
   eraseIfIdle(ftn);
   XLOG(DBG1) << "moq-fabric unsubscribe track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
-    announcer->unsubscribeTrack(ftn);
+    announcer->unsubscribeTrack(scope_, ftn);
   }
 }
 
@@ -1032,7 +1032,7 @@ void FabricParticipant::egressObject(
     return;
   }
   if (auto announcer = this->announcer()) {
-    announcer->sendObject(ftn, std::move(object));
+    announcer->sendObject(scope_, ftn, std::move(object));
   }
 }
 
@@ -1048,7 +1048,7 @@ void FabricParticipant::egressEnd(
     return;
   }
   if (auto announcer = this->announcer()) {
-    announcer->endSubgroup(ftn, group, subgroup, reset);
+    announcer->endSubgroup(scope_, ftn, group, subgroup, reset);
   }
 }
 
@@ -1087,7 +1087,7 @@ void FabricParticipant::announceNamespace(
   }
   XLOG(DBG1) << "moq-fabric announce namespace ns=" << safeName(ns);
   if (auto announcer = this->announcer()) {
-    announcer->announceNamespace(ns);
+    announcer->announceNamespace(scope_, ns);
   }
 }
 
@@ -1103,7 +1103,7 @@ void FabricParticipant::withdrawAnnouncedNamespace(const moxygen::TrackNamespace
   }
   XLOG(DBG1) << "moq-fabric withdraw namespace ns=" << safeName(ns);
   if (auto announcer = this->announcer()) {
-    announcer->withdrawNamespace(ns);
+    announcer->withdrawNamespace(scope_, ns);
   }
 }
 
@@ -1158,7 +1158,7 @@ void FabricParticipant::onLocalTrackDone(const moxygen::FullTrackName& ftn) {
   }
   XLOG(DBG1) << "moq-fabric withdraw track ftn=" << safeName(ftn);
   if (auto announcer = this->announcer()) {
-    announcer->withdrawTrack(ftn);
+    announcer->withdrawTrack(scope_, ftn);
   }
   auto* ns = findNamespace(ftn.trackNamespace);
   if (ns && ns->announcedTracks > 0) {
@@ -1238,7 +1238,7 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   // The new egress must not continue a stream that the old egress left open.
   if (existing && existing->egressConsumer) {
     if (auto announcer = this->announcer()) {
-      announcer->resetSubgroups(ftn);
+      announcer->resetSubgroups(scope_, ftn);
     }
   }
   cancelRelaySubscribe(ftn);
@@ -1256,7 +1256,7 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
     ++namespaces_[ftn.trackNamespace].announcedTracks;
     XLOG(DBG1) << "moq-fabric announce track ftn=" << safeName(ftn);
     if (auto announcer = this->announcer()) {
-      announcer->announceTrack(ftn);
+      announcer->announceTrack(scope_, ftn);
     }
   }
   announceNamespace(ftn.trackNamespace, NamespaceState::AnnounceState::ForTrack);
