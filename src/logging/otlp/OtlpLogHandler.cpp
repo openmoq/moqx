@@ -107,8 +107,8 @@ public:
         throw std::invalid_argument(fmt::format("{} (headers_env): {}", value, headers.error()));
       }
       exporter_.headers = std::move(*headers);
-    } else if (name == "ca_file") {
-      exporter_.caFile = value.str();
+    } else if (name == "ca_cert") {
+      exporter_.caCert = value.str();
     } else if (name == "timeout_ms") {
       exporter_.timeout = std::chrono::milliseconds(positive<uint32_t>(name, value));
     } else if (name == "batch_records") {
