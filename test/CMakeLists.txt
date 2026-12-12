@@ -229,6 +229,7 @@ moqx_add_gtest(moqx_logging_test
     logging/access/OtlpSinkTest.cpp
     logging/access/AccessLogRequestTest.cpp
     logging/otlp/OtlpLogExporterTest.cpp
+    logging/otlp/OtlpLogHandlerTest.cpp
   LIBS moqx_core moqx_test_main GTest::gmock Folly::folly_executors_manual_executor
 )
 # For logging/otlp/FakeOtlpCollector.h.

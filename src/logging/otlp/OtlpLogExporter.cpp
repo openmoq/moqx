@@ -163,7 +163,9 @@ void OtlpLogExporter::setEnvelope(const OtlpEnvelope& envelope) {
   w.key("attributes");
   w.beginArray();
   writeOtlpStringAttribute(w, "service.name", "moqx");
-  writeOtlpStringAttribute(w, "service.instance.id", envelope.relayId);
+  if (!envelope.relayId.empty()) {
+    writeOtlpStringAttribute(w, "service.instance.id", envelope.relayId);
+  }
   writeOtlpStringAttribute(w, "service.version", envelope.version);
   writeOtlpStringAttribute(w, "host.name", envelope.host);
   writeOtlpStringAttribute(w, "moqx.boot_id", envelope.bootId);

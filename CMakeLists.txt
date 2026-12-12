@@ -500,6 +500,7 @@ add_library(moqx_core STATIC
   src/logging/access/LineSink.cpp
   src/logging/access/OtlpSink.cpp
   src/logging/otlp/OtlpLogExporter.cpp
+  src/logging/otlp/OtlpLogHandler.cpp
   src/logging/access/FileTransport.cpp
   src/stats/AccessLogPrometheus.cpp
   src/reload/ConfigReloader.cpp
@@ -535,6 +536,8 @@ target_link_libraries(moqx_core PUBLIC
   # FizzAcceptorHandshakeHelper but omits this dep from its cmake config.
   Folly::folly_io_async_fdsock_async_fd_socket
   Folly::folly_synchronization_rcu
+  # The file log handler type, registered for --log-handler.
+  Folly::folly_logging_file_handler_factory
   moxygen::moxygen_moqclient
   OpenSSL::Crypto
   catapult

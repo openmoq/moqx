@@ -40,6 +40,7 @@ struct OtlpExporterOptions {
 
 // The resource and scope of every record that one exporter sends.
 struct OtlpEnvelope {
+  // service.instance.id. Empty leaves it out.
   std::string relayId;
   std::string bootId;
   std::string host;
