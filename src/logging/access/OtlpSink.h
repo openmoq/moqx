@@ -13,15 +13,9 @@
 #include <vector>
 
 #include <folly/Expected.h>
-#include <proxygen/lib/utils/URL.h>
 
 #include "logging/access/AccessLogSink.h"
-#include "logging/otlp/OtlpHeaders.h"
-
-namespace proxygen::coro {
-class HTTPCoroSessionPool;
-class HTTPSourceReader;
-} // namespace proxygen::coro
+#include "logging/otlp/OtlpLogExporter.h"
 
 namespace openmoq::moqx::logging {
 
@@ -37,9 +31,9 @@ struct OtlpSinkOptions {
   std::string caFile;
 };
 
-// Exports records as OpenTelemetry log records, in OTLP/HTTP JSON. Each POST carries up to
-// one batch. Variables become typed attributes, and the relay's identity and vars become
-// resource attributes.
+// Exports records as OpenTelemetry log records through an OtlpLogExporter, with scope
+// moqx.access. Each POST carries up to one batch. Variables become typed attributes, and the
+// relay's identity and vars become resource attributes.
 class OtlpSink : public AccessLogSink {
 public:
   // Fails on an invalid endpoint, field or header, or a CA file that does not load.
@@ -58,34 +52,18 @@ protected:
   folly::coro::Task<void> closeOutput() override;
 
 private:
-  struct Response;
-
   OtlpSink(
       AccessLogSinkOptions options,
       std::shared_ptr<const AccessLogRelayInfo> relayInfo,
-      proxygen::URL url,
-      std::chrono::milliseconds timeout,
-      std::vector<const AccessLogVar*> vars,
-      OtlpHeaders headers,
-      std::string caPem
+      std::unique_ptr<OtlpLogExporter> exporter,
+      std::vector<const AccessLogVar*> vars
   );
-  folly::coro::Task<void> makePool();
-  static proxygen::coro::HTTPSourceReader makeReader(Response& response);
-  folly::coro::Task<Response> post(std::string body);
 
-  proxygen::URL url_;
-  std::chrono::milliseconds timeout_;
+  // Used on the access log's executor.
+  std::unique_ptr<OtlpLogExporter> exporter_;
   std::vector<const AccessLogVar*> vars_;
-  OtlpHeaders headers_;
-  // Empty to verify against the system trust store.
-  std::string caPem_;
-  // The request body up to the log records array.
-  std::string bodyPrefix_;
   // One JSON LogRecord per pending record.
   std::deque<std::string> records_;
-  // Made on the access log's executor by the first write whose name lookup succeeds. The pool
-  // reconnects to that address.
-  std::unique_ptr<proxygen::coro::HTTPCoroSessionPool> pool_;
 };
 
 } // namespace openmoq::moqx::logging
