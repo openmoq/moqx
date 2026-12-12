@@ -6,7 +6,8 @@
 
 #include "SessionUidExtension.h"
 
-#include <fmt/format.h>
+#include <folly/String.h>
+#include <folly/lang/Bits.h>
 
 namespace openmoq::moqx {
 
@@ -15,15 +16,12 @@ std::vector<moxygen::SetupParameter> SessionUidExtension::getSetupOptions(uint64
 }
 
 std::string sessionUidBytes(uint64_t uid) {
-  std::string bytes(8, '\0');
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    bytes[i] = char(uid >> (56 - 8 * i));
-  }
-  return bytes;
+  const uint64_t bigEndian = folly::Endian::big(uid);
+  return std::string(reinterpret_cast<const char*>(&bigEndian), sizeof(bigEndian));
 }
 
 std::string sessionUidText(uint64_t uid) {
-  return fmt::format("{:016x}", uid);
+  return folly::hexlify(sessionUidBytes(uid));
 }
 
 } // namespace openmoq::moqx
