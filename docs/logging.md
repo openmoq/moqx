@@ -220,7 +220,7 @@ threads queue the formatted record, and the writer's own thread sends.
 |---|---|---|
 | `endpoint` | required | OTLP/HTTP logs URL, `http://` or `https://`, such as `http://collector:4318/v1/logs`. |
 | `headers_env` | none | The name of an environment variable that holds the request headers as `name=value,name2=value2`, the format of `OTEL_EXPORTER_OTLP_HEADERS`. Names and values are percent-decoded. The headers are not an option themselves, since command-line flags show in `ps`. |
-| `ca_file` | system trust store | PEM CA bundle that verifies an `https://` collector instead of the system trust store. |
+| `ca_cert` | system trust store | PEM CA bundle that verifies an `https://` collector instead of the system trust store, as for the access log's [`otlp.ca_cert`](config.md#sinks). |
 | `timeout_ms` | `5000` | Time limit for one POST, including the connection. |
 | `batch_records` | `512` | Most records in one POST. |
 | `flush_ms` | `1000` | After a POST that sent fewer than `batch_records` records, how long the handler waits for more before the next. |

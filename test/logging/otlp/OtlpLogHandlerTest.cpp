@@ -26,6 +26,7 @@
 
 #include "logging/LogSetup.h"
 #include "logging/otlp/FakeOtlpCollector.h"
+#include "logging/otlp/OtlpTestUtils.h"
 
 namespace openmoq::moqx::logging {
 namespace {
@@ -51,15 +52,6 @@ std::string record(folly::LogLevel level, std::string text) {
 
 OtlpEnvelope testEnvelope() {
   return otlpLogEnvelope({.relayId = "edge-1", .vars = {{"region", "us-east-1"}}});
-}
-
-const folly::dynamic* findAttribute(const folly::dynamic& attributes, std::string_view key) {
-  for (const auto& attr : attributes) {
-    if (attr["key"].asString() == key) {
-      return &attr["value"];
-    }
-  }
-  return nullptr;
 }
 
 // A port on 127.0.0.1 that nothing listens on, so a connection is refused at once.
@@ -130,11 +122,14 @@ TEST(OtlpLogRecordTest, ARecordCarriesTheMessageAndWhereItWasLogged) {
   // Bytes that are not UTF-8 print as \xHH.
   EXPECT_EQ(json["body"]["stringValue"], "line one\ncaf\xc3\xa9 \\xff");
   const auto& attrs = json["attributes"];
-  EXPECT_EQ((*findAttribute(attrs, "code.filepath"))["stringValue"], "src/relay/Thing.cpp");
-  EXPECT_EQ((*findAttribute(attrs, "code.lineno"))["intValue"], "42");
-  EXPECT_EQ((*findAttribute(attrs, "code.function"))["stringValue"], "doThing");
-  EXPECT_TRUE((*findAttribute(attrs, "thread.id"))["intValue"].isString());
-  EXPECT_EQ((*findAttribute(attrs, "log.category"))["stringValue"], "moqx_otlp_test");
+  EXPECT_EQ(
+      test::requireOtlpAttribute(attrs, "code.filepath")["stringValue"],
+      "src/relay/Thing.cpp"
+  );
+  EXPECT_EQ(test::requireOtlpAttribute(attrs, "code.lineno")["intValue"], "42");
+  EXPECT_EQ(test::requireOtlpAttribute(attrs, "code.function")["stringValue"], "doThing");
+  EXPECT_TRUE(test::requireOtlpAttribute(attrs, "thread.id")["intValue"].isString());
+  EXPECT_EQ(test::requireOtlpAttribute(attrs, "log.category")["stringValue"], "moqx_otlp_test");
 }
 
 TEST(OtlpLogHeadersTest, TheHeaderListIsPercentDecoded) {
@@ -206,9 +201,9 @@ TEST_F(OtlpLogWriterTest, MessagesWaitForTheResourceThenArriveAsLogRecords) {
   ASSERT_GE(requests.size(), 1u);
   const auto& resourceLogs = requests[0]["resourceLogs"][0];
   const auto& resource = resourceLogs["resource"]["attributes"];
-  EXPECT_EQ((*findAttribute(resource, "service.instance.id"))["stringValue"], "edge-1");
-  EXPECT_EQ((*findAttribute(resource, "region"))["stringValue"], "us-east-1");
-  EXPECT_NE(findAttribute(resource, "moqx.boot_id"), nullptr);
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "service.instance.id")["stringValue"], "edge-1");
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "region")["stringValue"], "us-east-1");
+  EXPECT_FALSE(test::otlpAttribute(resource, "moqx.boot_id").isNull());
   EXPECT_EQ(resourceLogs["scopeLogs"][0]["scope"]["name"], "moqx.log");
   auto recs = records();
   ASSERT_EQ(recs.size(), 2u);
@@ -223,7 +218,7 @@ TEST_F(OtlpLogWriterTest, AFlushBeforeTheResourceSendsWithoutTheRelayId) {
   auto requests = collector_.requests();
   ASSERT_EQ(requests.size(), 1u);
   const auto& resource = requests[0]["resourceLogs"][0]["resource"]["attributes"];
-  EXPECT_EQ(findAttribute(resource, "service.instance.id"), nullptr);
+  EXPECT_TRUE(test::otlpAttribute(resource, "service.instance.id").isNull());
   EXPECT_EQ(records()[0]["body"]["stringValue"], "early");
 }
 
@@ -241,9 +236,10 @@ TEST_F(OtlpLogWriterTest, AFullQueueDiscardsAndAReportCountsTheDiscards) {
   uint64_t reported = 0;
   size_t delivered = 0;
   for (const auto& rec : recs) {
-    if (const auto* count = findAttribute(rec["attributes"], "moqx.dropped_messages")) {
+    if (auto count = test::otlpAttribute(rec["attributes"], "moqx.dropped_messages");
+        !count.isNull()) {
       EXPECT_EQ(rec["severityText"], "WARN");
-      reported += folly::to<uint64_t>((*count)["intValue"].asString());
+      reported += folly::to<uint64_t>(count["intValue"].asString());
     } else {
       ++delivered;
     }
@@ -265,7 +261,10 @@ TEST_F(OtlpLogWriterTest, ARefusedBatchIsCountedInTheNextReport) {
   ASSERT_EQ(requests.size(), 3u);
   const auto& report = requests[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
   ASSERT_EQ(report.size(), 1u);
-  EXPECT_EQ((*findAttribute(report[0]["attributes"], "moqx.dropped_messages"))["intValue"], "1");
+  EXPECT_EQ(
+      test::requireOtlpAttribute(report[0]["attributes"], "moqx.dropped_messages")["intValue"],
+      "1"
+  );
   const auto& last = requests[2]["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
   ASSERT_EQ(last.size(), 1u);
   EXPECT_EQ(last[0]["body"]["stringValue"], "accepted");
@@ -340,12 +339,12 @@ TEST_F(OtlpLogWriterTest, ALoggingConfigStringAddsAnOtlpHandler) {
   ASSERT_EQ(recs.size(), 1u);
   EXPECT_EQ(recs[0]["body"]["stringValue"], "through the config");
   EXPECT_EQ(
-      (*findAttribute(recs[0]["attributes"], "log.category"))["stringValue"],
+      test::requireOtlpAttribute(recs[0]["attributes"], "log.category")["stringValue"],
       "moqx_otlp_config"
   );
   auto requests = collector_.requests();
   const auto& resource = requests[0]["resourceLogs"][0]["resource"]["attributes"];
-  EXPECT_EQ((*findAttribute(resource, "service.instance.id"))["stringValue"], "edge-2");
+  EXPECT_EQ(test::requireOtlpAttribute(resource, "service.instance.id")["stringValue"], "edge-2");
 }
 
 TEST(FileLogHandlerTest, ALoggingConfigStringWritesToAFile) {
