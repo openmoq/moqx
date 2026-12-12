@@ -50,6 +50,7 @@ public:
 // The session fields that do not change after setup(), and how to read the session.
 struct AccessLogSessionSource {
   uint64_t sessionId{0};
+  std::string sessionUid;
   folly::SocketAddress peer;
   folly::SocketAddress local;
   // The upstream URL, on sessions the relay connected.

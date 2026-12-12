@@ -101,6 +101,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxTrackFilterTest.cpp
     MoqxNamespaceTooLargeTest.cpp
     MoqxRelayContextTest.cpp
+    SessionUidTest.cpp
     ConfigReloaderTest.cpp
   LIBS moqx_test_fixture moqx_config_loader moqx_test_main
 )

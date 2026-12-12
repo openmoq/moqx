@@ -94,6 +94,8 @@ struct AccessLogRelayInfo {
 struct AccessLogSessionInfo {
   // Unset on ADMIN records.
   std::optional<uint64_t> sessionId;
+  // The 16 hex digit ID that a server session sends in SESSION_UID. Linkable across systems.
+  std::string sessionUid;
   AccessLogOpenedBy openedBy{AccessLogOpenedBy::Peer};
   std::string service;
   std::string peer;
