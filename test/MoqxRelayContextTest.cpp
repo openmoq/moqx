@@ -671,9 +671,13 @@ TEST_F(MoqxRelayContextTest, DrainExecs_ReleasesLeftoverNamespaceRoutes) {
   const TrackNamespace ns({"live"});
   {
     folly::RequestContextScopeGuard guard;
-    attachParticipant(
-        SessionParticipant::makeParticipant(session, relay->getRelayExec(), nullptr, nullptr, nullptr)
-    );
+    attachParticipant(SessionParticipant::makeParticipant(
+        session,
+        relay->getRelayExec(),
+        nullptr,
+        nullptr,
+        nullptr
+    ));
     PublishNamespace pubNs;
     pubNs.trackNamespace = ns;
     pubNs.requestID = RequestID(2);
@@ -689,9 +693,10 @@ TEST_F(MoqxRelayContextTest, DrainExecs_ReleasesLeftoverNamespaceRoutes) {
     ASSERT_TRUE(result.hasValue());
   }
   auto routed = [&] {
-    return folly::via(relay->getRelayExec(), [&] {
-             return relay->findNamespacePublisher(ns).has_value();
-           }).get();
+    return folly::via(
+               relay->getRelayExec(),
+               [&] { return relay->findNamespacePublisher(ns).has_value(); }
+    ).get();
   };
   ASSERT_TRUE(routed());
 
