@@ -499,6 +499,7 @@ add_library(moqx_core STATIC
   src/logging/access/AccessLogSink.cpp
   src/logging/access/LineSink.cpp
   src/logging/access/OtlpSink.cpp
+  src/logging/otlp/OtlpLogExporter.cpp
   src/logging/access/FileTransport.cpp
   src/stats/AccessLogPrometheus.cpp
   src/reload/ConfigReloader.cpp
