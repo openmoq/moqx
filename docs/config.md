@@ -1114,6 +1114,29 @@ $latency_ms $bytes_in $bytes_out $error_class`, with the sink's prefix up to `$e
 |---|---|
 | `logging.access_log`, `access_log`, `admin.access_log` | Static — requires restart |
 
+### `logging.crash`
+
+Keeps what the fatal signal handler prints when the relay crashes, and logs it at the next
+start. See [Crash reports](logging.md#crash-reports).
+
+```yaml
+logging:
+  crash:
+    dir: /var/lib/moqx/crash   # required to enable; empty string disables
+    keep: 10                   # reported crash files to keep
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `dir` | `string` | — (disabled) | Directory for crash files, made at startup if it does not exist. Each run writes `<dir>/moqx-<boot_id>.crash`, created with mode `0600`. If empty, crash reports are off. |
+| `keep` | `uint32` | `10` | How many reported crash files (`moqx-<boot_id>.reported`) to keep, newest first. `0` deletes each one once it is logged. |
+
+#### Lifecycle
+
+| Field | Lifecycle |
+|---|---|
+| `dir`, `keep` | Static — requires restart |
+
 ---
 
 ## Admin Server

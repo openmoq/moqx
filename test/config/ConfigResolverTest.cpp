@@ -3510,5 +3510,48 @@ TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
   EXPECT_THAT(result.error(), HasSubstr("does not exist"));
 }
 
+ParsedConfig
+withCrash(std::optional<std::string> dir, std::optional<uint32_t> keep = std::nullopt) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedCrashConfig crash;
+  crash.dir = std::move(dir);
+  crash.keep = keep;
+  ParsedLoggingConfig logging;
+  logging.crash = std::move(crash);
+  cfg.logging = std::move(logging);
+  return cfg;
+}
+
+TEST(ResolveConfig, CrashReportsResolve) {
+  auto dir = std::filesystem::temp_directory_path().string();
+  auto result = resolveConfig(withCrash(dir));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  ASSERT_TRUE(result.value().config.logging->crash.has_value());
+  EXPECT_EQ(result.value().config.logging->crash->dir, dir);
+  EXPECT_EQ(result.value().config.logging->crash->keep, 10u);
+
+  result = resolveConfig(withCrash(dir, 0u));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.logging->crash->keep, 0u);
+
+  // A directory that does not exist yet is made at startup.
+  EXPECT_TRUE(resolveConfig(withCrash("/nonexistent-moqx-dir/crash")).hasValue());
+}
+
+TEST(ResolveConfig, CrashReportsAreOffWithoutADirectory) {
+  for (auto dir : {std::optional<std::string>(), std::optional<std::string>("")}) {
+    auto result = resolveConfig(withCrash(dir, 5u));
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_FALSE(result.value().config.logging->crash.has_value());
+  }
+}
+
+TEST(ResolveConfig, CrashReportsRejectAFileAsTheDirectory) {
+  test::TempFile file("x", ".txt");
+  auto result = resolveConfig(withCrash(file.path()));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("logging.crash.dir must be a directory"));
+}
+
 } // namespace
 } // namespace openmoq::moqx::config

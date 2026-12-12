@@ -2071,6 +2071,14 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     if (const auto* access = accessLogSection(&logging)) {
       validateAccessLog(*access, config.relay_id.value().has_value(), errors, warnings);
     }
+    if (const auto& crash = logging.crash.value()) {
+      const auto dir = crash->dir.value().value_or("");
+      std::error_code ec;
+      if (!dir.empty() && std::filesystem::exists(dir, ec) &&
+          !std::filesystem::is_directory(dir, ec)) {
+        errors.push_back("logging.crash.dir must be a directory: '" + dir + "'");
+      }
+    }
   }
   const ParsedLoggingConfig* loggingSection =
       config.logging.value() ? &*config.logging.value() : nullptr;
@@ -2261,6 +2269,14 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       resolved.qlog = std::move(qlogConfig);
     }
     resolved.access = resolveAccessLog(accessLogSection(&parsedLogging), accessLogDefaults);
+    if (const auto& crash = parsedLogging.crash.value()) {
+      if (auto dir = crash->dir.value().value_or(""); !dir.empty()) {
+        resolved.crash = CrashConfig{
+            .dir = std::move(dir),
+            .keep = crash->keep.value().value_or(CrashConfig{}.keep),
+        };
+      }
+    }
     loggingConfig = std::move(resolved);
   }
 

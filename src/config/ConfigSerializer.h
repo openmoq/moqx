@@ -377,6 +377,14 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
   } else {
     s.nullField("access_log");
   }
+  if (l.crash) {
+    s.beginObject("crash");
+    s.stringField("dir", l.crash->dir);
+    s.uintField("keep", l.crash->keep);
+    s.endObject();
+  } else {
+    s.nullField("crash");
+  }
   s.endObject();
 }
 

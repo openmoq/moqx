@@ -158,6 +158,10 @@ logging:                    # Logging configuration (optional)
   #         timeout_ms: 5000   # Time limit for one POST
   #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
 
+  # crash:                  # Crash reports, logged at the next start; see docs/logging.md#crash-reports
+  #   dir: "/tmp/moqx-crash"  # Directory for crash files (empty or absent = off)
+  #   keep: 10               # Reported crash files to keep
+
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 
 # Define cluster or fabric, not both. The one you define is the one the relay uses;

@@ -100,7 +100,7 @@ static_assert(
 );
 static_assert(rfl::num_fields<AdminConfig> == 6, "AdminConfig changed — update serializeConfig()");
 static_assert(
-    rfl::num_fields<LoggingConfig> == 3,
+    rfl::num_fields<LoggingConfig> == 4,
     "LoggingConfig changed — update serializeLogging()"
 );
 static_assert(
@@ -120,6 +120,7 @@ static_assert(
     "AccessLogSinkSelectionConfig changed — update serializeAccessLogService()"
 );
 static_assert(rfl::num_fields<MLogConfig> == 2, "MLogConfig changed — update serializeLogging()");
+static_assert(rfl::num_fields<CrashConfig> == 2, "CrashConfig changed — update serializeLogging()");
 static_assert(rfl::num_fields<QLogConfig> == 2, "QLogConfig changed — update serializeLogging()");
 
 // Sink that records every emitted scalar leaf as a flat path -> value map, so
@@ -367,6 +368,19 @@ TEST(ConfigSerializerTest, SerializesUpstreamsList) {
   EXPECT_FALSE(sink.scalars.contains("services.default.upstream.url"));
   EXPECT_EQ(sink.scalars["services.default.upstreams.*.url"], "moqt://a:4433/");
   EXPECT_EQ(sink.scalars["services.default.upstreams.*.relay_cost"], "0");
+}
+
+TEST(ConfigSerializerTest, SerializesCrashReports) {
+  Config cfg = makeFullConfig();
+  RecordingSink off;
+  serializeConfig(cfg, off);
+  EXPECT_EQ(off.scalars["logging.crash"], "null");
+
+  cfg.logging->crash = CrashConfig{.dir = "/var/lib/moqx/crash", .keep = 3};
+  RecordingSink on;
+  serializeConfig(cfg, on);
+  EXPECT_EQ(on.scalars["logging.crash.dir"], "/var/lib/moqx/crash");
+  EXPECT_EQ(on.scalars["logging.crash.keep"], "3");
 }
 
 TEST(ConfigSerializerTest, StatelessResetSecretShowsOnlyThePath) {

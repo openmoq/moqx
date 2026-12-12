@@ -226,6 +226,28 @@ curl -X DELETE localhost:8000/qlog/capture                              # disarm
 
 Open the files in [qvis](https://qvis.quictools.info/); it parses them in the browser.
 
+## Crash reports
+
+When the relay dies of a fatal signal (`SIGSEGV`, `SIGABRT` from a failed `XCHECK` or
+`XLOG(FATAL)`, `SIGBUS`, `SIGILL`, `SIGFPE`), folly's fatal signal handler prints a banner and a
+symbolized stack trace to stderr. With [`logging.crash.dir`](config.md#loggingcrash) set, the
+relay also copies those bytes to `<dir>/moqx-<boot_id>.crash`. The copy is made in the signal
+handler with plain `write()` calls, so it works when the process is in a bad state, and it ends
+where the stderr output ends.
+
+At the next start, after loading the config, the relay logs each non-empty crash file left by an
+earlier run as one `CRITICAL` message, then renames it to `moqx-<boot_id>.reported`. The
+message's first line is fixed:
+
+```
+crash report for boot_id <boot_id of the crashed run>: Signal 11 (SIGSEGV) (0x0) received by PID …
+```
+
+The dump follows, cut at 64 KiB with a `[truncated: …]` line. The message goes to the log
+handlers like any other line. The relay keeps the newest `logging.crash.keep` reported files and deletes the rest.
+It deletes empty crash files left by runs that ended without a crash but did not remove their
+file, such as one stopped by the shutdown watchdog. A clean shutdown removes its own empty file.
+
 ## Troubleshooting
 
 **Set `--logging=foo=DBG4`, see no extra output.** Category doesn't exist by that exact name. Run `--logging=DBG0` briefly to see what folly emits; you probably want `moxygen.foo` or `moqx.foo`.
