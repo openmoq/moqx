@@ -60,6 +60,9 @@ services:                  # required; at least one
 
 admin:                     # optional; omit to disable the admin server
   { ... }
+
+drain:                     # optional; see Draining
+  { ... }
 ```
 
 **Duplicate keys** in any YAML mapping (two map-form listeners or two services
@@ -1156,6 +1159,8 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
 | `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
+| `POST` | `/drain` | Moves clients off one service or all of them. See [Draining](#draining). |
+| `GET` | `/drain` | Drain status of every service. See [Drain endpoint](#drain-endpoint). |
 | `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node and peer sessions also returned by `/fabric`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
 | `POST` | `/config/reload` | Re-reads the `--config` file, reloads listener certificates and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored, a new service failed to start or a certificate was rejected (check `errors`, `ignored` and `certificates`). The `200` body also has `certificates` when a listener started with TLS; see [Certificate reload](#certificate-reload). `400` with the same body, without `certificates`, when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
 | `GET` | `/fabric` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node and each peer session. |
@@ -1166,9 +1171,96 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 
 Request bodies, status codes, and curl examples for the moq-fabric routes are in [moq-fabric.md](moq-fabric.md#admin-api). A `/fabric` POST while the method is `cluster` answers `409`.
 
-The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever
-file is at the configured path, so bind the admin listener to loopback or a management network
-only.
+The admin endpoints are unauthenticated. `POST /config/reload` makes the relay act on whatever file
+is at the configured path, and `POST /drain` can take a service down and send its clients to any
+address. Bind the admin listener to loopback or a management network only.
+
+---
+
+## Draining
+
+A drain moves clients off the relay before it stops, or off one of its services. Draining one
+service does not affect the others, even on the same listener. A drained service stays drained until
+the relay restarts.
+
+| Trigger | Drains | Afterwards |
+|---|---|---|
+| `SIGTERM` or `SIGINT` | Every service | The relay exits once every service has drained. A second signal stops it at once. |
+| [`POST /drain`](#drain-endpoint) | One service, or all of them | The relay keeps running, so a controller can watch the drain finish before it sends `SIGTERM`. |
+
+```yaml
+drain:
+  timeout_ms: 5000
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `drain.timeout_ms` | `5000` | How long open sessions may stay, at most `86400000` (1 day). `0` makes a signal stop the relay at once, without GOAWAY, and makes `timeout_ms` required in `POST /drain`. |
+
+The field is static: a change requires a restart. A signal drains without a destination; only
+[`POST /drain`](#drain-endpoint) can name one. A service that is already draining to a destination
+when the signal arrives keeps sending new clients there until the relay stops.
+
+### What clients see
+
+| | With a destination | Without a destination |
+|---|---|---|
+| Session open when the drain starts | GOAWAY with the new URI | GOAWAY without a URI, so the client reconnects to the URI it used |
+| New session | SETUP completes, then GOAWAY with the new URI. No request is served. | Closed with `NO_ERROR` at SETUP. No GOAWAY. |
+
+- **Open sessions:** accepted subscriptions, publications and fetches continue. The session closes
+  when the last one ends. A session that has none, for example a publisher that has only announced a
+  namespace, closes as soon as the GOAWAY is delivered.
+- **New requests on an open session** get `GOING_AWAY`, or `INTERNAL_ERROR` on draft 16, which has
+  no such code.
+- **Deadline:** a session that still has open requests after `timeout_ms` is closed with
+  `GOAWAY_TIMEOUT`. One that is only waiting for the client to acknowledge the GOAWAY is closed with
+  `NO_ERROR`. On draft 18 and later the GOAWAY carries a timeout: the time left on the drain for a
+  session that was open, or 2 s for a new session that is redirected.
+- **`picoquic` listeners:** the relay cannot tell when a client has received data on this stack, so a
+  session without open requests usually closes before its GOAWAY arrives. New clients are then
+  refused rather than redirected. Open subscribers do get the GOAWAY.
+- **Relay links:** a moqx relay that dialed this one gets the GOAWAY too, but only logs it. It
+  redials the same URI after the session closes. The links that this relay dialed stay up while its
+  clients drain.
+
+### Drain endpoint
+
+```sh
+curl -X POST http://localhost:8080/drain -d '{"service": "live", "timeout_ms": 30000, "destination": "moqt://relay-b.example.com:4433"}'
+curl -X POST http://localhost:8080/drain
+curl http://localhost:8080/drain
+```
+
+| Field | Description |
+|---|---|
+| `service` | The service to drain. Without it every service drains, and a [reload](#reloading) cannot add services after that. |
+| `timeout_ms` | Overrides `drain.timeout_ms`, from 1 to `86400000`. |
+| `destination` | Where to send clients: a `moqt://` URI without userinfo or a fragment, sent as it is. Clients add their own credentials. Without it, open sessions get a GOAWAY without a URI and new sessions are refused. |
+
+`POST` returns the status of the services it selected, once they accept no new sessions. `GET`
+returns the status of every service:
+
+```json
+{"services": {"chat": {"state": "accepting"}, "live": {"state": "draining", "sessions": 12, "remaining_ms": 18400, "forced": 0}}}
+```
+
+| Field | Description |
+|---|---|
+| `state` | `accepting`, `draining`, or `drained` once `sessions` reaches 0. |
+| `sessions` | How many of the sessions that were open when the drain started are still open. |
+| `remaining_ms` | Time until the deadline. |
+| `forced` | Sessions closed by the deadline, with either code. |
+
+Repeating a request changes nothing and returns the current status. After `SIGTERM` during a drain,
+draining ends within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a later
+deadline. [Teardown](#stop-timeout) follows and closes any session still open. An invalid body gets
+`400`, and an unknown service `404`.
+
+### Stop timeout
+
+After the drain, teardown can take up to 10 s before the relay forces its exit. Set the stop timeout
+of the process supervisor (for example `docker stop -t`) to at least `drain.timeout_ms` plus 11 s.
 
 ---
 

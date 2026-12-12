@@ -3510,5 +3510,35 @@ TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
   EXPECT_THAT(result.error(), HasSubstr("does not exist"));
 }
 
+ParsedConfig withDrainTimeout(std::optional<uint64_t> timeoutMs) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedDrainConfig drain;
+  drain.timeout_ms = timeoutMs;
+  cfg.drain = std::optional<ParsedDrainConfig>{std::move(drain)};
+  return cfg;
+}
+
+TEST(ResolveConfig, DrainDefaults) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(5000));
+}
+
+TEST(ResolveConfig, DrainExplicit) {
+  auto result = resolveConfig(withDrainTimeout(0));
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(0));
+}
+
+TEST(ResolveConfig, DrainTimeoutBound) {
+  EXPECT_TRUE(resolveConfig(withDrainTimeout(DrainConfig::kMaxTimeoutMs)).hasValue());
+  // The second value is how the YAML reader delivers -1.
+  for (uint64_t ms : {DrainConfig::kMaxTimeoutMs + 1, static_cast<uint64_t>(-1)}) {
+    auto result = resolveConfig(withDrainTimeout(ms));
+    ASSERT_TRUE(result.hasError()) << ms;
+    EXPECT_THAT(result.error(), HasSubstr("drain.timeout_ms"));
+  }
+}
+
 } // namespace
 } // namespace openmoq::moqx::config

@@ -11,6 +11,7 @@
 #include "admin/CachePurgeHandler.h"
 #include "admin/ConfigHandler.h"
 #include "admin/ConnectionLogsHandler.h"
+#include "admin/DrainHandler.h"
 #include "admin/FabricHandler.h"
 #include "admin/MetricsHandler.h"
 #include "admin/QLogCaptureHandler.h"
@@ -31,7 +32,9 @@
 #include <csignal>
 
 #include <chrono>
+#include <functional>
 #include <thread>
+#include <utility>
 
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
@@ -84,6 +87,9 @@ public:
     registerSignalHandler(SIGUSR1);
   }
 
+  // Runs on the first SIGTERM or SIGINT, in place of stopping the loop. The second one stops it.
+  void setDrainCallback(std::function<void()> drain) { drain_ = std::move(drain); }
+
   void signalReceived(int signum) noexcept override {
     if (signum == SIGHUP) {
       if (!reloader_) {
@@ -98,10 +104,19 @@ public:
       XLOG(INFO) << "Received SIGUSR1, reopening the access log";
       return;
     }
-    XLOG(INFO) << "Received signal " << signum << ", shutting down";
     if (reloader_) {
       reloader_->beginShutdown();
     }
+    if (auto drain = std::exchange(drain_, nullptr)) {
+      XLOG(INFO) << "Received signal " << signum << ", draining (send again to stop now)";
+      try {
+        drain();
+        return;
+      } catch (const std::exception& ex) {
+        XLOG(ERR) << "Drain failed to start: " << ex.what();
+      }
+    }
+    XLOG(INFO) << "Received signal " << signum << ", shutting down";
     getEventBase()->terminateLoopSoon();
   }
 
@@ -110,6 +125,7 @@ public:
 private:
   std::shared_ptr<logging::MoqxAccessLog> accessLog_;
   reload::ConfigReloader* reloader_{nullptr};
+  std::function<void()> drain_;
 };
 
 } // namespace
@@ -288,6 +304,8 @@ int main(int argc, char* argv[]) {
   admin::registerMetricsRoute(adminServer, statsRegistry);
   admin::registerCachePurgeRoute(adminServer, context);
   admin::registerStateRoute(adminServer, context);
+  const DrainRequest drainDefaults{.timeout = config.drain.timeout, .policy = nullptr};
+  admin::registerDrainRoutes(adminServer, context, &evb, drainDefaults);
   admin::TrackMetricsLimits trackLimits;
   if (config.admin) {
     trackLimits = {
@@ -346,6 +364,26 @@ int main(int argc, char* argv[]) {
     XLOG(INFO) << "Admin server listening on " << config.admin->address.describe();
   }
 
+  // === 8a. Drain on the first signal ===
+  if (drainDefaults.timeout.count() > 0) {
+    signalHandler.setDrainCallback([&] {
+      folly::coro::co_withExecutor(&evb, context->drainForShutdown(drainDefaults))
+          .start()
+          // Ends the loop even if an I/O thread cannot finish its part, or an earlier drain has a
+          // later deadline.
+          .within(drainDefaults.timeout + std::chrono::seconds(1))
+          .via(&evb)
+          .thenTry([&evb](folly::Try<folly::Unit> drained) {
+            if (drained.hasException()) {
+              XLOG(WARNING) << "Drain did not finish by its deadline, shutting down";
+            } else {
+              XLOG(INFO) << "Drain complete";
+            }
+            evb.terminateLoopSoon();
+          });
+    });
+  }
+
   if (exitCode == 0) {
     evb.loopForever();
   }
@@ -378,8 +416,7 @@ int main(int argc, char* argv[]) {
   // TODO: close listeners
 
   // === 10. Drain in-flight requests ===
-  // TODO: wait with timeout for active work to finish
-  // Timeout on drain -- don't wait forever for graceful shutdown
+  // Done before the loop exits: see 8a.
 
   // === 11. Shut down dependencies ===
   // TODO: TBD

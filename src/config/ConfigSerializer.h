@@ -547,6 +547,10 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.nullField("logging");
   }
 
+  s.beginObject("drain");
+  s.intField("timeout_ms", cfg.drain.timeout.count());
+  s.endObject();
+
   s.endObject();
 }
 

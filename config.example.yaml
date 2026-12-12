@@ -158,6 +158,9 @@ logging:                    # Logging configuration (optional)
   #         timeout_ms: 5000   # Time limit for one POST
   #         fields: [session, req, ftn, status, bytes]  # Default: every variable that applies
 
+# drain:                      # Moving clients elsewhere on SIGTERM, SIGINT or POST /drain (optional)
+#   timeout_ms: 5000          # How long open sessions may stay after GOAWAY (max 86400000; 0 = a signal stops the relay at once)
+
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 
 # Define cluster or fabric, not both. The one you define is the one the relay uses;

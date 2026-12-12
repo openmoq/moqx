@@ -29,11 +29,34 @@
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/logging/xlog.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 using namespace moxygen;
 
 namespace openmoq::moqx {
+
+namespace {
+
+ServiceDrain& drainOf(const MoqxRelayContext::ServiceEntry& entry) {
+  return *entry.relay->drain();
+}
+
+// Sorted by name.
+folly::coro::Task<std::vector<MoqxRelayContext::DrainStatus>>
+statusOf(std::vector<MoqxRelayContext::ServiceEntry*> services) {
+  std::vector<MoqxRelayContext::DrainStatus> out;
+  out.reserve(services.size());
+  for (const auto* entry : services) {
+    auto read = drainOf(*entry).status();
+    auto status = co_await std::move(read);
+    out.push_back({entry->name, status});
+  }
+  std::ranges::sort(out, {}, &MoqxRelayContext::DrainStatus::service);
+  co_return out;
+}
+
+} // namespace
 
 MoqxRelayContext::MoqxRelayContext(
     const folly::F14FastMap<std::string, config::ServiceConfig>& services,
@@ -107,6 +130,14 @@ MoqxRelayContext::addServicesAsync(folly::F14FastMap<std::string, config::Servic
   XCHECK(workerEvb_) << "initUpstreams must run first";
   XCHECK(!ioEvbs_.empty()) << "installServiceViews must run first";
 
+  if (relayDrain_) {
+    AddResult refused;
+    for (const auto& [name, config] : newServices) {
+      refused.errors.push_back({name, "the relay is draining"});
+    }
+    co_return refused;
+  }
+
   // Stage every service in parallel (they only interleave while binding track stats). A service
   // that fails is dropped without affecting the others.
   std::vector<std::string> names;
@@ -148,14 +179,24 @@ MoqxRelayContext::addServicesAsync(folly::F14FastMap<std::string, config::Servic
   // sees all of it or none of it. Admin can list these services before the I/O threads route
   // to them, since the views are installed below.
   std::vector<std::string> addedServices;
+  std::vector<ServiceEntry*> addedEntries;
   addedServices.reserve(staged.size());
+  addedEntries.reserve(staged.size());
   {
     auto table = services_.wlock();
     for (auto& entry : staged) {
       addedServices.push_back(entry->name);
+      addedEntries.push_back(entry.get());
       auto name = entry->name;
       table->emplace(std::move(name), std::move(entry));
     }
+  }
+
+  // The whole relay may have started draining while the services were staged. Before the views,
+  // so that no session is served.
+  if (relayDrain_) {
+    auto begun = beginDrain(std::move(addedEntries), *relayDrain_);
+    co_await std::move(begun);
   }
 
   // Install new views on every I/O thread, making the services routable.
@@ -217,6 +258,7 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
     relay->setReciprocalPeerHandler(moqt->reciprocalMoqtPeerHandler());
     peering = std::move(moqt);
   }
+  relay->setDrain(std::make_shared<ServiceDrain>(name));
   return std::make_unique<ServiceEntry>(
       name,
       svc,
@@ -302,6 +344,54 @@ void MoqxRelayContext::drainExecs(
       ).get();
     }
   }
+}
+
+folly::coro::Task<void>
+MoqxRelayContext::beginDrain(std::vector<ServiceEntry*> services, DrainRequest request) {
+  for (auto* entry : services) {
+    auto begun = drainOf(*entry).begin(ioEvbs_, request);
+    co_await std::move(begun);
+  }
+}
+
+folly::coro::Task<std::optional<std::vector<MoqxRelayContext::DrainStatus>>>
+MoqxRelayContext::drain(std::string serviceName, DrainRequest request) {
+  auto selected = entries();
+  if (serviceName.empty()) {
+    relayDrain_ = request;
+  } else {
+    std::erase_if(selected, [&](const auto* entry) { return entry->name != serviceName; });
+    if (selected.empty()) {
+      co_return std::nullopt;
+    }
+  }
+  auto begun = beginDrain(selected, std::move(request));
+  co_await std::move(begun);
+  auto read = statusOf(std::move(selected));
+  co_return co_await std::move(read);
+}
+
+folly::coro::Task<void> MoqxRelayContext::drainForShutdown(DrainRequest request) {
+  relayDrain_ = request;
+  auto all = entries();
+  auto begun = beginDrain(all, std::move(request));
+  co_await std::move(begun);
+  std::vector<folly::SemiFuture<folly::Unit>> drained;
+  drained.reserve(all.size());
+  for (auto* entry : all) {
+    drained.push_back(drainOf(*entry).drained());
+  }
+  auto collected = folly::collectAll(std::move(drained));
+  const auto results = co_await std::move(collected);
+  // An I/O thread that exits first breaks its promise, and that is not a completed drain.
+  for (const auto& result : results) {
+    result.throwUnlessValue();
+  }
+}
+
+folly::coro::Task<std::vector<MoqxRelayContext::DrainStatus>>
+MoqxRelayContext::drainStatus() const {
+  return statusOf(entries());
 }
 
 folly::coro::Task<folly::Expected<size_t, MoqxRelayContext::PurgeError>>
@@ -462,6 +552,10 @@ void MoqxRelayContext::onSessionEnd(std::shared_ptr<MoQSession> session) {
   XDCHECK(onExecutor(session->getExecutor())) << "teardown off the session's executor";
   // The relay chosen at SETUP, not a fresh match: a service added since may match now.
   if (auto relay = MoqxRelaySession::takeRelay(*session)) {
+    // Only a MoqxRelaySession has a relay.
+    if (auto* drain = relay->drain()) {
+      drain->onSessionEnd(static_cast<MoqxRelaySession&>(*session));
+    }
     runOnExec(relay->getRelayExec(), [relay, sessionId = session->sessionId()] {
       relay->onSessionEnd(sessionId);
     });
@@ -541,6 +635,13 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     }
     return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
   }
+  // After authentication, so that only an authorized client learns the destination.
+  auto accepted = std::dynamic_pointer_cast<MoqxRelaySession>(session);
+  const auto admission = accepted ? drainOf(entry).admit(accepted) : ServiceDrain::Admission::Serve;
+  if (admission == ServiceDrain::Admission::Refuse) {
+    XLOG(DBG1) << "Refusing a session: service '" << entry.name << "' is draining";
+    return folly::makeUnexpected(SessionCloseErrorCode::NO_ERROR);
+  }
   // Wrap the relay's handlers in auth filters when grants are present (auth on);
   // a null grants pointer means auth is disabled, so install the relay directly.
   std::shared_ptr<Publisher> pub = entry.relay->createPublisherFilter();
@@ -580,7 +681,8 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   session->setMoqSettings(settings);
   XDCHECK(onExecutor(session->getExecutor())) << "SETUP off the session's executor";
   // Last step before success, so a failed SETUP never records a service.
-  if (auto* accepted = dynamic_cast<MoqxRelaySession*>(session.get())) {
+  // A redirected session is not served, so it has no service to record.
+  if (accepted && admission == ServiceDrain::Admission::Serve) {
     accepted->bindRelay(entry.relay);
   }
   return folly::unit;

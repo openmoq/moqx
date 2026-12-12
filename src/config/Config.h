@@ -396,6 +396,12 @@ struct LoggingConfig {
   bool operator==(const LoggingConfig&) const = default;
 };
 
+struct DrainConfig {
+  static constexpr uint64_t kMaxTimeoutMs = 24 * 60 * 60 * 1000; // 1 day
+  std::chrono::milliseconds timeout{5000}; // 0: a signal stops the relay without a drain
+  bool operator==(const DrainConfig&) const = default;
+};
+
 struct Config {
   std::vector<ListenerConfig> listeners;
   folly::F14FastMap<std::string, ServiceConfig> services;
@@ -408,6 +414,7 @@ struct Config {
   std::optional<LoggingConfig> logging;
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
   std::optional<FabricConfig> fabric;   // set when the fabric block selects moq-fabric
+  DrainConfig drain;
 };
 
 } // namespace openmoq::moqx::config

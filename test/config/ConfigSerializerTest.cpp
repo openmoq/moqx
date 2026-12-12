@@ -23,7 +23,7 @@
 namespace {
 using namespace openmoq::moqx::config;
 
-static_assert(rfl::num_fields<Config> == 11, "Config changed — update serializeConfig()");
+static_assert(rfl::num_fields<Config> == 12, "Config changed — update serializeConfig()");
 static_assert(
     rfl::num_fields<ClusterConfig> == 1,
     "ClusterConfig changed — update serializeConfig()"
@@ -121,6 +121,7 @@ static_assert(
 );
 static_assert(rfl::num_fields<MLogConfig> == 2, "MLogConfig changed — update serializeLogging()");
 static_assert(rfl::num_fields<QLogConfig> == 2, "QLogConfig changed — update serializeLogging()");
+static_assert(rfl::num_fields<DrainConfig> == 1, "DrainConfig changed — update serializeConfig()");
 
 // Sink that records every emitted scalar leaf as a flat path -> value map, so
 // tests can assert on both structure (paths visited) and values.
