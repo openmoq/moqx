@@ -223,6 +223,16 @@ void planNewServices(
       continue;
     }
 
+    // Fabric runs until a restart, even when the file removes it.
+    if (plan.effective.fabric && (svc.upstream || !svc.upstreams.empty())) {
+      plan.ignored.push_back(
+          {path + ".upstream",
+           "fabric is running and cannot be combined with an upstream; "
+           "restart required"}
+      );
+      continue;
+    }
+
     // plan.effective holds the running services plus the ones added so far.
     bool conflicted = false;
     for (const auto& other : sortedServiceNames(plan.effective.services)) {

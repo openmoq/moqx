@@ -399,6 +399,27 @@ TEST(PlanReload, NewServiceInAnUnusedScopeIsAdded) {
   EXPECT_THAT(plan.addedServices, ElementsAre("new"));
 }
 
+TEST(PlanReload, NewUpstreamServiceIsIgnoredWhileFabricRuns) {
+  auto current = fabricConfig({{"svc", scopedService("a.test", 1)}});
+  auto withUpstream = makeService({"public"}, "b.test");
+  withUpstream.upstream = UpstreamConfig{.url = "moqt://upstream.test:4433"};
+  auto withUpstreams = makeService({"public"}, "c.test");
+  withUpstreams.upstreams = {UpstreamConfig{.url = "moqt://upstream.test:4433"}};
+  auto candidate = makeConfig(
+      {"public"},
+      {{"svc", scopedService("a.test", 1)},
+       {"up", std::move(withUpstream)},
+       {"ups", std::move(withUpstreams)},
+       {"local", makeService({"public"}, "d.test")}}
+  );
+  candidate.cluster.reset();
+
+  auto plan = planReload(makeCandidate(std::move(current)), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(paths(plan), ElementsAre("fabric", "services.up.upstream", "services.ups.upstream"));
+  EXPECT_THAT(plan.addedServices, ElementsAre("local"));
+}
+
 TEST(PlanReload, SharedScopeWithoutFabricIsNotAConflict) {
   auto current = makeConfig({"public"}, {{"svc", scopedService("a.test", 1)}});
   auto candidate = current;
