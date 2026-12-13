@@ -1,0 +1,6 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "moqx",
+  "description": "C++ relay server for Media over QUIC Transport (MoQT), over QUIC and WebTransport",
+  "excludeFolders": ["design", "docs/ref", "deps", "changelog.d"]
+}
