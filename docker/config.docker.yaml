@@ -19,6 +19,7 @@ listener_defaults:
     max_server_recv_packets_per_loop: ${MOQX_RECV_PKTS}
     udp_socket_buffer_bytes: ${MOQX_UDP_BUFFER}
     ignore_path_mtu: ${MOQX_IGNORE_PATH_MTU}
+    batch_writes_across_connections: ${MOQX_BATCH_WRITES}
     bbr:
       probe_rtt_disabled_if_app_limited: ${MOQX_BBR_SKIP_PROBE_RTT}
 

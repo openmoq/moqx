@@ -195,6 +195,7 @@ listeners use them; picoquic listeners ignore the block.
 | `num_gro_buffers` | 1 | UDP GRO receive buffers; 1 = off, up to 64. |
 | `ignore_path_mtu` | `false` | Send full-size packets without path MTU discovery. Only for networks with a known MTU. |
 | `adaptive_loss_time_threshold` | `false` | After a spurious loss, raise the loss time threshold past that packet's lateness. Helps on paths with delay jitter. |
+| `batch_writes_across_connections` | `false` | Send the GSO batches of a worker thread's connections together, up to eight per `sendmmsg`. Packets can leave up to one event-loop pass late. Linux only; ignored with `enable_gso: false`. |
 | `max_cwnd_in_mss` | 860000 | Congestion window cap, in MSS. |
 | `pacing_enabled` | `true` | Required for `bbr`, `bbr2`, `bbr2modular` and `bbr3`. |
 
