@@ -41,14 +41,16 @@ ENDPOINT=/moq-relay
 GCOV_DUMP="${GCOV_DUMP:-gcov-dump}"
 
 # Columns: name, quic stack, transport, duration and subscriber percent, first/
-# other object bytes, objects per group. Object sizes are the perf profiles'
-# 1mbps and 4mbps; the 4mbps runs take a quarter of the subscribers so both
-# carry ~200 Mbps, which the instrumented relay serves without timeouts.
+# other object bytes, objects per group, and batch_writes_across_connections.
+# Object sizes are the perf profiles' 1mbps and 4mbps; the 4mbps runs take a
+# quarter of the subscribers so both carry ~200 Mbps, which the instrumented
+# relay serves without timeouts. mvfst-quic runs with batch writes off and on.
 SCENARIOS=(
-  "mvfst-quic     mvfst     quic          100  100  26516   3788   60"
-  "mvfst-wt       mvfst     webtransport  50   25   106064  26516  60"
-  "picoquic-quic  picoquic  quic          100  100  26516   3788   60"
-  "picoquic-wt    picoquic  webtransport  50   25   106064  26516  60"
+  "mvfst-quic        mvfst     quic          100  100  26516   3788   60  false"
+  "mvfst-quic-batch  mvfst     quic          100  100  26516   3788   60  true"
+  "mvfst-wt          mvfst     webtransport  50   25   106064  26516  60  false"
+  "picoquic-quic     picoquic  quic          100  100  26516   3788   60  false"
+  "picoquic-wt       picoquic  webtransport  50   25   106064  26516  60  false"
 )
 
 # One translation unit per layer whose counters prove its hot path ran.
@@ -146,7 +148,7 @@ stop_relay() {
 }
 
 run_scenario() {
-  local name=$1 stack=$2 transport=$3 dur_pct=$4 subs_pct=$5 first=$6 other=$7 per_group=$8
+  local name=$1 stack=$2 transport=$3 dur_pct=$4 subs_pct=$5 first=$6 other=$7 per_group=$8 batch=$9
   local dur=$(( DURATION * dur_pct / 100 )) subs=$(( SUBSCRIBERS * subs_pct / 100 ))
   (( dur >= 10 )) || dur=10
   (( subs >= 1 )) || subs=1
@@ -154,18 +156,20 @@ run_scenario() {
   (( ramp >= 1 )) || ramp=1
   local dir="$WORK_DIR/$name"
   mkdir -p "$dir"
-  log "scenario $name: $stack/$transport subscribers=$subs ramp=$ramp/s duration=${dur}s objects=${first}/${other} x ${per_group}"
+  log "scenario $name: $stack/$transport subscribers=$subs ramp=$ramp/s duration=${dur}s objects=${first}/${other} x ${per_group} batch_writes=$batch"
 
   local cc=bbr2 tls=(--insecure) tflag=--transport=quic
   [[ "$stack" == picoquic ]] && cc=bbr tls=(--cert "$CERT" --key "$KEY")
   [[ "$transport" == webtransport ]] && tflag=--transport=h3wt
+  local batch_flag=()
+  [[ "$batch" == true ]] && batch_flag=(--batch-writes)
 
   MOQX_RELAY_ID="pgo-train" MOQX_RESOLVED_CONFIG="$dir/relay.yaml" \
     "$REPO/scripts/moqx-run.sh" --env /dev/null \
       --bin "$RELAY" --config "$REPO/scripts/perf/config.bench.yaml" \
       --bind 127.0.0.1 --port "$PORT" --admin-port "$ADMIN_PORT" --endpoint "$ENDPOINT" \
       --threads "$IO_THREADS" --jemalloc --local-forwarders --relay-thread --cache --ignore-path-mtu \
-      --quic-stack "$stack" --cc "$cc" "${tls[@]}" \
+      --quic-stack "$stack" --cc "$cc" "${tls[@]}" "${batch_flag[@]}" \
       >"$dir/relay.log" 2>&1 &
   RELAY_PID=$!     # moqx-run execs moqx
   wait_until 30 relay_ready || die "relay not ready (see $dir/relay.log)"
