@@ -20,8 +20,9 @@ set(MOXYGEN_REV "c67b7942616dfe77bda08b3892a5604c4f73895b")
 set(CATAPULT_REPOSITORY "Quicr/catapult")
 set(CATAPULT_REV "dd2066d316c920f94a91afe1b3ce930df1a9a4c6")
 
+set(MOQ_FABRIC_REPOSITORY "quicr/moq-fabric")
+set(MOQ_FABRIC_REV "267ad2a3cec61f2b824010138f8aedf2a22f2382")
+
 # Release tags, not shas — these projects publish stable tagged releases.
 set(YAMLCPP_VERSION "yaml-cpp-0.9.0")
 set(REFLECTCPP_VERSION "v0.27.1")
-set(MOQ_FABRIC_REPOSITORY "quicr/moq-fabric")
-set(MOQ_FABRIC_REV "v0.2.0")
