@@ -2125,6 +2125,22 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     }
   }
 
+  // === Validate drain ===
+  DrainConfig drainConfig;
+  if (const auto& parsedDrain = config.drain.value()) {
+    if (auto ms = parsedDrain->timeout_ms.value()) {
+      // The YAML reader wraps a negative into a huge uint64_t; the bound rejects it.
+      if (*ms > DrainConfig::kMaxTimeoutMs) {
+        errors.push_back(
+            "drain.timeout_ms must be <= " + std::to_string(DrainConfig::kMaxTimeoutMs) +
+            " (0 = no drain on a signal)"
+        );
+      } else {
+        drainConfig.timeout = std::chrono::milliseconds(*ms);
+      }
+    }
+  }
+
   validatePeeringSelection(config, errors, warnings);
 
   if (!errors.empty()) {
@@ -2310,6 +2326,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .logging = std::move(loggingConfig),
               .cluster = cluster,
               .fabric = std::move(fabric),
+              .drain = std::move(drainConfig),
           },
       .warnings = std::move(warnings),
       .relayIdGenerated = relayIdGenerated,

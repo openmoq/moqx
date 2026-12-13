@@ -44,7 +44,7 @@ void diffGlobals(
   const Config& candidateConfig = candidate.config;
   // A new Config field fails to compile here: decide whether reload can apply it, then compare
   // it below. Services are diffed separately.
-  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric] =
+  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric, drain] =
       currentResolved.config;
   (void)services;
 
@@ -53,6 +53,7 @@ void diffGlobals(
   }
   compareGlobal(ignored, "admin", admin, candidateConfig.admin);
   compareGlobal(ignored, "logging", logging, candidateConfig.logging);
+  compareGlobal(ignored, "drain", drain, candidateConfig.drain);
   compareGlobal(ignored, "threads", threads, candidateConfig.threads);
   compareGlobal(ignored, "use_relay_thread", useRelayThread, candidateConfig.useRelayThread);
   compareGlobal(

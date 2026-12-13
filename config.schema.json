@@ -1164,6 +1164,17 @@
                             "type": "null"
                         }
                     ]
+                },
+                "drain": {
+                    "description": "How the relay moves its clients elsewhere before it stops",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedDrainConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [
@@ -1255,6 +1266,23 @@
                 "udp",
                 "tls"
             ]
+        },
+        "openmoq__moqx__config__ParsedDrainConfig": {
+            "type": "object",
+            "properties": {
+                "timeout_ms": {
+                    "description": "How long open sessions may stay after GOAWAY before the relay closes them, in ms. SIGTERM and SIGINT use it, and POST /drain unless the request sets its own. 0 makes a signal stop the relay at once, without GOAWAY (default: 5000; at most 86400000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
         },
         "openmoq__moqx__config__ParsedFabricConfig": {
             "type": "object",

@@ -1,0 +1,1 @@
+- **Breaking:** `SIGTERM` and `SIGINT` now drain the relay before it exits. It sends GOAWAY to open sessions, refuses new ones, and exits when the open sessions have closed, or after [`drain.timeout_ms`](/docs/config.md#draining) (default 5 s). Allow for it in the stop timeout of your process supervisor. Set `drain.timeout_ms: 0` to stop at once, as before.
