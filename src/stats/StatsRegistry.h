@@ -296,6 +296,108 @@ inline constexpr std::array<std::string_view, kResetStreamErrorCodeCount>
   X(pubSubgroupReset)                                                                              \
   X(subSubgroupReset)
 
+// The mvfstr stack's own counters, each exported as moqx_mvfstr_<name>_total with its HELP text
+// (docs/metrics.md has the same descriptions), and summed over its workers. The names are those of
+// the worker's counter block (moqx_mvfstr_counters in moqx_mvfstr.h), the release hold's as
+// mvfstr's EndpointStats names them; only MvfstrStatsCollector fills them.
+#define STATS_MVFSTR_COUNTER_FIELDS(X)                                                             \
+  X(sendmmsg_calls, "sendmmsg calls on the mvfstr listeners' sockets, failed ones included")       \
+  X(sendmmsg_messages,                                                                             \
+    "Messages of sendmmsg calls that the kernel accepted, each a GSO send or a single datagram")   \
+  X(multi_connection_calls,                                                                        \
+    "sendmmsg calls whose accepted messages carried the packets of more than one connection")      \
+  X(dropped_initials,                                                                              \
+    "Initial packets of new connections dropped because they did not fit the queue of those "      \
+    "waiting for a later turn, or the inbox of the worker they were steered to")                   \
+  X(steered_in, "Datagrams that a worker took from the other workers of its listener")             \
+  X(steered_out,                                                                                   \
+    "Datagrams of new connections that a worker handed to another worker of its listener")         \
+  X(tx_enobufs,                                                                                    \
+    "sendmmsg calls whose first message the kernel refused with ENOBUFS, which is how a qdisc"     \
+    " drop shows; that message's datagrams are reported to their connection as dropped")           \
+  X(tx_partial,                                                                                    \
+    "sendmmsg calls that sent fewer messages than they were given because a later message "        \
+    "failed; the socket sends again from that message")                                            \
+  X(datagram_size_short, "Connections whose DATAGRAM room is 1200 bytes or less")                  \
+  X(id_mismatch,                                                                                   \
+    "Connections closed because a stream ID that moqx predicted did not match the stream "         \
+    "mvfstr opened (an internal error)")                                                           \
+  X(pumps,                                                                                         \
+    "Pumps: calls from an IO thread's event loop into mvfstr, each handing over the "              \
+    "operations staged since the last one and taking back mvfstr's events")                        \
+  X(ops,                                                                                           \
+    "Operations staged into pumps: stream writes, datagrams, and stream and connection "           \
+    "control")                                                                                     \
+  X(payload_parts,                                                                                 \
+    "Parts of write and datagram operations that reference a payload buffer instead of a copy")    \
+  X(payloads,                                                                                      \
+    "Payload buffers mvfstr took over; a buffer that several operations of one pump reference"     \
+    " counts once")                                                                                \
+  X(write_ops, "Stream write operations among the operations staged into pumps")                   \
+  X(malformed_ops,                                                                                 \
+    "Write and datagram operations with a part outside the pump's buffers, of an unknown kind"     \
+    " or longer than its payload (an internal error); each closes its connection with "            \
+    "INTERNAL_ERROR")                                                                              \
+  X(hold_flushes_age,                                                                              \
+    "With a release hold (release_hold_us), socket flushes because a held run of packets had "     \
+    "waited the hold's bound")                                                                     \
+  X(hold_flushes_stamp,                                                                            \
+    "With a release hold, socket flushes because half the lead of a held run, its release "        \
+    "time minus the time it was held, passed before the hold's bound")                             \
+  X(hold_stop_flushes,                                                                             \
+    "With a release hold, socket flushes after send attempts that held their runs but filled "     \
+    "their batch or were refused by the socket")                                                   \
+  X(hold_late,                                                                                     \
+    "Flushes for the age or lead bound of a release hold that ended after the bound they "         \
+    "flushed for")                                                                                 \
+  X(hold_blocked,                                                                                  \
+    "Bounds of held runs that passed while an EAGAIN on the socket had stopped its flushes")       \
+  X(hold_carried_flushes,                                                                          \
+    "With a release hold, socket flushes after the send attempts of paced connections that do"     \
+    " not build ahead, which also carried runs that other attempts held")
+
+// Buckets of the mvfstr pump-duration histogram: bucket i counts the pumps that took
+// [2^i, 2^(i+1)) ns (MOQX_MVFSTR_PUMP_HIST_BUCKETS).
+inline constexpr size_t kMvfstrPumpDurationBuckets = 64;
+
+// The inclusive upper edges of every bucket but the last (+Inf) of mvfstr's hand-off lateness
+// histogram, in microseconds (EndpointStats::release_lateness), and of its messages-per-call
+// histogram (EndpointStats::messages_per_call); both have MOQX_MVFSTR_TX_HIST_BUCKETS buckets.
+inline constexpr std::array<uint64_t, 7>
+    kMvfstrReleaseLatenessEdgesUs{0, 10, 25, 50, 100, 250, 1000};
+inline constexpr std::array<uint64_t, 7> kMvfstrMessagesPerCallEdges{1, 3, 7, 15, 31, 63, 127};
+inline constexpr size_t kMvfstrTxHistBuckets = kMvfstrReleaseLatenessEdgesUs.size() + 1;
+
+// The mvfstr stack's part of a snapshot. Nothing of it is exported unless an mvfstr collector
+// added to the snapshot, so the other stacks' /metrics carry no moqx_mvfstr_ line.
+struct MvfstrSnapshot {
+  uint64_t collectors{0};      // MvfstrStatsCollectors added
+  uint64_t workers{0};         // their workers harvested and not removed
+  uint64_t txtimeWorkers{0};   // of those, the ones running kernel release
+  uint64_t datagramRoomMin{0}; // smallest DATAGRAM room of any worker; 0 before any connection
+#define DEFINE_FIELD(name, help) uint64_t name{0};
+  STATS_MVFSTR_COUNTER_FIELDS(DEFINE_FIELD)
+#undef DEFINE_FIELD
+  std::array<uint64_t, kMvfstrPumpDurationBuckets> pumpDuration{}; // per bucket, not cumulative
+  // Accepted messages by how late they reached the kernel, and sendmmsg calls by the messages the
+  // kernel accepted, per bucket, not cumulative.
+  std::array<uint64_t, kMvfstrTxHistBuckets> releaseLateness{};
+  std::array<uint64_t, kMvfstrTxHistBuckets> messagesPerCall{};
+  // The waiting queue's peaks of the window each live worker's last harvest closed, the largest
+  // over the workers, field by field; 0 with no worker.
+  uint64_t waitingPeakBytes{0};
+  uint64_t waitingPeakDatagrams{0};
+  uint64_t waitingLongestUs{0};
+  // The live connections' congestion windows, one sample per connection per harvest, kept like a
+  // StatsSnapshot histogram (cumulative over kInflightBytesBuckets, +Inf last). STATS_QUIC_* has
+  // no field for them: quicCwndHintBytesSample holds a resumption token's hint on mvfst.
+  std::array<uint64_t, kInflightBytesBuckets.size() + 1> cwndBuckets{};
+  uint64_t cwndSum{0};
+  uint64_t cwndCount{0};
+
+  MvfstrSnapshot& operator+=(const MvfstrSnapshot& o);
+};
+
 struct StatsSnapshot {
   // --- Scalar fields ---
 #define DEFINE_FIELD(type, name) type name{0};
@@ -321,6 +423,9 @@ struct StatsSnapshot {
   std::array<uint64_t, kResetStreamErrorCodeCount> name##ByResetCodes{};
   STATS_RESET_COUNTER_FIELDS(DEFINE_RESET_ARRAY)
 #undef DEFINE_RESET_ARRAY
+
+  // --- The mvfstr stack's own counters ---
+  MvfstrSnapshot mvfstr;
 
   StatsSnapshot& operator+=(const StatsSnapshot& o);
 

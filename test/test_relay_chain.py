@@ -133,6 +133,8 @@ def run(h):
 
     h.expect_relay_alive("A")
     h.expect_relay_alive("B")
+    for name in ("A", "B"):
+        h.expect_mvfstr_served(name)
 
 
 main(run, base_port_key="chain")

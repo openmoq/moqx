@@ -35,6 +35,7 @@ def run(h):
     h.expect_metric("A", "moqActiveSessions", "ge", 1)
 
     pub.stop()
+    h.expect_mvfstr_served("A")
 
 
 main(run, base_port_key="sighup")

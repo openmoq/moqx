@@ -8,11 +8,11 @@ this file through `CLAUDE.md` and Gemini through `GEMINI.md`.
 moqx is the OpenMOQ relay: a C++20 relay server for Media over QUIC Transport
 (MoQT). It accepts MoQT over raw QUIC and WebTransport on mvfst (the
 default) or picoquic, and over QMux on TCP with proxygen qmux. Each listener
-picks one with `quic_stack`: `mvfst`, `picoquic` or `proxygen_qmux`. It caches
-objects, chains to upstream relays, clusters, and authorizes clients
-with CAT tokens. It is built on [moxygen](https://github.com/openmoq/moxygen)
-and folly; `MoqxRelay` is a hard fork of moxygen's `MoQRelay`. License: Apache
-2.0.
+picks one with `quic_stack`: `mvfst`, `picoquic`, `proxygen_qmux` or `mvfstr`
+(raw QUIC only, in builds with `MOQX_WITH_MVFSTR`). It caches objects, chains
+to upstream relays, clusters, and authorizes clients with CAT tokens. It is
+built on [moxygen](https://github.com/openmoq/moxygen) and folly; `MoqxRelay`
+is a hard fork of moxygen's `MoQRelay`. License: Apache 2.0.
 
 Its scaling mode is LocalForwarder: each subscriber is served from its own IO
 thread, so fan-out to many subscribers spreads across cores instead of queuing

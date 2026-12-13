@@ -67,7 +67,7 @@ struct CacheConfig {
 };
 
 // ProxygenQmux carries MoQ over QMUX-on-TCP + Fizz TLS, not QUIC/UDP.
-enum class QuicStack { Mvfst, Picoquic, ProxygenQmux };
+enum class QuicStack { Mvfst, Picoquic, ProxygenQmux, Mvfstr };
 
 // Matches quic::kStatelessResetTokenSecretLength.
 inline constexpr size_t kStatelessResetSecretBytes = 32;
@@ -191,14 +191,85 @@ struct MvfstConfig {
   bool operator==(const MvfstConfig&) const = default;
 };
 
+// mvfstr stack (quic_stack: mvfstr) tunables: the `mvfstr:` block at listener or
+// listener_defaults level, merged field by field.
+enum class MvfstrTxtime : uint8_t { Auto, On, Off };
+enum class MvfstrSteering : uint8_t { Cid, Tuple };
+
+// The longest release hold and build horizon: the mvfstr worker refuses longer ones
+// (MAX_RELEASE_HOLD_US and MAX_BUILD_HORIZON_US in rust/moqx-mvfstr/src/settings.rs).
+inline constexpr uint32_t kMvfstrMaxReleaseHoldUs = 1'000'000;
+inline constexpr uint32_t kMvfstrMaxBuildHorizonUs = 1'000'000;
+
+// The largest work budget, and the largest inline copy threshold: one UDP payload (65,527 bytes,
+// mvfstr's largest max_udp_payload_size).
+inline constexpr uint32_t kMvfstrMaxWorkBudgetUs = 1'000'000;
+inline constexpr uint32_t kMvfstrMaxInlineCopyThreshold = 65'527;
+
+// The `quic:` values mvfstr's transport config refuses past these: max_ack_delay_us is advertised
+// in whole milliseconds below 2^14, stream counts are at most 2^60 (RFC 9000), and flow-control
+// windows and the idle timeout in milliseconds are QUIC varints, below 2^62.
+inline constexpr uint32_t kMvfstrMaxAckDelayUs = 16'383'000;
+inline constexpr uint64_t kMvfstrMaxStreams = 1ull << 60;
+inline constexpr uint64_t kMvfstrMaxWindow = (1ull << 62) - 1;
+inline constexpr uint64_t kMvfstrMaxIdleTimeoutMs = (1ull << 62) - 1;
+
+// mvfstr numbers its workers, one per IO thread, in 8 bits.
+inline constexpr uint32_t kMvfstrMaxThreads = 256;
+
+// The most mvfstr listeners one process serves: each puts a socket on the host of every IO
+// thread, and a host's ready mask has 61 socket bits (FIRST_SOCKET_BIT in
+// rust/moqx-mvfstr/src/host/io.rs).
+inline constexpr size_t kMaxMvfstrListeners = 61;
+
+struct MvfstrConfig {
+  // Kernel release: auto = on when every routed egress device has fq; on = required; off = the
+  // userspace pacer.
+  MvfstrTxtime txtime{MvfstrTxtime::Auto};
+  // How far ahead of its release time a packet may be built under kernel release; at most
+  // kMvfstrMaxBuildHorizonUs.
+  uint32_t buildHorizonUs{2000};
+  // How long the socket may hold built runs under kernel release so one flush carries many
+  // (mvfstr's release hold); 0 = off, at most kMvfstrMaxReleaseHoldUs.
+  uint32_t releaseHoldUs{0};
+  bool pacing{true};
+  // cid = mvfstr steering by connection ID, migration on; tuple = reuseport hash, migration off.
+  MvfstrSteering steering{MvfstrSteering::Cid};
+  // Driver time per event-loop iteration of an IO thread. The mvfstr listeners of an IO thread
+  // share one budget, sized by the first of them with a nonzero value that starts there. 0 = none
+  // of the listener's own: its work is not counted, but once the thread's budget is spent it waits
+  // for the next iteration with the rest; with 0 on every mvfstr listener, no limit. At most
+  // kMvfstrMaxWorkBudgetUs.
+  uint32_t workBudgetUs{250};
+  // UDP socket send and receive buffers; read back and logged. At most INT_MAX, the most a socket
+  // buffer option takes.
+  uint64_t udpSocketBufferBytes{16777216};
+  // true: 1232-byte datagrams until the peer's transport parameters are processed, then
+  // min(peer's max_udp_payload_size, 1452); false: 1232-byte datagrams.
+  bool ignorePathMtu{false};
+  uint32_t txBatch{64};      // messages per sendmmsg
+  uint32_t txSlots{2048};    // transmit slots per worker
+  uint32_t maxUnsentKb{128}; // unsent bytes per connection on the socket
+  uint32_t rxBatch{32};      // messages per recvmmsg
+  bool gso{true};
+  bool gro{false};
+  // moqx's mvfst default (MvfstConfig::maxCwndInMss); mvfstr's own default is 2000.
+  uint64_t maxCwndInMss{860000};
+  // Unshared write segments shorter than this are copied into the pump's inline arena; at most
+  // kMvfstrMaxInlineCopyThreshold.
+  uint32_t inlineCopyThreshold{256};
+  bool operator==(const MvfstrConfig&) const = default;
+};
+
 struct ListenerConfig {
   std::string name;
   folly::SocketAddress address;
   TlsMode tlsMode;
   std::string moqtVersions; // comma-separated string
   QuicStack quicStack{QuicStack::Mvfst};
-  QuicConfig quic;   // merged from listener_defaults.quic + per-listener quic override
-  MvfstConfig mvfst; // merged from listener_defaults.mvfst + per-listener mvfst override
+  QuicConfig quic;     // merged from listener_defaults.quic + per-listener quic override
+  MvfstConfig mvfst;   // merged from listener_defaults.mvfst + per-listener mvfst override
+  MvfstrConfig mvfstr; // merged from listener_defaults.mvfstr + per-listener mvfstr override
   bool operator==(const ListenerConfig&) const = default;
 };
 

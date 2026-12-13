@@ -31,7 +31,8 @@ Relay tuning (templated into the config; CLI > .env > default):
                             (default: net.core.wmem_max)
       --recv-pkts N         mvfst max_server_recv_packets_per_loop (default 256)
       --send-pkts N         mvfst max_conn_packets_sent_per_loop (default 16)
-      --cc ALGO             congestion control; bbr works on both stacks (default bbr)
+      --cc ALGO             congestion control; bbr works on mvfst and picoquic
+                            (default bbr; bbr3 on mvfstr, which has no bbr)
       --local-forwarders / --no-local-forwarders   (default: on)
       --cache / --no-cache  relay object cache (default: on)
       --relay-thread / --no-relay-thread   dedicated relay exec thread (default: on)
@@ -39,7 +40,9 @@ Relay tuning (templated into the config; CLI > .env > default):
       --bpf-steering        mvfst CID reuseport steering, Linux+mvfst (default: off)
 
 Listener (templated into the config; CLI > .env > default):
-      --quic-stack STACK    listener quic stack: mvfst|picoquic|proxygen_qmux (default mvfst)
+      --quic-stack STACK    listener quic stack: mvfst|picoquic|proxygen_qmux|mvfstr
+                            (default mvfst; mvfstr needs a build with
+                            MOQX_WITH_MVFSTR=ON)
       --moqt-versions LIST  advertised MoQT drafts in server-preference order,
                             e.g. 16,18,22 (default 16,18,22; first listed wins).
                             Pass a single value (e.g. 18) to pin one draft.
@@ -77,6 +80,14 @@ Environment overrides (via .env or shell):
   MOQX_RELAY_THREAD, MOQX_STACK, MOQX_MOQT_VERSIONS, MOQX_BIND_ADDR, MOQX_PORT, MOQX_ADMIN_PORT, MOQX_ENDPOINT,
   MOQX_INSECURE, MOQX_CERT, MOQX_KEY, MOQX_MAX_TRACKS, MOQX_MAX_GROUPS,
   MOQX_RELAY_ID, MOQX_RESOLVED_CONFIG  (env-only; no CLI flag)
+  MOQX_MVFSTR_TXTIME (auto|on|off, default auto), MOQX_MVFSTR_STEERING
+                     (cid|tuple, default cid)  (env-only; mvfstr listeners)
+  MOQX_MVFSTR_RELEASE_HOLD_US (0..1000000, default 0 = off),
+  MOQX_MVFSTR_WORK_BUDGET_US (0..1000000, default 250; 0 = no limit),
+  MOQX_MVFSTR_BUILD_HORIZON_US (1..1000000, default 2000),
+  MOQX_MVFSTR_TX_SLOTS (1..4294967295, default 2048)
+                     (env-only; mvfstr listeners; whole numbers; read and
+                     checked only when the stack is mvfstr)
   MOQX_PKCS12_PASSWORD  (env-only; PKCS#12 bundle password. Forwarded to the relay
                          process and across sudo, but NEVER written into the resolved
                          config. Reference it in your config as:
@@ -98,6 +109,21 @@ HOST_CHECK="$SCRIPT_DIR/host-check.sh"
 
 # normalize a boolean-ish value to true/false (or "INVALID")
 norm_bool() { case "${1,,}" in 1|true|yes|on) echo true ;; 0|false|no|off) echo false ;; *) echo INVALID ;; esac; }
+
+# uint_knob VAR DEFAULT LO HI: export VAR (DEFAULT when unset or empty) as a whole number in
+# [LO, HI], written in plain decimal (0512 is 512, never octal); anything else exits 2.
+uint_knob() {
+  local var=$1 lo=$3 hi=$4 raw v
+  raw="${!var:-$2}"
+  v="${raw#"${raw%%[!0]*}"}"
+  v="${v:-0}"
+  if [[ ! "$raw" =~ ^[0-9]+$ ]] || (( ${#v} > ${#hi} )) || (( v < lo || v > hi )); then
+    echo "invalid $var: $raw (want a whole number in [$lo, $hi])" >&2
+    exit 2
+  fi
+  printf -v "$var" '%s' "$v"
+  export "${var?}"
+}
 
 # normalize a MoQT versions value to a YAML inline list. Pass through an already
 # bracketed list (e.g. "[16, 18]"); wrap a comma list ("16,18" -> "[16, 18]").
@@ -192,7 +218,9 @@ export MOQX_THREADS="${CLI_THREADS:-${MOQX_THREADS:-4}}"
 export MOQX_SEND_PKTS="${CLI_SEND_PKTS:-${MOQX_SEND_PKTS:-16}}"
 export MOQX_RECV_PKTS="${CLI_RECV_PKTS:-${MOQX_RECV_PKTS:-256}}"
 export MOQX_UDP_BUFFER="${CLI_UDP_BUFFER:-${MOQX_UDP_BUFFER:-$WMEM_MAX}}"
-export MOQX_CC="${CLI_CC:-${MOQX_CC:-bbr}}"
+# The default depends on the stack (mvfstr has no bbr; it runs bbr3), so it is
+# applied below, once the stack is known.
+MOQX_CC="${CLI_CC:-${MOQX_CC:-}}"
 MOQX_LOCAL_FWD="$(norm_bool "${CLI_LOCAL_FWD:-${MOQX_LOCAL_FWD:-true}}")"
 MOQX_CACHE="$(norm_bool "${CLI_CACHE:-${MOQX_CACHE:-true}}")"
 MOQX_RELAY_THREAD="$(norm_bool "${CLI_RELAY_THREAD:-${MOQX_RELAY_THREAD:-true}}")"
@@ -207,7 +235,32 @@ export MOQX_BPF_STEERING MOQX_IGNORE_PATH_MTU
 
 # ── Listener knobs (CLI > .env/env > default), exported for envsubst ──────
 export MOQX_STACK="${CLI_STACK:-${MOQX_STACK:-mvfst}}"
-case "$MOQX_STACK" in mvfst|picoquic|proxygen_qmux) ;; *) echo "invalid --quic-stack: $MOQX_STACK (want mvfst|picoquic|proxygen_qmux)" >&2; exit 2 ;; esac
+case "$MOQX_STACK" in mvfst|picoquic|proxygen_qmux|mvfstr) ;; *) echo "invalid --quic-stack: $MOQX_STACK (want mvfst|picoquic|proxygen_qmux|mvfstr)" >&2; exit 2 ;; esac
+if [[ "$MOQX_STACK" = mvfstr ]]; then
+  export MOQX_CC="${MOQX_CC:-bbr3}"
+else
+  export MOQX_CC="${MOQX_CC:-bbr}"
+fi
+# The template's listener_defaults.mvfstr block serves mvfstr listeners only. The other stacks
+# ignore it, so they render it with the defaults, whatever an earlier mvfstr run left in the
+# environment.
+if [[ "$MOQX_STACK" != mvfstr ]]; then
+  unset MOQX_MVFSTR_TXTIME MOQX_MVFSTR_STEERING MOQX_MVFSTR_RELEASE_HOLD_US \
+    MOQX_MVFSTR_WORK_BUDGET_US MOQX_MVFSTR_BUILD_HORIZON_US MOQX_MVFSTR_TX_SLOTS
+fi
+# mvfstr stack variants (listener_defaults.mvfstr): kernel release and steering.
+export MOQX_MVFSTR_TXTIME="${MOQX_MVFSTR_TXTIME:-auto}"
+case "$MOQX_MVFSTR_TXTIME" in auto|on|off) ;; *) echo "invalid MOQX_MVFSTR_TXTIME: $MOQX_MVFSTR_TXTIME (want auto|on|off)" >&2; exit 2 ;; esac
+export MOQX_MVFSTR_STEERING="${MOQX_MVFSTR_STEERING:-cid}"
+case "$MOQX_MVFSTR_STEERING" in cid|tuple) ;; *) echo "invalid MOQX_MVFSTR_STEERING: $MOQX_MVFSTR_STEERING (want cid|tuple)" >&2; exit 2 ;; esac
+# mvfstr sweep knobs (listener_defaults.mvfstr) in the resolver's ranges (validateMvfstrConfig in
+# src/config/ConfigResolver.cpp; the fields are uint32). The defaults are MvfstrConfig's
+# (src/config/Config.h), so a run that sets none renders the settings an mvfstr listener resolves
+# without them.
+uint_knob MOQX_MVFSTR_RELEASE_HOLD_US 0 0 1000000
+uint_knob MOQX_MVFSTR_WORK_BUDGET_US 250 0 1000000
+uint_knob MOQX_MVFSTR_BUILD_HORIZON_US 2000 1 1000000
+uint_knob MOQX_MVFSTR_TX_SLOTS 2048 1 4294967295
 # MoQT drafts advertised by the listener (ALPN derives from these), in
 # server-preference order — the relay picks the first listed version the client
 # also supports. Default offers d16, then d18 as a fallback.

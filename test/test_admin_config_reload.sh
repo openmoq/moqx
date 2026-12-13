@@ -132,6 +132,7 @@ start_relay() { # [config file in $TMPDIR, default base.yaml]
 # --- The cases ------------------------------------------------------------------------------
 
 start_relay
+moq_expect_mvfstr_listener "$TMPDIR/relay.log"
 
 echo "== 1. nothing changed"
 post_reload

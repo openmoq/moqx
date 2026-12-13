@@ -4,6 +4,8 @@ set -euo pipefail
 BINARY="${1:-$(dirname "$0")/../build/default/moqx}"
 # shellcheck source=test_ports.sh
 source "$(dirname "$0")/test_ports.sh"
+# shellcheck source=test_quic_stack.sh
+source "$(dirname "$0")/test_quic_stack.sh"
 # shellcheck source=test_relay_lifecycle.sh
 source "$(dirname "$0")/test_relay_lifecycle.sh"
 LISTEN_PORT=$TEST_CACHE_PURGE_LISTEN
@@ -31,7 +33,7 @@ trap cleanup EXIT
 
 "$(dirname "$0")/make_test_config.sh" "$LISTEN_PORT" "$ADMIN_PORT" --tmpdir "$TMPDIR" > "$TMPDIR/config.yaml"
 
-"$BINARY" --config="$TMPDIR/config.yaml" &
+moq_exec_relay_logged "$TMPDIR/relay.log" "$BINARY" --config="$TMPDIR/config.yaml" &
 MOQX_PID=$!
 
 # Wait for the admin server to become ready (up to 10 s).
@@ -116,5 +118,7 @@ if ! echo "$RESPONSE" | grep -q '"evicted":'; then
   echo "FAIL: missing evicted field for namespace+track purge" >&2
   exit 1
 fi
+
+moq_expect_mvfstr_listener "$TMPDIR/relay.log"
 
 echo "PASS"

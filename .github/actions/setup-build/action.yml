@@ -11,6 +11,14 @@ inputs:
       "conformance", "microbench"). Must be a valid actions/cache key fragment:
       no commas, so never a human-readable display name.
     required: true
+  rust-toolchain:
+    description: >
+      Rust toolchain for rustup to install and make the default, with rustfmt
+      and clippy (e.g. "1.98.1"), and a cargo download cache keyed on
+      rust/moqx-mvfstr/Cargo.lock. Empty, the default, installs no toolchain and
+      restores no cargo cache: only builds of the mvfstr stack pass one.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -113,3 +121,29 @@ runs:
         # GITHUB_TOKEN stays off $GITHUB_ENV, which would hand it to every later
         # step in the job, ctest among them — and ctest runs the relay and the
         # shell integration tests. The configure step sets it for its one API read.
+
+    # Only for builds of the optional mvfstr stack (rust-toolchain set). The
+    # hosted images ship rustup, so this needs no third-party action.
+    - name: Install the Rust toolchain
+      if: inputs.rust-toolchain != ''
+      shell: bash
+      env:
+        RUST_TOOLCHAIN: ${{ inputs.rust-toolchain }}
+      run: |
+        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+        rustup default "$RUST_TOOLCHAIN"
+        cargo --version
+
+    # cargo's registry and git downloads, content-keyed on the crate's lock. Hosted
+    # runners only, for the same reasons as the caches above.
+    - name: Cache cargo downloads
+      if: inputs.rust-toolchain != '' && runner.environment == 'github-hosted'
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-${{ runner.os }}-${{ hashFiles('rust/moqx-mvfstr/Cargo.lock') }}
+        restore-keys: |
+          cargo-${{ runner.os }}-

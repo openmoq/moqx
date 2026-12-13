@@ -4,6 +4,8 @@ set -euo pipefail
 BINARY="${1:-$(dirname "$0")/../build/moqx}"
 # shellcheck source=test_ports.sh
 source "$(dirname "$0")/test_ports.sh"
+# shellcheck source=test_quic_stack.sh
+source "$(dirname "$0")/test_quic_stack.sh"
 LISTEN_PORT=$TEST_ADMIN_CONNECTION_LOGS_LISTEN
 ADMIN_PORT=$TEST_ADMIN_CONNECTION_LOGS_ADMIN
 LOGS_URL="http://localhost:${ADMIN_PORT}/logs"
@@ -49,7 +51,7 @@ for i in $(seq 1 20000); do
 done > "$BIG_MLOG"
 
 # Start moqx with the generated config in the background.
-"$BINARY" --config="$TMPDIR/config.yaml" &
+moq_exec_relay_logged "$TMPDIR/relay.log" "$BINARY" --config="$TMPDIR/config.yaml" &
 MOQX_PID=$!
 
 # Wait for readiness
@@ -133,5 +135,7 @@ if ! cmp -s "$BIG_MLOG" "$BIG_RESPONSE"; then
   echo "FAIL: large mlog body differs from the file on disk" >&2
   exit 1
 fi
+
+moq_expect_mvfstr_listener "$TMPDIR/relay.log"
 
 echo "PASS"

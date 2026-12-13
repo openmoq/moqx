@@ -96,6 +96,8 @@ def run(h):
     h.expect_no_errors(sub_after)
 
     pub.stop()
+    for name in ("A", "C"):
+        h.expect_mvfstr_served(name)
 
 
 main(run, base_port_key="pyramid")

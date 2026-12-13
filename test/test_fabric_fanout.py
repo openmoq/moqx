@@ -51,6 +51,8 @@ def run(h):
     h.expect_peer_count("A", "eq", 3)
     for name in ("A", "B", "C", "D"):
         h.expect_relay_alive(name)
+    for name in ("A", "B", "C", "D"):
+        h.expect_mvfstr_served(name)
     pub.stop()
 
 

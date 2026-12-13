@@ -35,7 +35,7 @@ Elixir MoQT client.
 | Area | What moqx does |
 |------|----------------|
 | MoQT drafts | Several drafts, negotiated per connection; the list and the default are under `moqt_versions` in [/docs/config.md](/docs/config.md#listeners) |
-| Transports | Raw QUIC and WebTransport over HTTP/3, on mvfst or picoquic; QMux over TCP |
+| Transports | Raw QUIC and WebTransport over HTTP/3, on mvfst or picoquic; raw QUIC on mvfstr (optional, [BUILD.md](/BUILD.md#mvfstr-stack-optional)); QMux over TCP |
 | Scaling | LocalForwarder mode serves each subscriber from its own IO thread, so fan-out spreads across cores ([/docs/tuning.md](/docs/tuning.md#relay-config)) |
 | Cache | Per-service object cache with track, size and age limits ([/docs/config.md](/docs/config.md#cache)) |
 | Relay networks | Upstream relays, and relay meshes with [MoQ Cluster](/docs/moq-cluster.md) |

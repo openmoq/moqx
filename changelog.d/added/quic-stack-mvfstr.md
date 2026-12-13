@@ -1,0 +1,1 @@
+- [`quic_stack: mvfstr`](/docs/config.md#mvfstr-settings) serves raw QUIC listeners on mvfstr, mvfst's Rust QUIC stack, in builds with `-DMOQX_WITH_MVFSTR=ON`; its transport statistics are the `moqx_mvfstr_*` series on [`/metrics`](/docs/metrics.md).

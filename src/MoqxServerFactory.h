@@ -7,6 +7,7 @@
 #pragma once
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "MoqxPicoRelayServer.h"
@@ -19,11 +20,15 @@
 #include <moxygen/MoQServerBase.h>
 #include <moxygen/mlog/MLoggerFactory.h>
 
+#if MOQX_WITH_MVFSTR
+#include "MoqxMvfstrRelayServer.h"
+#endif
+
 namespace openmoq::moqx {
 
 struct RelayServer {
   std::shared_ptr<moxygen::MoQServerBase> server;
-  // Null for picoquic and insecure listeners.
+  // Null for picoquic, mvfstr and insecure listeners.
   std::shared_ptr<tls::ReloadableCertManager> certificateManager;
 };
 
@@ -47,6 +52,22 @@ inline RelayServer makeRelayServer(
       server->setMLoggerFactory(std::move(mlogFactory));
     }
     return {std::move(server), nullptr};
+  }
+  if (listenerCfg.quicStack == config::QuicStack::Mvfstr) {
+#if MOQX_WITH_MVFSTR
+    auto server =
+        std::make_shared<MoqxMvfstrRelayServer>(listenerCfg, std::move(context), ioExecutor);
+    server->setStatsRegistry(std::move(statsRegistry));
+    if (mlogFactory) {
+      server->setMLoggerFactory(std::move(mlogFactory));
+    }
+    return {std::move(server), nullptr};
+#else
+    throw std::runtime_error(
+        "listener '" + listenerCfg.name +
+        "': quic_stack mvfstr: this moqx does not include the mvfstr server"
+    );
+#endif
   }
   if (listenerCfg.quicStack == config::QuicStack::ProxygenQmux) {
     auto server =

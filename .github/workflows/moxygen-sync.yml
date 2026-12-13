@@ -2,6 +2,9 @@ name: moxygen sync
 
 # Updates the pinned MOXYGEN_REV in cmake/dependencies.cmake to latest
 # openmoq/moxygen main, creates a PR.
+# The same PR moves the mvfstr crate's mvfst rev (rust/moqx-mvfstr) to the
+# mvfst commit that moxygen pins, when that commit is newer, and regenerates
+# the crate's Cargo.lock (scripts/dev/bump-mvfstr.py).
 # Schedule-driven (daily cron) plus workflow_dispatch for ad-hoc syncs.
 # repository_dispatch retained for non-sync flows (e.g., manual hand-merged
 # moxygen PRs that need immediate propagation); the routine cron-cascade
@@ -183,6 +186,11 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # The mvfstr bump runs cargo; the same toolchain as ci-pr.yml's mvfstr entry.
+      - name: Install the Rust toolchain
+        if: steps.snapshot.outputs.ready == 'true'
+        run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
+
       - name: Create sync branch and PR
         if: steps.snapshot.outputs.ready == 'true'
         id: new_pr
@@ -226,7 +234,17 @@ jobs:
             echo "::error::MOXYGEN_REV bump did not apply — cmake/dependencies.cmake no longer matches 'MOXYGEN_REV \"<40-hex>\"'"
             exit 1
           fi
-          git add cmake/dependencies.cmake
+          # mvfstr follows the mvfst commit this moxygen pins. A failed bump leaves the
+          # crate as it was and does not hold up the moxygen update.
+          if out=$(python3 scripts/dev/bump-mvfstr.py --moxygen-rev "$TARGET_SHA" 2>&1); then
+            MVFSTR_NOTE="${out##*$'\n'}"
+          else
+            git checkout -- rust/moqx-mvfstr
+            MVFSTR_NOTE="not bumped: ${out##*$'\n'}"
+            echo "::warning::mvfstr ${MVFSTR_NOTE}"
+          fi
+          echo "$out"
+          git add cmake/dependencies.cmake rust/moqx-mvfstr/Cargo.toml rust/moqx-mvfstr/Cargo.lock
           git commit -m "sync: update moxygen to ${SHORT_SHA}"
           git push -u origin "$BRANCH"
 
@@ -246,6 +264,7 @@ jobs:
 
           - **Moxygen commit:** [\`${SHORT_SHA}\`](https://github.com/openmoq/moxygen/commit/${TARGET_SHA})
           - **Previous:** \`${{ steps.target.outputs.current_sha }}\`
+          - **mvfstr:** ${MVFSTR_NOTE}
 
           ${TRIGGER}
 
