@@ -42,7 +42,7 @@ Supported `workflow_dispatch` inputs (schedule runs use the defaults below):
 | `target_cpu_pct` | `300` | CPU calibration target; 300% is 75% of four cores |
 | `subscribers` | `0` | Optional override shared by both stacks; zero uses the scaled profile count |
 | `quic_stack` | `both` | Run `both`, `mvfst`, or `picoquic` |
-| `mvfst_cc` | `native` | mvfst CC override: `native` (`bbr2`), `bbr`, or `bbr2` |
+| `mvfst_cc` | `native` | mvfst CC override: `bbr`, `bbr2`, `bbr3`, or `native` for the tested ref's own default (`bbr3` here). Releases before 0.3.9 reject `bbr3` |
 | `compare` | `true` | Compare against the published baseline and render a report into the step summary |
 | `pr` | _(blank)_ | PR number to also post the report to; blank = report stays in the step summary only |
 
@@ -194,10 +194,11 @@ the job.
 ### Stack Comparability
 
 Each stack uses its native congestion-control spelling and algorithm: mvfst
-runs use `bbr2`, while picoquic runs use `bbr`. Consequently, differences
+runs use `bbr3`, while picoquic runs use `bbr`. Consequently, differences
 between the two trend lines reflect both QUIC implementation and congestion
 control; cross-stack throughput comparisons are indicative, not controlled.
-Use each stack's own history to evaluate regressions.
+Use each stack's own history to evaluate regressions, and check `params.cc` on
+both sides of a step: runs with different algorithms share one trend line.
 
 ## Test Parameters
 

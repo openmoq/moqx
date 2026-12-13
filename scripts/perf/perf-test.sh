@@ -20,7 +20,7 @@
 #                          picoquic rejects the dev cert, so the script serves real
 #                          TLS: --cert/--key if given, else the repo's localhost
 #                          test cert, else a throwaway pair minted in LOG_DIR.
-#                          Congestion control follows the stack (bbr2 / bbr).
+#                          Congestion control follows the stack (bbr3 / bbr).
 #   --cert PATH            TLS cert PEM (picoquic only; see --quic-stack)
 #   --key PATH             TLS key PEM  (picoquic only; see --quic-stack)
 #   --draft N              pin a single MoQ draft, e.g. 16, 18 (default: relay
@@ -224,7 +224,7 @@ fi
 
 # Each stack spells BBR differently and the relay rejects the other's name.
 case "$QUIC_STACK" in
-  mvfst)         CC="bbr2" ;;
+  mvfst)         CC="bbr3" ;;
   picoquic)      CC="bbr" ;;
   proxygen_qmux) CC="" ;;
 esac

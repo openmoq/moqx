@@ -23,7 +23,7 @@ listeners:                    # Map keyed by listener name
       insecure: true          # Skip TLS for local development
     # moqt_versions: [16, 18, 22] # MOQT draft versions, server preference order (empty = default [16])
     quic:                     # Per-listener QUIC overrides (optional; inherits listener_defaults.quic)
-      cc_algo: bbr2           # Congestion control (default: bbr); names differ per stack, see docs/config.md
+      cc_algo: bbr3           # Congestion control (default: bbr); names differ per stack, see docs/config.md
       # max_data: 33554432    # Override connection flow control window for this listener
       # stateless_reset_secret_file: /etc/moqx/reset.key  # 64 hex digits (openssl rand -hex 32); clients notice a restart at their next packet
     # mvfst:                  # mvfst transport tunables (optional; picoquic listeners ignore them)
