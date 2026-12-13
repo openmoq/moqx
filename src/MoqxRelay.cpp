@@ -28,7 +28,6 @@
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
 #include <moxygen/MoQVersions.h>
-#include <utility>
 
 #include "SafeTrackName.h"
 #include "relay/SessionConfined.h"
@@ -301,10 +300,11 @@ public:
     setPublishNamespaceOk({.requestID = requestID, .requestSpecificParams = {}});
   }
 
-  // A caller cancelled after registration drops the handle without ending it.
-  ~NamespaceRouteHandle() override { release(); }
-
-  void publishNamespaceDone(moxygen::ResetStreamErrorCode /*code*/) override { release(); }
+  void publishNamespaceDone(moxygen::ResetStreamErrorCode /*code*/) override {
+    if (auto relay = relay_.lock()) {
+      relay->doPublishNamespaceDone(ns_, sessionId_, requestID_);
+    }
+  }
 
   folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate update) override {
     auto relay = relay_.lock();
@@ -317,12 +317,6 @@ public:
   }
 
 private:
-  void release() {
-    if (auto relay = std::exchange(relay_, {}).lock()) {
-      relay->doPublishNamespaceDone(ns_, sessionId_, requestID_);
-    }
-  }
-
   std::weak_ptr<MoqxRelay> relay_;
   TrackNamespace ns_;
   SessionId sessionId_;

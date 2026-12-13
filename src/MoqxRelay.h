@@ -244,11 +244,8 @@ public:
   // Force-evicts all cached tracks unconditionally. Not thread-safe.
   size_t purge() { return cache_ ? cache_->purge() : 0; }
 
-  // True while relay state still holds a handle or an entry that a session owns. Run on the relay
-  // executor.
-  bool holdsSessionHandles() const {
-    return registry_.holdsHandles() || namespaceTree_.holdsEntries() || tracksTree_.holdsEntries();
-  }
+  // True while relay state still holds a handle that a session owns. Run on the relay executor.
+  bool holdsSessionHandles() const { return registry_.holdsHandles(); }
 
   // Releases per-session relay state. The context calls it on the relay executor as a session
   // tears down.
