@@ -9,6 +9,7 @@
 #include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 #include "fabric/FabricParticipant.h"
+#include "fabric/FabricRequests.h"
 
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
@@ -65,10 +66,63 @@ public:
     std::lock_guard<std::mutex> lock(mu);
     unsubscribed.push_back(ftn);
   }
+  bool
+  requestTrackStatus(Scope, const FullTrackName&, std::shared_ptr<FabricRequest> request) override {
+    std::lock_guard<std::mutex> lock(mu);
+    statusRequests.push_back(std::move(request));
+    return true;
+  }
+  std::optional<uint64_t> fetch(
+      Scope,
+      const FullTrackName&,
+      const moq::fabric::FetchParams&,
+      std::shared_ptr<FabricRequest> request
+  ) override {
+    std::lock_guard<std::mutex> lock(mu);
+    fetchRequests.push_back(std::move(request));
+    return kVersionDraft18;
+  }
+  void cancelFetch(const std::shared_ptr<FabricRequest>& request) override {
+    std::lock_guard<std::mutex> lock(mu);
+    cancelledFetches.push_back(request);
+  }
+  void sendFetchData(const moq::fabric::PeerRequest&, std::shared_ptr<const std::vector<uint8_t>>)
+      override {
+    std::lock_guard<std::mutex> lock(mu);
+    ++sentFetchChunks;
+  }
+  void endFetch(const moq::fabric::PeerRequest&, bool reset) override {
+    std::lock_guard<std::mutex> lock(mu);
+    endedFetches.push_back(reset);
+    // FETCH_OK and the end of the stream can come in either order.
+    if (acceptedFetches == 0) {
+      endedBeforeAccept = true;
+    }
+  }
+  void acceptFetch(const moq::fabric::PeerRequest&, const moq::fabric::FetchOk& ok) override {
+    std::lock_guard<std::mutex> lock(mu);
+    ++acceptedFetches;
+    acceptedProperties = ok.properties.size();
+  }
+  void
+  rejectRequest(const moq::fabric::PeerRequest&, const moq::fabric::RequestError& error) override {
+    std::lock_guard<std::mutex> lock(mu);
+    rejectedCodes.push_back(error.code);
+  }
   SessionId sessionId() const override { return session; }
 
   SessionId session;
   std::mutex mu;
+  std::vector<std::shared_ptr<FabricRequest>> statusRequests;
+  std::vector<std::shared_ptr<FabricRequest>> fetchRequests;
+  std::vector<std::shared_ptr<FabricRequest>> cancelledFetches;
+  std::vector<uint32_t> rejectedCodes;
+  size_t acceptedFetches{0};
+  size_t sentFetchChunks{0};
+  // One entry per endFetch, true for a reset.
+  std::vector<bool> endedFetches;
+  bool endedBeforeAccept{false};
+  size_t acceptedProperties{0};
   std::vector<TrackNamespace> namespaces;
   std::vector<TrackNamespace> withdrawnNamespaces;
   std::vector<FullTrackName> tracks;
@@ -2074,6 +2128,376 @@ TEST_P(MoQRelayTest, FabricOpenSubgroupDisconnectUnpulls) {
   if (exec_) {
     exec_->drive();
   }
+}
+
+namespace {
+
+std::shared_ptr<const std::vector<uint8_t>> fetchBytes(FabricFetchWriter& writer, uint64_t id) {
+  FabricObject object;
+  object.group = 1;
+  object.objectId = id;
+  object.payload = {'x'};
+  auto bytes = writer.write(object);
+  EXPECT_TRUE(bytes);
+  return std::make_shared<const std::vector<uint8_t>>(
+      bytes ? std::move(*bytes) : std::vector<uint8_t>{}
+  );
+}
+
+folly::Expected<folly::Unit, MoQPublishError> written() {
+  return folly::makeExpected<MoQPublishError>(folly::unit);
+}
+
+} // namespace
+
+// The fetch stream that arrives before FETCH_OK waits for it, then reaches the consumer in order.
+TEST_P(MoQRelayTest, FabricFetchHoldsStreamUntilFetchOk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto consumer = std::make_shared<testing::StrictMock<MockFetchConsumer>>();
+  Fetch fetch(RequestID(7), kTestTrackName, AbsoluteLocation{1, 0}, AbsoluteLocation{2, 0});
+  auto result =
+      folly::coro::co_withExecutor(sessionExec(), peering->fetch(fetch, consumer)).start();
+  std::shared_ptr<FabricRequest> request;
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    request = announcer->fetchRequests.empty() ? nullptr : announcer->fetchRequests[0];
+    return request != nullptr;
+  }));
+  FabricFetchWriter writer(1, GroupOrder::OldestFirst, kVersionDraft18);
+  request->onFetchData(fetchBytes(writer, 0));
+  request->onFetchData(fetchBytes(writer, 1));
+  request->onFetchEnd(false);
+
+  {
+    testing::InSequence order;
+    EXPECT_CALL(*consumer, object(1, 0, 0, _, _, false, false))
+        .WillOnce(testing::Return(written()));
+    EXPECT_CALL(*consumer, object(1, 0, 1, _, _, false, false))
+        .WillOnce(testing::Return(written()));
+    EXPECT_CALL(*consumer, endOfFetch()).WillOnce(testing::Return(written()));
+  }
+  moq::fabric::FetchOk ok;
+  ok.end = moq::fabric::Location{2, 0};
+  ok.properties.push_back(moq::fabric::TrackProperty{.type = 0x10, .value = 7});
+  request->onFetchOk(ok);
+  ASSERT_TRUE(driveUntil([&] { return result.isReady(); }));
+  auto handle = std::move(result).get();
+  ASSERT_TRUE(handle.hasValue());
+  EXPECT_EQ(handle.value()->fetchOk().requestID, RequestID(7));
+  EXPECT_EQ(handle.value()->fetchOk().endLocation, (AbsoluteLocation{2, 0}));
+  EXPECT_EQ(
+      handle.value()->fetchOk().extensions.getMutableExtensions(),
+      std::vector<Extension>{Extension(0x10, 7)}
+  );
+}
+
+// A fetch that fails before FETCH_OK does not touch its consumer: the relay drops it with the
+// error.
+TEST_P(MoQRelayTest, FabricFetchErrorBeforeFetchOk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto consumer = std::make_shared<testing::StrictMock<MockFetchConsumer>>();
+  Fetch fetch(RequestID(7), kTestTrackName, AbsoluteLocation{1, 0}, AbsoluteLocation{2, 0});
+  auto result =
+      folly::coro::co_withExecutor(sessionExec(), peering->fetch(fetch, consumer)).start();
+  std::shared_ptr<FabricRequest> request;
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    request = announcer->fetchRequests.empty() ? nullptr : announcer->fetchRequests[0];
+    return request != nullptr;
+  }));
+  FabricFetchWriter writer(1, GroupOrder::OldestFirst, kVersionDraft18);
+  request->onFetchData(fetchBytes(writer, 0));
+  request->onError(
+      moq::fabric::RequestError{static_cast<uint32_t>(FetchErrorCode::DOES_NOT_EXIST), "gone"}
+  );
+  ASSERT_TRUE(driveUntil([&] { return result.isReady(); }));
+  auto answer = std::move(result).get();
+  ASSERT_TRUE(answer.hasError());
+  EXPECT_EQ(answer.error().requestID, RequestID(7));
+  EXPECT_EQ(answer.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+}
+
+// Data held for FETCH_OK has a byte limit. Past it, the fetch fails and is cancelled at the peer.
+TEST_P(MoQRelayTest, FabricFetchLimitsDataBeforeFetchOk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto consumer = std::make_shared<testing::StrictMock<MockFetchConsumer>>();
+  Fetch fetch(RequestID(7), kTestTrackName, AbsoluteLocation{1, 0}, AbsoluteLocation{2, 0});
+  auto result =
+      folly::coro::co_withExecutor(sessionExec(), peering->fetch(fetch, consumer)).start();
+  std::shared_ptr<FabricRequest> request;
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    request = announcer->fetchRequests.empty() ? nullptr : announcer->fetchRequests[0];
+    return request != nullptr;
+  }));
+  request->onFetchData(std::make_shared<const std::vector<uint8_t>>((8u << 20) + 1, 0));
+  ASSERT_TRUE(driveUntil([&] { return result.isReady(); }));
+  auto answer = std::move(result).get();
+  ASSERT_TRUE(answer.hasError());
+  EXPECT_EQ(answer.error().errorCode, FetchErrorCode::EXCESSIVE_LOAD);
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->cancelledFetches.size(), 1u);
+}
+
+// A consumer can cancel the fetch from inside a call. The cancel runs after that call returns.
+TEST_P(MoQRelayTest, FabricFetchCancelledByConsumerMidChunk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto consumer = std::make_shared<testing::StrictMock<MockFetchConsumer>>();
+  Fetch fetch(RequestID(7), kTestTrackName, AbsoluteLocation{1, 0}, AbsoluteLocation{2, 0});
+  auto result =
+      folly::coro::co_withExecutor(sessionExec(), peering->fetch(fetch, consumer)).start();
+  std::shared_ptr<FabricRequest> request;
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    request = announcer->fetchRequests.empty() ? nullptr : announcer->fetchRequests[0];
+    return request != nullptr;
+  }));
+  FabricFetchWriter writer(1, GroupOrder::OldestFirst, kVersionDraft18);
+  auto both = *fetchBytes(writer, 0);
+  auto second = fetchBytes(writer, 1);
+  both.insert(both.end(), second->begin(), second->end());
+  auto receiver = std::static_pointer_cast<FabricFetchReceiver>(request);
+  EXPECT_CALL(*consumer, object(1, 0, 0, _, _, false, false)).WillOnce([&](auto&&...) {
+    receiver->requestCancel();
+    return written();
+  });
+  EXPECT_CALL(*consumer, object(1, 0, 1, _, _, false, false)).WillOnce(testing::Return(written()));
+  request->onFetchData(std::make_shared<const std::vector<uint8_t>>(std::move(both)));
+  request->onFetchOk(moq::fabric::FetchOk{});
+  ASSERT_TRUE(driveUntil([&] { return result.isReady(); }));
+  exec_->drive();
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->cancelledFetches.size(), 1u);
+}
+
+namespace {
+
+// A relay that accepts every fetch. It writes and ends the range first when objects is set.
+class AcceptingPublisher : public Publisher {
+public:
+  AcceptingPublisher() {
+    FetchOk ok;
+    ok.extensions.insertMutableExtension(Extension(0x10, 7));
+    handle = std::make_shared<testing::NiceMock<MockFetchHandle>>(std::move(ok));
+  }
+
+  folly::coro::Task<FetchResult> fetch(Fetch, std::shared_ptr<FetchConsumer> consumer) override {
+    for (uint64_t id = 0; id < objects; ++id) {
+      EXPECT_TRUE(consumer->object(0, 0, id, folly::IOBuf::copyBuffer("x")).hasValue());
+    }
+    if (objects > 0) {
+      EXPECT_TRUE(consumer->endOfFetch().hasValue());
+    }
+    co_return handle;
+  }
+
+  std::shared_ptr<testing::NiceMock<MockFetchHandle>> handle;
+  uint64_t objects{0};
+};
+
+Participant testParticipant() {
+  return Participant(std::make_shared<ParticipantInfo>(), nullptr, nullptr);
+}
+
+} // namespace
+
+// A detach after FETCH_OK, before the stream ends, fails the fetch at the peer, which also resets
+// its stream.
+TEST_P(MoQRelayTest, FabricPeerFetchAbortedAfterFetchOk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  moq::fabric::FetchParams params;
+  params.end = moq::fabric::Location{1, 0};
+  auto sink = FabricFetchSink::serve(
+      announcer,
+      moq::fabric::PeerRequest{9, 1},
+      kTestTrackName,
+      params,
+      std::make_shared<AcceptingPublisher>(),
+      testParticipant(),
+      sessionExec()
+  );
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->acceptedFetches == 1u;
+  }));
+  sink->abort();
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->acceptedProperties, 1u);
+  EXPECT_EQ(announcer->rejectedCodes.size(), 1u);
+}
+
+// The peer cancels while the relay is still answering. The relay's fetch is cancelled, and the
+// peer does not get FETCH_OK.
+TEST_P(MoQRelayTest, FabricPeerFetchCancelledWhileRelayAnswers) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto relay = std::make_shared<AcceptingPublisher>();
+  EXPECT_CALL(*relay->handle, fetchCancel(_)).Times(1);
+  moq::fabric::FetchParams params;
+  params.end = moq::fabric::Location{1, 0};
+  auto sink = FabricFetchSink::serve(
+      announcer,
+      moq::fabric::PeerRequest{9, 1},
+      kTestTrackName,
+      params,
+      relay,
+      testParticipant(),
+      sessionExec()
+  );
+  // serve() only queued the relay's fetch.
+  sink->cancel();
+  exec_->drive();
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->acceptedFetches, 0u);
+  EXPECT_TRUE(announcer->rejectedCodes.empty());
+}
+
+// A relay that writes the whole range before it answers. The data and the end go to the peer
+// first, then FETCH_OK.
+TEST_P(MoQRelayTest, FabricPeerFetchDataBeforeFetchOk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto relay = std::make_shared<AcceptingPublisher>();
+  relay->objects = 2;
+  moq::fabric::FetchParams params;
+  params.end = moq::fabric::Location{1, 0};
+  auto sink = FabricFetchSink::serve(
+      announcer,
+      moq::fabric::PeerRequest{9, 1},
+      kTestTrackName,
+      params,
+      relay,
+      testParticipant(),
+      sessionExec()
+  );
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->acceptedFetches == 1u;
+  }));
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->sentFetchChunks, 2u);
+  EXPECT_EQ(announcer->endedFetches, std::vector<bool>{false});
+  EXPECT_TRUE(announcer->endedBeforeAccept);
+}
+
+// A stream reset before FETCH_OK waits for the answer. The error that follows leaves the consumer
+// unused.
+TEST_P(MoQRelayTest, FabricFetchResetThenErrorBeforeFetchOk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto consumer = std::make_shared<testing::StrictMock<MockFetchConsumer>>();
+  Fetch fetch(RequestID(7), kTestTrackName, AbsoluteLocation{1, 0}, AbsoluteLocation{2, 0});
+  auto result =
+      folly::coro::co_withExecutor(sessionExec(), peering->fetch(fetch, consumer)).start();
+  std::shared_ptr<FabricRequest> request;
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    request = announcer->fetchRequests.empty() ? nullptr : announcer->fetchRequests[0];
+    return request != nullptr;
+  }));
+  request->onFetchEnd(true);
+  exec_->drive();
+  EXPECT_FALSE(result.isReady());
+  request->onError(
+      moq::fabric::RequestError{static_cast<uint32_t>(FetchErrorCode::TIMEOUT), "no answer"}
+  );
+  ASSERT_TRUE(driveUntil([&] { return result.isReady(); }));
+  auto answer = std::move(result).get();
+  ASSERT_TRUE(answer.hasError());
+  EXPECT_EQ(answer.error().errorCode, FetchErrorCode::TIMEOUT);
+}
+
+// A reset after FETCH_OK resets the consumer. moq-fabric already ended the fetch, so it is not
+// cancelled again.
+TEST_P(MoQRelayTest, FabricFetchResetAfterFetchOk) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto consumer = std::make_shared<testing::StrictMock<MockFetchConsumer>>();
+  Fetch fetch(RequestID(7), kTestTrackName, AbsoluteLocation{1, 0}, AbsoluteLocation{2, 0});
+  auto result =
+      folly::coro::co_withExecutor(sessionExec(), peering->fetch(fetch, consumer)).start();
+  std::shared_ptr<FabricRequest> request;
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    request = announcer->fetchRequests.empty() ? nullptr : announcer->fetchRequests[0];
+    return request != nullptr;
+  }));
+  request->onFetchOk(moq::fabric::FetchOk{});
+  ASSERT_TRUE(driveUntil([&] { return result.isReady(); }));
+  ASSERT_TRUE(std::move(result).get().hasValue());
+  EXPECT_CALL(*consumer, reset(_)).Times(1);
+  request->onFetchEnd(true);
+  exec_->drive();
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_TRUE(announcer->cancelledFetches.empty());
+}
+
+TEST_P(MoQRelayTest, FabricTrackStatusAnsweredByPeer) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  TrackStatus trackStatus;
+  trackStatus.requestID = RequestID(3);
+  trackStatus.fullTrackName = kTestTrackName;
+  auto result =
+      folly::coro::co_withExecutor(sessionExec(), peering->trackStatus(trackStatus)).start();
+  std::shared_ptr<FabricRequest> request;
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    request = announcer->statusRequests.empty() ? nullptr : announcer->statusRequests[0];
+    return request != nullptr;
+  }));
+  moq::fabric::TrackStatusOk ok;
+  ok.group_order = moq::fabric::GroupOrder::kDescending;
+  ok.largest = moq::fabric::Location{5, 3};
+  ok.properties.push_back(moq::fabric::TrackProperty{.type = 0x10, .value = 7});
+  ok.properties.push_back(
+      moq::fabric::TrackProperty{.type = 0x11, .bytes = {'a', 'b'}, .immutable = true}
+  );
+  request->onTrackStatusOk(ok);
+  ASSERT_TRUE(driveUntil([&] { return result.isReady(); }));
+  auto status = std::move(result).get();
+  ASSERT_TRUE(status.hasValue());
+  EXPECT_EQ(status->requestID, RequestID(3));
+  EXPECT_EQ(status->groupOrder, GroupOrder::NewestFirst);
+  EXPECT_EQ(status->largest, (AbsoluteLocation{5, 3}));
+  EXPECT_EQ(
+      status->trackProperties.getMutableExtensions(),
+      std::vector<Extension>{Extension(0x10, 7)}
+  );
+  EXPECT_EQ(
+      status->trackProperties.getImmutableExtensions(),
+      std::vector<Extension>{Extension(0x11, folly::IOBuf::copyBuffer("ab"))}
+  );
+}
+
+// A peer's request for a track this relay does not have gets the relay's error, and the
+// requests do not come back to the fabric.
+TEST_P(MoQRelayTest, FabricPeerRequestsForUnknownTrack) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onPeerTrackStatus(moq::fabric::PeerRequest{9, 1}, kTestTrackName);
+  moq::fabric::FetchParams params;
+  params.end = moq::fabric::Location{1, 0};
+  peering->onPeerFetch(moq::fabric::PeerRequest{9, 2}, kTestTrackName, params);
+  ASSERT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->rejectedCodes.size() == 2u;
+  }));
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  const auto doesNotExist = static_cast<uint32_t>(TrackStatusErrorCode::DOES_NOT_EXIST);
+  EXPECT_THAT(announcer->rejectedCodes, testing::Each(doesNotExist));
+  EXPECT_TRUE(announcer->statusRequests.empty());
+  EXPECT_TRUE(announcer->fetchRequests.empty());
 }
 
 } // namespace openmoq::moqx::test

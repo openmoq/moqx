@@ -184,6 +184,72 @@ private:
   bool undecodable_{false};
 };
 
+// Records the answers to a request this node sent.
+class RecordingRequest : public FabricRequest {
+public:
+  void onTrackStatusOk(const moq::fabric::TrackStatusOk& ok) override {
+    std::lock_guard<std::mutex> lock(mu);
+    status = ok;
+  }
+  void onFetchOk(const moq::fabric::FetchOk&) override {
+    std::lock_guard<std::mutex> lock(mu);
+    fetchOk = true;
+  }
+  void onFetchData(std::shared_ptr<const std::vector<uint8_t>> data) override {
+    std::lock_guard<std::mutex> lock(mu);
+    bytes.insert(bytes.end(), data->begin(), data->end());
+  }
+  void onFetchEnd(bool reset) override {
+    std::lock_guard<std::mutex> lock(mu);
+    endReset = reset;
+  }
+  void onError(const moq::fabric::RequestError& error) override {
+    std::lock_guard<std::mutex> lock(mu);
+    reason = error.reason;
+  }
+  std::optional<std::string> ended() const {
+    std::lock_guard<std::mutex> lock(mu);
+    return reason;
+  }
+
+  mutable std::mutex mu;
+  std::optional<moq::fabric::TrackStatusOk> status;
+  bool fetchOk{false};
+  std::vector<uint8_t> bytes;
+  std::optional<bool> endReset;
+
+private:
+  std::optional<std::string> reason;
+};
+
+// A peer that answers TRACK_STATUS and FETCH for every track, as a publishing relay does.
+class AnsweringPeer : public StreamRecorder {
+public:
+  void OnPeerTrackStatus(const moq::fabric::PeerRequest& request, const moq::fabric::TrackName&)
+      override {
+    moq::fabric::TrackStatusOk ok;
+    ok.largest = moq::fabric::Location{5, 3};
+    ok.properties.push_back(moq::fabric::TrackProperty{.type = 0x10, .value = 7});
+    manager->AnswerTrackStatus(request, ok);
+  }
+
+  // The stream comes before FETCH_OK, which moq-fabric allows.
+  void OnPeerFetch(
+      const moq::fabric::PeerRequest& request,
+      const moq::fabric::TrackName&,
+      const moq::fabric::FetchParams& params
+  ) override {
+    manager->SendFetchData(request, std::make_shared<const std::vector<uint8_t>>(fetchBytes));
+    manager->EndFetch(request);
+    moq::fabric::FetchOk ok;
+    ok.end = params.end;
+    manager->AcceptFetch(request, ok);
+  }
+
+  moq::fabric::PeerManager* manager{nullptr};
+  std::vector<uint8_t> fetchBytes;
+};
+
 class FabricSessionTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -261,6 +327,25 @@ protected:
     core_->sendObject({}, track, std::move(object));
   }
 
+  // Sends a TRACK_STATUS that the peer leaves unanswered, once the peer's announcement arrived.
+  std::shared_ptr<RecordingRequest> sendUnansweredStatus() {
+    moq::fabric::TrackName name;
+    name.name_space = {{'p'}};
+    name.name = {'t'};
+    subscriber_->Announce(name, moq::fabric::Announcement::kTrack, moq::fabric::Encoding::kMoqt18);
+    const moxygen::FullTrackName peerTrack{moxygen::TrackNamespace{{"p"}}, "t"};
+    // A request sent before the announcement arrives fails at once.
+    std::shared_ptr<RecordingRequest> request;
+    EXPECT_TRUE(waitFor([&] {
+      request = std::make_shared<RecordingRequest>();
+      bool sent = false;
+      onWorker([&] { sent = core_->requestTrackStatus({}, peerTrack, request); });
+      std::this_thread::sleep_for(200ms);
+      return sent && !request->ended();
+    }));
+    return request;
+  }
+
   // Objects sent before the subscribe arrives are not delivered, so this sends
   // three-object groups until one gets through. Returns the next unused group.
   uint64_t sendUntilDelivered() {
@@ -280,6 +365,7 @@ protected:
   fs::path dir_;
   const moxygen::FullTrackName ftn_{moxygen::TrackNamespace{{"ns"}}, "track"};
   StreamRecorder recorder_;
+  AnsweringPeer answering_;
   std::unique_ptr<moq::fabric::PeerManager> subscriber_;
   // Declared before the core so it outlives the core's queued tasks.
   folly::ScopedEventBaseThread worker_{"fabric-worker"};
@@ -291,6 +377,86 @@ TEST_F(FabricSessionTest, SubgroupKeepsOneHeader) {
   ASSERT_NO_FATAL_FAILURE(start());
   sendUntilDelivered();
   EXPECT_FALSE(recorder_.undecodable());
+  stop();
+}
+
+// moq-fabric reports neither an answer nor a timeout after the delegate is cleared, so the core
+// fails a request that is still waiting when it disarms.
+TEST_F(FabricSessionTest, DisarmFailsPendingRequest) {
+  ASSERT_NO_FATAL_FAILURE(start());
+  auto request = sendUnansweredStatus();
+  stop();
+  EXPECT_TRUE(waitFor([&] { return request->ended().has_value(); }));
+  EXPECT_EQ(request->ended(), "moq-fabric stopped");
+}
+
+// A shutdown that comes before any disarm also fails a request that is still waiting.
+TEST_F(FabricSessionTest, ShutdownFailsPendingRequest) {
+  ASSERT_NO_FATAL_FAILURE(start());
+  auto request = sendUnansweredStatus();
+  core_->shutdown();
+  EXPECT_EQ(request->ended(), "moq-fabric stopped");
+  stop();
+}
+
+// A node asks the peer that announced a track. The answers come back through moq-fabric: the
+// status with its properties, and a fetch stream that arrives before FETCH_OK.
+TEST_F(FabricSessionTest, PeerAnswersTrackStatusAndFetch) {
+  ASSERT_NO_FATAL_FAILURE(start());
+  FabricFetchWriter writer(1, moxygen::GroupOrder::OldestFirst, moxygen::kVersionDraft18);
+  for (uint64_t id : {0, 1}) {
+    FabricObject object;
+    object.group = 2;
+    object.objectId = id;
+    object.payload = {'x'};
+    auto bytes = writer.write(object);
+    ASSERT_TRUE(bytes);
+    answering_.fetchBytes.insert(answering_.fetchBytes.end(), bytes->begin(), bytes->end());
+  }
+  answering_.manager = subscriber_.get();
+  subscriber_->SetDelegate(&answering_);
+  moq::fabric::TrackName name;
+  name.name_space = {{'p'}};
+  name.name = {'t'};
+  subscriber_->Announce(name, moq::fabric::Announcement::kTrack, moq::fabric::Encoding::kMoqt18);
+  const moxygen::FullTrackName peerTrack{moxygen::TrackNamespace{{"p"}}, "t"};
+
+  // A request sent before the announcement arrives fails, so a failed one is sent again.
+  auto status = std::make_shared<RecordingRequest>();
+  onWorker([&] { core_->requestTrackStatus({}, peerTrack, status); });
+  ASSERT_TRUE(waitFor([&] {
+    if (status->ended()) {
+      status = std::make_shared<RecordingRequest>();
+      onWorker([&] { core_->requestTrackStatus({}, peerTrack, status); });
+    }
+    std::lock_guard<std::mutex> lock(status->mu);
+    return status->status.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(status->mu);
+    ASSERT_TRUE(status->status->largest);
+    EXPECT_EQ(status->status->largest->group, 5u);
+    EXPECT_EQ(status->status->largest->object, 3u);
+    ASSERT_EQ(status->status->properties.size(), 1u);
+    EXPECT_EQ(status->status->properties[0].value, 7u);
+  }
+
+  moq::fabric::FetchParams params;
+  params.end = moq::fabric::Location{3, 0};
+  auto fetch = std::make_shared<RecordingRequest>();
+  std::optional<uint64_t> version;
+  onWorker([&] { version = core_->fetch({}, peerTrack, params, fetch); });
+  EXPECT_EQ(version, moxygen::kVersionDraft18);
+  EXPECT_TRUE(waitFor([&] {
+    std::lock_guard<std::mutex> lock(fetch->mu);
+    return fetch->fetchOk && fetch->endReset.has_value();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(fetch->mu);
+    EXPECT_EQ(fetch->bytes, answering_.fetchBytes);
+    EXPECT_EQ(fetch->endReset, false);
+  }
+  EXPECT_FALSE(fetch->ended());
   stop();
 }
 

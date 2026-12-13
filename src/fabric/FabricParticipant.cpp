@@ -6,6 +6,8 @@
 
 #include "fabric/FabricParticipant.h"
 
+#include "fabric/FabricRequests.h"
+
 #include "MoqxRelay.h"
 #include "SafeTrackName.h"
 #include "relay/PlainRouteCodec.h"
@@ -21,28 +23,6 @@
 
 namespace openmoq::moqx {
 namespace {
-
-// Appends payload to out unless out would exceed limit.
-bool appendPayload(std::vector<uint8_t>& out, const moxygen::Payload& payload, size_t limit) {
-  if (!payload) {
-    return true;
-  }
-  if (out.size() + payload->computeChainDataLength() > limit) {
-    return false;
-  }
-  for (const auto range : *payload) {
-    out.insert(out.end(), range.begin(), range.end());
-  }
-  return true;
-}
-
-std::optional<std::vector<uint8_t>> copyPayload(const moxygen::Payload& payload) {
-  std::vector<uint8_t> out;
-  if (!appendPayload(out, payload, kMaxFabricPayload)) {
-    return std::nullopt;
-  }
-  return out;
-}
 
 folly::coro::Task<void>
 updateEgress(std::shared_ptr<moxygen::SubscriptionHandle> handle, moxygen::RequestUpdate update) {
@@ -188,21 +168,9 @@ public:
       moxygen::Payload initialPayload,
       moxygen::Extensions extensions = moxygen::noExtensions()
   ) override {
-    pending_ = {};
-    if (length > kMaxFabricPayload) {
+    if (!pending_.begin(objectID, length, initialPayload, std::move(extensions))) {
       dropOversized();
-      return folly::unit;
-    }
-    pending_.bytes.reserve(length);
-    if (!appendPayload(pending_.bytes, initialPayload, length)) {
-      dropOversized();
-      return folly::unit;
-    }
-    pending_.active = true;
-    pending_.objectId = objectID;
-    pending_.expected = length;
-    pending_.extensions = std::move(extensions);
-    if (pending_.bytes.size() == length) {
+    } else if (pending_.complete()) {
       emit(false);
     }
     return folly::unit;
@@ -213,11 +181,11 @@ public:
     if (!pending_.active) {
       return moxygen::ObjectPublishStatus::DONE;
     }
-    if (!appendPayload(pending_.bytes, payload, pending_.expected)) {
+    if (!pending_.append(payload)) {
       dropOversized();
       return moxygen::ObjectPublishStatus::DONE;
     }
-    if (pending_.bytes.size() == pending_.expected || finSubgroup) {
+    if (pending_.complete() || finSubgroup) {
       emit(finSubgroup);
       if (finSubgroup) {
         end(false);
@@ -265,30 +233,22 @@ private:
   }
 
   void emit(bool lastInGroup) {
+    auto object = pending_.take();
     send(
-        pending_.objectId,
+        object.objectId,
         static_cast<uint8_t>(moxygen::ObjectStatus::NORMAL),
         lastInGroup,
-        std::move(pending_.bytes),
-        pending_.extensions
+        std::move(object.payload),
+        object.extensions
     );
-    pending_ = {};
   }
-
-  struct Pending {
-    bool active{false};
-    uint64_t objectId{0};
-    uint64_t expected{0};
-    std::vector<uint8_t> bytes;
-    moxygen::Extensions extensions;
-  };
 
   std::shared_ptr<FabricEgressTrack> track_;
   uint64_t group_{0};
   uint64_t subgroup_{0};
   uint8_t priority_{0};
   bool closed_{false};
-  Pending pending_;
+  PartialObject pending_;
 };
 
 // The relay's consumer for a local track on its way to moq-fabric: a local PUBLISH, or this
@@ -583,6 +543,7 @@ void FabricParticipant::releaseState() {
   }
   released_ = true;
   ready_ = false;
+  releaseRequests();
   auto tracks = std::move(tracks_);
   tracks_.clear();
   auto streams = std::move(ingressStreams_);
@@ -1450,6 +1411,112 @@ void FabricParticipant::finishIngress(
     subgroup->reset(moxygen::ResetStreamErrorCode::CANCELLED);
   } else if (subgroup->endOfSubgroup().hasError()) {
     XLOG(DBG1) << "moq-fabric subgroup end failed ftn=" << safeName(ftn);
+  }
+}
+
+namespace {
+
+const auto kDetached = moq::fabric::RequestError{
+    static_cast<uint32_t>(moxygen::RequestErrorCode::INTERNAL_ERROR),
+    "moq-fabric participant detached"
+};
+
+moxygen::RequestError detached(moxygen::RequestID requestID) {
+  return moxygen::RequestError{
+      requestID,
+      moxygen::RequestErrorCode::INTERNAL_ERROR,
+      kDetached.reason
+  };
+}
+
+} // namespace
+
+folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+FabricParticipant::trackStatus(moxygen::TrackStatus req) {
+  if (released_) {
+    co_return folly::makeUnexpected(detached(req.requestID));
+  } else {
+    co_return co_await requestPeerTrackStatus(announcer(), scope_, std::move(req));
+  }
+}
+
+folly::coro::Task<moxygen::Publisher::FetchResult>
+FabricParticipant::fetch(moxygen::Fetch req, std::shared_ptr<moxygen::FetchConsumer> consumer) {
+  if (released_) {
+    co_return folly::makeUnexpected(detached(req.requestID));
+  }
+  auto receiver = FabricFetchReceiver::send(announcer(), scope_, worker_, req, std::move(consumer));
+  if (receiver.hasError()) {
+    co_return folly::makeUnexpected(std::move(receiver.error()));
+  } else {
+    std::erase_if(fetches_, [](const auto& fetch) { return fetch.expired(); });
+    fetches_.push_back(*receiver);
+    co_return co_await (*receiver)->answer();
+  }
+}
+
+void FabricParticipant::onPeerTrackStatus(
+    const moq::fabric::PeerRequest& request,
+    moxygen::FullTrackName ftn
+) {
+  auto announcer = this->announcer();
+  auto relayPub = relayPublisher();
+  if (!announcer) {
+    return;
+  } else if (!relayPub || !info_ || released_) {
+    announcer->rejectRequest(request, kDetached);
+  } else {
+    spawn(answerPeerTrackStatus(relayPub, asParticipant(), announcer, request, std::move(ftn)));
+  }
+}
+
+void FabricParticipant::onPeerFetch(
+    const moq::fabric::PeerRequest& request,
+    moxygen::FullTrackName ftn,
+    const moq::fabric::FetchParams& params
+) {
+  auto announcer = this->announcer();
+  auto relayPub = relayPublisher();
+  std::erase_if(peerFetches_, [](const auto& entry) { return entry.second.expired(); });
+  if (!announcer || peerFetches_.contains(request)) {
+    return;
+  } else if (!relayPub || !info_ || released_) {
+    announcer->rejectRequest(request, kDetached);
+  } else {
+    peerFetches_[request] = FabricFetchSink::serve(
+        announcer,
+        request,
+        std::move(ftn),
+        params,
+        relayPub,
+        asParticipant(),
+        worker_.get()
+    );
+  }
+}
+
+bool FabricParticipant::onPeerFetchCancel(const moq::fabric::PeerRequest& request) {
+  auto it = peerFetches_.find(request);
+  if (it == peerFetches_.end()) {
+    return false;
+  }
+  if (auto sink = it->second.lock()) {
+    sink->cancel();
+  }
+  peerFetches_.erase(it);
+  return true;
+}
+
+void FabricParticipant::releaseRequests() {
+  for (const auto& weak : std::exchange(fetches_, {})) {
+    if (auto fetch = weak.lock()) {
+      fetch->abort();
+    }
+  }
+  for (const auto& [_, weak] : std::exchange(peerFetches_, {})) {
+    if (auto sink = weak.lock()) {
+      sink->abort();
+    }
   }
 }
 

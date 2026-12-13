@@ -467,6 +467,7 @@ add_library(moqx_core STATIC
   src/fabric/FabricBackend.cpp
   src/fabric/FabricLog.cpp
   src/fabric/FabricParticipant.cpp
+  src/fabric/FabricRequests.cpp
   src/fabric/FabricObject.cpp
   src/stats/StatsRegistry.cpp
   src/stats/TrackStatsRegistry.cpp
