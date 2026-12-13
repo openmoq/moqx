@@ -991,15 +991,13 @@ protected:
     return folly::coro::blockingWait(ctx_.drain(std::move(service), std::move(request)));
   }
 
-  // Returns once both services are draining. They begin in turn.
+  // Returns once both services are draining.
   folly::SemiFuture<folly::Unit> drainForShutdown(DrainRequest request = drainRequest()) {
     auto done =
         folly::coro::co_withExecutor(&main_, ctx_.drainForShutdown(std::move(request))).start();
     main_.drain();
-    for (int service = 0; service < 2; ++service) {
-      io_.getEventBase()->runInEventBaseThreadAndWait([] {});
-      main_.drain();
-    }
+    io_.getEventBase()->runInEventBaseThreadAndWait([] {});
+    main_.drain();
     return done;
   }
 
@@ -1106,14 +1104,12 @@ TEST_F(MoqxRelayContextDrainTest, StopEndsADrainThatIsStillStarting) {
       folly::OperationCancelled
   );
 
-  // The first service switched before the drain ended; the second never started.
-  size_t refused = 0;
+  // Both services had started, together, before stop().
   for (const auto* authority : {"a.example.com", "b.example.com"}) {
     auto session = std::make_shared<GoawaySession>(exec_);
-    refused += setup(session, authority).hasError() ? 1 : 0;
+    EXPECT_TRUE(setup(session, authority).hasError()) << authority;
     end(session);
   }
-  EXPECT_EQ(refused, 1u);
 }
 
 TEST_F(MoqxRelayContextDrainTest, NoServiceIsAddedWhileTheRelayDrains) {

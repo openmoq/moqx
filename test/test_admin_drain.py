@@ -77,6 +77,7 @@ def run(h):
     h.expect_exited(sub)
     uri = r"moqt://relay-b\.test:4433$"
     h.expect_actor_output(sub, rf"Goaway uri={uri}")
+    h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {uri}")
     # Idle as soon as the subscriber leaves.
     if h.goaway_reaches_idle:
         h.wait_actor_output(pub, rf"Processing goaway uri={uri}")

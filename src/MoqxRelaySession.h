@@ -85,6 +85,9 @@ public:
     return accepted ? std::move(accepted->relay_) : nullptr;
   }
 
+  // Writes the GOAWAY to the access log, then sends it.
+  void goaway(moxygen::Goaway goaway) override;
+
 private:
   std::string listener_;
   std::shared_ptr<logging::AccessLogSessionContext> accessLogContext_;

@@ -328,7 +328,7 @@ private:
   // The addresses stay valid because entries are never removed before the context is destroyed.
   std::vector<ServiceEntry*> entries() const;
 
-  // Starts draining services and waits for each to send its GOAWAYs.
+  // Starts draining the services together and waits until each has sent its GOAWAYs.
   folly::coro::Task<void> beginDrain(std::vector<ServiceEntry*> services, DrainRequest request);
 
   // Builds one service view and swaps it in on each target thread. Targets are the I/O

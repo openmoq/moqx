@@ -440,6 +440,7 @@ add_library(moqx_core STATIC
   src/SubscriptionRegistry.cpp
   src/MoqxRelay.cpp
   src/MoqxRelayContext.cpp
+  src/MoqxRelaySession.cpp
   src/MoqxRelayServer.cpp
   src/MoqxPicoRelayServer.cpp
   src/MoqxQmuxRelayServer.cpp

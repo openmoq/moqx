@@ -48,15 +48,20 @@ ServiceDrain& drainOf(const MoqxRelayContext::ServiceEntry& entry) {
 // Sorted by name.
 folly::coro::Task<std::vector<MoqxRelayContext::DrainStatus>>
 statusOf(std::vector<MoqxRelayContext::ServiceEntry*> services, folly::CancellationToken stopped) {
+  std::vector<folly::coro::Task<ServiceDrain::Status>> reads;
+  reads.reserve(services.size());
+  for (const auto* entry : services) {
+    reads.push_back(drainOf(*entry).status());
+  }
+  auto collected = folly::coro::collectAllRange(std::move(reads));
+  auto statuses = co_await std::move(collected);
+  if (stopped.isCancellationRequested()) {
+    co_yield folly::coro::co_stopped_may_throw;
+  }
   std::vector<MoqxRelayContext::DrainStatus> out;
   out.reserve(services.size());
-  for (const auto* entry : services) {
-    auto read = drainOf(*entry).status();
-    auto status = co_await std::move(read);
-    if (stopped.isCancellationRequested()) {
-      co_yield folly::coro::co_stopped_may_throw;
-    }
-    out.push_back({entry->name, status});
+  for (size_t i = 0; i < services.size(); ++i) {
+    out.push_back({services[i]->name, statuses[i]});
   }
   std::ranges::sort(out, {}, &MoqxRelayContext::DrainStatus::service);
   co_return out;
@@ -356,12 +361,15 @@ void MoqxRelayContext::drainExecs(
 folly::coro::Task<void>
 MoqxRelayContext::beginDrain(std::vector<ServiceEntry*> services, DrainRequest request) {
   const auto stopped = stopping_.getToken();
+  std::vector<folly::coro::Task<void>> begins;
+  begins.reserve(services.size());
   for (auto* entry : services) {
-    auto begun = drainOf(*entry).begin(ioEvbs_, request);
-    co_await std::move(begun);
-    if (stopped.isCancellationRequested()) {
-      co_yield folly::coro::co_stopped_may_throw;
-    }
+    begins.push_back(drainOf(*entry).begin(ioEvbs_, request));
+  }
+  auto begun = folly::coro::collectAllRange(std::move(begins));
+  co_await std::move(begun);
+  if (stopped.isCancellationRequested()) {
+    co_yield folly::coro::co_stopped_may_throw;
   }
 }
 
