@@ -18,8 +18,9 @@ namespace openmoq::moqx {
 // Attached to a server session only, so the option goes server to client.
 class SessionUidExtension : public moxygen::MoQExtension {
 public:
-  // Provisional. Odd, so the value is length-prefixed bytes: 8 to 16, and moqx sends 8.
-  static constexpr uint64_t kSessionUidOption = 0xA11C1D;
+  // Provisional. Even, so the value is one integer, a vi64 on draft 18 and later. Draft 16 sends
+  // even values as 62-bit QUIC varints, which cannot hold the ID, so it gets no option.
+  static constexpr uint64_t kSessionUidOption = 0xA11C1C;
 
   explicit SessionUidExtension(uint64_t uid) : uid_(uid) {}
 
@@ -29,9 +30,7 @@ private:
   uint64_t uid_;
 };
 
-// The ID's 8 bytes, big-endian, as SESSION_UID carries them.
-std::string sessionUidBytes(uint64_t uid);
-// The ID as 16 lowercase hex digits: the hex of sessionUidBytes().
+// The ID as 16 lowercase hex digits.
 std::string sessionUidText(uint64_t uid);
 
 } // namespace openmoq::moqx
