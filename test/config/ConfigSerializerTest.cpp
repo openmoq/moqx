@@ -43,7 +43,7 @@ static_assert(
 );
 static_assert(rfl::num_fields<TlsConfig> == 4, "TlsConfig changed — update serializeTls()");
 static_assert(rfl::num_fields<QuicConfig> == 12, "QuicConfig changed — update serializeQuic()");
-static_assert(rfl::num_fields<MvfstConfig> == 16, "MvfstConfig changed — update serializeMvfst()");
+static_assert(rfl::num_fields<MvfstConfig> == 17, "MvfstConfig changed — update serializeMvfst()");
 static_assert(
     rfl::num_fields<MvfstConfig::BBR> == 5,
     "MvfstConfig::BBR changed — update serializeMvfst()"
@@ -65,7 +65,7 @@ static_assert(
     "MvfstConfig::L4S changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::num_fields<ServiceConfig> == 9,
+    rfl::num_fields<ServiceConfig> == 10,
     "ServiceConfig changed — update serializeConfig()"
 );
 static_assert(

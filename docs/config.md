@@ -57,6 +57,7 @@ services:                  # required; at least one
     upstream: { ... }
     access_log: { ... }
     active_tracks: [ ... ] # optional
+    scope_id: 1            # optional; with fabric, the service peers in this scope
 
 admin:                     # optional; omit to disable the admin server
   { ... }
@@ -197,6 +198,7 @@ listeners use them; picoquic listeners ignore the block.
 | `num_gro_buffers` | 1 | UDP GRO receive buffers; 1 = off, up to 64. |
 | `ignore_path_mtu` | `false` | Send full-size packets without path MTU discovery. Only for networks with a known MTU. |
 | `adaptive_loss_time_threshold` | `false` | After a spurious loss, raise the loss time threshold past that packet's lateness. Helps on paths with delay jitter. |
+| `batch_writes_across_connections` | `false` | Send the GSO batches of a worker thread's connections together, up to eight per `sendmmsg`. Packets can leave up to one event-loop pass late. Linux only; ignored with `enable_gso: false`. |
 | `max_cwnd_in_mss` | 860000 | Congestion window cap, in MSS. |
 | `pacing_enabled` | `true` | Required for `bbr`, `bbr2`, `bbr2modular` and `bbr3`. |
 
@@ -350,6 +352,29 @@ services:
   subscriber takes are dropped.
 - Any authorized subscriber can start a pulled active track, so list only the
   namespaces that need a standby.
+
+### Scope ID
+
+`scope_id` names the scope of a service's tracks, an unsigned 64-bit integer.
+With [`fabric`](moq-fabric.md) set, it is the service's moq-fabric scope: the
+service reaches only the services with the same `scope_id` on other nodes. A
+service without one does not peer over fabric and serves only its own
+clients. Two services on one node cannot use the same `scope_id` while
+`fabric` is set. Without `fabric`, the relay does not use it. Changing it
+takes a restart.
+
+At startup the relay logs each service's scope, and
+[`GET /fabric`](moq-fabric.md#admin-api) lists it, so a service that is not
+peering is easy to spot.
+
+```yaml
+services:
+  tenant-a:
+    scope_id: 1
+  tenant-b:
+    scope_id: 2
+  local-only: {}    # does not peer over fabric
+```
 
 ---
 
@@ -1190,9 +1215,9 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
 | `POST` | `/drain` | Moves clients off one service or all of them. See [Draining](#draining). |
 | `GET` | `/drain` | Drain status of every service. See [Drain endpoint](#drain-endpoint). |
-| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node and peer sessions also returned by `/fabric`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
+| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node, peer sessions and per-service scopes also returned by `/fabric`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
 | `POST` | `/config/reload` | Re-reads the `--config` file, reloads listener certificates and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored, a new service failed to start or a certificate was rejected (check `errors`, `ignored` and `certificates`). The `200` body also has `certificates` when a listener started with TLS; see [Certificate reload](#certificate-reload). `400` with the same body, without `certificates`, when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
-| `GET` | `/fabric` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node and each peer session. |
+| `GET` | `/fabric` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node, each peer session, and each service with its `scope_id` (`null` when it does not peer). |
 | `POST` | `/fabric/add-peer` | fabric only. Dial a peer, or remember the address when that peer is already accepted. |
 | `POST` | `/fabric/remove-peer` | fabric only. Disconnect a peer and drop its forwarding state. |
 | `POST` | `/fabric/restart-peer` | fabric only. Drop the connection and its forwarding state. A dialed peer is connected again. |

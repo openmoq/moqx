@@ -73,6 +73,8 @@ services:
       MOQX_CC: ${MOQX_CC:-}
       MOQX_PICO_CC: ${MOQX_PICO_CC:-}
       MOQX_BBR_SKIP_PROBE_RTT: ${MOQX_BBR_SKIP_PROBE_RTT:-}
+      # mvfst write batching across connections; empty = off.
+      MOQX_BATCH_WRITES: ${MOQX_BATCH_WRITES:-}
       # Fraction of new mvfst connections to qlog; empty = off.
       MOQX_QLOG_SAMPLE: ${MOQX_QLOG_SAMPLE:-}
     ulimits:

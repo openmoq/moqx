@@ -1814,6 +1814,17 @@
                         }
                     ]
                 },
+                "batch_writes_across_connections": {
+                    "description": "Send the GSO batches of a worker's connections together with sendmmsg (default: false). Linux only; needs enable_gso.",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "bbr": {
                     "description": "BBR congestion control tunables. conservative_recovery also applies to BBR2.",
                     "anyOf": [
@@ -2406,6 +2417,17 @@
                             "items": {
                                 "$ref": "#/$defs/openmoq__moqx__config__ParsedServiceConfig__ActiveTrack"
                             }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "scope_id": {
+                    "description": "The service's moq-fabric scope; no two services may use the same one. A service without one does not peer over fabric",
+                    "anyOf": [
+                        {
+                            "type": "integer"
                         },
                         {
                             "type": "null"

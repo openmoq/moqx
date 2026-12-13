@@ -1361,6 +1361,8 @@ void applyMvfstOverride(MvfstConfig& base, const ParsedMvfstConfig& overlay) {
     base.canIgnorePathMTU = *v;
   if (auto v = overlay.adaptive_loss_time_threshold.value())
     base.adaptiveLossTimeThreshold = *v;
+  if (auto v = overlay.batch_writes_across_connections.value())
+    base.batchWritesAcrossConnections = *v;
   if (const auto& b = overlay.bbr.value()) {
     if (auto v = b->conservative_recovery.value())
       base.bbr.conservativeRecovery = *v;
@@ -1682,6 +1684,7 @@ ServiceConfig resolveService(
       .maxSubscriptionBufferKb = maxSubscriptionBufferKb,
       .accessLog = std::move(accessLog),
       .activeTracks = resolveActiveTracks(svc),
+      .scopeId = svc.scope_id.value(),
   };
 }
 
@@ -1833,6 +1836,21 @@ void validateFabric(
         "fabric cannot be combined with service upstreams; remove upstream from " +
         folly::join(", ", upstreamServices) + " or remove the fabric block"
     );
+  }
+
+  std::map<uint64_t, std::string> scopeOwners;
+  for (const auto& [name, svc] : config.services.value()) {
+    const auto& scope = svc.scope_id.value();
+    if (!scope) {
+      continue;
+    }
+    auto [owner, inserted] = scopeOwners.emplace(*scope, name);
+    if (!inserted) {
+      errors.push_back(
+          "services " + owner->second + " and " + name + " both use scope_id " +
+          std::to_string(*scope) + "; give each service its own scope_id when fabric is set"
+      );
+    }
   }
 }
 

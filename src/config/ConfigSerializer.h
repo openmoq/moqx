@@ -124,6 +124,7 @@ inline void serializeMvfst(ConfigSink& s, const MvfstConfig& m) {
   s.uintField("num_gro_buffers", m.numGROBuffers);
   s.boolField("can_ignore_path_mtu", m.canIgnorePathMTU);
   s.boolField("adaptive_loss_time_threshold", m.adaptiveLossTimeThreshold);
+  s.boolField("batch_writes_across_connections", m.batchWritesAcrossConnections);
   s.uintField("udp_socket_buffer_bytes", m.udpSocketBufferBytes);
   s.uintField("h3_txn_timeout_ms", m.h3TxnTimeoutMs);
 
@@ -537,6 +538,11 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
       s.endObject();
     }
     s.endArray();
+    if (svc.scopeId) {
+      s.uintField("scope_id", *svc.scopeId);
+    } else {
+      s.nullField("scope_id");
+    }
     s.endObject();
   }
   s.endObject();

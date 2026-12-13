@@ -184,6 +184,11 @@ struct ParsedMvfstConfig {
       "lost and throttles the congestion controller.",
       std::optional<bool>>
       adaptive_loss_time_threshold;
+  rfl::Description<
+      "Send the GSO batches of a worker's connections together with sendmmsg "
+      "(default: false). Linux only; needs enable_gso.",
+      std::optional<bool>>
+      batch_writes_across_connections;
 
   // BBR (BBR1) congestion control tunables.
   // conservative_recovery is shared with BBR2 — set it here when using either.
@@ -739,6 +744,11 @@ struct ParsedServiceConfig {
       "Tracks kept unpaused upstream until their publisher ends them (default: none)",
       std::optional<std::vector<ActiveTrack>>>
       active_tracks;
+  rfl::Description<
+      "The service's moq-fabric scope; no two services may use the same one. A service "
+      "without one does not peer over fabric",
+      std::optional<uint64_t>>
+      scope_id;
 };
 
 struct ParsedListenerDefaultsConfig {

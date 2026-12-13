@@ -2472,6 +2472,7 @@ TEST(ResolveConfig, MvfstDefaultsRoundTrip) {
   EXPECT_EQ(mvfst.numGROBuffers, 1u);
   EXPECT_FALSE(mvfst.canIgnorePathMTU);
   EXPECT_FALSE(mvfst.adaptiveLossTimeThreshold);
+  EXPECT_FALSE(mvfst.batchWritesAcrossConnections);
   EXPECT_DOUBLE_EQ(mvfst.copa.deltaParam, 0.05);
   EXPECT_FALSE(mvfst.bbr.conservativeRecovery);
   EXPECT_TRUE(mvfst.bbr2.exitStartupOnLoss);
@@ -2638,6 +2639,18 @@ TEST(ResolveConfig, MvfstAdaptiveLossTimeThresholdRoundTrip) {
     auto result = resolveConfig(cfg);
     ASSERT_TRUE(result.hasValue()) << "adaptive_loss_time_threshold=" << adaptive;
     EXPECT_EQ(result.value().config.listeners[0].mvfst.adaptiveLossTimeThreshold, adaptive);
+  }
+}
+
+TEST(ResolveConfig, MvfstBatchWritesAcrossConnectionsRoundTrip) {
+  for (bool batch : {true, false}) {
+    auto cfg = makeMinimalInsecureConfig();
+    ParsedMvfstConfig mvfst;
+    mvfst.batch_writes_across_connections = std::optional<bool>{batch};
+    setListenerMvfst(cfg, std::move(mvfst));
+    auto result = resolveConfig(cfg);
+    ASSERT_TRUE(result.hasValue()) << "batch_writes_across_connections=" << batch;
+    EXPECT_EQ(result.value().config.listeners[0].mvfst.batchWritesAcrossConnections, batch);
   }
 }
 
@@ -2880,6 +2893,7 @@ ParsedFabricConfig makeFabric(const FabricTlsFiles& files) {
 ParsedConfig makeFabricConfig(const FabricTlsFiles& files) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.fabric = makeFabric(files);
+  cfg.services.value().at("default").scope_id = uint64_t{1};
   return cfg;
 }
 
@@ -2955,6 +2969,49 @@ TEST(ResolveConfig, FabricRejectsServiceUpstream) {
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("fabric cannot be combined with service upstreams"));
   EXPECT_THAT(result.error(), HasSubstr("default"));
+}
+
+TEST(ResolveConfig, FabricAcceptsServicesWithoutScopeId) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.services.value().at("default").scope_id = std::nullopt;
+  cfg.services.value().emplace(
+      "second",
+      makeAuthorityService({makeExactAuthorityMatch("second.example.com")})
+  );
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.services.at("default").scopeId);
+  EXPECT_FALSE(result.value().config.services.at("second").scopeId);
+}
+
+TEST(ResolveConfig, FabricRejectsTwoServicesInOneScope) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  auto second = makeAuthorityService({makeExactAuthorityMatch("second.example.com")});
+  second.scope_id = uint64_t{1};
+  cfg.services.value().emplace("second", std::move(second));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("both use scope_id 1"));
+}
+
+TEST(ResolveConfig, FabricAcceptsADistinctScopeIdPerService) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  auto second = makeAuthorityService({makeExactAuthorityMatch("second.example.com")});
+  second.scope_id = uint64_t{0};
+  cfg.services.value().emplace("second", std::move(second));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.services.at("default").scopeId, 1);
+  EXPECT_EQ(result.value().config.services.at("second").scopeId, 0);
+}
+
+TEST(ResolveConfig, ScopeIdIsOptionalWithoutFabric) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.services.at("default").scopeId);
 }
 
 TEST(ResolveConfig, FabricRejectsEncryptedKey) {

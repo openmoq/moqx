@@ -125,6 +125,8 @@ struct MvfstConfig {
   bool canIgnorePathMTU{false};
   // Raise the loss time threshold past the lateness of each spurious loss.
   bool adaptiveLossTimeThreshold{false};
+  // Send the GSO batches of a worker's connections together with sendmmsg.
+  bool batchWritesAcrossConnections{false};
 
   // BBR (BBR1) congestion control tunables.
   // conservativeRecovery is shared with BBR2.
@@ -327,6 +329,7 @@ struct ServiceConfig {
   uint32_t maxSubscriptionBufferKb{0};   // 0 = unlimited
   AccessLogServiceConfig accessLog;
   std::vector<ActiveTrackRule> activeTracks;
+  std::optional<uint64_t> scopeId; // unset: the service does not peer over fabric
   bool operator==(const ServiceConfig&) const = default;
 };
 
