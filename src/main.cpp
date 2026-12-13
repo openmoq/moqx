@@ -31,6 +31,7 @@
 
 #include <csignal>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <thread>
@@ -425,8 +426,19 @@ int main(int argc, char* argv[]) {
   // TODO: ensure observability data is sent
 
   // === 13. Clean up resources ===
-  // Stop admin last — allows a final metrics scrape during drain.
-  adminServer.stop();
+  // Stop admin last — allows a final metrics scrape during drain. The main loop runs meanwhile,
+  // so that a /drain request waiting on it can finish.
+  std::atomic<bool> adminStopped{false};
+  std::thread adminStop([&] {
+    adminServer.stop();
+    adminStopped = true;
+    evb.runInEventBaseThread([&evb] { evb.terminateLoopSoon(); });
+  });
+  // Something else on the loop can also end it, such as a drain that finishes now.
+  while (!adminStopped) {
+    evb.loopForever();
+  }
+  adminStop.join();
   // stop() already cleared the moq-fabric callback. Stop moq-fabric while the
   // context still holds the backend, so a callback that already entered can finish
   // and the peering threads join before the IO pool drains.
