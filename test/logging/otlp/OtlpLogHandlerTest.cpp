@@ -266,6 +266,29 @@ TEST_F(OtlpLogWriterTest, ARefusedBatchIsCountedInTheNextReport) {
   EXPECT_EQ(last[0]["body"]["stringValue"], "accepted");
 }
 
+TEST_F(OtlpLogWriterTest, ADropReportDoesNotTakeTheOnlySlotOfABatch) {
+  // The collector refuses every batch. Each batch still carries a message next to its report.
+  constexpr int kRefusals = 100;
+  for (int i = 0; i < kRefusals; ++i) {
+    collector_.script(test::Reply{.status = 400});
+  }
+  auto writer = makeWriter({.batchRecords = 1});
+  writer->setEnvelope(testEnvelope());
+  for (const char* text : {"a", "b", "c"}) {
+    writer->writeMessage(record(folly::LogLevel::INFO, text));
+  }
+  writer->flush();
+  auto requests = collector_.requests();
+  EXPECT_LE(requests.size(), 6u);
+  std::vector<std::string> bodies;
+  for (const auto& rec : records()) {
+    if (test::otlpAttribute(rec["attributes"], "dropped").isNull()) {
+      bodies.push_back(rec["body"]["stringValue"].asString());
+    }
+  }
+  EXPECT_EQ(bodies, (std::vector<std::string>{"a", "b", "c"}));
+}
+
 TEST_F(OtlpLogWriterTest, AFlushDoesNotWaitForAnUnreachableCollector) {
   auto writer = makeWriter(
       {},

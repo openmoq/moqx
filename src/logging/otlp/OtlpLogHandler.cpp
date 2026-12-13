@@ -321,15 +321,17 @@ OtlpSender::send(const std::vector<std::string>& records, size_t discarded) {
       batch.push_back(report);
       lost_ = 0;
     }
-    for (; next < records.size() && batch.size() < options_.batchRecords; ++next) {
+    // The report does not count toward batchRecords, so each pass moves next forward.
+    size_t messages = 0;
+    for (; next < records.size() && messages < options_.batchRecords; ++next) {
       if (!records[next].empty()) {
         batch.push_back(records[next]);
+        ++messages;
       }
     }
     if (batch.empty()) {
       break;
     }
-    const size_t messages = batch.size() - (reported > 0 ? 1 : 0);
     for (;;) {
       if (flushGaveUp_ && flushWaiting()) {
         lost_ += messages + reported;
