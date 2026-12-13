@@ -75,7 +75,6 @@ SubscriberCrossExecFilter::publishNamespace(
   if (result.hasValue()) {
     auto handle =
         std::make_shared<CrossExecPublishNamespaceHandle>(std::move(result.value()), targetExec);
-    co_await folly::coro::co_safe_point;
     co_return handle;
   }
   co_return result;

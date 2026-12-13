@@ -124,12 +124,9 @@ TEST_P(MoqxRelayTracksTest, NewPublishFanoutToTracksSubscriber) {
   driveIfMultiThread();
 }
 
-// The session closes while the relay registers its SUBSCRIBE_TRACKS. The caller gets
-// OperationCancelled, so the registration has to go with it.
+// The session closes while the relay registers its SUBSCRIBE_TRACKS. The caller still gets the
+// handle, and ends it as moxygen does for a cancelled request.
 TEST_P(MoqxRelayTracksTest, CancelledSubscribeTracksLeavesNoSubscriber) {
-  if (!relayEvb_) {
-    GTEST_SKIP() << "only the cross-exec filter observes the caller's cancellation";
-  }
   auto subscriber = createV18Session();
   auto publisher = createMockSession();
   setupPublishSucceeds(subscriber);
@@ -140,13 +137,14 @@ TEST_P(MoqxRelayTracksTest, CancelledSubscribeTracksLeavesNoSubscriber) {
     subTracks.trackNamespacePrefix = kTestNamespace;
     subTracks.forward = true;
     auto res = folly::coro::blockingWait(
-        folly::coro::co_awaitTry(folly::coro::co_withCancellation(
+        folly::coro::co_withCancellation(
             cancel.getToken(),
             publisherInterface()->subscribeTracks(std::move(subTracks))
-        )),
+        ),
         exec_.get()
     );
-    EXPECT_TRUE(res.hasException<folly::OperationCancelled>());
+    ASSERT_TRUE(res.hasValue());
+    res.value()->unsubscribeTracks(ResetStreamErrorCode::CANCELLED);
   });
   driveIfMultiThread();
 
