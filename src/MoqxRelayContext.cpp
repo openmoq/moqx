@@ -5,7 +5,9 @@
  */
 
 #include "MoqxRelayContext.h"
+
 #include "MoqxRelaySession.h"
+#include "SessionUidExtension.h"
 #include "fabric/FabricBackend.h"
 #include "logging/access/MoQSessionAccessLog.h"
 #include "peering/MoqtRelayBackend.h"
@@ -473,6 +475,9 @@ void MoqxRelayContext::onNewSession(
     const ListenerMatcher& listener,
     std::shared_ptr<MoQSession> clientSession
 ) {
+  // Per session, since an extension's SETUP options cannot depend on the session.
+  clientSession->addExtension(std::make_shared<SessionUidExtension>(clientSession->mlogSessionId())
+  );
   auto& collector = *tlStatsCollector_;
   if (collector) {
     clientSession->setPublisherStatsCallback(collector->publisherCallback());

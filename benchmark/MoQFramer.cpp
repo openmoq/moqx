@@ -107,8 +107,7 @@ BENCHMARK(BM_VarintDecode_Large, iters) {
 
 BENCHMARK(BM_WriteSubscribeRequest, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto req = SubscribeRequest::make(makeFullTrackName());
   folly::IOBufQueue buf;
   susp.dismiss();
@@ -121,8 +120,7 @@ BENCHMARK(BM_WriteSubscribeRequest, iters) {
 
 BENCHMARK(BM_WriteSubgroupHeader, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   ObjectHeader header;
   header.group = 100;
   header.subgroup = 0;
@@ -142,8 +140,7 @@ BENCHMARK(BM_WriteSubgroupHeader, iters) {
 
 BENCHMARK(BM_WriteStreamObject, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   ObjectHeader header;
   header.group = 100;
   header.subgroup = 0;
@@ -168,8 +165,7 @@ BENCHMARK(BM_WriteStreamObject, iters) {
 
 BENCHMARK(BM_WritePublishNamespace, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   PublishNamespace pubNs;
   pubNs.requestID = RequestID(1);
   pubNs.trackNamespace = makeTrackNamespace();
@@ -184,8 +180,7 @@ BENCHMARK(BM_WritePublishNamespace, iters) {
 
 BENCHMARK(BM_WriteFetch, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   Fetch fetch(
       RequestID(1),
       makeFullTrackName(),
@@ -218,8 +213,7 @@ checkParses(const MoQFrameParser& parser, const folly::IOBuf* wireData, ParseFn 
 
 BENCHMARK(BM_ParseSubscribeRequest, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto req = SubscribeRequest::make(makeFullTrackName());
   folly::IOBufQueue writeBuf;
   writer.writeSubscribeRequest(writeBuf, req);
@@ -227,8 +221,7 @@ BENCHMARK(BM_ParseSubscribeRequest, iters) {
   // Hoist parser: parseSubscribeRequest is a control-frame parse and doesn't
   // touch the delta-decoding state members on MoQFrameParser, so no carryover
   // between iters.
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   checkParses(parser, wireData.get(),[&](auto& c, size_t len) {
     return parser.parseSubscribeRequest(c, len);
   });
@@ -244,8 +237,7 @@ BENCHMARK(BM_ParseSubscribeRequest, iters) {
 
 BENCHMARK(BM_ParseFetch, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   Fetch fetch(
       RequestID(1),
       makeFullTrackName(),
@@ -254,8 +246,7 @@ BENCHMARK(BM_ParseFetch, iters) {
   folly::IOBufQueue writeBuf;
   writer.writeFetch(writeBuf, fetch);
   auto wireData = writeBuf.move();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   checkParses(parser, wireData.get(),[&](auto& c, size_t len) {
     return parser.parseFetch(c, len);
   });
@@ -271,16 +262,14 @@ BENCHMARK(BM_ParseFetch, iters) {
 
 BENCHMARK(BM_ParsePublishNamespace, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   PublishNamespace pubNs;
   pubNs.requestID = RequestID(1);
   pubNs.trackNamespace = makeTrackNamespace();
   folly::IOBufQueue writeBuf;
   writer.writePublishNamespace(writeBuf, pubNs);
   auto wireData = writeBuf.move();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   checkParses(parser, wireData.get(),[&](auto& c, size_t len) {
     return parser.parsePublishNamespace(c, len);
   });
@@ -298,13 +287,11 @@ BENCHMARK(BM_ParsePublishNamespace, iters) {
 
 BENCHMARK(BM_SubscribeRoundTrip, iters) {
   folly::BenchmarkSuspender susp;
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersion);
+  MoQFrameWriter writer(kVersion);
   auto req = SubscribeRequest::make(makeFullTrackName());
   // Hoist write queue + parser (parseSubscribeRequest doesn't carry state).
   folly::IOBufQueue writeBuf;
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersion);
+  MoQFrameParser parser(kVersion);
   susp.dismiss();
   for (unsigned i = 0; i < iters; ++i) {
     writeBuf.reset();

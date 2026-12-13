@@ -104,6 +104,7 @@ class StreamRecorder : public moq::fabric::Delegate {
 public:
   void OnPeerData(
       uint64_t,
+      moq::fabric::ScopeId,
       uint64_t,
       bool isNewStream,
       std::optional<uint64_t> streamId,
@@ -429,7 +430,7 @@ TEST_F(FabricSessionTest, ResubscribeMidSubgroupStartsNewStream) {
   moq::fabric::TrackName name;
   name.name_space = {{'n', 's'}};
   name.name = {'t', 'r', 'a', 'c', 'k'};
-  subscriber_->Unsubscribe(moq::fabric::PeerManager::HashTrack(name));
+  subscriber_->Unsubscribe(name.scope_id, moq::fabric::PeerManager::HashTrack(name));
   moq::fabric::SubscribeParams params;
   params.priority = moxygen::kDefaultPriority;
   params.forward = 1;

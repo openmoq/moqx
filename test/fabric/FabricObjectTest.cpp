@@ -30,8 +30,7 @@ FabricObject sampleObject() {
 // bits and statuses FabricSubgroupWriter never sends.
 std::vector<uint8_t>
 rawSubgroup(bool endOfGroup, moxygen::ObjectStatus status, const std::string& payload) {
-  moxygen::MoQFrameWriter raw;
-  raw.initializeVersion(moxygen::kVersionDraft18);
+  moxygen::MoQFrameWriter raw(moxygen::kVersionDraft18);
   moxygen::ObjectHeader header;
   header.group = 9;
   header.subgroup = 2;

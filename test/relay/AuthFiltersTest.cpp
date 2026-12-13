@@ -11,6 +11,7 @@
 #include "peering/MoqtRelayBackend.h"
 
 #include "auth/AuthTokenIssuer.h"
+#include "auth/Keys.h"
 
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
@@ -42,11 +43,29 @@ config::AuthConfig makeVerifierConfig() {
   };
 }
 
+std::vector<uint64_t> actionCodes(const std::vector<Action>& actions) {
+  std::vector<uint64_t> codes;
+  for (auto action : actions) {
+    codes.push_back(static_cast<uint64_t>(action));
+  }
+  return codes;
+}
+
 Grants makeGrants(std::vector<Action> actions) {
   Grants grants;
   grants.expiresAt = std::chrono::system_clock::now() + std::chrono::hours(1);
-  grants.scopes.push_back(
-      Scope{.actions = std::move(actions), .namespaceMatches = {}, .trackMatches = {}}
+  grants.scopes.addScope(actionCodes(actions));
+  return grants;
+}
+
+// Grants `actions` on the track `track` of the namespace exactly {"live"}.
+Grants makeTrackGrants(std::vector<Action> actions, std::string_view track) {
+  Grants grants;
+  grants.expiresAt = std::chrono::system_clock::now() + std::chrono::hours(1);
+  grants.scopes.addScope(
+      actionCodes(actions),
+      catapult::MoqtNamespaceMatch::exactly({"live"}),
+      catapult::MoqtBinaryMatch::exact(track)
   );
   return grants;
 }
@@ -163,6 +182,25 @@ TEST_F(AuthFiltersTest, RelayWithoutAnIdChecksGrantsForRelayTokens) {
 
 // Two session-grants entries where only the second covers Subscribe: the
 // filter must permit it (any pool element satisfying is enough).
+// SUBSCRIBE_TRACKS delivers every track under the prefix, so a token limited to one track must
+// not open it: the other tracks would be published to the subscriber unchecked.
+TEST_F(AuthFiltersTest, C4mSubscribeTracksIsRefusedUnderATrackRestrictedScope) {
+  SubscribeTracks request;
+  request.requestID = RequestID(4);
+  request.trackNamespacePrefix = TrackNamespace{{"live"}};
+  Grants grants;
+  grants.expiresAt = std::chrono::system_clock::now() + std::chrono::hours(1);
+  grants.scopes.addScope(
+      actionCodes({Action::SubscribeTracks}),
+      catapult::MoqtNamespaceMatch::startingWith({"live"}),
+      catapult::MoqtBinaryMatch::exact("public")
+  );
+  EXPECT_CALL(*publisherInner_, subscribeTracks(_, _)).Times(0);
+  auto denied = folly::coro::blockingWait(makePublisherFilter({grants})->subscribeTracks(request));
+  ASSERT_TRUE(denied.hasError());
+  EXPECT_EQ(denied.error().errorCode, RequestErrorCode::UNAUTHORIZED);
+}
+
 TEST_F(AuthFiltersTest, C4mSubscribeTracksNeedsItsOwnAction) {
   SubscribeTracks request;
   request.requestID = RequestID(3);
@@ -233,10 +271,7 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateAcceptsRequestTokenForOriginalTrack) {
   });
   RequestUpdate update;
   update.requestID = RequestID(2);
-  auto grants = makeGrants({Action::RequestUpdate});
-  grants.scopes[0].namespaceMatches = {MatchRule{.value = "live"}};
-  grants.scopes[0].trackMatches = {MatchRule{.value = "other-video"}};
-  grants.scopes[0].exactNamespace = true;
+  auto grants = makeTrackGrants({Action::RequestUpdate}, "other-video");
   auto scopedToken = [&] {
     return AuthToken{
         .tokenType = 77,
@@ -249,7 +284,7 @@ TEST_F(AuthFiltersTest, C4mRequestUpdateAcceptsRequestTokenForOriginalTrack) {
   ASSERT_TRUE(wrongTrack.hasError());
   EXPECT_EQ(wrongTrack.error().errorCode, RequestErrorCode::UNAUTHORIZED);
 
-  grants.scopes[0].trackMatches[0].value = "video";
+  grants = makeTrackGrants({Action::RequestUpdate}, "video");
   update.params = withAuthToken(FrameType::REQUEST_UPDATE, scopedToken());
   auto forwarded = folly::coro::blockingWait(subscribed.value()->requestUpdate(update));
   ASSERT_TRUE(forwarded.hasValue());
@@ -1134,13 +1169,14 @@ TEST_F(AuthFiltersTest, UndecodableRequestTokenIsReportedAsMalformedAuthToken) {
       RequestErrorCode::UNAUTHORIZED
   );
   // aud with no configured audience is an unsupported restriction, not a serialization error.
-  auto grants = makeGrants({Action::Subscribe});
-  grants.audiences = {"somewhere"};
+  catapult::CatToken claims;
+  claims.core.aud = std::vector<std::string>{"somewhere"};
+  claims.extended.getMoqtClaims().addScope(actionCodes({Action::Subscribe}));
   sub.params = withAuthToken(
       FrameType::SUBSCRIBE,
       AuthToken{
           .tokenType = 77,
-          .tokenValue = signGrants("k1", "secret", grants),
+          .tokenValue = signClaims("k1", *hmacKey("secret"), claims),
           .alias = AuthToken::DontRegister
       }
   );

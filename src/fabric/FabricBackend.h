@@ -37,6 +37,9 @@ class MoqxRelay;
 // host:port, with an IPv6 host in brackets. The form executePeerAdminOp parses.
 std::string moqPeerToken(std::string_view host, uint16_t port);
 
+// Every service announces, subscribes, and sends in this scope.
+inline constexpr moq::fabric::ScopeId kFabricScope{0};
+
 // The process's moq-fabric node. Each service relay gets one
 // FabricParticipant. Peer announcements, subscribes, and objects are
 // delivered to those participants. moq-fabric does not open a MoQT session,
@@ -98,9 +101,11 @@ public:
   void onSubscribe(std::vector<std::string> nameSpace, std::string track, uint64_t trackHash);
 
   // moq::fabric::Delegate. These run on peering threads and queue the event on the worker.
+  // Events from a scope other than kFabricScope are dropped.
   void OnPeerUp(std::uint64_t sessionId) override;
   void OnPeerDown(std::uint64_t sessionId) override;
   void OnPeerNamespace(
+      moq::fabric::ScopeId scope,
       const std::vector<std::vector<uint8_t>>& nameSpace,
       moq::fabric::Encoding encoding,
       bool withdrawn
@@ -113,9 +118,12 @@ public:
       std::uint64_t trackHash,
       const moq::fabric::SubscribeParams& params
   ) override;
-  void OnPeerUnsubscribe(std::uint64_t trackHash, bool subscribersRemain) override;
+  void
+  OnPeerUnsubscribe(moq::fabric::ScopeId scope, std::uint64_t trackHash, bool subscribersRemain)
+      override;
   void OnPeerData(
       std::uint64_t sessionId,
+      moq::fabric::ScopeId scope,
       std::uint64_t trackHash,
       bool isNewStream,
       std::optional<std::uint64_t> streamId,
@@ -123,6 +131,7 @@ public:
   ) override;
   void OnPeerStreamClosed(
       std::uint64_t sessionId,
+      moq::fabric::ScopeId scope,
       std::uint64_t trackHash,
       std::uint64_t streamId,
       bool reset
