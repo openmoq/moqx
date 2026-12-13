@@ -6,6 +6,8 @@
 
 #include "TracksTree.h"
 
+#include <functional>
+
 namespace openmoq::moqx {
 
 TracksTree::Node* TracksTree::addSubscriber(
@@ -135,6 +137,21 @@ void TracksTree::prune(Node* node) {
   if (node->subscribers_.empty()) {
     node->rankings_.clear();
   }
+}
+
+bool TracksTree::holdsEntries() const {
+  std::function<bool(const Node&)> holds = [&](const Node& node) {
+    if (!node.subscribers_.empty()) {
+      return true;
+    }
+    for (const auto& [_, child] : node.children_) {
+      if (holds(*child)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return holds(root_);
 }
 
 } // namespace openmoq::moqx

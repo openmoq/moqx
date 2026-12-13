@@ -9,6 +9,7 @@
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
+#include <functional>
 #include <tuple>
 
 #include "relay/SessionConfined.h"
@@ -323,6 +324,21 @@ NamespaceTree::removeNamespaceSubscriber(const TrackNamespace& ns, SessionId ses
   NodeMutationGuard guard(*this, *node, ns);
   node->subscribers_.erase(it);
   return folly::unit;
+}
+
+bool NamespaceTree::holdsEntries() const {
+  std::function<bool(const NamespaceNode&)> holds = [&](const NamespaceNode& node) {
+    if (node.hasContent()) {
+      return true;
+    }
+    for (const auto& [_, child] : node.children_) {
+      if (holds(*child)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return holds(root_);
 }
 
 std::shared_ptr<NamespaceTree::NamespaceNode> NamespaceTree::findNode(

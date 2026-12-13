@@ -121,6 +121,9 @@ public:
   // True if session has a SUBSCRIBE_TRACKS at prefix, an ancestor or a descendant.
   bool hasOverlap(const moxygen::TrackNamespace& prefix, moxygen::SessionId session) const;
 
+  // True while any subscriber remains.
+  bool holdsEntries() const;
+
 private:
   Node* find(const moxygen::TrackNamespace& prefix) const;
   static bool subtreeHas(const Node& node, const Node::Key& key);

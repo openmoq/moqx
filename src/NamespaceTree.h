@@ -249,6 +249,9 @@ public:
   folly::Expected<folly::Unit, Error>
   removeNamespaceSubscriber(const moxygen::TrackNamespace& ns, moxygen::SessionId session);
 
+  // True while any route, published track or namespace subscriber remains.
+  bool holdsEntries() const;
+
   // DFS walk. begin(childKey, node) is called on entry; end() on exit after
   // all children. childKey is empty for the root.
   template <typename BeginFn, typename EndFn> void walkTree(BeginFn&& begin, EndFn&& end) const {
