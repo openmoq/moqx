@@ -1,1 +1,0 @@
-- The relay could crash at shutdown if a namespace a client had published was still routed.

@@ -249,10 +249,6 @@ public:
   folly::Expected<folly::Unit, Error>
   removeNamespaceSubscriber(const moxygen::TrackNamespace& ns, moxygen::SessionId session);
 
-  // Drops every route, published track and namespace subscriber, and returns how many there were.
-  // For shutdown: notifies no one.
-  size_t releaseAll();
-
   // DFS walk. begin(childKey, node) is called on entry; end() on exit after
   // all children. childKey is empty for the root.
   template <typename BeginFn, typename EndFn> void walkTree(BeginFn&& begin, EndFn&& end) const {

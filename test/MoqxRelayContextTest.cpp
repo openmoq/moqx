@@ -7,14 +7,11 @@
 #include "MoqxRelayContext.h"
 #include "MoqxRelaySession.h"
 #include "logging/access/AccessLogRecord.h"
-#include "relay/Participant.h"
-#include "relay/SessionParticipant.h"
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
-#include <folly/io/async/Request.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
@@ -22,7 +19,6 @@
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 #include <moxygen/test/MockMoQSession.h>
-#include <moxygen/test/Mocks.h>
 
 #include <atomic>
 #include <chrono>
@@ -650,64 +646,6 @@ TEST_F(MoqxRelayContextTest, OnSessionEnd_KeepsBindingInsteadOfRematching) {
 
   EXPECT_THAT(handlerA.closed, ElementsAre(session->sessionId()));
   EXPECT_THAT(handlerB.closed, IsEmpty());
-}
-
-// A namespace route still in the relay at shutdown holds handles bound to its publisher's
-// executor, which main frees before the context. drainExecs releases the route first.
-TEST_F(MoqxRelayContextTest, DrainExecs_ReleasesLeftoverNamespaceRoutes) {
-  auto sessionThread = std::make_unique<folly::ScopedEventBaseThread>("session");
-  auto sessionExec = std::make_shared<MoQFollyExecutorImpl>(sessionThread->getEventBase());
-  MoqxRelayContext ctx({{"svc", makeService("a.example.com")}}, "test-relay");
-  auto session = makeRelaySession(sessionExec, "a.example.com");
-  ASSERT_TRUE(
-      ctx.validateAuthority(ctx.listenerMatcher(kListener), emptySetup_, anyVersion_, session)
-          .hasValue()
-  );
-  auto* relay = MoqxRelaySession::relayOf(*session);
-  ASSERT_NE(relay, nullptr);
-  ASSERT_NE(relay->getRelayExec(), nullptr);
-
-  // Published from the session's executor, as a client's PUBLISH_NAMESPACE is.
-  const TrackNamespace ns({"live"});
-  {
-    folly::RequestContextScopeGuard guard;
-    attachParticipant(SessionParticipant::makeParticipant(
-        session,
-        relay->getRelayExec(),
-        nullptr,
-        nullptr,
-        nullptr
-    ));
-    PublishNamespace pubNs;
-    pubNs.trackNamespace = ns;
-    pubNs.requestID = RequestID(2);
-    auto filter = relay->createSubscriberFilter();
-    folly::Executor* exec = sessionExec.get();
-    auto result = folly::coro::blockingWait(folly::coro::co_withExecutor(
-        folly::getKeepAliveToken(exec),
-        filter->publishNamespace(
-            std::move(pubNs),
-            std::make_shared<NiceMock<MockPublishNamespaceCallback>>()
-        )
-    ));
-    ASSERT_TRUE(result.hasValue());
-  }
-  auto routed = [&] {
-    return folly::via(
-               relay->getRelayExec(),
-               [&] { return relay->findNamespacePublisher(ns).has_value(); }
-    ).get();
-  };
-  ASSERT_TRUE(routed());
-
-  // main's teardown order: drain and join, then the session executors go, then the context.
-  ctx.stop();
-  ctx.drainExecs({folly::getKeepAliveToken(sessionThread->getEventBase())});
-  ctx.join();
-  EXPECT_FALSE(routed());
-  session.reset();
-  sessionExec.reset();
-  sessionThread.reset();
 }
 
 TEST_F(MoqxRelayContextTest, ValidateAuthority_FailedSetupBindsNothing) {
