@@ -227,6 +227,16 @@ void planNewServices(
     bool conflicted = false;
     for (const auto& other : sortedServiceNames(plan.effective.services)) {
       const auto& otherSvc = plan.effective.services.at(other);
+      // A running service keeps its scope across reloads, so check against it, not the file.
+      if (plan.effective.fabric && svc.scopeId && svc.scopeId == otherSvc.scopeId) {
+        conflicted = true;
+        plan.ignored.push_back(
+            {path + ".scope_id",
+             "scope_id " + std::to_string(*svc.scopeId) + " is used by service '" + other +
+                 "'; restart required"}
+        );
+        continue;
+      }
       auto shared = sharedListeners(finalListeners, otherSvc.listeners);
       if (shared.empty() || !sharesMatchRule(svc, otherSvc))
         continue;
