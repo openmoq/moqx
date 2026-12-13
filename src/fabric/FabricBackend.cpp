@@ -238,6 +238,20 @@ PeerAdminResult::Error errorFor(const fabric::PeerCommandResult& result) {
   return PeerAdminResult::Error::Invalid;
 }
 
+moq::fabric::RequestError noPeerError() {
+  return moq::fabric::RequestError{
+      static_cast<uint32_t>(moxygen::RequestErrorCode::DOES_NOT_EXIST),
+      "no reachable moq-fabric node announced the track"
+  };
+}
+
+moq::fabric::RequestError nameLimitError() {
+  return moq::fabric::RequestError{
+      static_cast<uint32_t>(moxygen::RequestErrorCode::MALFORMED_TRACK),
+      "track name exceeds the peering limits"
+  };
+}
+
 PeerLink::State linkState(std::string_view status) {
   if (status == "connected") {
     return PeerLink::State::Connected;
@@ -321,6 +335,8 @@ void FabricCore::shutdown() {
     manager_->SetDelegate(nullptr);
     manager_.reset();
   }
+  // The call executor has stopped, so nothing else uses requests_.
+  failRequests();
   // The I/O threads stop after this, so later lifecycle calls do not post.
   workerGone_ = true;
 }
@@ -535,7 +551,7 @@ void FabricCore::detachOnWorker(const MoqxRelay* relay) {
   }
   if (participants_.empty() && armed_) {
     resetPeerState();
-    post([](moq::fabric::PeerManager& manager) { manager.SetDelegate(nullptr); });
+    clearDelegate();
   }
 }
 
@@ -552,9 +568,27 @@ void FabricCore::disarm() {
     }
     if (core.armed_) {
       core.resetPeerState();
-      core.post([](moq::fabric::PeerManager& manager) { manager.SetDelegate(nullptr); });
+      core.clearDelegate();
     }
   });
+}
+
+void FabricCore::clearDelegate() {
+  post([this](moq::fabric::PeerManager& manager) {
+    manager.SetDelegate(nullptr);
+    failRequests();
+  });
+}
+
+void FabricCore::failRequests() {
+  // moq-fabric does not report an answer or a timeout without a delegate, so each request ends
+  // here.
+  for (auto& [_, sent] : std::exchange(requests_, {})) {
+    sent.request->onError(moq::fabric::RequestError{
+        static_cast<uint32_t>(moxygen::RequestErrorCode::INTERNAL_ERROR),
+        "moq-fabric stopped"
+    });
+  }
 }
 
 void FabricCore::resetPeerState() {
@@ -888,6 +922,253 @@ void FabricCore::unsubscribeTrack(Scope scope, const moxygen::FullTrackName& ftn
   post([scope, hash = *hash](moq::fabric::PeerManager& manager) {
     manager.Unsubscribe(scope, hash);
   });
+}
+
+bool FabricCore::requestTrackStatus(
+    Scope scope,
+    const moxygen::FullTrackName& ftn,
+    std::shared_ptr<FabricRequest> request
+) {
+  auto name = fabricName(scope, ftn);
+  if (!name || !armed_) {
+    return false;
+  }
+  return post([this,
+               name = std::move(*name),
+               request = std::move(request)](moq::fabric::PeerManager& manager) mutable {
+    if (auto id = manager.RequestTrackStatus(name)) {
+      requests_.insert_or_assign(*id, SentRequest{.request = std::move(request)});
+    } else {
+      request->onError(noPeerError());
+    }
+  });
+}
+
+std::optional<uint64_t> FabricCore::fetch(
+    Scope scope,
+    const moxygen::FullTrackName& ftn,
+    const moq::fabric::FetchParams& params,
+    std::shared_ptr<FabricRequest> request
+) {
+  auto name = fabricName(scope, ftn);
+  // The publisher writes the stream in the draft it announced the name in.
+  const auto encoding = encodingForPeer(scope, ftn);
+  const auto version = encoding ? moqtVersion(*encoding) : std::nullopt;
+  if (!name || !version || !armed_) {
+    return std::nullopt;
+  }
+  const bool sent = post([this, params, name = std::move(*name), request = std::move(request)](
+                             moq::fabric::PeerManager& manager
+                         ) mutable {
+    if (auto id = manager.Fetch(name, params)) {
+      requests_.insert_or_assign(*id, SentRequest{.request = std::move(request)});
+    } else {
+      request->onError(noPeerError());
+    }
+  });
+  return sent ? version : std::nullopt;
+}
+
+void FabricCore::cancelFetch(const std::shared_ptr<FabricRequest>& request) {
+  // Queued behind the Fetch call, so its id is already recorded. A cancel is rare and the map
+  // holds only requests in flight, so a scan is enough.
+  post([this, request](moq::fabric::PeerManager& manager) {
+    auto it = std::find_if(requests_.begin(), requests_.end(), [&](const auto& entry) {
+      return entry.second.request == request;
+    });
+    if (it != requests_.end()) {
+      manager.CancelFetch(it->first);
+      requests_.erase(it);
+    }
+  });
+}
+
+void FabricCore::answerTrackStatus(
+    const moq::fabric::PeerRequest& request,
+    const moq::fabric::TrackStatusOk& ok
+) {
+  post([request, ok](moq::fabric::PeerManager& manager) { manager.AnswerTrackStatus(request, ok); }
+  );
+}
+
+void FabricCore::rejectRequest(
+    const moq::fabric::PeerRequest& request,
+    const moq::fabric::RequestError& error
+) {
+  post([request, error](moq::fabric::PeerManager& manager) {
+    manager.RejectRequest(request, error);
+  });
+}
+
+void FabricCore::acceptFetch(
+    const moq::fabric::PeerRequest& request,
+    const moq::fabric::FetchOk& ok
+) {
+  post([request, ok](moq::fabric::PeerManager& manager) { manager.AcceptFetch(request, ok); });
+}
+
+// A fetch is not paced. Its bytes do not count against kMaxQueuedObjectBytes.
+void FabricCore::sendFetchData(
+    const moq::fabric::PeerRequest& request,
+    std::shared_ptr<const std::vector<uint8_t>> data
+) {
+  post([request, data = std::move(data)](moq::fabric::PeerManager& manager) mutable {
+    manager.SendFetchData(request, std::move(data));
+  });
+}
+
+void FabricCore::endFetch(const moq::fabric::PeerRequest& request, bool reset) {
+  post([request, reset](moq::fabric::PeerManager& manager) { manager.EndFetch(request, reset); });
+}
+
+void FabricCore::withRequest(uint64_t requestId, folly::Function<bool(SentRequest&)> fn) {
+  post([this, requestId, fn = std::move(fn)](moq::fabric::PeerManager&) mutable {
+    auto it = requests_.find(requestId);
+    if (it != requests_.end() && fn(it->second)) {
+      requests_.erase(it);
+    }
+  });
+}
+
+void FabricCore::OnPeerTrackStatusOk(
+    std::uint64_t requestId,
+    const moq::fabric::TrackStatusOk& ok
+) {
+  withRequest(requestId, [ok](SentRequest& sent) {
+    sent.request->onTrackStatusOk(ok);
+    return true;
+  });
+}
+
+void FabricCore::OnPeerRequestError(
+    std::uint64_t requestId,
+    const moq::fabric::RequestError& error
+) {
+  withRequest(requestId, [error](SentRequest& sent) {
+    sent.request->onError(error);
+    return true;
+  });
+}
+
+void FabricCore::OnPeerFetchOk(
+    std::uint64_t requestId,
+    const moq::fabric::FetchOk& ok,
+    moq::fabric::Encoding /*encoding*/
+) {
+  // Data can arrive before FETCH_OK, so the stream is read in the draft found when the fetch
+  // was sent. Every moqx node announces in kFabricEncoding.
+  withRequest(requestId, [ok](SentRequest& sent) {
+    sent.answered = true;
+    sent.request->onFetchOk(ok);
+    return sent.ended;
+  });
+}
+
+void FabricCore::OnPeerFetchData(
+    std::uint64_t requestId,
+    std::shared_ptr<const std::vector<uint8_t>> data
+) {
+  if (!data || data->empty()) {
+    return;
+  }
+  // The byte limit before FETCH_OK applies on the worker, after the two queues.
+  withRequest(requestId, [data = std::move(data)](SentRequest& sent) mutable {
+    sent.request->onFetchData(std::move(data));
+    return false;
+  });
+}
+
+void FabricCore::OnPeerFetchEnd(std::uint64_t requestId, bool reset) {
+  withRequest(requestId, [reset](SentRequest& sent) {
+    sent.ended = true;
+    sent.request->onFetchEnd(reset);
+    // A reset stream before FETCH_OK still waits for the answer or its error.
+    return sent.answered;
+  });
+}
+
+void FabricCore::OnPeerTrackStatus(
+    const moq::fabric::PeerRequest& request,
+    const moq::fabric::TrackName& name
+) {
+  auto parsed = namespaceFromBytes(name.name_space, name.name.size());
+  if (!parsed) {
+    rejectRequest(request, nameLimitError());
+    return;
+  }
+  onWorker(
+      controlExecutor(),
+      [request,
+       scope = name.scope_id,
+       ftn =
+           moxygen::FullTrackName{
+               moxygen::TrackNamespace{std::move(*parsed)},
+               std::string(name.name.begin(), name.name.end())
+           }](FabricCore& core) mutable {
+        core.onPeerRequest(scope, request, [&](FabricParticipant& participant) {
+          participant.onPeerTrackStatus(request, std::move(ftn));
+        });
+      }
+  );
+}
+
+void FabricCore::OnPeerFetch(
+    const moq::fabric::PeerRequest& request,
+    const moq::fabric::TrackName& name,
+    const moq::fabric::FetchParams& params
+) {
+  auto parsed = namespaceFromBytes(name.name_space, name.name.size());
+  if (!parsed) {
+    rejectRequest(request, nameLimitError());
+    return;
+  }
+  onWorker(
+      controlExecutor(),
+      [request,
+       params,
+       scope = name.scope_id,
+       ftn =
+           moxygen::FullTrackName{
+               moxygen::TrackNamespace{std::move(*parsed)},
+               std::string(name.name.begin(), name.name.end())
+           }](FabricCore& core) mutable {
+        core.onPeerRequest(scope, request, [&](FabricParticipant& participant) {
+          participant.onPeerFetch(request, std::move(ftn), params);
+        });
+      }
+  );
+}
+
+void FabricCore::OnPeerFetchCancel(const moq::fabric::PeerRequest& request) {
+  onWorker(controlExecutor(), [request](FabricCore& core) {
+    // The cancel does not carry a scope. Only the participant serving the fetch knows it.
+    for (const auto& participant : core.participants_) {
+      if (participant->onPeerFetchCancel(request)) {
+        return;
+      }
+    }
+  });
+}
+
+void FabricCore::onPeerRequest(
+    Scope scope,
+    const moq::fabric::PeerRequest& request,
+    folly::FunctionRef<void(FabricParticipant&)> fn
+) {
+  bool served = false;
+  dispatch(scope, [&](FabricParticipant& participant) {
+    served = true;
+    fn(participant);
+  });
+  if (!served) {
+    rejectRequest(
+        request,
+        moq::fabric::RequestError{
+            static_cast<uint32_t>(moxygen::RequestErrorCode::DOES_NOT_EXIST),
+            "no service peers in this moq-fabric scope"
+        }
+    );
+  }
 }
 
 void FabricCore::OnPeerUp(std::uint64_t sessionId) {

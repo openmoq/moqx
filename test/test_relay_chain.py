@@ -76,7 +76,8 @@ def run(h):
     # pub from direction 1 is still publishing NAMESPACE on A.
     # --jrfetch --join_start=1 fetches one group back while subscribing forward,
     # exercising both fetch and subscribe forwarding through the chain.
-    # moq-fabric does not carry FETCH yet (Quicr/moq-fabric#31).
+    # A fabric track's SUBSCRIBE_OK does not carry Largest, so B cannot resolve
+    # the joining FETCH.
     if not h.fabric:
         h.case("Direction 3: joining fetch via B")
 

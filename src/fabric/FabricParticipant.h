@@ -28,6 +28,8 @@
 namespace openmoq::moqx {
 
 class FabricEgressTrack;
+class FabricFetchReceiver;
+class FabricFetchSink;
 class MoqxRelay;
 
 // One participant for every peer. moq-fabric collapses peers into one subscribe
@@ -102,11 +104,29 @@ public:
       std::shared_ptr<moxygen::SubscriptionHandle> handle
   ) override;
 
+  // The relay routed these here for a track a peer announced. They go to that peer.
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus req) override;
+  folly::coro::Task<FetchResult>
+  fetch(moxygen::Fetch req, std::shared_ptr<moxygen::FetchConsumer> consumer) override;
+
+  // A peer's requests for a track in this scope. The relay answers them.
+  void onPeerTrackStatus(const moq::fabric::PeerRequest& request, moxygen::FullTrackName ftn);
+  void onPeerFetch(
+      const moq::fabric::PeerRequest& request,
+      moxygen::FullTrackName ftn,
+      const moq::fabric::FetchParams& params
+  );
+  // False when the fetch is not this participant's.
+  bool onPeerFetchCancel(const moq::fabric::PeerRequest& request);
+
 private:
   friend class MoqxRelay;
   friend class FabricPullHandle;
   friend class FabricEgressTrack;
   friend class FabricEgressSubgroup;
+
+  // Fails every request in flight, both ways.
+  void releaseRequests();
 
   struct NamespaceState {
     // Peer announces still in force. Our publish ends at zero.
@@ -285,6 +305,10 @@ private:
   };
   // The newest stream for each subgroup. A later header for the subgroup supersedes it.
   folly::F14FastMap<SubgroupKey, StreamKey, SubgroupKey::Hash> subgroupStreams_;
+
+  // Fetches this participant sent. Detach aborts the ones still running.
+  std::vector<std::weak_ptr<FabricFetchReceiver>> fetches_;
+  std::map<moq::fabric::PeerRequest, std::weak_ptr<FabricFetchSink>> peerFetches_;
 };
 
 } // namespace openmoq::moqx

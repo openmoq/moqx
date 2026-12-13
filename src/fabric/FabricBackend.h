@@ -92,6 +92,33 @@ public:
   void resetSubgroups(Scope scope, const moxygen::FullTrackName& ftn) override;
   void subscribeTrack(Scope scope, const moxygen::FullTrackName& ftn) override;
   void unsubscribeTrack(Scope scope, const moxygen::FullTrackName& ftn) override;
+  bool requestTrackStatus(
+      Scope scope,
+      const moxygen::FullTrackName& ftn,
+      std::shared_ptr<FabricRequest> request
+  ) override;
+  std::optional<uint64_t> fetch(
+      Scope scope,
+      const moxygen::FullTrackName& ftn,
+      const moq::fabric::FetchParams& params,
+      std::shared_ptr<FabricRequest> request
+  ) override;
+  void cancelFetch(const std::shared_ptr<FabricRequest>& request) override;
+  void answerTrackStatus(
+      const moq::fabric::PeerRequest& request,
+      const moq::fabric::TrackStatusOk& ok
+  ) override;
+  void rejectRequest(
+      const moq::fabric::PeerRequest& request,
+      const moq::fabric::RequestError& error
+  ) override;
+  void
+  acceptFetch(const moq::fabric::PeerRequest& request, const moq::fabric::FetchOk& ok) override;
+  void sendFetchData(
+      const moq::fabric::PeerRequest& request,
+      std::shared_ptr<const std::vector<uint8_t>> data
+  ) override;
+  void endFetch(const moq::fabric::PeerRequest& request, bool reset) override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
 
   // Peer events with names already checked against the peering limits. Run on the
@@ -145,6 +172,26 @@ public:
       std::uint64_t streamId,
       bool reset
   ) override;
+  void OnPeerTrackStatus(
+      const moq::fabric::PeerRequest& request,
+      const moq::fabric::TrackName& name
+  ) override;
+  void OnPeerTrackStatusOk(std::uint64_t requestId, const moq::fabric::TrackStatusOk& ok) override;
+  void OnPeerRequestError(std::uint64_t requestId, const moq::fabric::RequestError& error) override;
+  void OnPeerFetch(
+      const moq::fabric::PeerRequest& request,
+      const moq::fabric::TrackName& name,
+      const moq::fabric::FetchParams& params
+  ) override;
+  void OnPeerFetchCancel(const moq::fabric::PeerRequest& request) override;
+  void OnPeerFetchOk(
+      std::uint64_t requestId,
+      const moq::fabric::FetchOk& ok,
+      moq::fabric::Encoding encoding
+  ) override;
+  void OnPeerFetchData(std::uint64_t requestId, std::shared_ptr<const std::vector<uint8_t>> data)
+      override;
+  void OnPeerFetchEnd(std::uint64_t requestId, bool reset) override;
 
 private:
   using Call = folly::Function<void(moq::fabric::PeerManager&)>;
@@ -197,6 +244,10 @@ private:
   void armOnWorker();
   void detachOnWorker(const MoqxRelay* relay);
   void resetPeerState();
+  // Clears the moq-fabric delegate and fails the requests this node sent.
+  void clearDelegate();
+  // On callExec_, or after it stopped.
+  void failRequests();
   void handlePeerUp(std::uint64_t sessionId);
   void handlePeerDown(std::uint64_t sessionId);
   void handlePeerUnsubscribe(Scope scope, std::uint64_t trackHash);
@@ -218,6 +269,21 @@ private:
 
   // Runs fn for every participant in scope. The participants share the core's worker.
   void dispatch(Scope scope, folly::FunctionRef<void(FabricParticipant&)> fn);
+
+  struct SentRequest {
+    std::shared_ptr<FabricRequest> request;
+    bool answered{false};
+    bool ended{false};
+  };
+  // Runs fn on callExec_ with the request that requestId names. fn returns true when the
+  // request is finished.
+  void withRequest(uint64_t requestId, folly::Function<bool(SentRequest&)> fn);
+  // A peer's request for a name in scope, which the participant in that scope answers.
+  void onPeerRequest(
+      Scope scope,
+      const moq::fabric::PeerRequest& request,
+      folly::FunctionRef<void(FabricParticipant&)> fn
+  );
   struct PeerReplay {
     std::vector<moxygen::TrackNamespace> namespaces;
     std::vector<moxygen::FullTrackName> tracks;
@@ -268,6 +334,9 @@ private:
   std::unique_ptr<folly::CPUThreadPoolExecutor> callExec_;
   // Outside the constructor and shutdown(), used only on callExec_.
   std::unique_ptr<moq::fabric::PeerManager> manager_;
+  // By library request id. Used only on callExec_, where a callback's lookup queues behind the
+  // call that returned the id. The answer can arrive before that call returns.
+  folly::F14FastMap<uint64_t, SentRequest> requests_;
   moxygen::SessionId sessionId_{makeSessionId()};
   std::shared_ptr<folly::Executor> worker_;
   // Set by shutdown(), on the thread that drives the lifecycle calls.

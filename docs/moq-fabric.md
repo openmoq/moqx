@@ -190,7 +190,31 @@ subscriber gets them. A QUIC stream id is unique only on the peering session
 that carries it. Closing one session resets the subgroups that session was
 delivering. A later session that reuses the same stream id starts a new
 subgroup. Objects that arrived from a peer are not sent back out. The payload
-cap is 1MiB. `FETCH` stays on MoQT sessions.
+cap is 1MiB.
+
+A `FETCH` or `TRACK_STATUS` for a track a peer announced goes to the node that
+announced it, and that node's relay answers it as it would a client's. The
+fetch's objects come back on one stream with the fetch framing a client session
+uses, in the draft the peer announced.
+
+## Known gaps
+
+- A moq-fabric subscribe is not answered, so the relay does not learn a peer
+  track's Largest Location or track properties when it subscribes. A
+  `SUBSCRIBE_OK` for a track that a peer announced carries neither, even when
+  the track has objects. A `REQUEST_UPDATE_OK` that resumes such a track does
+  not carry the Largest Location either, so the subscriber cannot tell which
+  objects it missed while paused.
+- For the same reason, the relay cannot resolve a joining `FETCH` for such a
+  track, and the client gets `REQUEST_ERROR`.
+- When another node already receives a track, a node that starts receiving it
+  gets only the streams that open after that. The rest of a subgroup that is
+  in progress does not reach it.
+- A fetch over moq-fabric is not paced at either end, and neither node limits
+  the bytes it holds for one. The serving node queues objects for the peering
+  session as fast as its relay produces them. The requesting node passes them
+  to its client as fast as they arrive, without waiting for the client to take
+  them.
 
 ## Admin API
 

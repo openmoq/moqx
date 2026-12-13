@@ -442,3 +442,171 @@ TEST(FabricObjectTest, RejectsMalformed) {
       decodeFabricDatagram(garbage.data(), garbage.size(), moxygen::kVersionDraft18).has_value()
   );
 }
+
+namespace {
+
+std::shared_ptr<const std::vector<uint8_t>> chunk(std::vector<uint8_t> bytes) {
+  return std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+}
+
+std::vector<FabricObject> fetchObjects() {
+  std::vector<FabricObject> objects;
+  for (uint64_t group : {3, 4}) {
+    for (uint64_t id : {0, 2}) {
+      auto object = sampleObject();
+      object.group = group;
+      object.subgroup = 0;
+      object.objectId = id;
+      object.payload.push_back(static_cast<uint8_t>(group * 10 + id));
+      objects.push_back(std::move(object));
+    }
+  }
+  objects[1].extensions.insertMutableExtension(moxygen::Extension{0x10, 7});
+  return objects;
+}
+
+std::vector<uint8_t> bytesOf(const moxygen::Payload& payload) {
+  std::vector<uint8_t> out;
+  EXPECT_TRUE(appendPayload(out, payload, kMaxFabricPayload));
+  return out;
+}
+
+// Records the objects a fetch stream delivers.
+class RecordingFetchConsumer : public moxygen::FetchConsumer {
+public:
+  using Result = folly::Expected<folly::Unit, moxygen::MoQPublishError>;
+
+  Result object(
+      uint64_t group,
+      uint64_t,
+      uint64_t objectId,
+      moxygen::Payload payload,
+      moxygen::Extensions extensions,
+      bool,
+      bool
+  ) override {
+    return beginObject(group, 0, objectId, 0, std::move(payload), std::move(extensions));
+  }
+  Result beginObject(
+      uint64_t group,
+      uint64_t,
+      uint64_t objectId,
+      uint64_t,
+      moxygen::Payload initial,
+      moxygen::Extensions extensions
+  ) override {
+    FabricObject object;
+    object.group = group;
+    object.objectId = objectId;
+    object.extensions = std::move(extensions);
+    object.payload = bytesOf(initial);
+    objects.push_back(std::move(object));
+    return folly::unit;
+  }
+  folly::Expected<moxygen::ObjectPublishStatus, moxygen::MoQPublishError>
+  objectPayload(moxygen::Payload payload, bool) override {
+    auto more = bytesOf(payload);
+    objects.back().payload.insert(objects.back().payload.end(), more.begin(), more.end());
+    return moxygen::ObjectPublishStatus::IN_PROGRESS;
+  }
+  Result endOfGroup(uint64_t, uint64_t, uint64_t, bool) override { return folly::unit; }
+  Result endOfTrackAndGroup(uint64_t, uint64_t, uint64_t) override { return endOfFetch(); }
+  Result endOfFetch() override {
+    ended = true;
+    return folly::unit;
+  }
+  void reset(moxygen::ResetStreamErrorCode) override {}
+  folly::Expected<folly::SemiFuture<uint64_t>, moxygen::MoQPublishError>
+  awaitReadyToConsume() override {
+    return folly::makeSemiFuture<uint64_t>(0);
+  }
+
+  std::vector<FabricObject> objects;
+  bool ended{false};
+};
+
+std::shared_ptr<RecordingFetchConsumer> readFetch(
+    moxygen::GroupOrder order,
+    const std::vector<std::shared_ptr<const std::vector<uint8_t>>>& chunks
+) {
+  auto consumer = std::make_shared<RecordingFetchConsumer>();
+  FabricFetchReader reader(moxygen::kVersionDraft18, order, consumer);
+  for (const auto& data : chunks) {
+    EXPECT_TRUE(reader.ingest(data, false));
+  }
+  EXPECT_TRUE(reader.ingest(nullptr, true));
+  EXPECT_TRUE(reader.finished());
+  return consumer;
+}
+
+std::vector<std::shared_ptr<const std::vector<uint8_t>>>
+writeFetch(moxygen::GroupOrder order, const std::vector<FabricObject>& objects) {
+  FabricFetchWriter writer(77, order, moxygen::kVersionDraft18);
+  std::vector<std::shared_ptr<const std::vector<uint8_t>>> chunks;
+  for (const auto& object : objects) {
+    auto bytes = writer.write(object);
+    EXPECT_TRUE(bytes);
+    chunks.push_back(chunk(bytes ? std::move(*bytes) : std::vector<uint8_t>{}));
+  }
+  return chunks;
+}
+
+} // namespace
+
+TEST(FabricObjectTest, FetchRoundTrip) {
+  for (auto order : {moxygen::GroupOrder::OldestFirst, moxygen::GroupOrder::NewestFirst}) {
+    auto objects = fetchObjects();
+    if (order == moxygen::GroupOrder::NewestFirst) {
+      std::swap(objects[0], objects[2]);
+      std::swap(objects[1], objects[3]);
+    }
+    auto consumer = readFetch(order, writeFetch(order, objects));
+    ASSERT_EQ(consumer->objects.size(), objects.size());
+    for (size_t i = 0; i < objects.size(); ++i) {
+      EXPECT_EQ(consumer->objects[i].group, objects[i].group);
+      EXPECT_EQ(consumer->objects[i].objectId, objects[i].objectId);
+      EXPECT_EQ(consumer->objects[i].payload, objects[i].payload);
+      EXPECT_EQ(
+          consumer->objects[i].extensions.getMutableExtensions().size(),
+          objects[i].extensions.getMutableExtensions().size()
+      );
+    }
+    EXPECT_TRUE(consumer->ended);
+  }
+}
+
+// moq-fabric splits a fetch stream without regard to object boundaries.
+TEST(FabricObjectTest, FetchSplitAnywhere) {
+  const auto objects = fetchObjects();
+  std::vector<std::shared_ptr<const std::vector<uint8_t>>> chunks;
+  for (const auto& data : writeFetch(moxygen::GroupOrder::OldestFirst, objects)) {
+    for (uint8_t byte : *data) {
+      chunks.push_back(chunk({byte}));
+    }
+  }
+  auto consumer = readFetch(moxygen::GroupOrder::OldestFirst, chunks);
+  ASSERT_EQ(consumer->objects.size(), objects.size());
+  EXPECT_EQ(consumer->objects[3].payload, objects[3].payload);
+  EXPECT_TRUE(consumer->ended);
+}
+
+TEST(FabricObjectTest, EmptyFetchStreamEnds) {
+  auto consumer = readFetch(moxygen::GroupOrder::OldestFirst, {});
+  EXPECT_TRUE(consumer->objects.empty());
+  EXPECT_TRUE(consumer->ended);
+}
+
+TEST(FabricObjectTest, FetchRejectsSubgroupStream) {
+  auto consumer = std::make_shared<RecordingFetchConsumer>();
+  FabricFetchReader reader(moxygen::kVersionDraft18, moxygen::GroupOrder::OldestFirst, consumer);
+  EXPECT_FALSE(reader.ingest(chunk(rawSubgroup(false, moxygen::ObjectStatus::NORMAL, "hi")), false)
+  );
+}
+
+TEST(FabricObjectTest, FetchWritesOnlyNormalObjects) {
+  FabricFetchWriter writer(1, moxygen::GroupOrder::OldestFirst, moxygen::kVersionDraft18);
+  auto object = sampleObject();
+  object.status = static_cast<uint8_t>(moxygen::ObjectStatus::END_OF_GROUP);
+  object.payload.clear();
+  EXPECT_FALSE(writer.write(object));
+}

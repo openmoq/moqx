@@ -12,6 +12,8 @@
 #include <moxygen/MoQTypes.h>
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace openmoq::moqx {
 
@@ -19,6 +21,18 @@ namespace openmoq::moqx {
 // decoded in the draft that the peer announced.
 inline constexpr uint64_t kFabricVersion = moxygen::kVersionDraft18;
 inline constexpr uint8_t kFabricEncoding = 18;
+
+// The answer to one request this node sent. Its calls come in order, on the thread that makes
+// moq-fabric's calls. onError is the last.
+class FabricRequest {
+public:
+  virtual ~FabricRequest() = default;
+  virtual void onTrackStatusOk(const moq::fabric::TrackStatusOk& /*ok*/) {}
+  virtual void onFetchOk(const moq::fabric::FetchOk& /*ok*/) {}
+  virtual void onFetchData(std::shared_ptr<const std::vector<uint8_t>> /*data*/) {}
+  virtual void onFetchEnd(bool /*reset*/) {}
+  virtual void onError(const moq::fabric::RequestError& error) = 0;
+};
 
 // Local PUBLISH and PUBLISH_NAMESPACE cross this into moq-fabric. The fabric
 // participant calls it on its worker executor, with the scope of its service.
@@ -54,6 +68,43 @@ public:
   // Local subscribers want a track a peer announced.
   virtual void subscribeTrack(Scope /*scope*/, const moxygen::FullTrackName& /*ftn*/) {}
   virtual void unsubscribeTrack(Scope /*scope*/, const moxygen::FullTrackName& /*ftn*/) {}
+
+  // Ask the peer that announced ftn. False when the request was not sent. Then request is not
+  // called.
+  virtual bool requestTrackStatus(
+      Scope /*scope*/,
+      const moxygen::FullTrackName& /*ftn*/,
+      std::shared_ptr<FabricRequest> /*request*/
+  ) {
+    return false;
+  }
+  // The draft the fetch stream is read in, or nullopt when the fetch was not sent.
+  virtual std::optional<uint64_t> fetch(
+      Scope /*scope*/,
+      const moxygen::FullTrackName& /*ftn*/,
+      const moq::fabric::FetchParams& /*params*/,
+      std::shared_ptr<FabricRequest> /*request*/
+  ) {
+    return std::nullopt;
+  }
+  virtual void cancelFetch(const std::shared_ptr<FabricRequest>& /*request*/) {}
+
+  // Answers to requests from a peer.
+  virtual void answerTrackStatus(
+      const moq::fabric::PeerRequest& /*request*/,
+      const moq::fabric::TrackStatusOk& /*ok*/
+  ) {}
+  virtual void rejectRequest(
+      const moq::fabric::PeerRequest& /*request*/,
+      const moq::fabric::RequestError& /*error*/
+  ) {}
+  virtual void
+  acceptFetch(const moq::fabric::PeerRequest& /*request*/, const moq::fabric::FetchOk& /*ok*/) {}
+  virtual void sendFetchData(
+      const moq::fabric::PeerRequest& /*request*/,
+      std::shared_ptr<const std::vector<uint8_t>> /*data*/
+  ) {}
+  virtual void endFetch(const moq::fabric::PeerRequest& /*request*/, bool /*reset*/) {}
 
   // Session id of publishes injected from a peer, so the relay does not
   // announce those names back out.

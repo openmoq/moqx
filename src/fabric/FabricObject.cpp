@@ -109,6 +109,39 @@ moxygen::Payload borrowPayload(const FabricObject& object) {
   return folly::IOBuf::wrapBuffer(object.payload.data(), object.payload.size());
 }
 
+// The codec keeps a partial frame across calls, so the IOBuf owns a reference.
+std::unique_ptr<folly::IOBuf> wrapChunk(std::shared_ptr<const std::vector<uint8_t>> data) {
+  using Holder = std::shared_ptr<const std::vector<uint8_t>>;
+  auto* holder = new Holder(std::move(data));
+  auto buf = folly::IOBuf::takeOwnership(
+      const_cast<uint8_t*>((*holder)->data()),
+      (*holder)->size(),
+      [](void*, void* user) { delete static_cast<Holder*>(user); },
+      holder
+  );
+  buf->markExternallyShared();
+  return buf;
+}
+
+// A chunk can hold many objects. Slicing it bounds what the codec takes per call.
+bool feedCodec(
+    moxygen::MoQObjectStreamCodec& codec,
+    std::unique_ptr<folly::IOBuf> buf,
+    bool endOfStream
+) {
+  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
+  queue.append(std::move(buf));
+  do {
+    const size_t sliceBytes = std::min(queue.chainLength(), kMaxFrameBytes);
+    auto slice = sliceBytes == 0 ? std::make_unique<folly::IOBuf>() : queue.split(sliceBytes);
+    if (codec.onIngress(std::move(slice), endOfStream && queue.empty()) ==
+        moxygen::MoQCodec::ParseResult::ERROR_TERMINATE) {
+      return false;
+    }
+  } while (!queue.empty());
+  return true;
+}
+
 moxygen::StreamType subgroupStreamType(uint64_t version, const moxygen::ObjectHeader& header) {
   const auto format =
       header.subgroup == 0 ? moxygen::SubgroupIDFormat::Zero : moxygen::SubgroupIDFormat::Present;
@@ -235,35 +268,17 @@ bool FabricStreamReader::ingest(
     failed_ = true;
     return false;
   }
-  // The codec keeps a partial frame across calls, so the IOBuf owns a reference.
-  using Holder = std::shared_ptr<const std::vector<uint8_t>>;
-  auto* holder = new Holder(std::move(data));
-  auto buf = folly::IOBuf::takeOwnership(
-      const_cast<uint8_t*>((*holder)->data()),
-      (*holder)->size(),
-      [](void*, void* user) { delete static_cast<Holder*>(user); },
-      holder
-  );
-  buf->markExternallyShared();
-  return ingest(std::move(buf), endOfStream);
+  return ingest(wrapChunk(std::move(data)), endOfStream);
 }
 
 bool FabricStreamReader::ingest(std::unique_ptr<folly::IOBuf> buf, bool endOfStream) {
   if (failed_) {
     return false;
   }
-  // A chunk can hold many objects. Slicing it bounds what the codec takes per call.
-  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
-  queue.append(std::move(buf));
-  do {
-    const size_t sliceBytes = std::min(queue.chainLength(), kMaxFrameBytes);
-    auto slice = sliceBytes == 0 ? std::make_unique<folly::IOBuf>() : queue.split(sliceBytes);
-    auto result = codec_.onIngress(std::move(slice), endOfStream && queue.empty());
-    if (result == moxygen::MoQCodec::ParseResult::ERROR_TERMINATE || failed_) {
-      failed_ = true;
-      return false;
-    }
-  } while (!queue.empty());
+  if (!feedCodec(codec_, std::move(buf), endOfStream) || failed_) {
+    failed_ = true;
+    return false;
+  }
   return true;
 }
 
@@ -461,6 +476,225 @@ decodeFabricDatagram(const uint8_t* data, size_t size, uint64_t version) {
     return std::nullopt;
   }
   return object;
+}
+
+FabricFetchWriter::FabricFetchWriter(
+    uint64_t requestID,
+    moxygen::GroupOrder order,
+    uint64_t version
+)
+    : requestID_(requestID), writer_(version) {
+  // Group ids are delta-encoded in the fetch's group order.
+  writer_.setFetchGroupOrder(order);
+}
+
+std::optional<std::vector<uint8_t>> FabricFetchWriter::write(const FabricObject& object) {
+  if (object.status != static_cast<uint8_t>(moxygen::ObjectStatus::NORMAL) ||
+      !encodable(writer_, object)) {
+    return std::nullopt;
+  }
+  folly::IOBufQueue queue{folly::IOBufQueue::cacheChainLength()};
+  if (!std::exchange(started_, true) &&
+      !writer_.writeFetchHeader(queue, moxygen::RequestID(requestID_))) {
+    return std::nullopt;
+  }
+  moxygen::Payload payload;
+  if (!object.payload.empty()) {
+    payload = borrowPayload(object);
+  }
+  if (!writer_.writeStreamObject(
+          queue,
+          moxygen::StreamType::FETCH_HEADER,
+          headerFrom(object),
+          std::move(payload),
+          object.datagram
+      )) {
+    return std::nullopt;
+  }
+  return takeBytes(queue);
+}
+
+FabricFetchReader::FabricFetchReader(
+    uint64_t version,
+    moxygen::GroupOrder order,
+    std::shared_ptr<moxygen::FetchConsumer> consumer
+)
+    : codec_(version, this), order_(order), consumer_(std::move(consumer)) {}
+
+bool FabricFetchReader::ingest(std::shared_ptr<const std::vector<uint8_t>> data, bool endOfStream) {
+  if (failed_ || finished_) {
+    failed_ = true;
+  } else if (data && !data->empty()) {
+    sawBytes_ = true;
+    failed_ = !feedCodec(codec_, wrapChunk(std::move(data)), endOfStream) || failed_;
+  } else if (sawBytes_) {
+    failed_ = !feedCodec(codec_, std::make_unique<folly::IOBuf>(), endOfStream) || failed_;
+  } else if (endOfStream) {
+    // The codec rejects a stream that ends before its header.
+    end();
+  }
+  return !failed_;
+}
+
+moxygen::MoQCodec::ParseResult
+FabricFetchReader::result(folly::Expected<folly::Unit, moxygen::MoQPublishError> sent) {
+  // moq-fabric does not pause a fetch stream, so a blocked write is taken as written.
+  if (sent.hasError() && sent.error().code != moxygen::MoQPublishError::BLOCKED) {
+    failed_ = true;
+    return moxygen::MoQCodec::ParseResult::ERROR_TERMINATE;
+  }
+  return moxygen::MoQCodec::ParseResult::CONTINUE;
+}
+
+void FabricFetchReader::end() {
+  finished_ = true;
+  result(consumer_->endOfFetch());
+}
+
+moxygen::MoQCodec::ParseResult FabricFetchReader::onFetchHeader(moxygen::RequestID) {
+  // The parser resets the order when it reads the header, so it is set here, as a session does.
+  codec_.setFetchGroupOrder(order_);
+  return moxygen::MoQCodec::ParseResult::CONTINUE;
+}
+
+moxygen::MoQCodec::ParseResult FabricFetchReader::
+    onSubgroup(moxygen::TrackAlias, uint64_t, uint64_t, std::optional<uint8_t>, const moxygen::SubgroupOptions&) {
+  failed_ = true;
+  return moxygen::MoQCodec::ParseResult::ERROR_TERMINATE;
+}
+
+moxygen::MoQCodec::ParseResult FabricFetchReader::onObjectBegin(
+    uint64_t group,
+    uint64_t subgroup,
+    uint64_t objectID,
+    moxygen::Extensions extensions,
+    uint64_t length,
+    moxygen::Payload initialPayload,
+    bool objectComplete,
+    bool,
+    bool forwardingPreferenceIsDatagram
+) {
+  if (objectComplete) {
+    return result(consumer_->object(
+        group,
+        subgroup,
+        objectID,
+        std::move(initialPayload),
+        std::move(extensions),
+        false,
+        forwardingPreferenceIsDatagram
+    ));
+  } else {
+    return result(consumer_->beginObject(
+        group,
+        subgroup,
+        objectID,
+        length,
+        std::move(initialPayload),
+        std::move(extensions)
+    ));
+  }
+}
+
+moxygen::MoQCodec::ParseResult FabricFetchReader::onObjectStatus(
+    uint64_t group,
+    uint64_t subgroup,
+    uint64_t objectID,
+    std::optional<uint8_t>,
+    moxygen::ObjectStatus status
+) {
+  switch (status) {
+  case moxygen::ObjectStatus::NORMAL:
+    return result(consumer_->object(group, subgroup, objectID, nullptr));
+  case moxygen::ObjectStatus::END_OF_GROUP:
+    return result(consumer_->endOfGroup(group, subgroup, objectID));
+  case moxygen::ObjectStatus::END_OF_TRACK:
+    // This also ends the fetch.
+    finished_ = true;
+    return result(consumer_->endOfTrackAndGroup(group, subgroup, objectID));
+  default:
+    // The object does not exist, which the fetch shows by leaving it out.
+    return moxygen::MoQCodec::ParseResult::CONTINUE;
+  }
+}
+
+moxygen::MoQCodec::ParseResult
+FabricFetchReader::onObjectPayload(moxygen::Payload payload, bool /*objectComplete*/) {
+  auto sent = consumer_->objectPayload(std::move(payload), false);
+  if (sent.hasError()) {
+    return result(folly::makeUnexpected(sent.error()));
+  } else {
+    return moxygen::MoQCodec::ParseResult::CONTINUE;
+  }
+}
+
+moxygen::MoQCodec::ParseResult
+FabricFetchReader::onEndOfRange(uint64_t groupId, uint64_t objectId, bool isUnknownOrNonexistent) {
+  // The objects of a nonexistent range are left out.
+  if (isUnknownOrNonexistent) {
+    return result(consumer_->endOfUnknownRange(groupId, objectId));
+  } else {
+    return moxygen::MoQCodec::ParseResult::CONTINUE;
+  }
+}
+
+void FabricFetchReader::onEndOfStream() {
+  if (!finished_) {
+    end();
+  }
+}
+
+void FabricFetchReader::onConnectionError(moxygen::ErrorCode) {
+  failed_ = true;
+}
+
+bool appendPayload(std::vector<uint8_t>& out, const moxygen::Payload& payload, size_t limit) {
+  if (!payload) {
+    return true;
+  }
+  if (out.size() + payload->computeChainDataLength() > limit) {
+    return false;
+  }
+  for (const auto range : *payload) {
+    out.insert(out.end(), range.begin(), range.end());
+  }
+  return true;
+}
+
+std::optional<std::vector<uint8_t>> copyPayload(const moxygen::Payload& payload) {
+  std::vector<uint8_t> out;
+  if (!appendPayload(out, payload, kMaxFabricPayload)) {
+    return std::nullopt;
+  }
+  return out;
+}
+
+bool PartialObject::begin(
+    uint64_t objectId,
+    uint64_t length,
+    const moxygen::Payload& initial,
+    moxygen::Extensions extensions
+) {
+  *this = {};
+  if (length > kMaxFabricPayload) {
+    return false;
+  }
+  expected = length;
+  object.objectId = objectId;
+  object.extensions = std::move(extensions);
+  object.payload.reserve(length);
+  active = appendPayload(object.payload, initial, length);
+  return active;
+}
+
+bool PartialObject::append(const moxygen::Payload& payload) {
+  return appendPayload(object.payload, payload, expected);
+}
+
+FabricObject PartialObject::take() {
+  auto out = std::move(object);
+  *this = {};
+  return out;
 }
 
 } // namespace openmoq::moqx

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <moxygen/MoQCodec.h>
+#include <moxygen/MoQConsumers.h>
 #include <moxygen/MoQFramer.h>
 
 #include <cstddef>
@@ -44,6 +45,30 @@ struct FabricObject {
   uint64_t objectId{0};
   moxygen::Extensions extensions;
   std::vector<uint8_t> payload;
+};
+
+// Appends payload to out unless out would exceed limit.
+bool appendPayload(std::vector<uint8_t>& out, const moxygen::Payload& payload, size_t limit);
+// nullopt when the payload is larger than the cap.
+std::optional<std::vector<uint8_t>> copyPayload(const moxygen::Payload& payload);
+
+// An object that arrives through beginObject and objectPayload, up to the payload cap.
+struct PartialObject {
+  bool active{false};
+  uint64_t expected{0};
+  FabricObject object;
+
+  // False when the object is larger than the cap or its initial payload overruns it.
+  bool begin(
+      uint64_t objectId,
+      uint64_t length,
+      const moxygen::Payload& initial,
+      moxygen::Extensions extensions
+  );
+  // False when the payload runs past the object's length.
+  bool append(const moxygen::Payload& payload);
+  bool complete() const { return object.payload.size() == expected; }
+  FabricObject take();
 };
 
 // Writes one subgroup stream the way MoQFrameWriter writes it for a client.
@@ -145,5 +170,82 @@ private:
 
 std::optional<FabricObject>
 decodeFabricDatagram(const uint8_t* data, size_t size, uint64_t version);
+
+// Writes one fetch stream as a client session does. Only NORMAL objects have a
+// fetch encoding. A failed write leaves the stream unusable.
+class FabricFetchWriter {
+public:
+  FabricFetchWriter(uint64_t requestID, moxygen::GroupOrder order, uint64_t version);
+
+  // The first call also writes the fetch header.
+  std::optional<std::vector<uint8_t>> write(const FabricObject& object);
+
+private:
+  uint64_t requestID_;
+  moxygen::MoQFrameWriter writer_;
+  bool started_{false};
+};
+
+// Parses one fetch stream as a client session does and passes what it carries to consumer.
+// A stream without bytes is an empty fetch.
+class FabricFetchReader : public moxygen::MoQObjectStreamCodec::ObjectCallback {
+public:
+  FabricFetchReader(
+      uint64_t version,
+      moxygen::GroupOrder order,
+      std::shared_ptr<moxygen::FetchConsumer> consumer
+  );
+
+  // Keeps data instead of copying it. False when the stream cannot be parsed or the consumer
+  // stopped taking it.
+  bool ingest(std::shared_ptr<const std::vector<uint8_t>> data, bool endOfStream);
+  // The consumer has seen the end of the fetch.
+  bool finished() const { return finished_; }
+
+  moxygen::MoQCodec::ParseResult onFetchHeader(moxygen::RequestID) override;
+  moxygen::MoQCodec::ParseResult onSubgroup(
+      moxygen::TrackAlias alias,
+      uint64_t group,
+      uint64_t subgroup,
+      std::optional<uint8_t> priority,
+      const moxygen::SubgroupOptions& options
+  ) override;
+  moxygen::MoQCodec::ParseResult onObjectBegin(
+      uint64_t group,
+      uint64_t subgroup,
+      uint64_t objectID,
+      moxygen::Extensions extensions,
+      uint64_t length,
+      moxygen::Payload initialPayload,
+      bool objectComplete,
+      bool subgroupComplete,
+      bool forwardingPreferenceIsDatagram
+  ) override;
+  moxygen::MoQCodec::ParseResult onObjectStatus(
+      uint64_t group,
+      uint64_t subgroup,
+      uint64_t objectID,
+      std::optional<uint8_t> priority,
+      moxygen::ObjectStatus status
+  ) override;
+  moxygen::MoQCodec::ParseResult
+  onObjectPayload(moxygen::Payload payload, bool objectComplete) override;
+  moxygen::MoQCodec::ParseResult
+  onEndOfRange(uint64_t groupId, uint64_t objectId, bool isUnknownOrNonexistent) override;
+  void onEndOfStream() override;
+  void onConnectionError(moxygen::ErrorCode error) override;
+
+private:
+  moxygen::MoQCodec::ParseResult result(folly::Expected<folly::Unit, moxygen::MoQPublishError> sent
+  );
+  void end();
+
+  moxygen::MoQObjectStreamCodec codec_;
+  moxygen::GroupOrder order_;
+  std::shared_ptr<moxygen::FetchConsumer> consumer_;
+  bool sawBytes_{false};
+  bool finished_{false};
+  bool failed_{false};
+};
 
 } // namespace openmoq::moqx

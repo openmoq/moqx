@@ -1,0 +1,1 @@
+- A standalone `FETCH` or a `TRACK_STATUS` for a track announced on another [moq-fabric](/docs/moq-fabric.md#announcements-and-objects) node is answered by that node.
