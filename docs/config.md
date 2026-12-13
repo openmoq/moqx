@@ -202,13 +202,14 @@ Congestion control tunables nest under `bbr`, `bbr2`, `cubic`, `copa` and `l4s`;
 
 ### Session ID in SETUP
 
-On every listener and every draft it negotiates, the relay's SETUP to a client carries the
+On every listener, on draft 18 and later, the relay's SETUP to a client carries the
 `SESSION_UID` option. Its value is the relay's ID for the session, so a client can report it and
-an operator can find the session in the relay's logs.
+an operator can find the session in the relay's logs. Draft 16 sessions don't get it: that draft
+encodes setup integers as 62-bit QUIC varints, which cannot hold the 64-bit ID.
 
 | Option | Type | Value |
 |---|---|---|
-| `SESSION_UID` | `0xA11C1D` (provisional) | 8 to 16 bytes, opaque to the client. The relay sends 8 bytes, a random 64-bit ID per session, big-endian. In hex, they are the access log's [`session_uid`](#session-id). |
+| `SESSION_UID` | `0xA11C1C` (provisional) | A 64-bit integer, a random ID per session, opaque to the client. In hex, it is the access log's [`session_uid`](#session-id). |
 
 The relay does not send `SESSION_UID` on sessions it opens to an upstream, and it ignores one in
 a client's SETUP. A client that does not know the option ignores it.
@@ -1041,9 +1042,9 @@ request ID that do not match any line in the log.
 #### Session ID
 
 Every record of a session can carry `session_uid`, the relay's ID for the session. A session
-that a client opened gets the same ID in the relay's SETUP, as
-[`SESSION_UID`](#session-id-in-setup), so the client can report it. A session that the relay
-opened upstream has an ID too, which the relay does not send.
+that a client opened on draft 18 or later gets the same ID in the relay's SETUP, as
+[`SESSION_UID`](#session-id-in-setup), so the client can report it. Draft 16 sessions and the
+sessions that the relay opened upstream have an ID too, which the relay does not send.
 
 | Variable | Classes | Meaning |
 |---|---|---|

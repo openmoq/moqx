@@ -11,7 +11,8 @@
 #include "logging/access/AccessLog.h"
 #include "logging/access/AccessLogSessionContext.h"
 
-#include <folly/String.h>
+#include <optional>
+
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/portability/GTest.h>
@@ -65,7 +66,13 @@ public:
 // through MoqxRelayContext::onNewSession before SETUP, as a moqx listener's sessions do.
 class SessionPair {
 public:
-  SessionPair(folly::EventBase& evb, uint64_t version, MoqxRelayContext& context)
+  // With fixedUid, the server gets a SessionUidExtension with that ID instead of onNewSession().
+  SessionPair(
+      folly::EventBase& evb,
+      uint64_t version,
+      MoqxRelayContext& context,
+      std::optional<uint64_t> fixedUid = std::nullopt
+  )
       : evb_(evb), exec_(std::make_shared<MoQFollyExecutorImpl>(&evb)) {
     std::tie(clientWt_, serverWt_) =
         proxygen::test::FakeSharedWebTransport::makeSharedWebTransport();
@@ -85,7 +92,11 @@ public:
         exec_
     );
     clientWt_->setPeerHandler(server.get());
-    context.onNewSession(context.listenerMatcher(kListener), server);
+    if (fixedUid) {
+      server->addExtension(std::make_shared<SessionUidExtension>(*fixedUid));
+    } else {
+      context.onNewSession(context.listenerMatcher(kListener), server);
+    }
   }
 
   ~SessionPair() {
@@ -136,23 +147,27 @@ protected:
   MoqxRelayContext context_;
 };
 
-std::string uidOf(const Setup& setup) {
+std::optional<uint64_t> uidOf(const Setup& setup) {
   const auto* param = setup.params.getFirstParam(SessionUidExtension::kSessionUidOption);
-  return param ? param->asString : std::string();
+  return param ? std::optional<uint64_t>(param->asUint64) : std::nullopt;
 }
 
-TEST(SessionUidEncodingTest, TheValueIsTheIdBigEndianAndItsHexIsTheText) {
-  const uint64_t uid = 0x0123456789abcdefULL;
-  EXPECT_EQ(sessionUidBytes(uid), std::string("\x01\x23\x45\x67\x89\xab\xcd\xef", 8));
-  EXPECT_EQ(sessionUidText(uid), "0123456789abcdef");
+bool sendsUid(uint64_t version) {
+  return getDraftMajorVersion(version) >= 18;
+}
+
+TEST(SessionUidEncodingTest, TheOptionIsTheIdAsAnIntegerOnDraft18AndLater) {
+  const uint64_t uid = 0xfedcba9876543210ULL;
+  EXPECT_EQ(sessionUidText(uid), "fedcba9876543210");
   EXPECT_EQ(sessionUidText(0x1f), "000000000000001f");
 
   SessionUidExtension extension(uid);
-  for (auto version : {kVersionDraft16, kVersionDraft18, kVersionDraft22}) {
+  EXPECT_TRUE(extension.getSetupOptions(kVersionDraft16).empty());
+  for (auto version : {kVersionDraft18, kVersionDraft22}) {
     auto options = extension.getSetupOptions(version);
     ASSERT_EQ(options.size(), 1u);
     EXPECT_EQ(options[0].key, SessionUidExtension::kSessionUidOption);
-    EXPECT_EQ(options[0].asString, sessionUidBytes(uid));
+    EXPECT_EQ(options[0].asUint64, uid);
   }
 }
 
@@ -160,8 +175,21 @@ TEST(SessionUidEncodingTest, TheValueIsTheIdBigEndianAndItsHexIsTheText) {
 TEST_P(SessionUidTest, TheServerSetupCarriesTheSessionsMlogId) {
   SessionPair pair(evb_, GetParam(), context_);
   auto serverSetup = pair.handshake();
-  EXPECT_EQ(uidOf(serverSetup), sessionUidBytes(pair.server->mlogSessionId()));
-  EXPECT_EQ(uidOf(serverSetup).size(), 8u);
+  if (sendsUid(GetParam())) {
+    EXPECT_EQ(uidOf(serverSetup), std::optional<uint64_t>(pair.server->mlogSessionId()));
+  } else {
+    EXPECT_EQ(uidOf(serverSetup), std::nullopt);
+  }
+}
+
+// An ID that needs all 64 bits, which a 62-bit QUIC varint could not carry.
+TEST_P(SessionUidTest, AnIdThatNeedsAll64BitsArrivesWhole) {
+  if (!sendsUid(GetParam())) {
+    GTEST_SKIP() << "draft 16 gets no SESSION_UID";
+  }
+  const uint64_t uid = 0xfedcba9876543210ULL;
+  SessionPair pair(evb_, GetParam(), context_, uid);
+  EXPECT_EQ(uidOf(pair.handshake()), std::optional<uint64_t>(uid));
 }
 
 TEST_P(SessionUidTest, EachSessionHasItsOwnId) {
@@ -169,23 +197,24 @@ TEST_P(SessionUidTest, EachSessionHasItsOwnId) {
   SessionPair second(evb_, GetParam(), context_);
   auto firstUid = uidOf(first.handshake());
   auto secondUid = uidOf(second.handshake());
-  EXPECT_EQ(firstUid.size(), 8u);
-  EXPECT_EQ(secondUid.size(), 8u);
-  EXPECT_NE(firstUid, secondUid);
+  EXPECT_NE(first.server->mlogSessionId(), second.server->mlogSessionId());
+  if (sendsUid(GetParam())) {
+    ASSERT_TRUE(firstUid && secondUid);
+    EXPECT_NE(*firstUid, *secondUid);
+  }
 }
 
 TEST_P(SessionUidTest, AClientsSessionUidIsIgnored) {
   SessionPair pair(evb_, GetParam(), context_);
   moxygen::Setup clientSetup;
   ASSERT_TRUE(clientSetup.params
-                  .insertParam(SetupParameter(
-                      SessionUidExtension::kSessionUidOption,
-                      sessionUidBytes(0x1111111111111111ULL)
-                  ))
+                  .insertParam(SetupParameter(SessionUidExtension::kSessionUidOption, uint64_t(7)))
                   .hasValue());
   auto serverSetup = pair.handshake(std::move(clientSetup));
   EXPECT_EQ(pair.callback.clientSentUid, std::optional<bool>(true));
-  EXPECT_EQ(uidOf(serverSetup), sessionUidBytes(pair.server->mlogSessionId()));
+  if (sendsUid(GetParam())) {
+    EXPECT_EQ(uidOf(serverSetup), std::optional<uint64_t>(pair.server->mlogSessionId()));
+  }
   EXPECT_FALSE(pair.server->isClosed());
 }
 
@@ -200,7 +229,10 @@ TEST_P(SessionUidTest, TheAccessLogCarriesTheSameId) {
   ASSERT_EQ(accessLog->records.size(), 1u);
   const auto& uid = accessLog->records[0]->session->sessionUid;
   EXPECT_EQ(uid, sessionUidText(pair.server->mlogSessionId()));
-  EXPECT_EQ(uid, folly::hexlify(uidOf(serverSetup)));
+  if (sendsUid(GetParam())) {
+    ASSERT_TRUE(uidOf(serverSetup).has_value());
+    EXPECT_EQ(uid, sessionUidText(*uidOf(serverSetup)));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
