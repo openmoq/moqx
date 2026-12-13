@@ -18,7 +18,8 @@
 #                     empty = entrypoint default
 #   MOQX_BBR_SKIP_PROBE_RTT (optional) mvfst bbr: skip PROBE_RTT while app-limited;
 #                     empty = true
-#   MOQX_BATCH_WRITES (optional) mvfst batch_writes_across_connections; empty = false
+#   MOQX_BATCH_WRITES (optional) mvfst batch_writes_across_connections: true or
+#                     false, any case; empty = false
 #   MOQX_QLOG_SAMPLE  (optional) fraction of new mvfst connections to qlog;
 #                     empty = off
 #   PULL_IMAGE        (optional) full image ref to `docker pull` + retag :latest.
@@ -46,6 +47,14 @@ cd "$RELAY_DIR/docker"
 RELAY_PORT="${RELAY_PORT:-4433}"
 ADMIN_PORT="${ADMIN_PORT:-8000}"
 
+# The override check compares against lowercase true.
+MOQX_BATCH_WRITES="${MOQX_BATCH_WRITES:-false}"
+MOQX_BATCH_WRITES="${MOQX_BATCH_WRITES,,}"
+case "$MOQX_BATCH_WRITES" in
+  true|false) export MOQX_BATCH_WRITES ;;
+  *) echo "::error::MOQX_BATCH_WRITES must be true or false, got '${MOQX_BATCH_WRITES}'" >&2; exit 1 ;;
+esac
+
 # ── docker/.env ──────────────────────────────────────────────────────────────
 {
   echo "DOMAIN=${DOMAIN}"
@@ -56,7 +65,7 @@ ADMIN_PORT="${ADMIN_PORT:-8000}"
   echo "MOQX_CC=${MOQX_CC:-}"
   echo "MOQX_PICO_CC=${MOQX_PICO_CC:-}"
   echo "MOQX_BBR_SKIP_PROBE_RTT=${MOQX_BBR_SKIP_PROBE_RTT:-true}"
-  echo "MOQX_BATCH_WRITES=${MOQX_BATCH_WRITES:-}"
+  echo "MOQX_BATCH_WRITES=${MOQX_BATCH_WRITES}"
   echo "MOQX_QLOG_SAMPLE=${MOQX_QLOG_SAMPLE:-}"
   echo "MOQX_CPUS=$(nproc)"
   echo "MOQX_THREADS=$(nproc)"
