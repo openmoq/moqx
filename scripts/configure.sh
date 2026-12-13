@@ -240,7 +240,15 @@ common=()
 # Fresh configure: a build dir binds to the moxygen it first resolved, so a
 # clean slate is the only way to (re)bind the choice.
 configure_moqx() {
-  rm -rf "$build_dir"
+  # A symlinked build dir (e.g. onto a larger disk) keeps its link.
+  if [[ -L "$build_dir" ]]; then
+    local target
+    target=$(readlink -f "$build_dir")
+    rm -rf "$target"
+    mkdir -p "$target"
+  else
+    rm -rf "$build_dir"
+  fi
   cmake --preset "$profile" "$@" \
     ${common[@]+"${common[@]}"} ${passthru[@]+"${passthru[@]}"}
 }
