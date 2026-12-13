@@ -285,6 +285,19 @@ at most 16383000, past which a value is a config error. They also use
 `stateless_reset_secret_file`. Their transport statistics are on `/metrics`;
 see [docs/metrics.md](metrics.md#mvfstr-transport).
 
+### Session ID in SETUP
+
+On every listener and every draft it negotiates, the relay's SETUP to a client carries the
+`SESSION_UID` option. Its value is the relay's ID for the session, so a client can report it and
+an operator can find the session in the relay's logs.
+
+| Option | Type | Value |
+|---|---|---|
+| `SESSION_UID` | `0xA11C1D` (provisional) | 8 to 16 bytes, opaque to the client. The relay sends 8 bytes, a random 64-bit ID per session, big-endian. In hex, they are the access log's [`session_uid`](#session-id). |
+
+The relay does not send `SESSION_UID` on sessions it opens to an upstream, and it ignores one in
+a client's SETUP. A client that does not know the option ignores it.
+
 ---
 
 ## Services
@@ -1035,7 +1048,7 @@ services:
 | `sinks[].file` | `string` | one output required | Write lines to a file opened in append mode, or `-` for stdout. |
 | `sinks[].otlp.endpoint` | `string` | one output required | Export records to an OpenTelemetry collector, as OTLP/HTTP JSON POSTs to this `http://` or `https://` logs endpoint. See [OTLP sinks](#otlp-sinks). |
 | `sinks[].otlp.timeout_ms` | `uint32` | `5000` | Time limit for one POST, including the connection. A POST that runs out of time is retried. |
-| `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except two kinds. `path_raw` is left out because its query can include a token. `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
+| `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except three kinds. `path_raw` is left out because its query can include a token, and `session_uid` because it links the session across systems (see [Session ID](#session-id)). `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
 | `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
 | `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
 | `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
@@ -1109,6 +1122,21 @@ request ID that do not match any line in the log.
 | Variable | Classes | Meaning |
 |---|---|---|
 | `parent_session`, `parent_req` | request, periodic | On a `tx` request, the `session` and `req` of the `rx` request that caused it. |
+
+#### Session ID
+
+Every record of a session can carry `session_uid`, the relay's ID for the session. A session
+that a client opened gets the same ID in the relay's SETUP, as
+[`SESSION_UID`](#session-id-in-setup), so the client can report it. A session that the relay
+opened upstream has an ID too, which the relay does not send.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `session_uid` | all | 16 lowercase hex digits. |
+
+The ID links the session across systems, so no built-in template prints it, and an `otlp` sink
+sends it only when `fields` lists it. Add it to a template or to `fields` where that link is
+wanted.
 
 #### Data and transport variables
 

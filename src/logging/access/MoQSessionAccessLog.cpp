@@ -10,6 +10,8 @@
 #include <moxygen/MoQVersions.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 
+#include "SessionUidExtension.h"
+
 namespace openmoq::moqx::logging {
 
 namespace {
@@ -68,6 +70,7 @@ AccessLogSessionSource accessLogSource(
 ) {
   AccessLogSessionSource source{
       .sessionId = session->sessionId().value,
+      .sessionUid = sessionUidText(session->mlogSessionId()),
       .peer = session->getPeerAddress(),
       .local = local,
       .upstream = std::move(upstream),
