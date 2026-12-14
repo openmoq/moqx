@@ -15,12 +15,14 @@
 #include "auth/Auth.h"
 #include "config/Config.h"
 #include "fabric/FabricStatus.h"
+#include "relay/ServiceDrain.h"
 #include "stats/MoQStatsCollector.h"
 #include "stats/StatsRegistry.h"
 #include <moxygen/MoQExtension.h>
 #include <moxygen/MoQServerBase.h>
 #include <moxygen/MoQSession.h>
 
+#include <folly/CancellationToken.h>
 #include <folly/Expected.h>
 #include <folly/Synchronized.h>
 #include <folly/ThreadLocal.h>
@@ -161,7 +163,8 @@ public:
   folly::coro::Task<void> dumpState(RelayContextVisitor& visitor) const;
 
   // Signals all relay upstreams to stop. Call before destroying servers so
-  // reconnect coroutines can exit before worker EVBs are drained.
+  // reconnect coroutines can exit before worker EVBs are drained. A drain or drain status read
+  // that resumes after this throws OperationCancelled instead of touching the context.
   void stop();
 
   // Runs a barrier across ioEvbs and every relay executor, waiting for each
@@ -172,6 +175,25 @@ public:
 
   // Stops the peering backends' own threads. Call after drainExecs().
   void join();
+
+  struct DrainStatus {
+    std::string service;
+    ServiceDrain::Status status;
+  };
+
+  // The drain calls run on the main EventBase, after installServiceViews().
+
+  // Drains one service, or every service when serviceName is empty. Returns their status once each
+  // I/O thread has sent its GOAWAYs, or nullopt for an unknown service. A service that is already
+  // draining keeps its deadline and policy. Upstream links stay up.
+  folly::coro::Task<std::optional<std::vector<DrainStatus>>>
+  drain(std::string serviceName, DrainRequest request);
+
+  // Drains every service, and completes when they have all drained.
+  folly::coro::Task<void> drainForShutdown(DrainRequest request);
+
+  // Every service, sorted by name.
+  folly::coro::Task<std::vector<DrainStatus>> drainStatus() const;
 
   enum class PurgeError { ServiceRequired, UnknownService };
 
@@ -254,7 +276,8 @@ public:
   };
 
   // Adds services to a running context. Each service is either applied or dropped; failures are
-  // reported in `errors`. Call from the main EventBase only, one call at a time.
+  // reported in `errors`. Fails for every service once the whole relay is draining. Call from the
+  // main EventBase only, one call at a time.
   folly::coro::Task<AddResult>
   addServicesAsync(folly::F14FastMap<std::string, config::ServiceConfig> newServices);
 
@@ -305,6 +328,9 @@ private:
   // The addresses stay valid because entries are never removed before the context is destroyed.
   std::vector<ServiceEntry*> entries() const;
 
+  // Starts draining the services together and waits until each has sent its GOAWAYs.
+  folly::coro::Task<void> beginDrain(std::vector<ServiceEntry*> services, DrainRequest request);
+
   // Builds one service view and swaps it in on each target thread. Targets are the I/O
   // EventBases; do not include the constructing thread's.
   folly::coro::Task<void>
@@ -323,6 +349,10 @@ private:
 
   // Every access takes the lock: main writes under wlock(), everyone else reads under rlock().
   folly::Synchronized<ServiceTable> services_;
+  // Set once the whole relay drains. On main only.
+  std::optional<DrainRequest> relayDrain_;
+  // Cancelled by stop(). Teardown can free the context and the I/O threads while a drain waits.
+  folly::CancellationSource stopping_;
   std::string relayID_;
   std::optional<config::ClusterConfig> cluster_;
   // One dedicated thread per service, each with its own executor, isolating relay state from
@@ -338,8 +368,8 @@ private:
   // Process-wide moq-fabric state. Null when the method is cluster. main shuts it down before
   // the relays in services_ go, so the destructor's disarm() is for a context destroyed early.
   std::shared_ptr<FabricCore> fabric_;
-  // Set at startup (installServiceViews, initThreadStatsCollectors) and read only by main when
-  // adding services. Raw pointers: holding keep-alives would pin the I/O pool past
+  // Set at startup (installServiceViews, initThreadStatsCollectors), before admin starts, and only
+  // read after that. Raw pointers: holding keep-alives would pin the I/O pool past
   // ioExecutor.reset().
   std::vector<folly::EventBase*> ioEvbs_;
   bool trackStats_{false};

@@ -1,0 +1,1 @@
+- **Breaking:** `session_uid` is now a built-in access log variable, so [`logging.access_log.vars`](/docs/config.md#loggingaccess_log) can no longer define a variable of that name, and a config that does fails to load. Before upgrading, rename the variable in `vars` and every `$session_uid` in templates to the new name.

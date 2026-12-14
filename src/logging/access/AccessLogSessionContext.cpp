@@ -83,6 +83,7 @@ void AccessLogSessionContext::setup(AccessLogSessionSource source, AccessLogSess
   // Records share info_, so setup() builds a new one.
   auto info = std::make_shared<AccessLogSessionInfo>(*info_);
   info->sessionId = source.sessionId;
+  info->sessionUid = std::move(source.sessionUid);
   info->upstream = std::move(source.upstream);
   if (source.peer.isInitialized()) {
     info->peer = source.peer.describe();

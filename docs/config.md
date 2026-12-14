@@ -57,8 +57,12 @@ services:                  # required; at least one
     upstream: { ... }
     access_log: { ... }
     active_tracks: [ ... ] # optional
+    scope_id: 1            # optional; with fabric, the service peers in this scope
 
 admin:                     # optional; omit to disable the admin server
+  { ... }
+
+drain:                     # optional; see Draining
   { ... }
 ```
 
@@ -194,11 +198,26 @@ listeners use them; picoquic listeners ignore the block.
 | `num_gro_buffers` | 1 | UDP GRO receive buffers; 1 = off, up to 64. |
 | `ignore_path_mtu` | `false` | Send full-size packets without path MTU discovery. Only for networks with a known MTU. |
 | `adaptive_loss_time_threshold` | `false` | After a spurious loss, raise the loss time threshold past that packet's lateness. Helps on paths with delay jitter. |
+| `batch_writes_across_connections` | `false` | Send the GSO batches of a worker thread's connections together, up to eight per `sendmmsg`. Packets can leave up to one event-loop pass late. Linux only; ignored with `enable_gso: false`. |
 | `max_cwnd_in_mss` | 860000 | Congestion window cap, in MSS. |
 | `pacing_enabled` | `true` | Required for `bbr`, `bbr2`, `bbr2modular` and `bbr3`. |
 
 Congestion control tunables nest under `bbr`, `bbr2`, `cubic`, `copa` and `l4s`;
 `moqx dump-config-schema` lists them with descriptions.
+
+### Session ID in SETUP
+
+On every listener, on draft 18 and later, the relay's SETUP to a client carries the
+`SESSION_UID` option. Its value is the relay's ID for the session, so a client can report it and
+an operator can find the session in the relay's logs. Draft 16 sessions don't get it: that draft
+encodes setup integers as 62-bit QUIC varints, which cannot hold the 64-bit ID.
+
+| Option | Type | Value |
+|---|---|---|
+| `SESSION_UID` | `0xA11C1C` (provisional) | A 64-bit integer, a random ID per session, opaque to the client. In hex, it is the access log's [`session_uid`](#session-id). |
+
+The relay does not send `SESSION_UID` on sessions it opens to an upstream, and it ignores one in
+a client's SETUP. A client that does not know the option ignores it.
 
 ---
 
@@ -333,6 +352,29 @@ services:
   subscriber takes are dropped.
 - Any authorized subscriber can start a pulled active track, so list only the
   namespaces that need a standby.
+
+### Scope ID
+
+`scope_id` names the scope of a service's tracks, an unsigned 64-bit integer.
+With [`fabric`](moq-fabric.md) set, it is the service's moq-fabric scope: the
+service reaches only the services with the same `scope_id` on other nodes. A
+service without one does not peer over fabric and serves only its own
+clients. Two services on one node cannot use the same `scope_id` while
+`fabric` is set. Without `fabric`, the relay does not use it. Changing it
+takes a restart.
+
+At startup the relay logs each service's scope, and
+[`GET /fabric`](moq-fabric.md#admin-api) lists it, so a service that is not
+peering is easy to spot.
+
+```yaml
+services:
+  tenant-a:
+    scope_id: 1
+  tenant-b:
+    scope_id: 2
+  local-only: {}    # does not peer over fabric
+```
 
 ---
 
@@ -951,8 +993,8 @@ services:
 | `sinks[].file` | `string` | one output required | Write lines to a file opened in append mode, or `-` for stdout. |
 | `sinks[].otlp.endpoint` | `string` | one output required | Export records to an OpenTelemetry collector, as OTLP/HTTP JSON POSTs to this `http://` or `https://` logs endpoint. See [OTLP sinks](#otlp-sinks). |
 | `sinks[].otlp.timeout_ms` | `uint32` | `5000` | Time limit for one POST, including the connection. A POST that runs out of time is retried. |
-| `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except two kinds. `path_raw` is left out because its query can include a token. `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
-| `sinks[].otlp.headers` | `{string: string}` | none | HTTP headers sent with every POST, such as `authorization` for a hosted collector. A name is an HTTP token, and a value must not contain CR, LF or other control bytes. The relay sets `Content-Type`, `Content-Length`, `Host`, `Connection` and `Transfer-Encoding` itself. [`GET /config`](#admin-server) shows the names with the values replaced by `<redacted>`, and the relay never logs the values. |
+| `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except three kinds. `path_raw` is left out because its query can include a token, and `session_uid` because it links the session across systems (see [Session ID](#session-id)). `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
+| `sinks[].otlp.headers` | `{string: string}` | none | HTTP headers sent with every POST, such as `authorization` for a hosted collector. A name is an HTTP token, and a value must not contain CR, LF or other control bytes. The relay sets `Content-Type`, `Content-Length`, `Host`, `Connection` and `Transfer-Encoding` itself, and refuses the connection headers that HTTP/2 does not send, such as `Keep-Alive` and `Upgrade`. [`GET /config`](#admin-server) shows the names with the values replaced by `<redacted>`, and the relay never logs the values. |
 | `sinks[].otlp.ca_cert` | `string` | system trust store | A PEM file of CA certificates, as for [`upstreams[].tls.ca_cert`](#upstreams). The collector's certificate is checked against these instead of the system trust store. Requires an `https://` endpoint, and the file must load when the config is loaded. |
 | `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
 | `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
@@ -1031,6 +1073,21 @@ request ID that do not match any line in the log.
 | Variable | Classes | Meaning |
 |---|---|---|
 | `parent_session`, `parent_req` | request, periodic | On a `tx` request, the `session` and `req` of the `rx` request that caused it. |
+
+#### Session ID
+
+Every record of a session can carry `session_uid`, the relay's ID for the session. A session
+that a client opened on draft 18 or later gets the same ID in the relay's SETUP, as
+[`SESSION_UID`](#session-id-in-setup), so the client can report it. Draft 16 sessions and the
+sessions that the relay opened upstream have an ID too, which the relay does not send.
+
+| Variable | Classes | Meaning |
+|---|---|---|
+| `session_uid` | all | 16 lowercase hex digits. |
+
+The ID links the session across systems, so no built-in template prints it, and an `otlp` sink
+sends it only when `fields` lists it. Add it to a template or to `fields` where that link is
+wanted.
 
 #### Data and transport variables
 
@@ -1163,9 +1220,12 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 | `GET` | `/metrics` | Prometheus-format metrics. See [docs/metrics.md](metrics.md) (pending PR #137). |
 | `GET` | `/metrics/track` | Per-track Prometheus metrics for live tracks. See [docs/metrics.md](metrics.md). |
 | `POST` | `/reopen_logs` | Reopens the access log's `file` sinks, as `SIGUSR1` does. See [Rotation](#rotation). Returns `{}`. |
-| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node and peer sessions also returned by `/fabric`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
+| `POST` | `/drain` | Moves clients off one service or all of them. See [Draining](#draining). |
+| `GET` | `/drain` | Drain status of every service. See [Drain endpoint](#drain-endpoint). |
+| `GET` | `/state` | Relay state: active subscriptions, namespace tree, cache stats, and peering status. The top-level `peering` object identifies the selected method. For `cluster`, service state includes downstream peers and upstream links. For `fabric`, `peering` includes the node, peer sessions and per-service scopes also returned by `/fabric`. Always `Transfer-Encoding: chunked`, streamed as the walk produces it. Per-subscription counters are ingress-side (`total_groups_received`, `total_objects_received`, `largest`), counted on the relay executor; for subscriber counts use `moqx_track_subscribers` from `/metrics/track`. `active` marks a track listed in [`active_tracks`](#active-tracks). |
+| `GET` | `/config` | The running config as JSON, after resolution: defaults are filled in, so each listener's `moqt_versions` lists the drafts it offers. It differs from the file when a reload ignored a change; see [Reloading](#reloading). |
 | `POST` | `/config/reload` | Re-reads the `--config` file, reloads listener certificates and adds new services; see [Reloading](#reloading). `200` with `{"generation","applied","ignored","errors","warnings"}` whenever the file loaded, including when changes were ignored, a new service failed to start or a certificate was rejected (check `errors`, `ignored` and `certificates`). The `200` body also has `certificates` when a listener started with TLS; see [Certificate reload](#certificate-reload). `400` with the same body, without `certificates`, when the file did not load. `409` while another reload runs. `503` once shutdown has begun. Takes no body. |
-| `GET` | `/fabric` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node and each peer session. |
+| `GET` | `/fabric` | The peering method this process started. `cluster` returns `enabled` and, when MoQ Cluster is on, `hop_id`. `fabric` returns the local node, each peer session, and each service with its `scope_id` (`null` when it does not peer). |
 | `POST` | `/fabric/add-peer` | fabric only. Dial a peer, or remember the address when that peer is already accepted. |
 | `POST` | `/fabric/remove-peer` | fabric only. Disconnect a peer and drop its forwarding state. |
 | `POST` | `/fabric/restart-peer` | fabric only. Drop the connection and its forwarding state. A dialed peer is connected again. |
@@ -1173,9 +1233,96 @@ Prometheus a series set that reshuffles between scrapes.  See [docs/metrics.md] 
 
 Request bodies, status codes, and curl examples for the moq-fabric routes are in [moq-fabric.md](moq-fabric.md#admin-api). A `/fabric` POST while the method is `cluster` answers `409`.
 
-The admin endpoints are unauthenticated, and `POST /config/reload` makes the relay act on whatever
-file is at the configured path, so bind the admin listener to loopback or a management network
-only.
+The admin endpoints are unauthenticated. `POST /config/reload` makes the relay act on whatever file
+is at the configured path, and `POST /drain` can take a service down and send its clients to any
+address. Bind the admin listener to loopback or a management network only.
+
+---
+
+## Draining
+
+A drain moves clients off the relay before it stops, or off one of its services. Draining one
+service does not affect the others, even on the same listener. A drained service stays drained until
+the relay restarts.
+
+| Trigger | Drains | Afterwards |
+|---|---|---|
+| `SIGTERM` or `SIGINT` | Every service | The relay exits once every service has drained. A second signal stops it at once. |
+| [`POST /drain`](#drain-endpoint) | One service, or all of them | The relay keeps running, so a controller can watch the drain finish before it sends `SIGTERM`. |
+
+```yaml
+drain:
+  timeout_ms: 5000
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `drain.timeout_ms` | `5000` | How long open sessions may stay, at most `86400000` (1 day). `0` makes a signal stop the relay at once, without GOAWAY, and makes `timeout_ms` required in `POST /drain`. |
+
+The field is static: a change requires a restart. A signal drains without a destination; only
+[`POST /drain`](#drain-endpoint) can name one. A service that is already draining to a destination
+when the signal arrives keeps sending new clients there until the relay stops.
+
+### What clients see
+
+| | With a destination | Without a destination |
+|---|---|---|
+| Session open when the drain starts | GOAWAY with the new URI | GOAWAY without a URI, so the client reconnects to the URI it used |
+| New session | SETUP completes, then GOAWAY with the new URI. No request is served. | Closed with `NO_ERROR` at SETUP. No GOAWAY. |
+
+- **Open sessions:** accepted subscriptions, publications and fetches continue. The session closes
+  when the last one ends. A session that has none, for example a publisher that has only announced a
+  namespace, closes as soon as the GOAWAY is delivered.
+- **New requests on an open session** get `GOING_AWAY`, or `INTERNAL_ERROR` on draft 16, which has
+  no such code.
+- **Deadline:** a session that is still open after `timeout_ms` is closed with `GOAWAY_TIMEOUT`,
+  including one that is only waiting for the client to acknowledge the GOAWAY. On draft 18 and
+  later the GOAWAY carries a timeout: the time left on the drain for a session that was open, or
+  2 s for a new session that is redirected.
+- **`picoquic` listeners:** the relay cannot tell when a client has received data on this stack, so a
+  session without open requests usually closes before its GOAWAY arrives. New clients are then
+  refused rather than redirected. Open subscribers do get the GOAWAY.
+- **Relay links:** a moqx relay that dialed this one gets the GOAWAY too, but only logs it. It
+  redials the same URI after the session closes. The links that this relay dialed stay up while its
+  clients drain.
+
+### Drain endpoint
+
+```sh
+curl -X POST http://localhost:8080/drain -d '{"service": "live", "timeout_ms": 30000, "destination": "moqt://relay-b.example.com:4433"}'
+curl -X POST http://localhost:8080/drain
+curl http://localhost:8080/drain
+```
+
+| Field | Description |
+|---|---|
+| `service` | The service to drain. Without it every service drains, and a [reload](#reloading) cannot add services after that. |
+| `timeout_ms` | Overrides `drain.timeout_ms`, from 1 to `86400000`. |
+| `destination` | Where to send clients: a `moqt://` URI without userinfo or a fragment, sent as it is. Clients add their own credentials. Without it, open sessions get a GOAWAY without a URI and new sessions are refused. |
+
+`POST` returns the status of the services it selected, once they accept no new sessions. `GET`
+returns the status of every service:
+
+```json
+{"services": {"chat": {"state": "accepting"}, "live": {"state": "draining", "sessions": 12, "remaining_ms": 18400, "forced": 0}}}
+```
+
+| Field | Description |
+|---|---|
+| `state` | `accepting`, `draining`, or `drained` once `sessions` reaches 0. |
+| `sessions` | How many of the sessions that were open when the drain started are still open. |
+| `remaining_ms` | Time until the deadline. |
+| `forced` | Sessions closed by the deadline. |
+
+Repeating a request changes nothing and returns the current status. After `SIGTERM` during a drain,
+draining ends within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a later
+deadline. [Teardown](#stop-timeout) follows and closes any session still open. An invalid body gets
+`400`, and an unknown service `404`.
+
+### Stop timeout
+
+After the drain, teardown can take up to 10 s before the relay forces its exit. Set the stop timeout
+of the process supervisor (for example `docker stop -t`) to at least `drain.timeout_ms` plus 11 s.
 
 ---
 

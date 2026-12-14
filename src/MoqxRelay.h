@@ -36,6 +36,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,6 +45,7 @@
 namespace openmoq::moqx {
 
 class CrossExecFilter;
+class ServiceDrain;
 
 // PUBLISH_DONE reason phrase when a PUBLISH replaces a subscription's track. The fabric
 // participant reads it to tell a replacement from an ended track.
@@ -234,6 +236,9 @@ public:
   // still alive. Registry destruction runs after that executor.
   void releaseFabricPublications();
   void setReciprocalPeerHandler(ReciprocalMoqtPeerHandler* handler) { reciprocal_ = handler; }
+  void setDrain(std::shared_ptr<ServiceDrain> drain) { drain_ = std::move(drain); }
+  // The service's drain, or null for a relay without a service.
+  ServiceDrain* drain() const { return drain_.get(); }
 
   // Force-evicts a specific track unconditionally. Not thread-safe.
   size_t purge(const moxygen::FullTrackName& ftn) { return cache_ ? cache_->purge(ftn) : 0; }
@@ -244,8 +249,11 @@ public:
   // Force-evicts all cached tracks unconditionally. Not thread-safe.
   size_t purge() { return cache_ ? cache_->purge() : 0; }
 
-  // True while relay state still holds a handle that a session owns. Run on the relay executor.
-  bool holdsSessionHandles() const { return registry_.holdsHandles(); }
+  // True while relay state still holds a handle or an entry that a session owns. Run on the relay
+  // executor.
+  bool holdsSessionHandles() const {
+    return registry_.holdsHandles() || !namespaceTree_.empty() || !tracksTree_.empty();
+  }
 
   // Releases per-session relay state. The context calls it on the relay executor as a session
   // tears down.
@@ -559,6 +567,7 @@ private:
   std::optional<Participant> peeringFallback_;
   // Part of *peering_, or null.
   ReciprocalMoqtPeerHandler* reciprocal_{nullptr};
+  std::shared_ptr<ServiceDrain> drain_;
 
   SubscriptionRegistry registry_;
 

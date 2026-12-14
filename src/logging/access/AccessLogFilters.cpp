@@ -295,10 +295,13 @@ public:
   }
 
   void goaway(moxygen::Goaway goaway) override {
-    context_->write(AccessLogEvent::GOAWAY, false, [&](AccessLogRecord& record) {
-      record.dir = kDir;
-      record.goawayUri = goaway.newSessionUri;
-    });
+    // MoqxRelaySession logs the GOAWAYs the relay sends.
+    if constexpr (kDir == AccessLogDir::Rx) {
+      context_->write(AccessLogEvent::GOAWAY, false, [&](AccessLogRecord& record) {
+        record.dir = kDir;
+        record.goawayUri = goaway.newSessionUri;
+      });
+    }
     downstream_->goaway(std::move(goaway));
   }
 

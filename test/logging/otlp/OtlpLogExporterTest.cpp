@@ -120,6 +120,8 @@ TEST_F(OtlpLogExporterTest, ACollectorThatDoesNotAnswerIsRetried) {
   auto start = std::chrono::steady_clock::now();
   EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Retry);
   EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+  // The POST went out, so the retry came from the reply's timeout.
+  EXPECT_EQ(collector_.requests().size(), 1u);
   close(*exporter);
 }
 
