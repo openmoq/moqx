@@ -1457,7 +1457,7 @@ LocalToPublisherCallbacks buildLocalToPublisherCallbacks(
 
 // Adds the local channel subscriber on publisherFwd and records its handle/filter on
 // channelCb. Must run on publisherExec.
-void installChannelSubscriber(
+std::shared_ptr<moxygen::MoQForwarder::Subscriber> installChannelSubscriber(
     ChannelForwarderCallback& channelCb,
     moxygen::MoQForwarder& publisherFwd,
     moxygen::SessionId channelId,
@@ -1469,6 +1469,7 @@ void installChannelSubscriber(
     channelCb.setHandle(chanHandle);
   }
   channelCb.setFilter(crossExecFilter);
+  return chanHandle;
 }
 
 // Installs finalCallback on localFwd and replays any forwardChanged/newGroupRequested
@@ -2310,12 +2311,21 @@ folly::coro::Task<Publisher::SubscribeResult> attachSubscriber(
   }
   XLOG(DBG4) << "added subscriber for ftn=" << fwd->fullTrackName();
   fwd->tryProcessNewGroupRequest(subReq.params);
-  if (auto ready = fwd->largestReady()) {
-    co_await std::move(*ready);
-    // The source's Largest can pass the end of a range checked before the wait.
-    if (auto largest = fwd->largest()) {
-      subscriber->updateLargest(*largest);
+  // The forwarder sets joiningLocation from the publisher's reply.
+  while (subscriber->forwarder) {
+    auto ready = fwd->joiningLocationReady(*subscriber);
+    if (!ready) {
+      break;
     }
+    co_await std::move(*ready);
+  }
+  // A PUBLISH_DONE during the wait removes the subscriber.
+  if (!subscriber->forwarder) {
+    co_return folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
+  }
+  // Also without a wait: a callback that answers the resume inline raises joiningLocation.
+  if (subscriber->joiningLocation) {
+    subscriber->updateLargest(*subscriber->joiningLocation);
   }
   // After the wait, so a fill resolves against the source's Largest.
   if (subReq.fill) {
@@ -2472,6 +2482,8 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       publisherClaim = std::move(parked.claim);
     }
 
+    // The subscriber's own entry on publisherFwd: directPublisherSub or the channel.
+    std::shared_ptr<MoQForwarder::Subscriber> newSub;
     if (&localRegistry() == subscriberReg) {
       // This thread's entry holds publisherFwd, and joining FETCHes resolve against it.
       attach.directPublisherSub = publisherFwd->addSubscriber(subscriberId, subReq, consumer);
@@ -2479,6 +2491,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
         attach.error = folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
         co_return;
       }
+      newSub = attach.directPublisherSub;
     } else {
       auto cbs = buildLocalToPublisherCallbacks(
           subscriberReg,
@@ -2489,13 +2502,17 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       );
       attach.finalCallback = cbs.finalCallback;
 
-      installChannelSubscriber(
+      newSub = installChannelSubscriber(
           *cbs.channelCb,
           *publisherFwd,
           subscriberReg->channelId(),
           forward,
           crossExecFilter
       );
+      if (!newSub) {
+        attach.error = folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
+        co_return;
+      }
     }
 
     if (sr.firstSetup) {
@@ -2530,19 +2547,27 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
         publisherClaim.markReady(initial);
       }
     }
-    // The new subscriber can resume the publisher, whose Largest then arrives with the
-    // publisher's reply.
-    if (auto ready = publisherFwd->largestReady()) {
+    // The new subscriber can resume the publisher. The forwarder raises newSub's
+    // joiningLocation when it applies the publisher's reply.
+    while (newSub->forwarder) {
+      auto ready = publisherFwd->joiningLocationReady(*newSub);
+      if (!ready) {
+        break;
+      }
       co_await std::move(*ready);
     }
-    // Capture largest/extensions on publisherExec to set the initial state for the
-    // subscriber.  Captured but ignored when the firstSetup returned an error.
+    // Capture largest/extensions on publisherExec to seed the local forwarder. Captured but
+    // ignored when the firstSetup returned an error.
     attach.initial = InitialTrackState::capture(*publisherFwd);
-    // Objects past upstream's Largest reached the subscriber live during the upstream
-    // SUBSCRIBE, so its fill ends at upstream's Largest.
-    attach.fillLargest = (upstreamResult && upstreamResult->hasValue())
-                             ? upstreamResult->value().largest
-                             : attach.initial.largest;
+    // The subscriber received the objects past this Largest live, so its SUBSCRIBE_OK and
+    // fill end here.
+    if (upstreamResult && upstreamResult->hasValue()) {
+      attach.joiningLargest = upstreamResult->value().largest;
+    } else {
+      // A subscriber that does not forward does not have a joiningLocation.
+      attach.joiningLargest =
+          newSub->joiningLocation ? newSub->joiningLocation : newSub->subscribeOk().largest;
+    }
   };
   if (sr.firstSetup) {
     XDCHECK_EQ(sr.firstSetup->upstream.info->executor, publisherExec);
@@ -2754,9 +2779,9 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
       co_return folly::makeUnexpected(std::move(*err));
     }
     co_return co_await attachSubscriber(
-        ready->forwarder,
+        std::move(ready->forwarder),
         subscriber.sessionId,
-        subReq,
+        std::move(subReq),
         std::move(consumer)
     );
   }
@@ -2851,13 +2876,15 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     replayPendingFowarderEvents(localFwd.get(), attach.finalCallback, *pendingCb, forward);
   }
   // Also on the subscriber, so a post-SUBSCRIBE_OK joining fetch resolves.
-  attach.initial.applyTo(*sub);
+  if (attach.joiningLargest) {
+    sub->updateLargest(*attach.joiningLargest);
+  }
   if (auto* fwd = sub->forwarder) {
     fwd->tryProcessNewGroupRequest(subReq.params);
   }
   claim.markReady();
   if (subReq.fill) {
-    sub->requestFill(subReq.requestID, *subReq.fill, attach.fillLargest);
+    sub->requestFill(subReq.requestID, *subReq.fill, attach.joiningLargest);
   }
   co_return sub;
 }
@@ -3013,7 +3040,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     co_return co_await attachSubscriber(
         std::move(forwarder),
         requester.sessionId,
-        subReq,
+        std::move(subReq),
         std::move(consumer)
     );
   }
@@ -3072,7 +3099,7 @@ MoqxRelay::resolveJoiningFetchOnSubscriberExec(Fetch& fetch, const ParticipantIn
         "No subscription for joining fetch"
     });
   }
-  // A SUBSCRIBE waiting on the resume registered first, so it applies the new Largest first.
+  // A pending resume can raise the subscriber's joiningLocation.
   if (auto largest = ready->forwarder->largestReady()) {
     return std::move(*largest);
   }
@@ -3111,7 +3138,7 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
       // Non-LF only (guarded above): the entry's ref is owned here.
       auto forwarder = fetchView->forwarder.getIfOwned();
       XCHECK(forwarder) << "joining fetch against a remote-owned entry";
-      // A SUBSCRIBE waiting on the resume registered first, so it applies the new Largest first.
+      // A pending resume can raise the subscriber's joiningLocation.
       while (auto largest = forwarder->largestReady()) {
         co_await std::move(*largest);
       }
@@ -3335,6 +3362,12 @@ void MoqxRelay::forwardChangedImpl(
   // An active track is never paused, but a FORWARD=0 publisher is still resumed.
   if (!forward && upstreamView->active) {
     return;
+  }
+  // An active track is not paused upstream, so its waiters do not need the reply. This
+  // includes the first resume of a FORWARD=0 PUBLISH. The update still goes out, because a
+  // renewal after a refused subgroup clears that subgroup upstream.
+  if (forward && upstreamView->active) {
+    largest = {};
   }
   XLOG(DBG1) << "Updating forward for " << ftn << " forward=" << forward;
 
