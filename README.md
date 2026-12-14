@@ -16,7 +16,7 @@
 
 # moqx
 
-The OpenMOQ Relay — a MoQT relay server based on
+The OpenMOQ Relay — an open-source MoQ relay server based on
 [moxygen](https://github.com/openmoq/moxygen)
 (upstream: [facebookexperimental/moxygen](https://github.com/facebookexperimental/moxygen)).
 
