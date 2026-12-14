@@ -80,8 +80,9 @@ private:
 };
 
 struct OtlpLogWriterOptions {
+  // Messages per POST. A drop report is one more record on top.
   size_t batchRecords{512};
-  // Before a pass of fewer than batchRecords records, the wait for more.
+  // Before a pass of fewer than batchRecords messages, the wait for more.
   std::chrono::milliseconds flushInterval{1000};
   size_t maxBufferSize{kLogOutputBufferBytes};
 };

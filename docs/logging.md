@@ -223,8 +223,8 @@ own export thread, and that thread sends, one POST at a time.
 | `headers_env` | none | The name of an environment variable that holds the request headers as `name=value,name2=value2`, the format of `OTEL_EXPORTER_OTLP_HEADERS`. Names and values are percent-decoded. The headers are not an option themselves, since command-line flags show in `ps`. |
 | `ca_cert` | system trust store | PEM CA bundle that verifies an `https://` collector instead of the system trust store, as for the access log's [`otlp.ca_cert`](config.md#sinks). |
 | `timeout_ms` | `5000` | Time limit for one POST, including the connection. |
-| `batch_records` | `512` | Most records in one POST. |
-| `flush_ms` | `1000` | After a POST that sent fewer than `batch_records` records, how long the handler waits for more before the next. |
+| `batch_records` | `512` | Most messages in one POST. A drop report, when there is one, goes in the same POST as one more record. |
+| `flush_ms` | `1000` | After a POST that sent fewer than `batch_records` messages, how long the handler waits for more before the next. |
 | `max_buffer_size` | `67108864` (64 MB) | Bytes of records waiting to be sent, as for folly's `file` handler. |
 | `level` | none | folly's handler option: the least severe level this handler sends, such as `WARN`. The category levels still apply. |
 
@@ -265,8 +265,10 @@ client's, are not sent through it.
 
 A flush, which folly runs on `FATAL`, and shutdown cut every wait short, but let a POST that is
 already running finish, up to `timeout_ms`. A batch that then fails is dropped. If it failed
-because the collector timed out or could not be reached, the other batches of that flush are
-dropped without a POST, so a flush takes at most about `timeout_ms` when the collector is down.
+in a way that would otherwise be retried (a timeout, a connection error, or a 429, 502, 503 or
+504), the other batches of that flush are dropped without a POST, so a flush takes at most about
+`timeout_ms` when the collector is down or overloaded. A batch the collector refuses does not
+stop the others.
 
 ### Shipping stderr
 
