@@ -43,6 +43,55 @@ bool changesNamespacePrefix(const RequestUpdate& update) {
   });
 }
 
+// The EXPIRES to advertise for an action that ends at `revalidation`'s deadline: the time left, or
+// `current` if that is sooner. 0 means the action does not expire.
+std::chrono::milliseconds expiresIn(
+    std::chrono::milliseconds current,
+    const std::optional<auth::Revalidation>& revalidation
+) {
+  if (!revalidation) {
+    return current;
+  }
+  // At least 1ms: 0 would advertise an action that does not expire.
+  const auto left = std::max(
+      std::chrono::milliseconds(1),
+      std::chrono::floor<std::chrono::milliseconds>(
+          revalidation->deadline - std::chrono::system_clock::now()
+      )
+  );
+  return current.count() == 0 ? left : std::min(current, left);
+}
+
+constexpr auto kExpiresKey = folly::to_underlying(TrackRequestParamKey::EXPIRES);
+
+std::chrono::milliseconds currentExpires(const auto& params) {
+  return std::chrono::milliseconds(
+      getFirstIntParam(params, TrackRequestParamKey::EXPIRES).value_or(0)
+  );
+}
+
+void advertiseExpires(
+    TrackRequestParameters& params,
+    const std::optional<auth::Revalidation>& revalidation
+) {
+  const auto expires = expiresIn(currentExpires(params), revalidation);
+  params.eraseAllParamsOfType(kExpiresKey);
+  if (expires.count() != 0) {
+    (void)params.insertParam(Parameter(kExpiresKey, static_cast<uint64_t>(expires.count())));
+  }
+}
+
+void advertiseExpires(
+    std::vector<Parameter>& params,
+    const std::optional<auth::Revalidation>& revalidation
+) {
+  const auto expires = expiresIn(currentExpires(params), revalidation);
+  std::erase_if(params, [](const Parameter& param) { return param.key == kExpiresKey; });
+  if (expires.count() != 0) {
+    params.emplace_back(kExpiresKey, static_cast<uint64_t>(expires.count()));
+  }
+}
+
 struct UpdateAuthorization {
   std::shared_ptr<const auth::AuthTokenVerifier> verifier;
   std::shared_ptr<const std::vector<auth::Grants>> grants;
@@ -161,6 +210,7 @@ private:
     auto result = co_await self->inner_->requestUpdate(std::move(update));
     if (result.hasValue() && !self->ended_ && !self->expired_) {
       self->schedule(revalidation);
+      advertiseExpires(result.value().requestSpecificParams, revalidation);
     }
     co_return result;
   }
@@ -235,58 +285,86 @@ public:
   void cancelFill(RequestID id, ResetStreamErrorCode code) override {
     inner_->cancelFill(id, code);
   }
-  const SubscribeOk& subscribeOk() const override { return inner_->subscribeOk(); }
+  void advertiseExpiry(const std::optional<auth::Revalidation>& revalidation) {
+    subscribeOk_->expires = expiresIn(subscribeOk_->expires, revalidation);
+  }
 };
 
 class AuthFetchHandle final : public AuthUpdateHandle<Publisher::FetchHandle> {
 public:
-  using AuthUpdateHandle::AuthUpdateHandle;
+  AuthFetchHandle(
+      std::shared_ptr<Publisher::FetchHandle> inner,
+      std::optional<UpdateAuthorization> authorization
+  )
+      : AuthUpdateHandle(std::move(inner), std::move(authorization)) {
+    setFetchOk(inner_->fetchOk());
+  }
   void fetchCancel(ResetStreamErrorCode code) override {
     if (!endAndCheckExpired()) {
       inner_->fetchCancel(code);
     }
   }
-  const FetchOk& fetchOk() const override { return inner_->fetchOk(); }
+  void advertiseExpiry(const std::optional<auth::Revalidation>& revalidation) {
+    advertiseExpires(fetchOk_->params, revalidation);
+  }
 };
 
 class AuthSubscribeNamespaceHandle final
     : public AuthUpdateHandle<Publisher::SubscribeNamespaceHandle> {
 public:
-  using AuthUpdateHandle::AuthUpdateHandle;
+  AuthSubscribeNamespaceHandle(
+      std::shared_ptr<Publisher::SubscribeNamespaceHandle> inner,
+      std::optional<UpdateAuthorization> authorization
+  )
+      : AuthUpdateHandle(std::move(inner), std::move(authorization)) {
+    setSubscribeNamespaceOk(inner_->subscribeNamespaceOk());
+  }
   void unsubscribeNamespace(ResetStreamErrorCode code) override {
     if (!endAndCheckExpired()) {
       inner_->unsubscribeNamespace(code);
     }
   }
-  const SubscribeNamespaceOk& subscribeNamespaceOk() const override {
-    return inner_->subscribeNamespaceOk();
+  void advertiseExpiry(const std::optional<auth::Revalidation>& revalidation) {
+    advertiseExpires(subscribeNamespaceOk_->requestSpecificParams, revalidation);
   }
 };
 
 class AuthSubscribeTracksHandle final : public AuthUpdateHandle<Publisher::SubscribeTracksHandle> {
 public:
-  using AuthUpdateHandle::AuthUpdateHandle;
+  AuthSubscribeTracksHandle(
+      std::shared_ptr<Publisher::SubscribeTracksHandle> inner,
+      std::optional<UpdateAuthorization> authorization
+  )
+      : AuthUpdateHandle(std::move(inner), std::move(authorization)) {
+    setSubscribeTracksOk(inner_->subscribeTracksOk());
+  }
   void unsubscribeTracks(ResetStreamErrorCode code) override {
     if (!endAndCheckExpired()) {
       inner_->unsubscribeTracks(code);
     }
   }
-  const SubscribeTracksOk& subscribeTracksOk() const override {
-    return inner_->subscribeTracksOk();
+  void advertiseExpiry(const std::optional<auth::Revalidation>& revalidation) {
+    advertiseExpires(subscribeTracksOk_->requestSpecificParams, revalidation);
   }
 };
 
 class AuthPublishNamespaceHandle final
     : public AuthUpdateHandle<Subscriber::PublishNamespaceHandle> {
 public:
-  using AuthUpdateHandle::AuthUpdateHandle;
+  AuthPublishNamespaceHandle(
+      std::shared_ptr<Subscriber::PublishNamespaceHandle> inner,
+      std::optional<UpdateAuthorization> authorization
+  )
+      : AuthUpdateHandle(std::move(inner), std::move(authorization)) {
+    setPublishNamespaceOk(inner_->publishNamespaceOk());
+  }
   void publishNamespaceDone(ResetStreamErrorCode code) override {
     if (!endAndCheckExpired()) {
       inner_->publishNamespaceDone(code);
     }
   }
-  const PublishNamespaceOk& publishNamespaceOk() const override {
-    return inner_->publishNamespaceOk();
+  void advertiseExpiry(const std::optional<auth::Revalidation>& revalidation) {
+    advertiseExpires(publishNamespaceOk_->requestSpecificParams, revalidation);
   }
 };
 
@@ -313,6 +391,7 @@ PublishReply expireAfterPublishOk(
   auto result = co_await std::move(reply);
   if (result.hasValue()) {
     if (auto handle = weakHandle.lock()) {
+      advertiseExpires(result.value().params, revalidation);
       handle->expireAt(
           exec,
           "publish",
@@ -381,6 +460,7 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
   if (result.hasValue()) {
     auto handle =
         std::make_shared<AuthSubscriptionHandle>(std::move(result.value()), std::move(target));
+    handle->advertiseExpiry(revalidation);
     handle->expireAt(
         exec_,
         "subscription",
@@ -444,6 +524,7 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
   }
   if (result.hasValue()) {
     auto handle = std::make_shared<AuthFetchHandle>(std::move(result.value()), std::move(target));
+    handle->advertiseExpiry(revalidation);
     handle->expireAt(
         exec_,
         "fetch",
@@ -513,6 +594,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
         std::move(target)
     );
     wrapped->setParentRequest(std::move(parent));
+    wrapped->advertiseExpiry(revalidation);
     wrapped->expireAt(
         exec_,
         "subscribe_namespace",
@@ -576,6 +658,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
     auto wrapped =
         std::make_shared<AuthSubscribeTracksHandle>(std::move(result.value()), std::move(target));
     wrapped->setParentRequest(std::move(parent));
+    wrapped->advertiseExpiry(authResult.value().revalidation);
     wrapped->expireAt(
         exec_,
         "subscribe_tracks",
@@ -686,6 +769,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
     auto wrapped =
         std::make_shared<AuthPublishNamespaceHandle>(std::move(result.value()), std::move(target));
     wrapped->setParentRequest(std::move(parent));
+    wrapped->advertiseExpiry(authResult.value().revalidation);
     wrapped->expireAt(
         exec_,
         "publish_namespace",
