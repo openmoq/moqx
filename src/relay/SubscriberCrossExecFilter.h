@@ -27,8 +27,7 @@ class CrossExecFilter;
 //
 // The owning session can drop this filter while a call is still out.
 // publishNamespace() copies targetExec_ before its await and reads only locals
-// after it. It wraps the result before its co_safe_point, so a cancelled call
-// destroys the inner handle on targetExec_.
+// after it. It returns the handle even when the call was cancelled: the caller ends it.
 // publish() and goaway() copy what they use out of the filter before returning.
 class SubscriberCrossExecFilter : public moxygen::Subscriber {
 public:

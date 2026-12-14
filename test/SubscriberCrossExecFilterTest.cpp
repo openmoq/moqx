@@ -181,8 +181,8 @@ TEST_F(SubscriberCrossExecFilterTest, PublishNamespaceReturnsError) {
 
 // A closing session cancels, then drops the filter, while publishNamespace is
 // still awaiting the inner subscriber. The coroutine holds only a raw this, so
-// ASan catches any member read after the await. The cancelled call must still
-// destroy the inner handle on targetExec_.
+// ASan catches any member read after the await. The cancelled call returns the
+// handle, which the caller ends; the inner handle is destroyed on targetExec_.
 TEST_F(SubscriberCrossExecFilterTest, PublishNamespaceResumesAfterFilterDestroyed) {
   folly::EventBase evb;
   folly::Baton<> innerEntered;
@@ -199,8 +199,10 @@ TEST_F(SubscriberCrossExecFilterTest, PublishNamespaceResumesAfterFilterDestroye
            &destroyedOn](PublishNamespace, std::shared_ptr<Subscriber::PublishNamespaceCallback>)
               -> folly::coro::Task<Subscriber::PublishNamespaceResult> {
             targetThread = std::this_thread::get_id();
+            auto* mock = new NiceMock<MockPublishNamespaceHandle>(PublishNamespaceOk{});
+            EXPECT_CALL(*mock, publishNamespaceDone(_));
             std::shared_ptr<Subscriber::PublishNamespaceHandle> handle(
-                new NiceMock<MockPublishNamespaceHandle>(PublishNamespaceOk{}),
+                mock,
                 [&destroyedOn](Subscriber::PublishNamespaceHandle* h) {
                   destroyedOn = std::this_thread::get_id();
                   delete h;
@@ -233,7 +235,10 @@ TEST_F(SubscriberCrossExecFilterTest, PublishNamespaceResumesAfterFilterDestroye
   filter_.reset();
   innerRelease.post();
 
-  EXPECT_THROW(std::move(fut).via(&evb).getVia(&evb), folly::OperationCancelled);
+  auto result = std::move(fut).via(&evb).getVia(&evb);
+  ASSERT_TRUE(result.hasValue());
+  result.value()->publishNamespaceDone(ResetStreamErrorCode::CANCELLED);
+  result.value().reset();
 
   folly::Baton<> flushed;
   targetExec_->add([&flushed]() { flushed.post(); });

@@ -343,6 +343,20 @@ TEST_F(NamespaceTreeTest, ActiveChildCountConsistency) {
   EXPECT_EQ(publisherOf(nsA), idOf(pub2));
 }
 
+TEST_F(NamespaceTreeTest, ChildBeforeParentLeavesAnEmptyTree) {
+  auto pubChild = makeParticipant();
+  auto pubParent = makeParticipant();
+  TrackNamespace nsAB{{"test", "A", "B"}};
+  TrackNamespace nsA{{"test", "A"}};
+
+  publish(nsAB, pubChild);
+  publish(nsA, pubParent);
+  unpublish(nsAB, pubChild);
+  unpublish(nsA, pubParent);
+
+  EXPECT_TRUE(tree_.empty());
+}
+
 // Test: Track publish keeps node alive while namespace is still published
 TEST_F(NamespaceTreeTest, PublishKeepsNodeAliveAfterNamespaceDone) {
   auto publisher = makeParticipant();

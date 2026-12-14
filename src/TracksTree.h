@@ -118,6 +118,8 @@ public:
       TrackSubscriptionSource source
   ) const;
 
+  bool empty() const { return root_.subscribers_.empty() && root_.children_.empty(); }
+
   // True if session has a SUBSCRIBE_TRACKS at prefix, an ancestor or a descendant.
   bool hasOverlap(const moxygen::TrackNamespace& prefix, moxygen::SessionId session) const;
 
