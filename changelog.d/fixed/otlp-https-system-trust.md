@@ -1,0 +1,1 @@
+- Access log OTLP sinks with an `https://` endpoint failed every POST on hosts without `/etc/pki/tls/cert.pem`, such as Debian, Ubuntu and the moqx image. They now check the collector against the system trust store. See [OTLP sinks](/docs/config.md#otlp-sinks).

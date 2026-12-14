@@ -23,6 +23,7 @@
 #include <proxygen/lib/http/coro/client/HTTPCoroSessionPool.h>
 
 #include "admin/JsonWriter.h"
+#include "config/CaCertFile.h"
 #include "config/PeerEndpoint.h"
 
 #include "relay/SessionConfined.h"
@@ -182,10 +183,6 @@ size_t rejectedRecords(const std::string& body) {
   }
 }
 
-proxygen::coro::HTTPClient::RequestHeaderMap jsonHeaders() {
-  return {{"Content-Type", "application/json"}};
-}
-
 // The URL's host without the brackets of an IPv6 literal.
 std::string hostName(const proxygen::URL& url) {
   return std::string(config::stripIpv6Brackets(url.getHost()));
@@ -236,12 +233,25 @@ folly::Expected<std::unique_ptr<OtlpSink>, std::string> OtlpSink::make(
       vars.push_back(var);
     }
   }
+  std::vector<folly::ssl::X509UniquePtr> caCerts;
+  if (!otlp.caCert.empty()) {
+    if (!url.isSecure()) {
+      return folly::makeUnexpected(std::string("ca_cert needs an https:// endpoint"));
+    }
+    auto certs = config::loadCaCertFile(otlp.caCert);
+    if (certs.hasError()) {
+      return folly::makeUnexpected("ca_cert: " + certs.error());
+    }
+    caCerts = std::move(*certs);
+  }
   return std::unique_ptr<OtlpSink>(new OtlpSink(
       std::move(options),
       std::move(relayInfo),
       std::move(url),
       otlp.timeout,
-      std::move(vars)
+      std::move(vars),
+      std::move(otlp.headers),
+      std::move(caCerts)
   ));
 }
 
@@ -250,10 +260,13 @@ OtlpSink::OtlpSink(
     std::shared_ptr<const AccessLogRelayInfo> relayInfo,
     proxygen::URL url,
     std::chrono::milliseconds timeout,
-    std::vector<const AccessLogVar*> vars
+    std::vector<const AccessLogVar*> vars,
+    OtlpHeaders headers,
+    std::vector<folly::ssl::X509UniquePtr> caCerts
 )
     : AccessLogSink(std::move(options), std::move(relayInfo)), url_(std::move(url)),
-      timeout_(timeout), vars_(std::move(vars)) {
+      timeout_(timeout), vars_(std::move(vars)), headers_(std::move(headers)),
+      caCerts_(std::move(caCerts)) {
   folly::IOBufQueue queue;
   folly::io::QueueAppender app(&queue, 512);
   admin::JsonWriter w(app);
@@ -388,17 +401,22 @@ folly::coro::Task<void> OtlpSink::makePool() {
   params.connectTimeout = timeout_;
   auto connParams = proxygen::coro::HTTPCoroConnector::defaultConnectionParams();
   if (url_.isSecure()) {
-    // SNI must be a host name, not an IP address.
-    connParams = proxygen::coro::HTTPClient::getConnParams(
-        proxygen::coro::HTTPClient::SecureTransportImpl::TLS,
-        ip ? std::string() : url_.getHost()
-    );
-    // Check the collector's certificate against the system trust store and its name or IP.
+    // HTTPClient::getConnParams() would load a CA file from a fixed path that Debian and Ubuntu
+    // lack. SNI must be a host name, not an IP address.
+    connParams.serverName = ip ? std::string() : url_.getHost();
+    // Check the collector's certificate against the trust store and its name or IP.
     auto sslContext = proxygen::coro::HTTPCoroConnector::makeSSLContext(
         proxygen::coro::HTTPCoroConnector::defaultTLSParams()
     );
     // Each connection takes the context's verify mode and its expected name or IP.
-    SSL_CTX_set_default_verify_paths(sslContext->getSSLCtx());
+    if (caCerts_.empty()) {
+      SSL_CTX_set_default_verify_paths(sslContext->getSSLCtx());
+    } else {
+      auto* store = SSL_CTX_get_cert_store(sslContext->getSSLCtx());
+      for (const auto& cert : caCerts_) {
+        X509_STORE_add_cert(store, cert.get());
+      }
+    }
     auto* param = SSL_CTX_get0_param(sslContext->getSSLCtx());
     auto host = hostName(url_);
     if (!(ip ? X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str())
@@ -462,7 +480,8 @@ folly::coro::Task<OtlpSink::Response> OtlpSink::post(std::string body) {
   auto session = co_await pool_->getSessionWithReservation();
   Response response;
   auto reader = makeReader(response);
-  auto headers = jsonHeaders();
+  proxygen::coro::HTTPClient::RequestHeaderMap headers(headers_.begin(), headers_.end());
+  headers.emplace("Content-Type", "application/json");
   std::optional<std::string> requestBody(std::move(body));
   co_await proxygen::coro::HTTPClient::request(
       std::move(session.session),

@@ -30,10 +30,12 @@
 #include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
+#include "config/CaCertFile.h"
 #include "config/PeerEndpoint.h"
 #include "config/Pkcs12.h"
 #include "logging/access/AccessLogTemplate.h"
 #include "logging/access/TemplateEncoder.h"
+#include "logging/otlp/OtlpHeaders.h"
 
 namespace openmoq::moqx::config {
 
@@ -997,6 +999,19 @@ void validateAccessLogTemplate(
   }
 }
 
+void validateOtlpCaCert(
+    const std::string& path,
+    const proxygen::URL& url,
+    const std::string& label,
+    std::vector<std::string>& errors
+) {
+  if (url.isValid() && url.getScheme() != "https") {
+    errors.push_back(label + ": otlp.ca_cert needs an https:// endpoint");
+  } else if (auto certs = loadCaCertFile(path); certs.hasError()) {
+    errors.push_back(label + ": otlp.ca_cert: " + certs.error());
+  }
+}
+
 const ParsedAccessLogConfig* accessLogSection(const ParsedLoggingConfig* logging) {
   if (!logging || !logging->access_log.value()) {
     return nullptr;
@@ -1067,6 +1082,14 @@ void validateAccessLog(
         if (!logging::findAccessLogVar(field)) {
           errors.push_back(label + ": otlp.fields: unknown variable '" + field + "'");
         }
+      }
+      if (const auto& headers = otlp->headers.value()) {
+        for (const auto& error : logging::otlpHeaderErrors(*headers)) {
+          errors.push_back(label + ": otlp.headers: " + error);
+        }
+      }
+      if (const auto& caCert = otlp->ca_cert.value()) {
+        validateOtlpCaCert(*caCert, url, label, errors);
       }
       if (sink.format.value()) {
         errors.push_back(label + ": an otlp sink does not take a format");
@@ -1254,6 +1277,8 @@ std::optional<AccessLogConfig> resolveAccessLog(
       output.endpoint = otlp->endpoint.value();
       output.timeoutMs = otlp->timeout_ms.value().value_or(output.timeoutMs);
       output.fields = otlp->fields.value().value_or(std::vector<std::string>{});
+      output.headers = otlp->headers.value().value_or(std::map<std::string, std::string>{});
+      output.caCertFile = otlp->ca_cert.value().value_or("");
       sink.output = std::move(output);
     } else {
       sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};

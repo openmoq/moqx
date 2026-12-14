@@ -13,9 +13,11 @@
 #include <vector>
 
 #include <folly/Expected.h>
+#include <folly/ssl/OpenSSLPtrTypes.h>
 #include <proxygen/lib/utils/URL.h>
 
 #include "logging/access/AccessLogSink.h"
+#include "logging/otlp/OtlpHeaders.h"
 
 namespace proxygen::coro {
 class HTTPCoroSessionPool;
@@ -30,6 +32,10 @@ struct OtlpSinkOptions {
   std::chrono::milliseconds timeout{5000};
   // Variable names to send. Empty sends every variable that applies to the record's class.
   std::vector<std::string> fields;
+  // Sent with every POST. The config resolver checks them; the values are never logged.
+  OtlpHeaders headers;
+  // A PEM CA bundle that replaces the system trust store for an https endpoint.
+  std::string caCert;
 };
 
 // Exports records as OpenTelemetry log records, in OTLP/HTTP JSON. Each POST carries up to
@@ -37,7 +43,7 @@ struct OtlpSinkOptions {
 // resource attributes.
 class OtlpSink : public AccessLogSink {
 public:
-  // Fails on an invalid endpoint or an unknown field.
+  // Fails on an invalid endpoint or field, or a CA bundle that does not load.
   static folly::Expected<std::unique_ptr<OtlpSink>, std::string> make(
       AccessLogSinkOptions options,
       std::shared_ptr<const AccessLogRelayInfo> relayInfo,
@@ -60,7 +66,9 @@ private:
       std::shared_ptr<const AccessLogRelayInfo> relayInfo,
       proxygen::URL url,
       std::chrono::milliseconds timeout,
-      std::vector<const AccessLogVar*> vars
+      std::vector<const AccessLogVar*> vars,
+      OtlpHeaders headers,
+      std::vector<folly::ssl::X509UniquePtr> caCerts
   );
   folly::coro::Task<void> makePool();
   static proxygen::coro::HTTPSourceReader makeReader(Response& response);
@@ -69,6 +77,9 @@ private:
   proxygen::URL url_;
   std::chrono::milliseconds timeout_;
   std::vector<const AccessLogVar*> vars_;
+  OtlpHeaders headers_;
+  // Parsed once, and added to the trust store of each TLS context. Empty for the system store.
+  std::vector<folly::ssl::X509UniquePtr> caCerts_;
   // The request body up to the log records array.
   std::string bodyPrefix_;
   // One JSON LogRecord per pending record.
