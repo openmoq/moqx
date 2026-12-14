@@ -17,7 +17,8 @@ moqx and every layer of its stack (moxygen, fizz, wangle, mvfst, picoquic transp
 | picoquic internal events | `moqx … --logging=quic.picoquic=DBG3` |
 | mvfst | `moqx … --logging=quic.mvfst=DBG2` |
 | Crank everything (firehose) | `moqx … --logging=DBG4` |
-| Log to file instead of stderr | redirect stderr at the shell / systemd / container layer (see "File output" below) |
+| Log to a file as well as stderr | `moqx … --logging=INFO:default:file --log-handler=file=file:path=/var/log/moqx/moqx.log` (see [Handlers](#handlers)) |
+| Send the log to an OpenTelemetry collector | `moqx … --logging=INFO:default:otel --log-handler=otel=otlp:endpoint=http://collector:4318/v1/logs` (see [OTLP handler](#otlp-handler)) |
 
 The bare-level form (`--logging=INFO`, `--logging=DBG4`) is shorthand for `--logging=.=INFO`. Both work. Use `--log-handler=…` for output/async settings; both flags can be repeated and moqx combines them, so you never have to shell-quote `;`.
 
@@ -39,8 +40,9 @@ Inside each block, items are comma-separated:
 
 - `CATEGORY=LEVEL` — sets the threshold for that category and all its children. `.` (single dot) is the root.
 - A bare level (no `=`) in the categories block — shorthand for `.=LEVEL`. `--logging=DBG4` ≡ `--logging=.=DBG4`.
+- `CATEGORY=LEVEL:HANDLER:HANDLER` — also sets the handlers of the category, replacing the ones it had.
 - `default:option=value` — handler options (async, sync_level, etc.).
-- `default=type:option=value` — replace the default handler. Note: only the `stream` type is auto-registered today; folly's `file` type exists but is intentionally NOT registered (security: a config string could otherwise write to arbitrary paths). Use shell/systemd/container redirection for file output instead.
+- `NAME=TYPE:option=value` — define a handler, or replace one, such as `default`. The types are `stream`, `file` and `otlp`; see [Handlers](#handlers).
 
 ### `--logging` and `--log-handler` — two flags
 
@@ -156,36 +158,134 @@ Different binaries can ship different defaults — edit `FOLLY_INIT_LOGGING_CONF
 | Trace a connection across the stack | `moqx … --logging=DBG2` |
 | Mute QUIC, keep app | `moqx … --logging=INFO,quic=WARN` |
 | Multi-layer session investigation | `moqx … --logging=INFO,moqx.MoqxRelay=DBG3,moxygen.MoQSession=DBG3,quic=DBG1` |
-| Log to file (stderr redirect) | `moqx … 2>> /var/log/moqx.log` (folly's `file:` handler isn't auto-registered) |
+| Log to a file as well | `moqx … --logging=INFO:default:file --log-handler=file=file:path=/var/log/moqx/moqx.log` |
+| Log to file (stderr redirect) | `moqx … 2>> /var/log/moqx.log` |
 | Disable async (durable, slower) | `moqx … --log-handler=default:async=false` |
 | Via env var (systemd / Docker / k8s) | `FOLLY_LOGGING=.=INFO,moqx=DBG2 moqx --config c.yaml` |
 
 CLI flags win over the env var if both are set.
 
-## File output
+## Handlers
 
-folly ships a `file:` handler type but **does not register it by default** — a config string with `file:path=…` could otherwise write to arbitrary paths. moqx doesn't register it either. To write logs to a file today, redirect at the launcher layer:
+A handler writes the messages of the categories it is attached to. moqx registers three handler
+types:
+
+| Type | Writes to |
+|---|---|
+| `stream` | stderr or stdout. The `default` handler is a `stream` handler on stderr. |
+| `file` | A file, opened in append mode. |
+| `otlp` | An OpenTelemetry collector, over OTLP/HTTP. See [OTLP handler](#otlp-handler). |
+
+The logging config comes only from the command line and the environment; the admin API cannot
+change it. A `file` handler opens its path with the relay's own permissions, so the user the
+relay runs as, file permissions and mounts decide what it can write.
+
+To add a handler, define it with `--log-handler=NAME=TYPE:OPTION=VALUE,…` and attach it to a
+category with `CATEGORY=LEVEL:HANDLER:HANDLER`. A category's handler list replaces the one it
+had, so list `default` too, or the messages stop going to stderr:
 
 ```bash
-# shell
-moqx --config c.yaml 2>> /var/log/moqx.log
+# stderr and a file
+moqx --config c.yaml --logging=INFO:default:file \
+  --log-handler=file=file:path=/var/log/moqx/moqx.log,async=true
 
-# systemd unit
-StandardError=append:/var/log/moqx.log
-
-# docker (let the runtime handle rotation)
-docker run --log-driver json-file --log-opt max-size=10m --log-opt max-file=5 \
-  ghcr.io/openmoq/moqx:latest
+# stderr and an OpenTelemetry collector
+MOQX_OTLP_HEADERS='authorization=Bearer <token>' \
+moqx --config c.yaml --logging=INFO:default:otel \
+  --log-handler=otel=otlp:endpoint=https://collector.example:4318/v1/logs,headers_env=MOQX_OTLP_HEADERS
 ```
 
-If a project genuinely needs in-process file output via the folly config string, register `FileHandlerFactory` in `main.cpp` before `folly::Init`:
+The same in one environment variable:
 
-```cpp
-folly::LoggerDB::get().registerHandlerFactory(
-    std::make_unique<folly::FileHandlerFactory>());
+```bash
+MOQX_LOGGING='INFO:default:otel;otel=otlp:endpoint=http://collector:4318/v1/logs'
 ```
 
-That re-enables `--log-handler=default=file:path=…` at the cost of accepting whatever path the config string says. Don't do this in builds that run with elevated privileges.
+A `file` handler takes the `stream` handler's options (`async`, `sync_level`, `formatter` and
+so on) and `path`. It does not rotate the file. Shell, systemd or container redirection of
+stderr still works:
+
+```bash
+moqx --config c.yaml 2>> /var/log/moqx.log         # shell
+StandardError=append:/var/log/moqx.log              # systemd unit
+```
+
+### OTLP handler
+
+An `otlp` handler sends each message as an OpenTelemetry log record, in batches of OTLP/HTTP
+JSON POSTs. It is a folly `StandardLogHandler` whose writer is an async log writer: logging
+threads queue the formatted record, folly's writer thread hands what has queued to the handler's
+own export thread, and that thread sends, one POST at a time.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `endpoint` | required | OTLP/HTTP logs URL, `http://` or `https://`, such as `http://collector:4318/v1/logs`. |
+| `headers_env` | none | The name of an environment variable that holds the request headers as `name=value,name2=value2`, the format of `OTEL_EXPORTER_OTLP_HEADERS`. Names and values are percent-decoded. The headers are not an option themselves, since command-line flags show in `ps`. |
+| `ca_cert` | system trust store | PEM CA bundle that verifies an `https://` collector instead of the system trust store, as for the access log's [`otlp.ca_cert`](config.md#sinks). |
+| `timeout_ms` | `5000` | Time limit for one POST, including the connection. |
+| `batch_records` | `512` | Most messages in one POST. A drop report, when there is one, goes in the same POST as one more record. |
+| `flush_ms` | `1000` | After a POST that sent fewer than `batch_records` messages, how long the handler waits for more before the next. |
+| `max_buffer_size` | `67108864` (64 MB) | Bytes of records waiting to be sent, as for folly's `file` handler. |
+| `level` | none | folly's handler option: the least severe level this handler sends, such as `WARN`. The category levels still apply. |
+
+An unknown option, a missing `endpoint`, an unset `headers_env` variable or a CA file that does
+not load stops the relay at startup with an error. The handler refuses `sync_level`, which on
+folly handlers writes messages at or above a level synchronously: here that would make the
+logging thread wait for the collector. It also refuses `formatter`, since it writes its own
+records.
+
+Each record has:
+
+- `timeUnixNano`, the time the message was logged, and `body`, the message text.
+- `severityNumber` and `severityText`: `DBG3` and more verbose are `DEBUG` (5), `DBG2` is 6,
+  `DBG1` is 7, `DBG0` is 8, `INFO` is `INFO` (9), `WARN` is `WARN` (13), `ERR` is `ERROR` (17),
+  and `CRITICAL`, `DFATAL` and `FATAL` are `FATAL` (21).
+- Attributes `code.filepath`, `code.lineno`, `code.function` (when known), `thread.id` and
+  `log.category`, the folly category, such as `moqx.MoqxRelay`.
+
+The scope is `moqx.log`. The resource carries `service.name` (`moqx`), `service.instance.id`
+(the relay ID), `service.version`, `host.name`, `moqx.boot_id` and the access log
+[`vars`](config.md#loggingaccess_log). These are the access log's resource attributes, so the two
+streams can be joined on `moqx.boot_id`.
+
+The relay ID and `vars` are known only once the config file is loaded, after the logging config.
+Until then the handler holds messages and sends nothing. A flush sends them without
+`service.instance.id`, as happens when the relay exits before the config loads, for example on a
+config error.
+
+Logging never waits for the collector. A message that arrives while `max_buffer_size` bytes of
+records are waiting is dropped. While the collector is unreachable or answers `429`, `502`, `503`
+or `504`, the handler retries the batch, after 1 s and then doubling to 30 s, or after
+`Retry-After`. Another error response drops the batch. A `WARN` record in the handler's own
+output counts the messages dropped since the last one. It has `eventName` `LOG_DROPPED`,
+`log.category` `moqx.logging.otlp` and the count in the attribute `dropped`, the same event name
+and attribute as the access log's [`LOG_DROPPED`](config.md#otlp-sinks) records, so one
+collector rule can match both. Messages that the handler's own sending logs, such as the HTTP
+client's, are not sent through it.
+
+A flush, which folly runs on `FATAL`, and shutdown cut every wait short, but let a POST that is
+already running finish, up to `timeout_ms`. A batch that then fails is dropped. If it failed
+in a way that would otherwise be retried (a timeout, a connection error, or a 429, 502, 503 or
+504), the other batches of that flush are dropped without a POST, so a flush takes at most about
+`timeout_ms` when the collector is down or overloaded. A batch the collector refuses does not
+stop the others.
+
+### Shipping stderr
+
+Some lines never reach an `otlp` handler: the fatal signal handler's crash dump, which it writes
+straight to stderr, and anything logged before the handler starts or after it stops. Keep
+stderr, and let an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) ship it
+alongside the OTLP records:
+
+- Under systemd, stderr goes to the journal, and the Collector's `journald` receiver reads it
+  (`units: [moqx.service]`).
+- With stderr redirected to a file, or in a container whose runtime writes logs to files, the
+  `filelog` receiver reads it. A crash dump is many lines, so set `multiline.line_start_pattern`
+  to the start of a log line, such as `'^[VIWECF]\d{4} '`, to keep each dump with the line
+  before it.
+
+At startup the relay logs one `INFO` line with its `relay_id` and `boot_id`. Join stderr to the
+access log and the OTLP records on those.
 
 ## qlog (separately, for structured QUIC analysis)
 

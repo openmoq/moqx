@@ -42,6 +42,8 @@ struct Reply {
   bool hang{false};
   // Closes the connection partway through the body.
   bool truncate{false};
+  // Closes the connection after the response, as an idle timeout would.
+  bool close{false};
 };
 
 using KeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
@@ -299,7 +301,7 @@ private:
     );
     auto sent = conn.ssl ? SSL_write(conn.ssl, response.data(), int(response.size()))
                          : ::send(conn.fd, response.data(), response.size(), MSG_NOSIGNAL);
-    return !reply.truncate && sent == ssize_t(response.size());
+    return !reply.truncate && !reply.close && sent == ssize_t(response.size());
   }
 
   static bool readMore(Connection& conn, std::string& data) {

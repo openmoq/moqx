@@ -1,0 +1,1 @@
+- The `otlp` log handler type sends the text log to an OpenTelemetry collector over OTLP/HTTP, with the relay ID, boot ID and access log `vars` on the resource, for example `--logging=INFO:default:otel --log-handler=otel=otlp:endpoint=http://collector:4318/v1/logs,headers_env=MOQX_OTLP_HEADERS`. See [OTLP handler](/docs/logging.md#otlp-handler).

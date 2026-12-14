@@ -23,7 +23,9 @@
 #include "config/loader/ConfigInit.h"
 #include "fabric/FabricBackend.h"
 #include "logging/LogSetup.h"
+#include "logging/ProcessInfo.h"
 #include "logging/access/AccessLogSetup.h"
+#include "logging/otlp/OtlpLogHandler.h"
 #include "moqx/Version.h"
 #include "reload/CertificateReloader.h"
 #include "reload/ConfigReloader.h"
@@ -37,6 +39,7 @@
 #include <thread>
 #include <utility>
 
+#include <folly/ScopeGuard.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/init/Init.h>
@@ -157,7 +160,13 @@ int main(int argc, char* argv[]) {
   // Combine repeated --logging / --log-handler into one composite before
   // folly::Init — see docs/logging.md.
   combineLoggingArgs(argc, argv);
+  // Before folly::Init parses the logging config, which can name these handler types.
+  logging::registerLogHandlerFactories();
   folly::Init init(&argc, &argv, true);
+  // Runs before folly::Init's destructor tears down the singletons that the exports use.
+  SCOPE_EXIT {
+    logging::shutdownOtlpLogHandlers();
+  };
 
   // Attributes the log stream to an exact build.
   XLOG(INFO) << "moqx " << kVersion << " starting";
@@ -173,16 +182,26 @@ int main(int argc, char* argv[]) {
     return resolvedConfig.error();
   }
 
+  const auto& config = resolvedConfig.value().config;
+  // The text log's otlp handlers send nothing until they know the relay's identity.
+  logging::setOtlpLogResource({
+      .relayId = config.relayID,
+      .vars = config.logging && config.logging->access ? config.logging->access->vars
+                                                       : std::map<std::string, std::string>{},
+  });
+
   for (const auto& w : resolvedConfig.value().warnings) {
     XLOG(WARNING) << w;
   }
-  const auto& config = resolvedConfig.value().config;
 
   if (subcommand != kServeCommand) {
     std::cerr << "Unknown subcommand: " << subcommand << "\n";
     google::ShowUsageWithFlags(argv[0]);
     return 1;
   }
+
+  // Joins stderr, crash dumps included, to the access log and the OTLP records of this run.
+  XLOG(INFO) << "relay_id=" << config.relayID << " boot_id=" << logging::bootId();
 
   // === 2. Set up logging/observability ===
   // folly logging is initialized by folly::Init above using the
