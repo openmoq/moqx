@@ -59,6 +59,26 @@ The profiles `san` and `tsan` go first on each script's command line.
 Before opening a PR, run `scripts/dev/format.sh` (clang-format 19 and ruff).
 A bug fix includes a regression test.
 
+## Running it
+
+The published image starts a relay with a built-in development certificate.
+MoQT runs over UDP, so the port mapping needs `/udp`:
+
+```bash
+docker run --rm -p 4433:4433/udp -e MOQX_INSECURE=true ghcr.io/openmoq/moqx
+```
+
+Real certificates, a mounted config and the image's other settings are in
+[RUNNING.md](RUNNING.md#docker).
+
+The admin server reports on a running relay. Its port is `admin.port` in a
+config, or 8000 in the image (publish it with `-p 127.0.0.1:8000:8000`).
+- `GET /info`: the version and uptime.
+- `GET /config`: the running config, including each listener's
+  `moqt_versions`, the drafts it offers.
+
+All admin routes are under [Endpoints in docs/config.md](docs/config.md#endpoints).
+
 ## Writing a config
 
 Start from `config.example.yaml`. Every field is described in
