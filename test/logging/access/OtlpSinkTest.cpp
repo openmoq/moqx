@@ -157,11 +157,11 @@ TEST_F(OtlpSinkTest, TheSessionUidIsSentOnlyWhenListed) {
   ASSERT_EQ(requests.size(), 2u);
   const auto& defaults =
       requests[0]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"];
-  EXPECT_EQ(attribute(defaults, "session")["intValue"], "5");
-  EXPECT_TRUE(attribute(defaults, "session_uid").isNull());
+  EXPECT_EQ(otlpAttribute(defaults, "session")["intValue"], "5");
+  EXPECT_TRUE(otlpAttribute(defaults, "session_uid").isNull());
   const auto& selected =
       requests[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"];
-  EXPECT_EQ(attribute(selected, "session_uid")["stringValue"], "0123456789abcdef");
+  EXPECT_EQ(otlpAttribute(selected, "session_uid")["stringValue"], "0123456789abcdef");
 }
 
 TEST_F(OtlpSinkTest, ARequestAndTheRequestsThatItCausedShareATrace) {
