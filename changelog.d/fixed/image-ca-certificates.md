@@ -1,0 +1,1 @@
+- The moqx image had no CA certificates, so an [upstream](/docs/config.md#upstreams) without `tls.ca_cert`, or an `https://` OTLP endpoint without `ca_cert`, failed certificate verification.
