@@ -92,6 +92,7 @@ PR description if preserving history on `main` is warranted.
 
 - A PR adds an entry file for its user-visible changes to [changelog.d/](changelog.d/README.md); that README defines the format.
 - An entry covers what an operator or client of the shipped product can observe.
+- A new, renamed or removed config key, flag or endpoint counts as observable, even before it changes behavior.
 - Wording, format and routing of diagnostic log messages (XLOG and XCHECK output) are not user-visible; the access log is.
 - A headline feature goes in `changelog.d/headline/`.
 - Everything else goes in the matching section directory: `added`, `changed`, `deprecated`, `removed`, `fixed` or `security`.

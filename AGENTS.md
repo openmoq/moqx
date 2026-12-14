@@ -134,6 +134,8 @@ negotiates. Clustering follows `docs/ref/draft-lcurley-moq-cluster-01.txt` and
 - New log statements use `XLOG` with a category ([docs/logging.md](docs/logging.md)).
 - A change an operator or client can observe adds a file under `changelog.d/`
   ([format](changelog.d/README.md), [what counts](CONTRIBUTING.md#changelog)).
+  A new, renamed or removed config key, flag or endpoint counts, even before it
+  changes behavior.
 - Every C/C++ source file starts with a license header from
   [CONTRIBUTING.md](CONTRIBUTING.md#security--license).
 
