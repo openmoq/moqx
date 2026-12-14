@@ -59,6 +59,7 @@
   #overview-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .parameter-note { color: #8b949e; font-size: 0.85rem; margin-bottom: 12px; }
   .parameter-marker { color: #d29922; font-size: 1.1rem; }
+  .release-marker { color: #bc8cff; font-size: 1.1rem; }
   .parameter-changes { margin-bottom: 20px; font-size: 0.85rem; }
   .parameter-changes summary { color: #d29922; cursor: pointer; }
   .parameter-changes ul { margin: 8px 0 0 20px; color: #e6edf3; }
@@ -119,6 +120,7 @@
 </div>
 
 <p class="parameter-note"><span class="parameter-marker">◉</span> Amber-outlined points mark parameter changes from the previous run of the same profile and stack. Hover for details; missing historical parameters are not compared.</p>
+<p class="parameter-note"><span class="release-marker">◆</span> Purple diamonds are release builds, labeled with their tag and measured by the same test. They are not part of the nightly line, the latest results or the comparison baseline.</p>
 <details id="parameter-changes" class="parameter-changes" hidden>
   <summary id="parameter-changes-summary"></summary>
   <ul id="parameter-changes-list"></ul>
@@ -255,6 +257,7 @@ const STACK_COLORS = {
   mvfst: '#58a6ff',
   picoquic: '#f0883e',
 };
+const RELEASE_COLOR = '#bc8cff';
 const PROFILE_IDS = ['1mbps', '4mbps', '16mbps'];
 const CHARTS = [
   ['chart-subscribers', 'peak_subscribers', CHART_COLORS.secondary],
@@ -300,11 +303,25 @@ function getRunProfile(run) {
   return run?.params?.profile || '1mbps';
 }
 
+function isRelease(run) {
+  return typeof run?.release === 'string' && run.release !== '';
+}
+
+function runLabel(run) {
+  return isRelease(run) ? run.release : run?.commit_short || run?.commit?.slice(0, 7) || '?';
+}
+
+function runUrl(run) {
+  if (isRelease(run)) return `${REPO_URL}/releases/tag/${encodeURIComponent(run.release)}`;
+  return run?.commit ? `${REPO_URL}/commit/${run.commit}` : null;
+}
+
 function findParameterChanges(runs) {
   const changes = new WeakMap();
   const previous = new Map();
   const chronological = [...runs].sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
   for (const run of chronological) {
+    if (isRelease(run)) continue;
     const key = JSON.stringify([run.branch, getRunProfile(run), getRunStack(run)]);
     const before = previous.get(key);
     if (before) {
@@ -448,11 +465,14 @@ function getComparisonData(selectedProfile = document.getElementById('profile-fi
     const stack = getRunStack(run);
     if (!Object.prototype.hasOwnProperty.call(STACK_COLORS, stack)) continue;
     const runId = run.workflow_run_id;
-    const key = runId || run.commit || run.commit_short || `${run.timestamp || '?'}-${stack}`;
+    // A release tag can sit on a commit the nightly also measured.
+    const key = isRelease(run) ? `release:${run.release}`
+      : runId || run.commit || run.commit_short || `${run.timestamp || '?'}-${stack}`;
     if (!groups.has(key)) {
       groups.set(key, {
         key,
-        label: runId ? runId.slice(-6) : run.commit_short || run.commit?.slice(0, 7) || '?',
+        label: isRelease(run) || !runId ? runLabel(run) : runId.slice(-6),
+        release: isRelease(run) ? run.release : null,
         timestamp: run.timestamp || '',
         runs: {},
       });
@@ -493,7 +513,7 @@ function renderDashboard() {
     renderParameterChanges(PROFILE_IDS.flatMap(profile =>
       getComparisonData(profile).flatMap(group => Object.values(group.runs))
     ));
-    renderOverviewSummary(data);
+    renderOverviewSummary(data.filter(run => !isRelease(run)));
     for (const [suffix, metric] of [
       ['-cpu', 'relay_cpu_pct'],
       ['', 'throughput_per_core_mbps'],
@@ -526,12 +546,13 @@ function renderDashboard() {
 
 function renderSummary(data) {
   const stack = document.getElementById('stack-filter').value;
-  renderRunSummary([{stack, run: data[data.length - 1]}]);
+  const runs = data.filter(run => !isRelease(run));
+  renderRunSummary([{stack, run: runs[runs.length - 1] || null}]);
 }
 
 function renderComparisonSummary(data) {
   renderRunSummary(['mvfst', 'picoquic'].map(stack => {
-    const runs = data.map(group => group.runs[stack]).filter(Boolean);
+    const runs = data.filter(group => !group.release).map(group => group.runs[stack]).filter(Boolean);
     return {stack, run: runs[runs.length - 1] || null};
   }));
 }
@@ -634,15 +655,16 @@ function renderChart(canvasId, data, metric, color) {
     charts[canvasId].destroy();
   }
 
-  const labels = data.map(d => d.commit_short || d.commit?.slice(0, 7) || '?');
-  const values = data.map(d => d.results?.[metric] ?? null);
+  const labels = data.map(runLabel);
+  const value = d => d.results?.[metric] ?? null;
+  const line = data.map(d => isRelease(d) ? null : value(d));
 
   charts[canvasId] = new Chart(ctx, {
     type: 'line',
     data: {
       labels,
       datasets: [{
-        data: values,
+        data: line,
         borderColor: stackColor,
         backgroundColor: stackColor + '20',
         borderWidth: 2,
@@ -652,8 +674,10 @@ function renderChart(canvasId, data, metric, color) {
         pointBorderColor: context => parameterChanges.has(data[context.dataIndex]) ? CHART_COLORS.warning : stackColor,
         pointBorderWidth: context => parameterChanges.has(data[context.dataIndex]) ? 2 : 1,
         fill: true,
+        spanGaps: true,
+        segment: { borderColor: seg => gapIsMissingRun(line, i => isRelease(data[i]), seg) ? 'transparent' : undefined },
         tension: 0.2,
-      }]
+      }, releaseDataset(data.map(d => isRelease(d) ? value(d) : null), stackColor)]
     },
     options: {
       responsive: true,
@@ -663,9 +687,8 @@ function renderChart(canvasId, data, metric, color) {
         tooltip: {
           callbacks: {
             title: (items) => {
-              const idx = items[0].dataIndex;
-              const d = data[idx];
-              return `${d.commit_short || d.commit?.slice(0,7)} (${d.timestamp?.split('T')[0] || ''})`;
+              const d = data[items[0].dataIndex];
+              return `${isRelease(d) ? `release ${d.release}` : runLabel(d)} (${d.timestamp?.split('T')[0] || ''})`;
             },
             afterLabel: item => parameterChanges.get(data[item.dataIndex]) || [],
           }
@@ -686,13 +709,41 @@ function renderChart(canvasId, data, metric, color) {
       },
       onClick: (evt, elements) => {
         if (elements.length > 0) {
-          const idx = elements[0].index;
-          const commit = data[idx].commit;
-          if (commit) window.open(`${REPO_URL}/commit/${commit}`, '_blank');
+          const url = runUrl(data[elements[0].index]);
+          if (url) window.open(url, '_blank');
         }
       }
     }
   });
+}
+
+// The line spans release points but stays open where a run lacks the value. Chart.js calls
+// this for each adjacent pair, so widen the pair to the gap's drawn endpoints.
+function gapIsMissingRun(values, isReleaseAt, seg) {
+  let lo = seg.p0DataIndex;
+  let hi = seg.p1DataIndex;
+  while (lo > 0 && values[lo] == null) lo--;
+  while (hi < values.length - 1 && values[hi] == null) hi++;
+  for (let i = lo + 1; i < hi; i++) {
+    if (values[i] == null && !isReleaseAt(i)) return true;
+  }
+  return false;
+}
+
+// Release runs: unconnected diamonds on top of the nightly line.
+function releaseDataset(values, borderColor, label) {
+  return {
+    ...(label ? { label } : {}),
+    data: values,
+    showLine: false,
+    pointStyle: 'rectRot',
+    pointRadius: 7,
+    pointHoverRadius: 9,
+    pointHitRadius: 12,
+    backgroundColor: RELEASE_COLOR,
+    pointBorderColor: borderColor,
+    pointBorderWidth: 2,
+  };
 }
 
 function renderComparisonChart(canvasId, data, metric) {
@@ -703,9 +754,11 @@ function renderComparisonChart(canvasId, data, metric) {
     type: 'line',
     data: {
       labels: data.map(group => group.label),
-      datasets: ['mvfst', 'picoquic'].map(stack => ({
+      datasets: ['mvfst', 'picoquic'].map(stack => [
+        stack, data.map(group => group.release ? null : group.runs[stack]?.results?.[metric] ?? null),
+      ]).flatMap(([stack, line]) => [{
         label: stack,
-        data: data.map(group => group.runs[stack]?.results?.[metric] ?? null),
+        data: line,
         borderColor: STACK_COLORS[stack],
         backgroundColor: STACK_COLORS[stack],
         borderDash: stack === 'picoquic' ? [6, 4] : [],
@@ -717,9 +770,14 @@ function renderComparisonChart(canvasId, data, metric) {
         pointBorderColor: context => parameterChanges.has(data[context.dataIndex]?.runs[stack]) ? CHART_COLORS.warning : STACK_COLORS[stack],
         pointBorderWidth: context => parameterChanges.has(data[context.dataIndex]?.runs[stack]) ? 2 : 1,
         fill: false,
-        spanGaps: false,
+        spanGaps: true,
+        segment: { borderColor: seg => gapIsMissingRun(line, i => !!data[i].release, seg) ? 'transparent' : undefined },
         tension: 0.2,
-      })),
+      }, releaseDataset(
+        data.map(group => group.release ? group.runs[stack]?.results?.[metric] ?? null : null),
+        STACK_COLORS[stack],
+        `${stack} release`,
+      )]),
     },
     options: {
       responsive: true,
@@ -734,7 +792,7 @@ function renderComparisonChart(canvasId, data, metric) {
           callbacks: {
             title: (items) => {
               const group = data[items[0].dataIndex];
-              return `${group.label} (${group.timestamp?.split('T')[0] || ''})`;
+              return `${group.release ? `release ${group.label}` : group.label} (${group.timestamp?.split('T')[0] || ''})`;
             },
             afterLabel: item => parameterChanges.get(data[item.dataIndex]?.runs[item.dataset.label]) || [],
           },
@@ -756,8 +814,8 @@ function renderComparisonChart(canvasId, data, metric) {
       onClick: (evt, elements) => {
         if (elements.length > 0) {
           const group = data[elements[0].index];
-          const run = group.runs.mvfst || group.runs.picoquic;
-          if (run?.commit) window.open(`${REPO_URL}/commit/${run.commit}`, '_blank');
+          const url = runUrl(group.runs.mvfst || group.runs.picoquic);
+          if (url) window.open(url, '_blank');
         }
       },
     },

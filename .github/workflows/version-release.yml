@@ -21,13 +21,20 @@ name: version release
 #     │
 #     ▼
 #   finalize (--draft=false)
+#     │
+#     ▼
+#   perf-test (starts `perf test` on main for moqx-linux-amd64.tar.gz)
 #
 # Inputs:
-#   version  required. semver, e.g. 1.2.3
-#   optimize optional. moqx-linux-{amd64,arm64}.tar.gz are built from source
-#            at the pins with PGO trained on moqx (scripts/pgo/train.sh) plus
-#            LTO, and the release image ships moqx-linux-<arch>.tar.gz unchanged
-#            instead of a bookworm rebuild.
+#   version   required. semver, e.g. 1.2.3
+#   optimize  optional. moqx-linux-{amd64,arm64}.tar.gz are built from source
+#             at the pins with PGO trained on moqx (scripts/pgo/train.sh) plus
+#             LTO, and the release image ships moqx-linux-<arch>.tar.gz unchanged
+#             instead of a bookworm rebuild.
+#   perf_test optional, on by default. After finalize, dispatches `perf test`
+#             on main with release=<tag> and publish, which adds the release
+#             to the dashboard at openmoq.org/moqx/ as a marked point. Needs
+#             the portable linux-amd64 tarball; not awaited.
 #
 # The moxygen consumed is always the one MOXYGEN_REV pins. On the release
 # MOXYGEN_REV resolves to:
@@ -63,6 +70,11 @@ on:
         required: false
         type: boolean
         default: false
+      perf_test:
+        description: 'After the release, run the perf test on its moqx-linux-amd64.tar.gz and add it to the dashboard'
+        required: false
+        type: boolean
+        default: true
 
 # Serialize per-version dispatches: prevents two runs with the same
 # version from both passing validate's tag-doesn't-exist check and
@@ -768,3 +780,25 @@ jobs:
           gh release view "$TAG" --repo "$REPO" --json isPrerelease,name --jq '"isPrerelease=\(.isPrerelease) name=\(.name)"'
           LATEST=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
           echo "isLatest=$([ "$LATEST" = "$TAG" ] && echo true || echo false) (latest=$LATEST)"
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # Perf test: dispatched on main, where the dashboard's Pages environment
+  # deploys, so it uses the nightly's harness. Not awaited.
+  # ════════════════════════════════════════════════════════════════════════════
+
+  perf-test:
+    needs: [validate, portable-build, finalize]
+    if: inputs.perf_test && needs.validate.outputs.has_portable == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: write
+    steps:
+      - name: Start perf test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          gh workflow run perf-test.yml --repo "$REPO" --ref main \
+            -f release="$TAG" -f publish=true -f compare=true
+          echo "Started perf test for $TAG: https://github.com/$REPO/actions/workflows/perf-test.yml" >> "$GITHUB_STEP_SUMMARY"

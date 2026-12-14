@@ -23,10 +23,12 @@ name: perf test
 #
 # Publishing
 # ----------
-# Results stage as a Pages artifact (1080-run rolling window + dashboard) and
-# only deploy on the nightly schedule. Manual / called runs upload the
-# artifact for inspection but do not publish — keeps experiments from
-# clobbering the main trend line at openmoq.org/moqx/.
+# Results stage as a Pages artifact (1080-run rolling window + dashboard). The
+# nightly schedule deploys it to openmoq.org/moqx/, and so does a dispatch on
+# main with `publish`. Other runs upload the artifact for inspection only.
+# A `release` run is marked with its tag: the dashboard draws it apart from the
+# nightly line, perf-compare.py leaves it out of the baseline, and it stays
+# past the rolling window.
 
 on:
   schedule:
@@ -88,6 +90,10 @@ on:
         description: 'moqx release tag to measure (its moqx-linux-amd64.tar.gz) instead of the build of the selected ref'
         type: string
         default: ''
+      publish:
+        description: 'add the results to the dashboard at openmoq.org/moqx/ (main only; a release run shows as a marked point)'
+        type: boolean
+        default: false
 
   workflow_call:
     inputs:
@@ -145,6 +151,17 @@ jobs:
     outputs:
       run-files: ${{ steps.collect.outputs.run-files }}
     steps:
+      # The github-pages environment deploys only from main.
+      - name: Check publish
+        if: inputs.publish
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" != refs/heads/main ]]; then
+            echo "ERROR: publish needs a run on main, not $REF" >&2
+            exit 1
+          fi
+
       - name: Generate app token
         id: app-token
         uses: actions/create-github-app-token@v3
@@ -216,6 +233,7 @@ jobs:
             tar xzf _release/moqx-linux-amd64.tar.gz -C _release/moqx
             BINARY=_release/moqx/bin/moqx
             RUN_ID="$RELEASE"
+            RELEASE_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE" --jq .sha)
             source build/default/moqx-tools.env
             MOQBIN_ARG=(--moqbin "$MOQBIN")
           fi
@@ -300,6 +318,12 @@ jobs:
                 --other-object-size       "$OTHER_OBJECT_SIZE" \
                 "${CC_ARGS[@]}" \
                 --output                  "$FILE"; then
+                # Record the release and its commit, not the commit of the selected ref.
+                if [[ -n "$RELEASE" ]]; then
+                  jq --arg tag "$RELEASE" --arg sha "$RELEASE_SHA" \
+                    '. + {release: $tag, commit: $sha, commit_short: $sha[0:7]}' "$FILE" > "$FILE.tmp"
+                  mv "$FILE.tmp" "$FILE"
+                fi
                 RUN_FILES+=("$FILE")
               else
                 STATUS=$?
@@ -398,6 +422,7 @@ jobs:
             fi
 
             cp "$MANIFEST" data/index.json
+            # The window plus every release run.
             while IFS= read -r f; do
               if ! curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \
                 "$BASE/$f" -o "data/$f"; then
@@ -408,7 +433,9 @@ jobs:
                 echo "ERROR: indexed perf run is not valid JSON: $f" >&2
                 exit 1
               fi
-            done < <(jq -r --argjson limit "$((KEEP - 1))" '.runs[:$limit][] | .file' "$MANIFEST")
+            done < <(jq -r --argjson limit "$KEEP" \
+              '([.runs[] | select(.release == null)][:$limit] + [.runs[] | select(.release != null)])[] | .file' \
+              "$MANIFEST")
           fi
 
       - name: Stage Pages payload (dashboard + rolling window + new run)
@@ -430,19 +457,19 @@ jobs:
           # Rebuild manifest with per-run metadata (branch + timestamp). The
           # run filenames are SHA-based, so they cannot be ordered by name —
           # sort newest-first by timestamp. Historical files without a stack
-          # value are mvfst/1mbps runs. Cap KEEP across all profile/stack series.
+          # value are mvfst/1mbps runs. Cap KEEP across all profile/stack series;
+          # release runs are kept beyond it.
           for f in "$OUT/perf/"run-*.json; do
             [ -e "$f" ] || continue
             jq -c --arg file "$(basename "$f")" \
-              '{file: $file, branch: (.branch // "unknown"), quic_stack: (.params.quic_stack // "mvfst"), profile: (.params.profile // "1mbps"), timestamp: (.timestamp // ""), commit: (.commit // "")}' "$f"
+              '{file: $file, branch: (.branch // "unknown"), quic_stack: (.params.quic_stack // "mvfst"), profile: (.params.profile // "1mbps"), timestamp: (.timestamp // ""), commit: (.commit // "")} + (if .release then {release} else {} end)' "$f"
           done \
-            | jq -s "sort_by(.timestamp) | reverse | .[0:${KEEP}] | {runs: .}" \
+            | jq -s "sort_by(.timestamp) | reverse | ([.[] | select(.release == null)][0:${KEEP}] + [.[] | select(.release != null)]) | sort_by(.timestamp) | reverse | {runs: .}" \
             > "$OUT/perf/index.json"
 
       - name: Upload Pages artifact
-        # Picked up by actions/deploy-pages in the deploy job (gated to the
-        # nightly schedule). Dispatch / called runs still upload it so reviewers
-        # can download + inspect without publishing.
+        # Picked up by actions/deploy-pages in the deploy job. Runs that do not
+        # publish still upload it so reviewers can download and inspect it.
         uses: actions/upload-pages-artifact@v5
         with:
           path: perf-out
@@ -517,10 +544,9 @@ jobs:
 
   deploy:
     needs: perf
-    # Only the nightly schedule publishes — manual dispatch (of any branch) and
-    # reusable calls upload the artifact for inspection but leave the published
-    # trend line untouched. Scheduled runs always execute on main HEAD.
-    if: github.event_name == 'schedule'
+    # The nightly schedule (always main HEAD) and a dispatch on main with
+    # `publish` deploy. Reusable calls never do.
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       pages: write
