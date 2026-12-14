@@ -1189,6 +1189,17 @@
                             "type": "null"
                         }
                     ]
+                },
+                "drain": {
+                    "description": "How the relay moves its clients elsewhere before it stops",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedDrainConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [
@@ -1280,6 +1291,23 @@
                 "udp",
                 "tls"
             ]
+        },
+        "openmoq__moqx__config__ParsedDrainConfig": {
+            "type": "object",
+            "properties": {
+                "timeout_ms": {
+                    "description": "How long open sessions may stay after GOAWAY before the relay closes them, in ms. SIGTERM and SIGINT use it, and POST /drain unless the request sets its own. 0 makes a signal stop the relay at once, without GOAWAY (default: 5000; at most 86400000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
         },
         "openmoq__moqx__config__ParsedFabricConfig": {
             "type": "object",
@@ -1802,6 +1830,17 @@
                 },
                 "adaptive_loss_time_threshold": {
                     "description": "Adapt the loss detection time threshold after spurious losses (default: false). Under delay jitter, a fixed 5/4 RTT threshold declares late packets lost and throttles the congestion controller.",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "batch_writes_across_connections": {
+                    "description": "Send the GSO batches of a worker's connections together with sendmmsg (default: false). Linux only; needs enable_gso.",
                     "anyOf": [
                         {
                             "type": "boolean"
@@ -2403,6 +2442,17 @@
                             "items": {
                                 "$ref": "#/$defs/openmoq__moqx__config__ParsedServiceConfig__ActiveTrack"
                             }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "scope_id": {
+                    "description": "The service's moq-fabric scope; no two services may use the same one. A service without one does not peer over fabric",
+                    "anyOf": [
+                        {
+                            "type": "integer"
                         },
                         {
                             "type": "null"

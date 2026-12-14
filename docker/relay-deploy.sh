@@ -18,6 +18,8 @@
 #                     empty = entrypoint default
 #   MOQX_BBR_SKIP_PROBE_RTT (optional) mvfst bbr: skip PROBE_RTT while app-limited;
 #                     empty = true
+#   MOQX_BATCH_WRITES (optional) mvfst batch_writes_across_connections: true or
+#                     false, any case; empty = false
 #   MOQX_QLOG_SAMPLE  (optional) fraction of new mvfst connections to qlog;
 #                     empty = off
 #   PULL_IMAGE        (optional) full image ref to `docker pull` + retag :latest.
@@ -45,6 +47,14 @@ cd "$RELAY_DIR/docker"
 RELAY_PORT="${RELAY_PORT:-4433}"
 ADMIN_PORT="${ADMIN_PORT:-8000}"
 
+# The override check compares against lowercase true.
+MOQX_BATCH_WRITES="${MOQX_BATCH_WRITES:-false}"
+MOQX_BATCH_WRITES="${MOQX_BATCH_WRITES,,}"
+case "$MOQX_BATCH_WRITES" in
+  true|false) export MOQX_BATCH_WRITES ;;
+  *) echo "::error::MOQX_BATCH_WRITES must be true or false, got '${MOQX_BATCH_WRITES}'" >&2; exit 1 ;;
+esac
+
 # ── docker/.env ──────────────────────────────────────────────────────────────
 {
   echo "DOMAIN=${DOMAIN}"
@@ -55,6 +65,7 @@ ADMIN_PORT="${ADMIN_PORT:-8000}"
   echo "MOQX_CC=${MOQX_CC:-}"
   echo "MOQX_PICO_CC=${MOQX_PICO_CC:-}"
   echo "MOQX_BBR_SKIP_PROBE_RTT=${MOQX_BBR_SKIP_PROBE_RTT:-true}"
+  echo "MOQX_BATCH_WRITES=${MOQX_BATCH_WRITES}"
   echo "MOQX_QLOG_SAMPLE=${MOQX_QLOG_SAMPLE:-}"
   echo "MOQX_CPUS=$(nproc)"
   echo "MOQX_THREADS=$(nproc)"
@@ -201,6 +212,16 @@ for l in cfg["listeners"]:
     print(f"==> {name}: cc_algo={got_cc}{extra}")
     if got_cc != cc or (skip is not None and got_skip != skip):
         print(f"::error::{name} is not running the requested congestion control")
+        ok = False
+want_batch = os.environ.get("MOQX_BATCH_WRITES") == "true"
+for l in cfg["listeners"]:
+    if l["quic_stack"] != "mvfst":
+        continue
+    name = l["name"]
+    got_batch = l["mvfst"].get("batch_writes_across_connections", False)
+    print(f"==> {name}: batch_writes_across_connections={str(got_batch).lower()}")
+    if got_batch != want_batch:
+        print(f"::error::{name} is not running the requested write batching")
         ok = False
 want_qlog = float(os.environ.get("MOQX_QLOG_SAMPLE") or 0)
 qlog = (cfg.get("logging") or {}).get("qlog") or {}

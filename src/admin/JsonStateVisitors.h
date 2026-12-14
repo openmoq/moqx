@@ -264,6 +264,20 @@ public:
       c_.maybeFlush();
     }
     w_.endArray();
+    w_.key("services");
+    w_.beginArray();
+    for (const auto& service : status.services) {
+      w_.beginObject();
+      w_.field("service", service.service);
+      if (service.scopeId) {
+        writeUint("scope_id", *service.scopeId);
+      } else {
+        w_.key("scope_id");
+        w_.nullVal();
+      }
+      w_.endObject();
+    }
+    w_.endArray();
     w_.endObject();
   }
 

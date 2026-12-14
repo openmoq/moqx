@@ -125,6 +125,8 @@ struct MvfstConfig {
   bool canIgnorePathMTU{false};
   // Raise the loss time threshold past the lateness of each spurious loss.
   bool adaptiveLossTimeThreshold{false};
+  // Send the GSO batches of a worker's connections together with sendmmsg.
+  bool batchWritesAcrossConnections{false};
 
   // BBR (BBR1) congestion control tunables.
   // conservativeRecovery is shared with BBR2.
@@ -327,6 +329,7 @@ struct ServiceConfig {
   uint32_t maxSubscriptionBufferKb{0};   // 0 = unlimited
   AccessLogServiceConfig accessLog;
   std::vector<ActiveTrackRule> activeTracks;
+  std::optional<uint64_t> scopeId; // unset: the service does not peer over fabric
   bool operator==(const ServiceConfig&) const = default;
 };
 
@@ -398,6 +401,12 @@ struct LoggingConfig {
   bool operator==(const LoggingConfig&) const = default;
 };
 
+struct DrainConfig {
+  static constexpr uint64_t kMaxTimeoutMs = 24 * 60 * 60 * 1000; // 1 day
+  std::chrono::milliseconds timeout{5000}; // 0: a signal stops the relay without a drain
+  bool operator==(const DrainConfig&) const = default;
+};
+
 struct Config {
   std::vector<ListenerConfig> listeners;
   folly::F14FastMap<std::string, ServiceConfig> services;
@@ -410,6 +419,7 @@ struct Config {
   std::optional<LoggingConfig> logging;
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
   std::optional<FabricConfig> fabric;   // set when the fabric block selects moq-fabric
+  DrainConfig drain;
 };
 
 } // namespace openmoq::moqx::config

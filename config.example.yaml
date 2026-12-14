@@ -28,6 +28,7 @@ listeners:                    # Map keyed by listener name
       # stateless_reset_secret_file: /etc/moqx/reset.key  # 64 hex digits (openssl rand -hex 32); clients notice a restart at their next packet
     # mvfst:                  # mvfst transport tunables (optional; picoquic listeners ignore them)
     #   adaptive_loss_time_threshold: true  # Raise the loss time threshold after spurious losses (default: false)
+    #   batch_writes_across_connections: true  # Send many connections' GSO batches per sendmmsg; Linux only (default: false)
 
 service_defaults:
   # Per-service cache merges field-by-field: set only the fields you want to override.
@@ -79,6 +80,7 @@ services:
     #   sample: { session: 1.0 }
     # active_tracks:              # Optional: tracks kept unpaused upstream until their publisher ends them
     #   - namespace_match: {prefix: ["contrib"]}
+    # scope_id: 1                 # Optional: the service's moq-fabric scope, unique per service; without it the service does not peer
     # upstream:                   # Optional: enable relay chaining for this service
     #   url: "moqt://origin.example.com:4433/moq-relay"
     #   tls:
@@ -160,6 +162,9 @@ logging:                    # Logging configuration (optional)
   #         headers:           # Sent with every POST; GET /config shows only the names
   #           authorization: "Bearer <token>"
   #         # ca_cert: "/etc/moqx/collector-ca.pem"  # https:// only; replaces the system trust store
+
+# drain:                      # Moving clients elsewhere on SIGTERM, SIGINT or POST /drain (optional)
+#   timeout_ms: 5000          # How long open sessions may stay after GOAWAY (max 86400000; 0 = a signal stops the relay at once)
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 

@@ -184,6 +184,11 @@ struct ParsedMvfstConfig {
       "lost and throttles the congestion controller.",
       std::optional<bool>>
       adaptive_loss_time_threshold;
+  rfl::Description<
+      "Send the GSO batches of a worker's connections together with sendmmsg "
+      "(default: false). Linux only; needs enable_gso.",
+      std::optional<bool>>
+      batch_writes_across_connections;
 
   // BBR (BBR1) congestion control tunables.
   // conservative_recovery is shared with BBR2 — set it here when using either.
@@ -739,6 +744,11 @@ struct ParsedServiceConfig {
       "Tracks kept unpaused upstream until their publisher ends them (default: none)",
       std::optional<std::vector<ActiveTrack>>>
       active_tracks;
+  rfl::Description<
+      "The service's moq-fabric scope; no two services may use the same one. A service "
+      "without one does not peer over fabric",
+      std::optional<uint64_t>>
+      scope_id;
 };
 
 struct ParsedListenerDefaultsConfig {
@@ -857,6 +867,15 @@ struct ParsedLoggingConfig {
   rfl::Description<"Operator-facing access log", std::optional<ParsedAccessLogConfig>> access_log;
 };
 
+struct ParsedDrainConfig {
+  rfl::Description<
+      "How long open sessions may stay after GOAWAY before the relay closes them, in ms. "
+      "SIGTERM and SIGINT use it, and POST /drain unless the request sets its own. "
+      "0 makes a signal stop the relay at once, without GOAWAY (default: 5000; at most 86400000)",
+      std::optional<uint64_t>>
+      timeout_ms;
+};
+
 struct ParsedConfig {
   rfl::Description<"Listener definitions, keyed by listener name", ParsedListeners> listeners;
   rfl::Description<
@@ -902,6 +921,10 @@ struct ParsedConfig {
       "be combined with cluster or with service upstreams.",
       std::optional<ParsedFabricConfig>>
       fabric;
+  rfl::Description<
+      "How the relay moves its clients elsewhere before it stops",
+      std::optional<ParsedDrainConfig>>
+      drain;
 };
 
 } // namespace openmoq::moqx::config

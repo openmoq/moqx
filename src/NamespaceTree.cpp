@@ -71,7 +71,8 @@ void NamespaceTree::tryPruneChild(NamespaceNode& parentNode, const std::string& 
 }
 
 void NamespaceTree::notifyParentIfFirstContent(NamespaceNode& node, bool wasEmpty) {
-  if (wasEmpty && node.hasContent() && node.parent_) {
+  // A node with an active child already counts in its parent.
+  if (wasEmpty && node.hasContent() && node.activeChildCount_ == 0 && node.parent_) {
     incrementActiveChildren(*node.parent_);
   }
 }

@@ -20,6 +20,7 @@
 #include <moxygen/test/Mocks.h>
 
 #include <chrono>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -35,8 +36,9 @@ const TrackNamespace kTestNamespace{{"test", "ns"}};
 const FullTrackName kTestTrack{kTestNamespace, "track"};
 
 // Real MoQ sessions connect to a relay, then close without ending their requests first. The
-// relay must clean up through the sessions' own teardown.
-class RelaySessionCloseTest : public MoQIntegrationTestFixture {
+// relay must clean up through the sessions' own teardown. The parameter is the draft.
+class RelaySessionCloseTest : public MoQIntegrationTestFixture,
+                              public ::testing::WithParamInterface<std::string> {
 protected:
   std::shared_ptr<Publisher> createServerPublishHandler() override {
     participant_ = std::make_shared<SessionParticipant>(
@@ -104,7 +106,7 @@ protected:
             std::move(publishHandler),
             nullptr,
             quic::TransportSettings(),
-            getMoqtProtocols("16", /*useStandard=*/true)
+            getMoqtProtocols(GetParam(), /*useStandard=*/true)
         ),
         &clientEvb()
     );
@@ -181,20 +183,27 @@ protected:
   std::shared_ptr<Publisher::SubscriptionHandle> subscriptionHandle_;
 };
 
-TEST_F(RelaySessionCloseTest, SubscriberCloseEndsTheUpstreamSubscription) {
+TEST_P(RelaySessionCloseTest, SubscriberCloseEndsTheUpstreamSubscription) {
   ASSERT_NE(upstreamHandle_, nullptr);
   subscriber_->moqSession_->close(SessionCloseErrorCode::NO_ERROR);
   EXPECT_TRUE(waitFor([&] { return unsubscribed_; }));
   EXPECT_TRUE(namespaceRouted());
 }
 
-TEST_F(RelaySessionCloseTest, PublisherCloseRemovesItsNamespaceAndEndsSubscriptions) {
+TEST_P(RelaySessionCloseTest, PublisherCloseRemovesItsNamespaceAndEndsSubscriptions) {
   ASSERT_TRUE(namespaceRouted());
   publisher_->moqSession_->close(SessionCloseErrorCode::NO_ERROR);
   EXPECT_TRUE(waitFor([&] { return publishDone_ && !namespaceRouted(); }));
   EXPECT_FALSE(namespaceRouted());
   EXPECT_TRUE(publishDone_);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    Drafts,
+    RelaySessionCloseTest,
+    ::testing::Values("16", "18", "22"),
+    [](const ::testing::TestParamInfo<std::string>& info) { return "Draft" + info.param; }
+);
 
 } // namespace
 

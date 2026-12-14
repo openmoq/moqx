@@ -448,6 +448,35 @@ TEST_F(OtlpSinkTest, ThePathWithItsQueryIsSentOnlyWhenListed) {
   EXPECT_EQ(attribute(selected, "path_raw")["stringValue"], "/moq?token=secret");
 }
 
+TEST_F(OtlpSinkTest, TheSessionUidIsSentOnlyWhenListed) {
+  auto session = std::make_shared<AccessLogSessionInfo>();
+  session->sessionId = 5;
+  session->sessionUid = "0123456789abcdef";
+  auto withUid = [&] {
+    auto r = request(1, AccessLogStatus::Ok);
+    r->session = session;
+    return r;
+  };
+  auto byDefault = makeSink();
+  byDefault->append(*withUid(), 0);
+  flush(*byDefault);
+  close(*byDefault);
+  auto listed = makeSink(OtlpSinkOptions{.fields = {"session", "session_uid"}});
+  listed->append(*withUid(), 0);
+  flush(*listed);
+  close(*listed);
+
+  auto requests = collector_.requests();
+  ASSERT_EQ(requests.size(), 2u);
+  const auto& defaults =
+      requests[0]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"];
+  EXPECT_EQ(attribute(defaults, "session")["intValue"], "5");
+  EXPECT_TRUE(attribute(defaults, "session_uid").isNull());
+  const auto& selected =
+      requests[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"];
+  EXPECT_EQ(attribute(selected, "session_uid")["stringValue"], "0123456789abcdef");
+}
+
 TEST_F(OtlpSinkTest, ARequestAndTheRequestsThatItCausedShareATrace) {
   auto downstream = std::make_shared<AccessLogSessionInfo>();
   downstream->sessionId = 17;

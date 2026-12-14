@@ -8,6 +8,7 @@
 #include "MoQIntegrationTestFixture.h"
 #include "MoqxRelay.h"
 #include "MoqxRelayContext.h"
+#include "SessionUidExtension.h"
 #include "logging/access/AccessLog.h"
 #include "logging/access/AccessLogRecord.h"
 #include "peering/MoqtRelayBackend.h"
@@ -332,6 +333,30 @@ TEST_F(UpstreamClusterTest, NoHopIDLeavesClusterOff) {
       &clientEvb()
   );
   EXPECT_EQ(awaitClientRelayCost(), kNoRelayCost);
+}
+
+// The relay sends SESSION_UID only on sessions it accepts.
+class UpstreamSessionUidTest : public UpstreamProviderTest {
+protected:
+  void onServerClientSetup(const moxygen::Setup& clientSetup) override {
+    clientSentUid_ = clientSetup.params.hasParam(SessionUidExtension::kSessionUidOption);
+    clientSetupSeen_.post();
+  }
+
+  folly::Baton<> clientSetupSeen_;
+  std::atomic<bool> clientSentUid_{true};
+};
+
+TEST_F(UpstreamSessionUidTest, AnUpstreamSessionDoesNotSendSessionUid) {
+  folly::coro::blockingWait(
+      [&]() -> folly::coro::Task<void> {
+        co_await provider_->start();
+        EXPECT_NE(provider_->currentSession(), nullptr);
+      }(),
+      &clientEvb()
+  );
+  EXPECT_TRUE(clientSetupSeen_.try_wait_for(std::chrono::seconds(5)));
+  EXPECT_FALSE(clientSentUid_);
 }
 
 // Relay-to-relay links use draft 18.

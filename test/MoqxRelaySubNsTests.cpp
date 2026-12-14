@@ -584,12 +584,9 @@ TEST_P(MoQRelayTest, ResubscribeReplaysTheNamespace) {
   driveIfMultiThread();
 }
 
-// The session closes while the relay registers its SUBSCRIBE_NAMESPACE. The caller gets
-// OperationCancelled, so the registration has to go with it.
+// The session closes while the relay registers its SUBSCRIBE_NAMESPACE. The caller still gets the
+// handle, and ends it as moxygen does for a cancelled request.
 TEST_P(MoQRelayTest, CancelledSubscribeNamespaceLeavesNoSubscriber) {
-  if (!relayEvb_) {
-    GTEST_SKIP() << "only the cross-exec filter observes the caller's cancellation";
-  }
   auto subscriber = createMockSession();
   auto handle = std::make_shared<RecordingNamespacePublishHandle>();
   folly::CancellationSource cancel;
@@ -598,13 +595,14 @@ TEST_P(MoQRelayTest, CancelledSubscribeNamespaceLeavesNoSubscriber) {
     SubscribeNamespace subNs;
     subNs.trackNamespacePrefix = kTestNamespace;
     auto res = folly::coro::blockingWait(
-        folly::coro::co_awaitTry(folly::coro::co_withCancellation(
+        folly::coro::co_withCancellation(
             cancel.getToken(),
             publisherInterface()->subscribeNamespace(std::move(subNs), handle)
-        )),
+        ),
         exec_.get()
     );
-    EXPECT_TRUE(res.hasException<folly::OperationCancelled>());
+    ASSERT_TRUE(res.hasValue());
+    res.value()->unsubscribeNamespace(ResetStreamErrorCode::CANCELLED);
   });
   driveIfMultiThread();
 
@@ -612,6 +610,47 @@ TEST_P(MoQRelayTest, CancelledSubscribeNamespaceLeavesNoSubscriber) {
   doPublishNamespace(publisher, kTestNamespace);
   driveIfMultiThread();
   EXPECT_TRUE(handle->namespaces.empty());
+
+  removeSession(publisher);
+  removeSession(subscriber);
+  driveIfMultiThread();
+}
+
+// The session closes while the relay registers its PUBLISH_NAMESPACE. The caller still gets the
+// handle, and ends it as moxygen does for a cancelled request.
+TEST_P(MoQRelayTest, CancelledPublishNamespaceReturnsHandle) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 0}, "", 900);
+  auto subscriber = createMockSession();
+  negotiateCluster(*subscriber);
+  auto watcher = std::make_shared<RecordingNamespacePublishHandle>();
+  doSubscribeNamespace(subscriber, kTestNamespace, true, watcher);
+
+  auto publisher = createMockSession();
+  folly::CancellationSource cancel;
+  cancel.requestCancellation();
+  withSessionContext(publisher, [&]() {
+    PublishNamespace pubNs;
+    pubNs.trackNamespace = kTestNamespace;
+    auto res = folly::coro::blockingWait(
+        folly::coro::co_withCancellation(
+            cancel.getToken(),
+            subscriberInterface()->publishNamespace(
+                std::move(pubNs),
+                std::make_shared<NiceMock<MockPublishNamespaceCallback>>()
+            )
+        ),
+        exec_.get()
+    );
+    ASSERT_TRUE(res.hasValue());
+    res.value()->publishNamespaceDone(ResetStreamErrorCode::CANCELLED);
+  });
+  driveIfMultiThread();
+
+  EXPECT_EQ(watcher->namespaces.size(), 1u);
+  EXPECT_EQ(watcher->dones.size(), 1u);
+  bool routed = true;
+  verifyOnRelayExec([&] { routed = relay_->findNamespacePublisher(kTestNamespace).has_value(); });
+  EXPECT_FALSE(routed);
 
   removeSession(publisher);
   removeSession(subscriber);

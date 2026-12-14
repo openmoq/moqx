@@ -1,0 +1,1 @@
+- [`mvfst.batch_writes_across_connections`](/docs/config.md#mvfst-settings) sends the GSO batches of a worker thread's connections together, up to eight per `sendmmsg`, instead of one system call per connection. The container image sets it with `MOQX_BATCH_WRITES`. It is off by default and works only on Linux with `enable_gso`.

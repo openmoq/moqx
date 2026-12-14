@@ -44,7 +44,7 @@ void diffGlobals(
   const Config& candidateConfig = candidate.config;
   // A new Config field fails to compile here: decide whether reload can apply it, then compare
   // it below. Services are diffed separately.
-  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric] =
+  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric, drain] =
       currentResolved.config;
   (void)services;
 
@@ -53,6 +53,7 @@ void diffGlobals(
   }
   compareGlobal(ignored, "admin", admin, candidateConfig.admin);
   compareGlobal(ignored, "logging", logging, candidateConfig.logging);
+  compareGlobal(ignored, "drain", drain, candidateConfig.drain);
   compareGlobal(ignored, "threads", threads, candidateConfig.threads);
   compareGlobal(ignored, "use_relay_thread", useRelayThread, candidateConfig.useRelayThread);
   compareGlobal(
@@ -223,10 +224,30 @@ void planNewServices(
       continue;
     }
 
+    // Fabric runs until a restart, even when the file removes it.
+    if (plan.effective.fabric && (svc.upstream || !svc.upstreams.empty())) {
+      plan.ignored.push_back(
+          {path + ".upstream",
+           "fabric is running and cannot be combined with an upstream; "
+           "restart required"}
+      );
+      continue;
+    }
+
     // plan.effective holds the running services plus the ones added so far.
     bool conflicted = false;
     for (const auto& other : sortedServiceNames(plan.effective.services)) {
       const auto& otherSvc = plan.effective.services.at(other);
+      // A running service keeps its scope across reloads, so check against it, not the file.
+      if (plan.effective.fabric && svc.scopeId && svc.scopeId == otherSvc.scopeId) {
+        conflicted = true;
+        plan.ignored.push_back(
+            {path + ".scope_id",
+             "scope_id " + std::to_string(*svc.scopeId) + " is used by service '" + other +
+                 "'; restart required"}
+        );
+        continue;
+      }
       auto shared = sharedListeners(finalListeners, otherSvc.listeners);
       if (shared.empty() || !sharesMatchRule(svc, otherSvc))
         continue;
