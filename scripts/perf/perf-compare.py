@@ -65,7 +65,7 @@ def run_profile(run: dict) -> str:
 def load_baseline_data(
     data_dir: Path, branch: str, stack: str, profile: str, window: int
 ) -> list[dict]:
-    """Load the most recent N results for a branch, stack, and profile."""
+    """Load the most recent N non-release results for a branch, stack, and profile."""
     results = []
     index_path = data_dir / "index.json"
 
@@ -78,6 +78,7 @@ def load_baseline_data(
             e
             for e in index.get("runs", [])
             if e.get("branch") == branch
+            and not e.get("release")
             and (e.get("quic_stack") or "mvfst") == stack
             and (e.get("profile") or "1mbps") == profile
         ]
@@ -103,6 +104,7 @@ def load_baseline_data(
                 data = load_results_file(jf)
                 if (
                     data.get("branch") == branch
+                    and not data.get("release")
                     and run_stack(data) == stack
                     and run_profile(data) == profile
                 ):

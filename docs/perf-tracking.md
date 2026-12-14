@@ -24,12 +24,13 @@ competes with PR builds on the shared self-hosted VMs and never auto-runs
 untrusted PR code.
 
 - **Nightly schedule:** `cron: '0 5 * * *'` (05:00 UTC) against `main` HEAD.
-  This is the only trigger that publishes to GitHub Pages.
+  It always publishes to GitHub Pages.
 - **Manual run:** Actions tab → `perf test` (`workflow_dispatch`). Pick the
   branch/tag under test in the native **"Use workflow from"** selector, then
   choose a `profile`, `target_cpu_pct`, duration, and stack selection.
   Set `subscribers` only to override the profile-derived count for a smoke run.
-  Manual runs upload artifacts but do not publish to the trend.
+  Manual runs upload artifacts, and publish to the dashboard only with
+  `publish` on a run of `main`.
 - **Reusable call:** from another workflow via `workflow_call` (this form takes
   an explicit `ref` input for the commit/branch/tag to test).
 
@@ -45,6 +46,8 @@ Supported `workflow_dispatch` inputs (schedule runs use the defaults below):
 | `mvfst_cc` | `native` | mvfst CC override: `native` (`bbr2`), `bbr`, or `bbr2` |
 | `compare` | `true` | Compare against the published baseline and render a report into the step summary |
 | `pr` | _(blank)_ | PR number to also post the report to; blank = report stays in the step summary only |
+| `release` | _(blank)_ | Release tag whose `moqx-linux-amd64.tar.gz` is measured instead of a build of the selected branch; see [Release runs](#release-runs) |
+| `publish` | `false` | Add the results to the dashboard. Only on `main`, where the Pages environment deploys |
 
 The nightly run and default manual dispatch test each profile against both
 stacks sequentially on the same VM pair. They are not a matrix because the
@@ -177,6 +180,24 @@ The other profiles and picoquic start without a baseline and become comparable
 as nightly results accumulate. Comparisons are isolated by profile and stack,
 not by CPU target or subscriber override; use `compare: false` for nonstandard
 load experiments and while establishing a baseline for the recalibrated counts.
+
+### Release runs
+
+A run with `release` measures that release's `moqx-linux-amd64.tar.gz`, the
+PGO+LTO build when the release was cut with `optimize`, using the harness and
+moqtest tools of the selected branch. Each result records the tag and the tag's
+commit. Published, it is drawn on `main`'s graphs as a purple diamond labeled
+with the tag, apart from the nightly line, and the summaries and
+`perf-compare.py`'s baseline leave it out. Release results stay on the dashboard
+past the rolling window.
+
+`version release` starts one with `publish` after it publishes a release that
+has the linux-amd64 tarball, unless its `perf_test` input is off. To add one by
+hand:
+
+```sh
+gh workflow run perf-test.yml --ref main -f release=v0.4.0-rc1 -f publish=true
+```
 
 ### Preserving Published History
 
@@ -315,7 +336,8 @@ The workflow stages a Pages artifact (`perf-out/`) and deploys it with
 Notes:
 
 - Every run uploads artifacts for inspection.
-- Publishing to Pages is gated to the nightly schedule in the `deploy` job.
+- The `deploy` job publishes to Pages on the nightly schedule and on a dispatch
+  of `main` with `publish`.
 
 ## Concurrency
 
@@ -327,4 +349,5 @@ queue and execute sequentially to avoid conflicting on the shared VMs.
 
 The Pages payload keeps up to 1080 run files, enough for roughly 180 nightly
 points for each of three profiles across two stacks (about six months). The
-manifest is rebuilt newest-first and capped during staging.
+manifest is rebuilt newest-first and capped during staging. Release runs do not
+count toward the cap and are never dropped.
