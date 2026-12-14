@@ -364,7 +364,7 @@ echo "Starting relay (quic_stack=$QUIC_STACK, use_relay_thread=$USE_RELAY_THREAD
 # set MOQX_USE_SUDO=1 / pass --sudo here): it execs the relay, so under sudo $!
 # would be the sudo PID and perf -p would profile sudo, not moqx.
 RELAY_RUN_ARGS=(
-  --no-cache --ignore-path-mtu
+  --no-cache --ignore-path-mtu --batch-writes
   --bin        "$BINARY"
   --bind       "0.0.0.0"   # all IPv4 interfaces: the clients use IPv4 and may run on another box
   --port       "$RELAY_PORT"

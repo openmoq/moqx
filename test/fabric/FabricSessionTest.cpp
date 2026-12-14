@@ -5,6 +5,7 @@
  */
 
 #include "MoqxRelay.h"
+#include "MoqxRelayContext.h"
 #include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
 
@@ -104,6 +105,7 @@ class StreamRecorder : public moq::fabric::Delegate {
 public:
   void OnPeerData(
       uint64_t,
+      moq::fabric::ScopeId,
       uint64_t,
       bool isNewStream,
       std::optional<uint64_t> streamId,
@@ -223,7 +225,7 @@ protected:
     core_->arm();
     ASSERT_TRUE(waitFor([&] { return connected(*core_) && connected(*subscriber_); }));
 
-    onWorker([&] { core_->announceTrack(ftn_); });
+    onWorker([&] { core_->announceTrack({}, ftn_); });
     moq::fabric::TrackName name;
     name.name_space = {{'n', 's'}};
     name.name = {'t', 'r', 'a', 'c', 'k'};
@@ -256,7 +258,7 @@ protected:
     object.priority = moxygen::kDefaultPriority;
     object.lastInGroup = last;
     object.payload.assign(bytes, 1);
-    core_->sendObject(track, std::move(object));
+    core_->sendObject({}, track, std::move(object));
   }
 
   // Objects sent before the subscribe arrives are not delivered, so this sends
@@ -330,7 +332,7 @@ TEST_F(FabricSessionTest, PeerTrackAnnouncedBeforeStartReachesRelay) {
   auto config = makeConfig("publisher", ephemeralUdpPort());
   config.peers = {{"127.0.0.1", port, std::nullopt}};
   core_ = std::make_shared<FabricCore>(config);
-  core_->addRelay(relay);
+  core_->addRelay(relay, {});
   // As main() builds the services before the peering backends start.
   std::this_thread::sleep_for(500ms);
   core_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase()));
@@ -342,6 +344,85 @@ TEST_F(FabricSessionTest, PeerTrackAnnouncedBeforeStartReachesRelay) {
     onWorker([&] { published = relay->findPublishState(ftn).publisher.has_value(); });
     return published;
   }));
+  stop();
+}
+
+config::ServiceConfig makeService(std::string authority, std::optional<uint64_t> scopeId) {
+  using MatchEntry = config::ServiceConfig::MatchEntry;
+  return config::ServiceConfig{
+      .match = {MatchEntry{
+          .authority = MatchEntry::ExactAuthority{std::move(authority)},
+          .path = MatchEntry::PrefixPath{"/"},
+      }},
+      .listeners = {"main"},
+      .cache = {100, 3},
+      .scopeId = scopeId,
+  };
+}
+
+// A node whose services do not set scope_id still dials its peers.
+TEST_F(FabricSessionTest, NodeWithoutScopedServicePeers) {
+  const uint16_t port = ephemeralUdpPort();
+  subscriber_ =
+      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
+  auto config = makeConfig("publisher", ephemeralUdpPort());
+  config.peers = {{"127.0.0.1", port, std::nullopt}};
+  core_ = std::make_shared<FabricCore>(config);
+  auto ctx = std::make_unique<MoqxRelayContext>(
+      folly::F14FastMap<std::string, config::ServiceConfig>{
+          {"local", makeService("local.example.com", std::nullopt)}
+      },
+      "test-relay",
+      /*useRelayThread=*/false,
+      /*useLocalForwarders=*/false,
+      std::nullopt,
+      core_
+  );
+  ctx->initUpstreams(worker_.getEventBase());
+
+  EXPECT_TRUE(waitFor([&] { return connected(*core_) && connected(*subscriber_); }));
+  ctx->stop();
+  ctx.reset();
+  stop();
+}
+
+// The context arms the core before it adds the scoped services, and a peer track still
+// reaches them.
+TEST_F(FabricSessionTest, ScopedServiceAddedAfterArmGetsPeerTrack) {
+  const uint16_t port = ephemeralUdpPort();
+  subscriber_ =
+      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
+  moq::fabric::TrackName name;
+  name.name_space = {{'p', 'e', 'e', 'r'}};
+  name.name = {'t'};
+  subscriber_->Announce(name, moq::fabric::Announcement::kTrack, moq::fabric::Encoding::kMoqt18);
+
+  auto config = makeConfig("publisher", ephemeralUdpPort());
+  config.peers = {{"127.0.0.1", port, std::nullopt}};
+  core_ = std::make_shared<FabricCore>(config);
+  auto ctx = std::make_unique<MoqxRelayContext>(
+      folly::F14FastMap<std::string, config::ServiceConfig>{
+          {"live", makeService("live.example.com", 0)},
+          {"local", makeService("local.example.com", std::nullopt)},
+      },
+      "test-relay",
+      /*useRelayThread=*/false,
+      /*useLocalForwarders=*/false,
+      std::nullopt,
+      core_
+  );
+  auto* live = ctx->listenerMatcher("main").match("live.example.com", "/");
+  ASSERT_NE(live, nullptr);
+  ctx->initUpstreams(worker_.getEventBase());
+
+  const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"peer"}}, "t"};
+  EXPECT_TRUE(waitFor([&] {
+    bool published = false;
+    onWorker([&] { published = live->relay->findPublishState(ftn).publisher.has_value(); });
+    return published;
+  }));
+  ctx->stop();
+  ctx.reset();
   stop();
 }
 
@@ -357,8 +438,8 @@ TEST_F(FabricSessionTest, SubgroupResumesAfterQueueDrop) {
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
   const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
   onWorker([&] {
-    core_->announceTrack(filler);
-    core_->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
+    core_->announceTrack({}, filler);
+    core_->subscribeTrack({}, moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
     send(ftn_, group, 0, 3, false);
     for (uint64_t id = 0; id < 7; ++id) {
       send(filler, 0, id, 1u << 20, id == 6);
@@ -391,8 +472,8 @@ TEST_F(FabricSessionTest, DroppedDatagramKeepsOpenSubgroup) {
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
   const moxygen::FullTrackName filler{moxygen::TrackNamespace{{"filler"}}, "track"};
   onWorker([&] {
-    core_->announceTrack(filler);
-    core_->subscribeTrack(moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
+    core_->announceTrack({}, filler);
+    core_->subscribeTrack({}, moxygen::FullTrackName{moxygen::TrackNamespace{{"other"}}, "track"});
     send(ftn_, group, 0, 3, false);
     for (uint64_t id = 0; id < 7; ++id) {
       send(filler, 0, id, 1u << 20, id == 6);
@@ -403,7 +484,7 @@ TEST_F(FabricSessionTest, DroppedDatagramKeepsOpenSubgroup) {
     datagram.objectId = 9;
     datagram.priority = moxygen::kDefaultPriority;
     datagram.payload.assign(1u << 20, 1);
-    core_->sendObject(ftn_, std::move(datagram));
+    core_->sendObject({}, ftn_, std::move(datagram));
   });
   const int reader = ::open(fifo.c_str(), O_RDWR);
   ASSERT_GE(reader, 0);
@@ -429,7 +510,7 @@ TEST_F(FabricSessionTest, ResubscribeMidSubgroupStartsNewStream) {
   moq::fabric::TrackName name;
   name.name_space = {{'n', 's'}};
   name.name = {'t', 'r', 'a', 'c', 'k'};
-  subscriber_->Unsubscribe(moq::fabric::PeerManager::HashTrack(name));
+  subscriber_->Unsubscribe(name.scope_id, moq::fabric::PeerManager::HashTrack(name));
   moq::fabric::SubscribeParams params;
   params.priority = moxygen::kDefaultPriority;
   params.forward = 1;
@@ -450,7 +531,7 @@ TEST_F(FabricSessionTest, ResetSubgroupsStartsNewStreams) {
   const uint64_t group = sendUntilDelivered();
   onWorker([&] {
     send(ftn_, group, 0, 3, false);
-    core_->resetSubgroups(ftn_);
+    core_->resetSubgroups({}, ftn_);
     send(ftn_, group, 1, 3, true);
   });
   EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 1); }));

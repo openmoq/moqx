@@ -156,7 +156,6 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> PublisherCrossExecFilter:
   if (result.hasValue()) {
     auto handle =
         std::make_shared<CrossExecSubscriptionHandle>(std::move(result.value()), targetExec);
-    co_await folly::coro::co_safe_point;
     co_return handle;
   }
   co_return result;
@@ -179,7 +178,6 @@ folly::coro::Task<moxygen::Publisher::FetchResult> PublisherCrossExecFilter::fet
   auto result = co_await runOn(targetExec, std::move(start));
   if (result.hasValue()) {
     auto handle = std::make_shared<CrossExecFetchHandle>(std::move(result.value()), targetExec);
-    co_await folly::coro::co_safe_point;
     co_return handle;
   }
   // inner never stored or used the consumer, so no lambdas are in-flight;
@@ -208,7 +206,6 @@ PublisherCrossExecFilter::subscribeNamespace(
   if (result.hasValue()) {
     auto handle =
         std::make_shared<CrossExecSubscribeNamespaceHandle>(std::move(result.value()), targetExec);
-    co_await folly::coro::co_safe_point;
     co_return handle;
   }
   co_return result;
@@ -233,7 +230,6 @@ PublisherCrossExecFilter::subscribeTracks(
   if (result.hasValue()) {
     auto handle =
         std::make_shared<CrossExecSubscribeTracksHandle>(std::move(result.value()), targetExec);
-    co_await folly::coro::co_safe_point;
     co_return handle;
   }
   co_return result;

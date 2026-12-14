@@ -29,6 +29,8 @@ services:
     container_name: moqx
     image: ghcr.io/openmoq/moqx:latest
     restart: unless-stopped
+    # drain.timeout_ms (default 5s) plus 11s for teardown. Docker's default is 10s.
+    stop_grace_period: ${MOQX_STOP_GRACE:-20s}
     # Resource allocation for the relay (env-overridable). Defaults suit the CI
     # load-test runner: 8 cores + generous memory. On smaller hosts a cpus value
     # above the core count is a no-op, and the memory limit is far above the
@@ -71,6 +73,8 @@ services:
       MOQX_CC: ${MOQX_CC:-}
       MOQX_PICO_CC: ${MOQX_PICO_CC:-}
       MOQX_BBR_SKIP_PROBE_RTT: ${MOQX_BBR_SKIP_PROBE_RTT:-}
+      # mvfst write batching across connections; empty = off.
+      MOQX_BATCH_WRITES: ${MOQX_BATCH_WRITES:-}
       # Fraction of new mvfst connections to qlog; empty = off.
       MOQX_QLOG_SAMPLE: ${MOQX_QLOG_SAMPLE:-}
     ulimits:

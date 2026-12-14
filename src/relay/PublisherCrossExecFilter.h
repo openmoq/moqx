@@ -20,8 +20,7 @@ namespace openmoq::moqx {
 //
 // The owning session can drop this filter while a call is still out. Each
 // coroutine below copies targetExec_ before its await and reads only locals after
-// it. It wraps the result before its co_safe_point, so a cancelled call destroys
-// the inner handle on targetExec_.
+// it. It returns the handle even when the call was cancelled: the caller ends it.
 class PublisherCrossExecFilter : public moxygen::Publisher {
 public:
   PublisherCrossExecFilter(folly::Executor* targetExec, std::shared_ptr<moxygen::Publisher> inner)

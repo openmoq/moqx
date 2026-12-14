@@ -362,6 +362,75 @@ TEST(PlanReload, TwoNewServicesWithTheSameRuleKeepTheFirstByName) {
   EXPECT_THAT(paths(plan), ElementsAre("services.b-new"));
 }
 
+ServiceConfig scopedService(std::string authority, uint64_t scopeId) {
+  auto svc = makeService({"public"}, std::move(authority));
+  svc.scopeId = scopeId;
+  return svc;
+}
+
+Config fabricConfig(std::vector<std::pair<std::string, ServiceConfig>> services) {
+  auto config = makeConfig({"public"}, std::move(services));
+  config.cluster.reset();
+  config.fabric = FabricConfig{};
+  return config;
+}
+
+// The running service keeps scope 1 because its move to scope 2 needs a restart.
+TEST(PlanReload, NewServiceInARunningServicesScopeIsIgnored) {
+  auto current = fabricConfig({{"svc", scopedService("a.test", 1)}});
+  auto candidate =
+      fabricConfig({{"svc", scopedService("a.test", 2)}, {"new", scopedService("b.test", 1)}});
+
+  auto plan = planReload(makeCandidate(std::move(current)), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(paths(plan), ElementsAre("services.svc", "services.new.scope_id"));
+  EXPECT_THAT(plan.addedServices, IsEmpty());
+  EXPECT_FALSE(plan.effective.services.contains("new"));
+}
+
+TEST(PlanReload, NewServiceInAnUnusedScopeIsAdded) {
+  auto current = fabricConfig({{"svc", scopedService("a.test", 1)}});
+  auto candidate = current;
+  candidate.services.emplace("new", scopedService("b.test", 2));
+
+  auto plan = planReload(makeCandidate(std::move(current)), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(plan.ignored, IsEmpty());
+  EXPECT_THAT(plan.addedServices, ElementsAre("new"));
+}
+
+TEST(PlanReload, NewUpstreamServiceIsIgnoredWhileFabricRuns) {
+  auto current = fabricConfig({{"svc", scopedService("a.test", 1)}});
+  auto withUpstream = makeService({"public"}, "b.test");
+  withUpstream.upstream = UpstreamConfig{.url = "moqt://upstream.test:4433"};
+  auto withUpstreams = makeService({"public"}, "c.test");
+  withUpstreams.upstreams = {UpstreamConfig{.url = "moqt://upstream.test:4433"}};
+  auto candidate = makeConfig(
+      {"public"},
+      {{"svc", scopedService("a.test", 1)},
+       {"up", std::move(withUpstream)},
+       {"ups", std::move(withUpstreams)},
+       {"local", makeService({"public"}, "d.test")}}
+  );
+  candidate.cluster.reset();
+
+  auto plan = planReload(makeCandidate(std::move(current)), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(paths(plan), ElementsAre("fabric", "services.up.upstream", "services.ups.upstream"));
+  EXPECT_THAT(plan.addedServices, ElementsAre("local"));
+}
+
+TEST(PlanReload, SharedScopeWithoutFabricIsNotAConflict) {
+  auto current = makeConfig({"public"}, {{"svc", scopedService("a.test", 1)}});
+  auto candidate = current;
+  candidate.services.emplace("new", scopedService("b.test", 1));
+
+  auto plan = planReload(makeCandidate(std::move(current)), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(plan.ignored, IsEmpty());
+  EXPECT_THAT(plan.addedServices, ElementsAre("new"));
+}
+
 TEST(PlanReload, NewServiceOnlyOnCandidateOnlyListenerIsIgnored) {
   auto candidate = makeConfig({"public", "extra"}, {{"svc", makeService({"public", "extra"})}});
   candidate.services.emplace("new", makeService({"extra"}, "b.test"));

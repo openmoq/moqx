@@ -20,10 +20,20 @@ namespace openmoq::moqx::logging {
 namespace {
 
 // The relay-wide variables go on the resource, and the record's own fields carry the time
-// and event. path_raw keeps the query, which can hold a token, so it is sent only when
-// fields lists it.
-constexpr std::string_view kNotAttributes[] =
-    {"time", "msec", "event", "schema", "relay_id", "boot_id", "host", "moqx_version", "path_raw"};
+// and event. path_raw keeps the query, which can hold a token, and session_uid links the
+// session across systems, so they are sent only when fields lists them.
+constexpr std::string_view kNotAttributes[] = {
+    "time",
+    "msec",
+    "event",
+    "schema",
+    "relay_id",
+    "boot_id",
+    "host",
+    "moqx_version",
+    "path_raw",
+    "session_uid"
+};
 
 std::string
 requestKey(std::string_view bootId, std::optional<uint64_t> session, uint64_t requestID) {

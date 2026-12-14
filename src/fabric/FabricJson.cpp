@@ -58,6 +58,17 @@ std::string fabricStatusJson(const FabricStatus& status) {
     peers.push_back(peerDynamic(peer));
   }
   obj["peers"] = std::move(peers);
+  folly::dynamic services = folly::dynamic::array();
+  for (const auto& service : status.services) {
+    folly::dynamic entry = folly::dynamic::object("service", service.service);
+    if (service.scopeId) {
+      putUint(entry, "scope_id", *service.scopeId);
+    } else {
+      entry["scope_id"] = nullptr;
+    }
+    services.push_back(std::move(entry));
+  }
+  obj["services"] = std::move(services);
   return folly::toJson(obj) + "\n";
 }
 

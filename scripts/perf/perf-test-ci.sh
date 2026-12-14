@@ -295,7 +295,7 @@ ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "
     MOQX_RELAY_ID=perf-ci-relay \
     MOQX_RESOLVED_CONFIG=${REMOTE_DIR}/relay.yaml \
     bash ${REMOTE_DIR}/moqx-run.sh \
-      ${RELAY_TLS_ARGS} --no-cache --ignore-path-mtu \
+      ${RELAY_TLS_ARGS} --no-cache --ignore-path-mtu --batch-writes \
       --bin        ${REMOTE_DIR}/moqx \
       --config     ${REMOTE_DIR}/config.bench.yaml \
       --bind       ${RELAY_BIND_ADDR} \

@@ -110,7 +110,8 @@ TEST_F(PublisherCrossExecFilterTest, SubscribeReturnsError) {
 }
 
 // Same shape as FetchResumesAfterFilterDestroyed, on the subscribe path. The
-// cancelled call must still destroy the inner handle on targetExec_.
+// cancelled call returns the handle, which the caller ends; the inner handle is
+// destroyed on targetExec_.
 TEST_F(PublisherCrossExecFilterTest, SubscribeResumesAfterFilterDestroyed) {
   folly::EventBase evb;
   folly::Baton<> innerEntered;
@@ -129,13 +130,12 @@ TEST_F(PublisherCrossExecFilterTest, SubscribeResumesAfterFilterDestroyed) {
             targetThread = std::this_thread::get_id();
             SubscribeOk ok;
             ok.requestID = RequestID(2);
-            std::shared_ptr<SubscriptionHandle> handle(
-                new NiceMock<MockSubscriptionHandle>(ok),
-                [&destroyedOn](SubscriptionHandle* h) {
-                  destroyedOn = std::this_thread::get_id();
-                  delete h;
-                }
-            );
+            auto* mock = new NiceMock<MockSubscriptionHandle>(ok);
+            EXPECT_CALL(*mock, unsubscribe(_));
+            std::shared_ptr<SubscriptionHandle> handle(mock, [&destroyedOn](SubscriptionHandle* h) {
+              destroyedOn = std::this_thread::get_id();
+              delete h;
+            });
             evb.runInEventBaseThread([&innerEntered]() { innerEntered.post(); });
             innerRelease.wait();
             co_return handle;
@@ -162,7 +162,10 @@ TEST_F(PublisherCrossExecFilterTest, SubscribeResumesAfterFilterDestroyed) {
   filter_.reset();
   innerRelease.post();
 
-  EXPECT_THROW(std::move(fut).via(&evb).getVia(&evb), folly::OperationCancelled);
+  auto result = std::move(fut).via(&evb).getVia(&evb);
+  ASSERT_TRUE(result.hasValue());
+  result.value()->unsubscribe(ResetStreamErrorCode::CANCELLED);
+  result.value().reset();
 
   folly::Baton<> flushed;
   targetExec_->add([&flushed]() { flushed.post(); });
@@ -334,7 +337,13 @@ TEST_F(PublisherCrossExecFilterTest, FetchResumesAfterFilterDestroyed) {
   filter_.reset();
   innerRelease.post();
 
-  EXPECT_THROW(std::move(fut).via(&evb).getVia(&evb), folly::OperationCancelled);
+  auto result = std::move(fut).via(&evb).getVia(&evb);
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_CALL(*handle, fetchCancel(_));
+  result.value()->fetchCancel(ResetStreamErrorCode::CANCELLED);
+  folly::Baton<> cancelled;
+  targetExec_->add([&cancelled]() { cancelled.post(); });
+  cancelled.wait();
 
   // The wrapper holds selfGuard_ until the fetch terminates; without this it
   // outlives the test and LeakSanitizer reports it.

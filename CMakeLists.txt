@@ -444,10 +444,12 @@ add_library(moqx_core STATIC
   src/SubscriptionRegistry.cpp
   src/MoqxRelay.cpp
   src/MoqxRelayContext.cpp
+  src/MoqxRelaySession.cpp
   src/MoqxRelayServer.cpp
   src/MoqxPicoRelayServer.cpp
   src/MoqxQmuxRelayServer.cpp
   src/ServiceMatcher.cpp
+  src/SessionUidExtension.cpp
   src/tls/FizzContextBuilder.cpp
   src/tls/ReloadableCertManager.cpp
   src/admin/AdminRequestLog.cpp
@@ -456,6 +458,7 @@ add_library(moqx_core STATIC
   src/admin/CachePurgeHandler.cpp
   src/admin/ConfigHandler.cpp
   src/admin/ConnectionLogsHandler.cpp
+  src/admin/DrainHandler.cpp
   src/admin/MetricsHandler.cpp
   src/admin/FabricHandler.cpp
   src/admin/QLogCaptureHandler.cpp
@@ -480,7 +483,9 @@ add_library(moqx_core STATIC
   src/relay/MoqClusterRouteCodec.cpp
   src/relay/AuthFilters.cpp
   src/relay/DependentRequestTracker.cpp
+  src/relay/DrainPolicy.cpp
   src/relay/Participant.cpp
+  src/relay/ServiceDrain.cpp
   src/relay/SessionParticipant.cpp
   src/relay/TopNFilter.cpp
   src/relay/TrackStatsFilter.cpp

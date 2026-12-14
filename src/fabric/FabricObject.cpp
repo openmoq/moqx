@@ -125,15 +125,12 @@ moxygen::StreamType subgroupStreamType(uint64_t version, const moxygen::ObjectHe
 } // namespace
 
 FabricSubgroupWriter::FabricSubgroupWriter(uint64_t trackAlias, uint64_t version)
-    : alias_(trackAlias), version_(version) {
-  writer_.initializeVersion(version_);
-}
+    : alias_(trackAlias), version_(version), writer_(version) {}
 
 std::optional<std::vector<uint8_t>>
 FabricSubgroupWriter::write(const FabricObject& object, bool start) {
   if (start) {
-    writer_ = moxygen::MoQFrameWriter{};
-    writer_.initializeVersion(version_);
+    writer_ = moxygen::MoQFrameWriter{version_};
     started_ = false;
   }
   if (!started_ && !start) {
@@ -190,8 +187,7 @@ std::optional<std::vector<uint8_t>> FabricSubgroupWriter::encode(const FabricObj
 
 std::optional<std::vector<uint8_t>>
 encodeFabricDatagram(uint64_t trackAlias, const FabricObject& object, uint64_t version) {
-  moxygen::MoQFrameWriter writer;
-  writer.initializeVersion(version);
+  moxygen::MoQFrameWriter writer(version);
   if (!encodable(writer, object)) {
     return std::nullopt;
   }
@@ -218,9 +214,7 @@ encodeFabricDatagram(uint64_t trackAlias, const FabricObject& object, uint64_t v
   return takeBytes(queue);
 }
 
-FabricStreamReader::FabricStreamReader(uint64_t version) : codec_(this) {
-  codec_.initializeVersion(version);
-}
+FabricStreamReader::FabricStreamReader(uint64_t version) : codec_(version, this) {}
 
 bool FabricStreamReader::ingest(const uint8_t* data, size_t size, bool endOfStream) {
   if (size > 0 && data == nullptr) {
@@ -432,8 +426,7 @@ decodeFabricDatagram(const uint8_t* data, size_t size, uint64_t version) {
   queue.append(folly::IOBuf::wrapBuffer(data, size));
   size_t remaining = queue.chainLength();
   folly::io::Cursor cursor(queue.front());
-  moxygen::MoQFrameParser parser;
-  parser.initializeVersion(version);
+  moxygen::MoQFrameParser parser(version);
   auto type = parser.decodeVarint(cursor);
   if (!type || !moxygen::isValidDatagramType(version, type->first)) {
     return std::nullopt;

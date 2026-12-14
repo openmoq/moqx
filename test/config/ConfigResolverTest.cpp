@@ -2472,6 +2472,7 @@ TEST(ResolveConfig, MvfstDefaultsRoundTrip) {
   EXPECT_EQ(mvfst.numGROBuffers, 1u);
   EXPECT_FALSE(mvfst.canIgnorePathMTU);
   EXPECT_FALSE(mvfst.adaptiveLossTimeThreshold);
+  EXPECT_FALSE(mvfst.batchWritesAcrossConnections);
   EXPECT_DOUBLE_EQ(mvfst.copa.deltaParam, 0.05);
   EXPECT_FALSE(mvfst.bbr.conservativeRecovery);
   EXPECT_TRUE(mvfst.bbr2.exitStartupOnLoss);
@@ -2638,6 +2639,18 @@ TEST(ResolveConfig, MvfstAdaptiveLossTimeThresholdRoundTrip) {
     auto result = resolveConfig(cfg);
     ASSERT_TRUE(result.hasValue()) << "adaptive_loss_time_threshold=" << adaptive;
     EXPECT_EQ(result.value().config.listeners[0].mvfst.adaptiveLossTimeThreshold, adaptive);
+  }
+}
+
+TEST(ResolveConfig, MvfstBatchWritesAcrossConnectionsRoundTrip) {
+  for (bool batch : {true, false}) {
+    auto cfg = makeMinimalInsecureConfig();
+    ParsedMvfstConfig mvfst;
+    mvfst.batch_writes_across_connections = std::optional<bool>{batch};
+    setListenerMvfst(cfg, std::move(mvfst));
+    auto result = resolveConfig(cfg);
+    ASSERT_TRUE(result.hasValue()) << "batch_writes_across_connections=" << batch;
+    EXPECT_EQ(result.value().config.listeners[0].mvfst.batchWritesAcrossConnections, batch);
   }
 }
 
@@ -2880,6 +2893,7 @@ ParsedFabricConfig makeFabric(const FabricTlsFiles& files) {
 ParsedConfig makeFabricConfig(const FabricTlsFiles& files) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.fabric = makeFabric(files);
+  cfg.services.value().at("default").scope_id = uint64_t{1};
   return cfg;
 }
 
@@ -2955,6 +2969,49 @@ TEST(ResolveConfig, FabricRejectsServiceUpstream) {
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("fabric cannot be combined with service upstreams"));
   EXPECT_THAT(result.error(), HasSubstr("default"));
+}
+
+TEST(ResolveConfig, FabricAcceptsServicesWithoutScopeId) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  cfg.services.value().at("default").scope_id = std::nullopt;
+  cfg.services.value().emplace(
+      "second",
+      makeAuthorityService({makeExactAuthorityMatch("second.example.com")})
+  );
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.services.at("default").scopeId);
+  EXPECT_FALSE(result.value().config.services.at("second").scopeId);
+}
+
+TEST(ResolveConfig, FabricRejectsTwoServicesInOneScope) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  auto second = makeAuthorityService({makeExactAuthorityMatch("second.example.com")});
+  second.scope_id = uint64_t{1};
+  cfg.services.value().emplace("second", std::move(second));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("both use scope_id 1"));
+}
+
+TEST(ResolveConfig, FabricAcceptsADistinctScopeIdPerService) {
+  FabricTlsFiles files;
+  auto cfg = makeFabricConfig(files);
+  auto second = makeAuthorityService({makeExactAuthorityMatch("second.example.com")});
+  second.scope_id = uint64_t{0};
+  cfg.services.value().emplace("second", std::move(second));
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.services.at("default").scopeId, 1);
+  EXPECT_EQ(result.value().config.services.at("second").scopeId, 0);
+}
+
+TEST(ResolveConfig, ScopeIdIsOptionalWithoutFabric) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.services.at("default").scopeId);
 }
 
 TEST(ResolveConfig, FabricRejectsEncryptedKey) {
@@ -3500,6 +3557,7 @@ TEST(ResolveConfig, AccessLogRejectsBadOtlpHeaders) {
       {"authorization", "Bearer secret\r\nX-Injected: 1"},
       {"bad name", "v"},
       {"Content-Length", "1"},
+      {"Keep-Alive", "timeout=5"},
       {"X-Tenant", "a"},
       {"x-tenant", "b"},
   };
@@ -3508,6 +3566,7 @@ TEST(ResolveConfig, AccessLogRejectsBadOtlpHeaders) {
   EXPECT_THAT(result.error(), HasSubstr("the value of 'authorization' contains CR, LF"));
   EXPECT_THAT(result.error(), HasSubstr("invalid header name 'bad?name'"));
   EXPECT_THAT(result.error(), HasSubstr("'Content-Length' is set by the relay"));
+  EXPECT_THAT(result.error(), HasSubstr("'Keep-Alive' is a connection header"));
   EXPECT_THAT(result.error(), HasSubstr("'x-tenant' is set more than once"));
   EXPECT_THAT(result.error(), Not(HasSubstr("secret")));
 }
@@ -3562,6 +3621,36 @@ TEST(ResolveConfig, AccessLogRejectsMissingDirectory) {
   auto result = resolveConfig(withAccessSinks({std::move(sink)}));
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("does not exist"));
+}
+
+ParsedConfig withDrainTimeout(std::optional<uint64_t> timeoutMs) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedDrainConfig drain;
+  drain.timeout_ms = timeoutMs;
+  cfg.drain = std::optional<ParsedDrainConfig>{std::move(drain)};
+  return cfg;
+}
+
+TEST(ResolveConfig, DrainDefaults) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(5000));
+}
+
+TEST(ResolveConfig, DrainExplicit) {
+  auto result = resolveConfig(withDrainTimeout(0));
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_EQ(result.value().config.drain.timeout, std::chrono::milliseconds(0));
+}
+
+TEST(ResolveConfig, DrainTimeoutBound) {
+  EXPECT_TRUE(resolveConfig(withDrainTimeout(DrainConfig::kMaxTimeoutMs)).hasValue());
+  // The second value is how the YAML reader delivers -1.
+  for (uint64_t ms : {DrainConfig::kMaxTimeoutMs + 1, static_cast<uint64_t>(-1)}) {
+    auto result = resolveConfig(withDrainTimeout(ms));
+    ASSERT_TRUE(result.hasError()) << ms;
+    EXPECT_THAT(result.error(), HasSubstr("drain.timeout_ms"));
+  }
 }
 
 } // namespace
