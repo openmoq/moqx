@@ -97,7 +97,9 @@ def load_baseline_data(
     else:
         # Fallback: scan directory for JSON files
         json_files = sorted(data_dir.glob("*.json"), key=os.path.getmtime, reverse=True)
-        for jf in json_files[:window]:
+        for jf in json_files:
+            if len(results) >= window:
+                break
             if jf.name == "index.json":
                 continue
             try:

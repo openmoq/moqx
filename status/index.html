@@ -657,13 +657,14 @@ function renderChart(canvasId, data, metric, color) {
 
   const labels = data.map(runLabel);
   const value = d => d.results?.[metric] ?? null;
+  const line = data.map(d => isRelease(d) ? null : value(d));
 
   charts[canvasId] = new Chart(ctx, {
     type: 'line',
     data: {
       labels,
       datasets: [{
-        data: data.map(d => isRelease(d) ? null : value(d)),
+        data: line,
         borderColor: stackColor,
         backgroundColor: stackColor + '20',
         borderWidth: 2,
@@ -674,7 +675,7 @@ function renderChart(canvasId, data, metric, color) {
         pointBorderWidth: context => parameterChanges.has(data[context.dataIndex]) ? 2 : 1,
         fill: true,
         spanGaps: true,
-        segment: { borderColor: seg => gapIsMissingRun(i => isRelease(data[i]), seg) ? 'transparent' : undefined },
+        segment: { borderColor: seg => gapIsMissingRun(line, i => isRelease(data[i]), seg) ? 'transparent' : undefined },
         tension: 0.2,
       }, releaseDataset(data.map(d => isRelease(d) ? value(d) : null), stackColor)]
     },
@@ -716,10 +717,15 @@ function renderChart(canvasId, data, metric, color) {
   });
 }
 
-// The line spans release points but stays open where a run lacks the value.
-function gapIsMissingRun(isReleaseAt, seg) {
-  for (let i = seg.p0DataIndex + 1; i < seg.p1DataIndex; i++) {
-    if (!isReleaseAt(i)) return true;
+// The line spans release points but stays open where a run lacks the value. Chart.js calls
+// this for each adjacent pair, so widen the pair to the gap's drawn endpoints.
+function gapIsMissingRun(values, isReleaseAt, seg) {
+  let lo = seg.p0DataIndex;
+  let hi = seg.p1DataIndex;
+  while (lo > 0 && values[lo] == null) lo--;
+  while (hi < values.length - 1 && values[hi] == null) hi++;
+  for (let i = lo + 1; i < hi; i++) {
+    if (values[i] == null && !isReleaseAt(i)) return true;
   }
   return false;
 }
@@ -748,9 +754,11 @@ function renderComparisonChart(canvasId, data, metric) {
     type: 'line',
     data: {
       labels: data.map(group => group.label),
-      datasets: ['mvfst', 'picoquic'].flatMap(stack => [{
+      datasets: ['mvfst', 'picoquic'].map(stack => [
+        stack, data.map(group => group.release ? null : group.runs[stack]?.results?.[metric] ?? null),
+      ]).flatMap(([stack, line]) => [{
         label: stack,
-        data: data.map(group => group.release ? null : group.runs[stack]?.results?.[metric] ?? null),
+        data: line,
         borderColor: STACK_COLORS[stack],
         backgroundColor: STACK_COLORS[stack],
         borderDash: stack === 'picoquic' ? [6, 4] : [],
@@ -763,7 +771,7 @@ function renderComparisonChart(canvasId, data, metric) {
         pointBorderWidth: context => parameterChanges.has(data[context.dataIndex]?.runs[stack]) ? 2 : 1,
         fill: false,
         spanGaps: true,
-        segment: { borderColor: seg => gapIsMissingRun(i => !!data[i].release, seg) ? 'transparent' : undefined },
+        segment: { borderColor: seg => gapIsMissingRun(line, i => !!data[i].release, seg) ? 'transparent' : undefined },
         tension: 0.2,
       }, releaseDataset(
         data.map(group => group.release ? group.runs[stack]?.results?.[metric] ?? null : null),

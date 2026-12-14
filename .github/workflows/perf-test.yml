@@ -433,7 +433,7 @@ jobs:
                 echo "ERROR: indexed perf run is not valid JSON: $f" >&2
                 exit 1
               fi
-            done < <(jq -r --argjson limit "$((KEEP - 1))" \
+            done < <(jq -r --argjson limit "$KEEP" \
               '([.runs[] | select(.release == null)][:$limit] + [.runs[] | select(.release != null)])[] | .file' \
               "$MANIFEST")
           fi

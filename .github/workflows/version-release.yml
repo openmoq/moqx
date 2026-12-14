@@ -788,7 +788,7 @@ jobs:
 
   perf-test:
     needs: [validate, portable-build, finalize]
-    if: inputs.perf_test
+    if: inputs.perf_test && needs.validate.outputs.has_portable == 'true'
     runs-on: ubuntu-22.04
     permissions:
       actions: write
