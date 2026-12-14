@@ -91,12 +91,14 @@ ENTRYPOINT ["moq_interop_client"]
 # ── relay runtime, shared by the two relay targets below ─────────────────
 FROM debian:bookworm-slim AS relay-base
 
+# ca-certificates: the system trust store, for upstream and OTLP TLS without a ca_cert.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libunwind8 libsodium23 libboost-context1.74.0 \
         libgoogle-glog0v6 libgflags2.2 libdouble-conversion3 \
         libevent-2.1-7 libatomic1 \
         libc-ares2 \
         libjemalloc2 \
+        ca-certificates \
         curl gettext-base \
     && rm -rf /var/lib/apt/lists/*
 
