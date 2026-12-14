@@ -3557,6 +3557,7 @@ TEST(ResolveConfig, AccessLogRejectsBadOtlpHeaders) {
       {"authorization", "Bearer secret\r\nX-Injected: 1"},
       {"bad name", "v"},
       {"Content-Length", "1"},
+      {"Keep-Alive", "timeout=5"},
       {"X-Tenant", "a"},
       {"x-tenant", "b"},
   };
@@ -3565,6 +3566,7 @@ TEST(ResolveConfig, AccessLogRejectsBadOtlpHeaders) {
   EXPECT_THAT(result.error(), HasSubstr("the value of 'authorization' contains CR, LF"));
   EXPECT_THAT(result.error(), HasSubstr("invalid header name 'bad?name'"));
   EXPECT_THAT(result.error(), HasSubstr("'Content-Length' is set by the relay"));
+  EXPECT_THAT(result.error(), HasSubstr("'Keep-Alive' is a connection header"));
   EXPECT_THAT(result.error(), HasSubstr("'x-tenant' is set more than once"));
   EXPECT_THAT(result.error(), Not(HasSubstr("secret")));
 }

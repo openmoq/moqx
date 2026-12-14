@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include <folly/String.h>
+#include <proxygen/lib/http/HTTPCommonHeaders.h>
 #include <proxygen/lib/http/codec/CodecUtil.h>
 
 namespace openmoq::moqx::logging {
@@ -19,6 +20,8 @@ std::vector<std::string> otlpHeaderErrors(const OtlpHeaders& headers) {
   // The HTTP client sets these, and a second copy would break the request.
   constexpr std::string_view kReserved[] =
       {"connection", "content-length", "content-type", "host", "transfer-encoding"};
+  // The HTTP/2 encoder drops these without an error.
+  const auto& connectionHeaders = proxygen::CodecUtil::disallowedModernHTTPFields();
   std::vector<std::string> errors;
   std::set<std::string> seen;
   for (const auto& [name, value] : headers) {
@@ -38,6 +41,8 @@ std::vector<std::string> otlpHeaderErrors(const OtlpHeaders& headers) {
     }
     if (std::find(std::begin(kReserved), std::end(kReserved), lower) != std::end(kReserved)) {
       errors.push_back("'" + name + "' is set by the relay");
+    } else if (connectionHeaders[proxygen::HTTPCommonHeaders::hash(lower)]) {
+      errors.push_back("'" + name + "' is a connection header, which HTTP/2 does not send");
     } else if (!seen.insert(lower).second) {
       errors.push_back("'" + name + "' is set more than once");
     }
