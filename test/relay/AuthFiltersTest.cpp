@@ -650,6 +650,14 @@ Grants revalidatedGrants(std::vector<Action> actions) {
 
 constexpr auto kRevalWait = std::chrono::seconds(8);
 
+// The params advertise the time left on revalidatedGrants.
+void expectAdvertisedExpiry(const auto& params) {
+  const auto expires = getFirstIntParam(params, TrackRequestParamKey::EXPIRES);
+  ASSERT_TRUE(expires.has_value());
+  EXPECT_GT(*expires, 0);
+  EXPECT_LE(*expires, 2000);
+}
+
 // Copies share one promise, so a callback that captured it by value can still run after a failed
 // wait has ended the test.
 class Signal {
@@ -726,6 +734,8 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredSubscriptionOnly) {
   );
   auto releaseSubscribed = releaseOnEventBase(eventBase_.getEventBase(), subscribed);
   ASSERT_TRUE(subscribed.hasValue());
+  EXPECT_GT(subscribed.value()->subscribeOk().expires, std::chrono::milliseconds(0));
+  EXPECT_LE(subscribed.value()->subscribeOk().expires, std::chrono::seconds(2));
   ASSERT_TRUE(publishDone.waited());
   ASSERT_TRUE(unsubscribed.waited());
   // The session's own cleanup afterwards must not tear the subscription down a second time. It
@@ -793,6 +803,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespacePublication) {
   ));
   auto releasePublished = releaseOnEventBase(eventBase_.getEventBase(), published);
   ASSERT_TRUE(published.hasValue());
+  expectAdvertisedExpiry(published.value()->publishNamespaceOk().requestSpecificParams);
   ASSERT_TRUE(cancelled.waited());
   ASSERT_TRUE(done.waited());
   // Not repeated; run on the event base where the revalidation timer runs.
@@ -852,6 +863,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredFetch) {
   );
   auto releaseFetched = releaseOnEventBase(eventBase_.getEventBase(), fetched);
   ASSERT_TRUE(fetched.hasValue());
+  expectAdvertisedExpiry(fetched.value()->fetchOk().params);
   EXPECT_TRUE(cancelled.waited());
   EXPECT_TRUE(reset.waited());
 }
@@ -917,6 +929,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredNamespaceSubscription) {
   ));
   auto releaseNamespaces = releaseOnEventBase(eventBase_.getEventBase(), namespaces);
   ASSERT_TRUE(namespaces.hasValue());
+  expectAdvertisedExpiry(namespaces.value()->subscribeNamespaceOk().requestSpecificParams);
   EXPECT_TRUE(unsubscribed.waited());
   EXPECT_TRUE(ended.waited());
 }
@@ -959,6 +972,7 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredTracksSubscription) {
   ));
   auto releaseTracks = releaseOnEventBase(eventBase_.getEventBase(), tracks);
   ASSERT_TRUE(tracks.hasValue());
+  expectAdvertisedExpiry(tracks.value()->subscribeTracksOk().requestSpecificParams);
   EXPECT_TRUE(unsubscribed.waited());
   EXPECT_TRUE(ended.waited());
 }
@@ -1001,8 +1015,55 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
       folly::coro::co_withExecutor(eventBase.getEventBase(), std::move(result.value().reply))
   );
   ASSERT_TRUE(reply.hasValue());
+  expectAdvertisedExpiry(reply.value().params);
   EXPECT_TRUE(unsubscribed.waited());
   EXPECT_TRUE(ended.waited());
+}
+
+namespace {
+Publisher::SubscribeResult subscribeWithUpstreamExpires(
+    const std::shared_ptr<AuthPublisherFilter>& filter,
+    const std::shared_ptr<NiceMock<MockPublisher>>& publisher,
+    folly::EventBase* evb,
+    std::chrono::milliseconds upstreamExpires
+) {
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  ok.expires = upstreamExpires;
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  EXPECT_CALL(*publisher, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        std::shared_ptr<SubscriptionHandle>(inner)
+    );
+  });
+  SubscribeRequest request;
+  request.requestID = RequestID(1);
+  request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  return folly::coro::blockingWait(folly::coro::co_withExecutor(
+      evb,
+      filter->subscribe(request, std::make_shared<NiceMock<MockTrackConsumer>>())
+  ));
+}
+} // namespace
+
+TEST_F(AuthFiltersTest, SubscribeOkKeepsASoonerUpstreamExpiry) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
+  auto* evb = eventBase_.getEventBase();
+  auto subscribed =
+      subscribeWithUpstreamExpires(filter, publisherInner_, evb, std::chrono::milliseconds(500));
+  auto release = releaseOnEventBase(evb, subscribed);
+  ASSERT_TRUE(subscribed.hasValue());
+  EXPECT_EQ(subscribed.value()->subscribeOk().expires, std::chrono::milliseconds(500));
+}
+
+TEST_F(AuthFiltersTest, SubscribeOkPassesUpstreamExpiryWithoutRevalidation) {
+  auto filter = makePublisherFilter({makeGrants({Action::Subscribe})});
+  auto* evb = eventBase_.getEventBase();
+  auto subscribed =
+      subscribeWithUpstreamExpires(filter, publisherInner_, evb, std::chrono::milliseconds(500));
+  auto release = releaseOnEventBase(evb, subscribed);
+  ASSERT_TRUE(subscribed.hasValue());
+  EXPECT_EQ(subscribed.value()->subscribeOk().expires, std::chrono::milliseconds(500));
 }
 
 TEST_F(AuthFiltersTest, RevalidationIgnoresARefusedPublish) {
@@ -1449,4 +1510,44 @@ TEST_F(AuthFiltersUpdateTest, RefusedUpdateLeavesTheDeadline) {
       TokenSpec{{Action::Subscribe}, kLong},
       /*acceptUpdate=*/false
   ));
+}
+
+TEST_F(AuthFiltersTest, RequestUpdateOkAdvertisesTheRenewedExpiry) {
+  auto filter = makePublisherFilter({makeGrants({Action::RequestUpdate})});
+  SubscribeOk ok;
+  ok.requestID = RequestID(1);
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([inner](auto, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        std::shared_ptr<SubscriptionHandle>(inner)
+    );
+  });
+  EXPECT_CALL(*inner, requestUpdateResult()).WillOnce([] {
+    return folly::Expected<RequestOk, RequestError>(RequestOk{RequestID(2)});
+  });
+
+  SubscribeRequest request;
+  request.requestID = RequestID(1);
+  request.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  request.params = withAuthToken(FrameType::SUBSCRIBE, signSpec({{Action::Subscribe}, kShort}));
+  auto* evb = eventBase_.getEventBase();
+  auto subscribed = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      evb,
+      filter->subscribe(request, std::make_shared<NiceMock<MockTrackConsumer>>())
+  ));
+  auto release = releaseOnEventBase(evb, subscribed);
+  ASSERT_TRUE(subscribed.hasValue());
+
+  RequestUpdate update;
+  update.requestID = RequestID(2);
+  update.params = withAuthToken(FrameType::REQUEST_UPDATE, signSpec({{Action::Subscribe}, kLong}));
+  auto updated = folly::coro::blockingWait(
+      folly::coro::co_withExecutor(evb, subscribed.value()->requestUpdate(update))
+  );
+  ASSERT_TRUE(updated.hasValue());
+  const auto expires =
+      getFirstIntParam(updated.value().requestSpecificParams, TrackRequestParamKey::EXPIRES);
+  ASSERT_TRUE(expires.has_value());
+  EXPECT_GT(*expires, std::chrono::milliseconds(kShort).count());
+  EXPECT_LE(*expires, std::chrono::milliseconds(kLong).count());
 }
