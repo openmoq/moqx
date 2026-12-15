@@ -389,8 +389,9 @@ TEST_P(MoQRelayTest, FetchAtLargestIsServed) {
   driveIfMultiThread();
 }
 
-// A subscriber pauses and resumes a PUBLISH. The resume's OK reports the Largest from
-// the publisher's REQUEST_UPDATE_OK, and a FETCH for the gap goes upstream.
+// A subscriber resumes the paused PUBLISH, first with SUBSCRIBE and then with
+// REQUEST_UPDATE after a pause. Each OK reports the Largest from the publisher's
+// REQUEST_UPDATE_OK, and a FETCH for the gap goes upstream.
 TEST_P(MoQRelayTest, ResumeReportsUpstreamLargest) {
   resetRelay(config::CacheConfig{.maxCachedTracks = 10});
   relay_->setAllowedNamespacePrefix(kAllowedPrefix);
@@ -419,6 +420,7 @@ TEST_P(MoQRelayTest, ResumeReportsUpstreamLargest) {
   auto handle =
       subscribeToTrack(subscriberSession, kTestTrackName, createMockConsumer(), RequestID(1));
   ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->subscribeOk().largest, (AbsoluteLocation{3, 0}));
   auto forwardUpdate = [&](RequestID requestID, bool forward) {
     RequestUpdate update;
     update.requestID = requestID;
@@ -1409,6 +1411,52 @@ protected:
   std::shared_ptr<TrackConsumer> publishConsumer_;
 };
 
+// A SUBSCRIBE that resumes the paused publisher waits for its REQUEST_UPDATE_OK, and its
+// SUBSCRIBE_OK reports that Largest Object.
+TEST_P(MoqxRelayResumeTest, SubscribeWaitsForPublisherReply) {
+  auto subSession = createMockSession();
+  auto pending = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+  EXPECT_FALSE(pending.ready()) << "SUBSCRIBE_OK did not wait for the publisher";
+
+  upstream_->replyLargest({3, 0});
+  ASSERT_TRUE(driveUntil([&] { return pending.ready(); }));
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->subscribeOk().largest, (AbsoluteLocation{3, 0}));
+
+  handle->unsubscribe();
+  removeSession(subSession);
+  removeSession(publisherSession_);
+  driveIfMultiThread();
+}
+
+// Below draft 22, a bounded SUBSCRIBE that passed the range check still succeeds when the
+// publisher's reply moves Largest past its end group. The subscriber can update its range.
+TEST_P(MoqxRelayResumeTest, SubscribeEndBehindPublisherLargestIsAccepted) {
+  auto subSession = createMockSession(kVersionDraft16);
+  auto sub = makeSubscribeRequest(RequestID(1));
+  sub.filter = LocationFilter::range(kLocationMin, uint64_t(2));
+  auto pending = startSubscribe(sessionExec(), subSession, std::move(sub), createMockConsumer());
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+
+  upstream_->replyLargest({5, 0});
+  ASSERT_TRUE(driveUntil([&] { return pending.ready(); }));
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->subscribeOk().largest, (AbsoluteLocation{5, 0}));
+
+  handle->unsubscribe();
+  removeSession(subSession);
+  removeSession(publisherSession_);
+  driveIfMultiThread();
+}
+
 // A resume's REQUEST_UPDATE_OK waits for the publisher's, and reports its Largest Object.
 TEST_P(MoqxRelayResumeTest, ResumeOkWaitsForPublisherReply) {
   auto subSession = createMockSession();
@@ -1421,6 +1469,39 @@ TEST_P(MoqxRelayResumeTest, ResumeOkWaitsForPublisherReply) {
   EXPECT_FALSE(ok.isReady()) << "REQUEST_UPDATE_OK did not wait for the publisher";
 
   upstream_->replyLargest({5, 2});
+  ASSERT_TRUE(driveUntil([&] { return ok.isReady(); }));
+  auto res = std::move(ok).get();
+  ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(okLargest(*res), (AbsoluteLocation{5, 2}));
+
+  handle->unsubscribe();
+  removeSession(subSession);
+  removeSession(publisherSession_);
+  driveIfMultiThread();
+}
+
+// The resume's OK completes only after the cache learns the publisher's Largest, so a
+// joining FETCH that follows it finds the cache up to date. relayExec is parked so the
+// cache update cannot run before the check.
+TEST_P(MoqxRelayResumeTest, ResumeOkWaitsForCacheLargest) {
+  if (GetParam() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF runs the waiter off relayExec";
+  }
+  auto subSession = createMockSession();
+  auto handle = subscribe(subSession, createMockConsumer(), {3, 0});
+  ASSERT_NE(handle, nullptr);
+  pause(subSession, handle);
+
+  auto ok = startUpdate(subSession, handle, forwardUpdate(RequestID(3), true));
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+  auto gate = parkRelayExec();
+  upstream_->replyLargest({5, 2});
+  for (int i = 0; i < 20 && !ok.isReady(); ++i) {
+    exec_->driveSessionExecOnly();
+  }
+  EXPECT_FALSE(ok.isReady()) << "the OK completed before the cache update";
+
+  gate.release();
   ASSERT_TRUE(driveUntil([&] { return ok.isReady(); }));
   auto res = std::move(ok).get();
   ASSERT_TRUE(res.hasValue());
@@ -1469,6 +1550,46 @@ TEST_P(MoqxRelayResumeTest, PublisherReplyWinsOverEarlierObject) {
   removeSession(subSession);
   removeSession(publisherSession_);
   driveIfMultiThread();
+}
+
+// A SUBSCRIBE that waits on a resume receives an object that arrives before the publisher's
+// REQUEST_UPDATE_OK, so its SUBSCRIBE_OK reports the publisher's Largest Object, not the
+// object. The subscriber is on its own thread, so LocalForwarder sets up its local forwarder.
+TEST_P(MoqxRelayResumeTest, SubscribeOkTakesPublisherReplyOverEarlierObject) {
+  auto& subAux = makeAuxExec("resume-sub");
+  auto subSession = createMockSessionOn(subAux.exec);
+  auto consumer = createMockConsumer();
+  std::atomic<bool> gotObject{false};
+  ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+      .WillByDefault([this, &gotObject](auto, auto, auto, auto) {
+        auto sg = createMockSubgroupConsumer();
+        ON_CALL(*sg, object(_, _, _, _)).WillByDefault([&gotObject](auto, auto, auto, auto) {
+          gotObject.store(true);
+          return folly::makeExpected<MoQPublishError>(folly::unit);
+        });
+        return folly::makeExpected<MoQPublishError>(std::shared_ptr<SubgroupConsumer>(sg));
+      });
+  auto pending =
+      launchSubscribeOn(subAux.evb, subSession, makeSubscribeRequest(RequestID(1)), consumer);
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+  auto sg = publishConsumer_->beginSubgroup(5, 0, 0);
+  ASSERT_TRUE(sg.hasValue()) << sg.error().describe();
+  EXPECT_TRUE(sg.value()->object(3, folly::IOBuf::copyBuffer("abc")).hasValue());
+  ASSERT_TRUE(driveUntil([&] { return gotObject.load(); }));
+
+  upstream_->replyLargest({5, 2});
+  ASSERT_TRUE(driveUntil([&] { return pending.ready(); }));
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->subscribeOk().largest, (AbsoluteLocation{5, 2}));
+
+  EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
+  getOrCreateMockState(subSession)->subscribeHandles.push_back(handle);
+  removeSession(publisherSession_);
+  // The handle unsubscribes from a forwarder that the subscriber's thread owns.
+  subAux.evb->runInEventBaseThreadAndWait([&] { removeSession(subSession); });
+  driveIfMultiThread();
+  subAux.evb->runInEventBaseThreadAndWait([] {});
 }
 
 // A failed resume upstream releases the downstream OK with the Largest Object from before
@@ -1525,6 +1646,254 @@ TEST_P(MoqxRelayResumeTest, FillInResumeEndsAtPublisherLargest) {
   driveIfMultiThread();
 }
 
+// A fill in a SUBSCRIBE that resumes the publisher ends at the publisher's Largest Object,
+// not the one from before the pause.
+TEST_P(MoqxRelayResumeTest, FillInResumingSubscribeEndsAtPublisherLargest) {
+  auto firstSession = createMockSession();
+  auto first = subscribe(firstSession, createMockConsumer(), {3, 0});
+  ASSERT_NE(first, nullptr);
+  pause(firstSession, first);
+
+  auto upstreamFetch = std::make_shared<Fetch>();
+  answerUpstreamFetch(*publisherSession_, upstreamFetch);
+  auto subSession = createMockSession(kVersionDraft22);
+  auto consumer = createMockConsumer();
+  std::atomic<bool> fillEnded{false};
+  acceptFill(*consumer, RequestID(1), fillEnded);
+  auto sub = makeSubscribeRequest(RequestID(1));
+  sub.fill = fillFrom({1, 0});
+  auto pending = startSubscribe(sessionExec(), subSession, std::move(sub), consumer);
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+  upstream_->replyLargest({5, 2});
+
+  ASSERT_TRUE(driveUntil([&] { return pending.ready() && fillEnded.load(); }))
+      << "the SUBSCRIBE or its fill did not finish";
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  auto [standalone, joining] = fetchType(*upstreamFetch);
+  ASSERT_NE(standalone, nullptr);
+  EXPECT_EQ(standalone->start, (AbsoluteLocation{1, 0}));
+  EXPECT_EQ(standalone->end, (AbsoluteLocation{5, 3}));
+
+  handle->unsubscribe();
+  first->unsubscribe();
+  removeSession(subSession);
+  removeSession(firstSession);
+  removeSession(publisherSession_);
+  driveIfMultiThread();
+}
+
+// A joining FETCH that arrives while its SUBSCRIBE waits on a resume ends at the publisher's
+// Largest, not the one from before the pause.
+TEST_P(MoqxRelayResumeTest, JoiningFetchDuringResumeEndsAtPublisherLargest) {
+  auto firstSession = createMockSession();
+  auto first = subscribe(firstSession, createMockConsumer(), {3, 0});
+  ASSERT_NE(first, nullptr);
+  pause(firstSession, first);
+
+  auto upstreamFetch = std::make_shared<Fetch>();
+  answerUpstreamFetch(*publisherSession_, upstreamFetch);
+  auto subSession = createMockSession();
+  auto pending = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  std::atomic<bool> fetchEnded{false};
+  EXPECT_CALL(*fetchConsumer, endOfFetch()).WillOnce([&fetchEnded]() {
+    fetchEnded.store(true);
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  auto fetchResult = std::make_shared<std::optional<Publisher::FetchResult>>();
+  withSessionContext(subSession, [&]() {
+    Fetch joining(RequestID(3), RequestID(1), /*joiningStart=*/1, FetchType::RELATIVE_JOINING);
+    joining.fullTrackName = kTestTrackName;
+    co_withExecutor(
+        sessionExec(),
+        folly::coro::co_invoke(
+            [t = publisherInterface()->fetch(std::move(joining), fetchConsumer), fetchResult](
+            ) mutable -> folly::coro::Task<void> { *fetchResult = co_await std::move(t); }
+        )
+    ).start();
+  });
+  // Non-blocking: SingleThread's drive() would wait on a timer while the FETCH waits.
+  for (int i = 0; i < 4; ++i) {
+    exec_->getBackingEventBase()->loopOnce(EVLOOP_NONBLOCK);
+    if (relayEvb_) {
+      relayEvb_->runInEventBaseThreadAndWait([] {});
+    }
+  }
+  EXPECT_FALSE(fetchResult->has_value()) << "the joining FETCH did not wait for the resume";
+  upstream_->replyLargest({5, 2});
+
+  ASSERT_TRUE(driveUntil([&] {
+    return pending.ready() && fetchResult->has_value() && fetchEnded.load();
+  }));
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(fetchResult->value().hasValue()) << fetchResult->value().error().reasonPhrase;
+  auto [standalone, joiningArgs] = fetchType(*upstreamFetch);
+  ASSERT_NE(standalone, nullptr);
+  EXPECT_EQ(standalone->start, (AbsoluteLocation{4, 0}));
+  EXPECT_EQ(standalone->end, (AbsoluteLocation{5, 3}));
+
+  fetchResult->reset();
+  handle->unsubscribe();
+  first->unsubscribe();
+  removeSession(subSession);
+  removeSession(firstSession);
+  removeSession(publisherSession_);
+  driveIfMultiThread();
+}
+
+// With the subscribers on their own thread, a joining FETCH that arrives while its SUBSCRIBE
+// waits on a resume ends at the publisher's Largest. The first subscriber leaves LocalForwarder
+// a ready local forwarder on that thread, which the FETCH waits on.
+TEST_P(MoqxRelayResumeTest, CrossThreadJoiningFetchDuringResumeEndsAtPublisherLargest) {
+  auto& subAux = makeAuxExec("resume-sub");
+  auto firstSession = createMockSessionOn(subAux.exec);
+  auto firstPending = launchSubscribeOn(
+      subAux.evb,
+      firstSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+  upstream_->replyLargest({3, 0});
+  ASSERT_TRUE(driveUntil([&] { return firstPending.ready(); }));
+  auto first = firstPending.handle();
+  ASSERT_NE(first, nullptr);
+  pause(firstSession, first, subAux.evb);
+
+  auto upstreamFetch = std::make_shared<Fetch>();
+  answerUpstreamFetch(*publisherSession_, upstreamFetch);
+  auto subSession = createMockSessionOn(subAux.exec);
+  auto pending = launchSubscribeOn(
+      subAux.evb,
+      subSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  std::atomic<bool> fetchEnded{false};
+  EXPECT_CALL(*fetchConsumer, endOfFetch()).WillOnce([&fetchEnded]() {
+    fetchEnded.store(true);
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  auto fetchResult = std::make_shared<std::optional<Publisher::FetchResult>>();
+  // Set on the aux thread after fetchResult is stored, so the test thread reads it only then.
+  auto fetchDone = std::make_shared<std::atomic<bool>>(false);
+  subAux.evb->runInEventBaseThreadAndWait([&] {
+    withSessionContext(subSession, [&]() {
+      Fetch joining(RequestID(3), RequestID(1), /*joiningStart=*/1, FetchType::RELATIVE_JOINING);
+      joining.fullTrackName = kTestTrackName;
+      co_withExecutor(
+          subAux.evb,
+          folly::coro::co_invoke(
+              [t = publisherInterface()->fetch(std::move(joining), fetchConsumer),
+               fetchResult,
+               fetchDone]() mutable -> folly::coro::Task<void> {
+                *fetchResult = co_await std::move(t);
+                fetchDone->store(true);
+              }
+          )
+      ).start();
+    });
+  });
+  subAux.evb->runInEventBaseThreadAndWait([] {});
+  EXPECT_FALSE(fetchDone->load()) << "the joining FETCH did not wait for the resume";
+  upstream_->replyLargest({5, 2});
+
+  ASSERT_TRUE(driveUntil([&] { return pending.ready() && fetchDone->load() && fetchEnded.load(); })
+  );
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(fetchResult->value().hasValue()) << fetchResult->value().error().reasonPhrase;
+  auto [standalone, joiningArgs] = fetchType(*upstreamFetch);
+  ASSERT_NE(standalone, nullptr);
+  EXPECT_EQ(standalone->start, (AbsoluteLocation{4, 0}));
+  EXPECT_EQ(standalone->end, (AbsoluteLocation{5, 3}));
+
+  fetchResult->reset();
+  getOrCreateMockState(subSession)->subscribeHandles.push_back(handle);
+  getOrCreateMockState(firstSession)->subscribeHandles.push_back(first);
+  removeSession(publisherSession_);
+  // The handles unsubscribe from a forwarder that the subscribers' thread owns.
+  subAux.evb->runInEventBaseThreadAndWait([&] {
+    removeSession(subSession);
+    removeSession(firstSession);
+  });
+  driveIfMultiThread();
+  subAux.evb->runInEventBaseThreadAndWait([] {});
+}
+
+// A joining FETCH that runs after the publisher's reply but before its SUBSCRIBE resumes
+// still ends at the Largest that the SUBSCRIBE_OK reports.
+TEST_P(MoqxRelayResumeTest, JoiningFetchBeforeSubscribeResumesEndsAtPublisherLargest) {
+  auto firstSession = createMockSession();
+  auto first = subscribe(firstSession, createMockConsumer(), {3, 0});
+  ASSERT_NE(first, nullptr);
+  pause(firstSession, first);
+
+  auto upstreamFetch = std::make_shared<Fetch>();
+  answerUpstreamFetch(*publisherSession_, upstreamFetch);
+  auto subSession = createMockSession();
+  auto pending = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  std::atomic<bool> fetchEnded{false};
+  EXPECT_CALL(*fetchConsumer, endOfFetch()).WillOnce([&fetchEnded]() {
+    fetchEnded.store(true);
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  auto fetchResult = std::make_shared<std::optional<Publisher::FetchResult>>();
+  // Queued behind the reply, so it runs after the reply and before the SUBSCRIBE resumes.
+  upstream_->replyLargest({5, 2});
+  withSessionContext(subSession, [&]() {
+    Fetch joining(RequestID(3), RequestID(1), /*joiningStart=*/1, FetchType::RELATIVE_JOINING);
+    joining.fullTrackName = kTestTrackName;
+    co_withExecutor(
+        sessionExec(),
+        folly::coro::co_invoke(
+            [t = publisherInterface()->fetch(std::move(joining), fetchConsumer), fetchResult](
+            ) mutable -> folly::coro::Task<void> { *fetchResult = co_await std::move(t); }
+        )
+    ).start();
+  });
+
+  ASSERT_TRUE(driveUntil([&] {
+    return pending.ready() && fetchResult->has_value() && fetchEnded.load();
+  }));
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->subscribeOk().largest, (AbsoluteLocation{5, 2}));
+  ASSERT_TRUE(fetchResult->value().hasValue()) << fetchResult->value().error().reasonPhrase;
+  auto [standalone, joiningArgs] = fetchType(*upstreamFetch);
+  ASSERT_NE(standalone, nullptr);
+  EXPECT_EQ(standalone->start, (AbsoluteLocation{4, 0}));
+  EXPECT_EQ(standalone->end, (AbsoluteLocation{5, 3}));
+
+  fetchResult->reset();
+  handle->unsubscribe();
+  first->unsubscribe();
+  removeSession(subSession);
+  removeSession(firstSession);
+  removeSession(publisherSession_);
+  driveIfMultiThread();
+}
+
 // With the subscriber on its own thread, LocalForwarder resumes through the channel to the
 // publisher's forwarder, and the OK still waits for the publisher.
 TEST_P(MoqxRelayResumeTest, CrossThreadResumeWaitsForPublisherReply) {
@@ -1541,6 +1910,7 @@ TEST_P(MoqxRelayResumeTest, CrossThreadResumeWaitsForPublisherReply) {
   ASSERT_TRUE(driveUntil([&] { return pending.ready(); }));
   auto handle = pending.handle();
   ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->subscribeOk().largest, (AbsoluteLocation{3, 0}));
   pause(subSession, handle, subAux.evb);
 
   auto ok = startUpdate(subSession, handle, forwardUpdate(RequestID(3), true), subAux.evb);

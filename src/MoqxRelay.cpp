@@ -42,10 +42,11 @@ void launchUpdate(folly::Executor* exec, folly::coro::Task<void> task) {
   folly::coro::co_withExecutor(folly::getKeepAliveToken(exec), std::move(task)).start();
 }
 
-using LargestCallback = folly::Function<void(moxygen::AbsoluteLocation)>;
+using LargestCallback =
+    folly::Function<void(moxygen::AbsoluteLocation, moxygen::MoQForwarder::LargestPromise)>;
 
 // Free coroutines, not inline lambdas — captures would dangle past suspension.
-// onLargest sees the Largest Object in the REQUEST_UPDATE_OK before largest completes.
+// onLargest receives the Largest Object in the REQUEST_UPDATE_OK and completes largest.
 folly::coro::Task<void> doSubscribeUpdate(
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
     bool forward,
@@ -65,9 +66,10 @@ folly::coro::Task<void> doSubscribeUpdate(
     if (param.key == folly::to_underlying(moxygen::TrackRequestParamKey::LARGEST_OBJECT) &&
         param.largestObject) {
       if (onLargest) {
-        onLargest(*param.largestObject);
+        onLargest(*param.largestObject, std::move(largest));
+      } else {
+        largest.complete(param.largestObject);
       }
-      largest.complete(param.largestObject);
       break;
     }
   }
@@ -1455,7 +1457,7 @@ LocalToPublisherCallbacks buildLocalToPublisherCallbacks(
 
 // Adds the local channel subscriber on publisherFwd and records its handle/filter on
 // channelCb. Must run on publisherExec.
-void installChannelSubscriber(
+std::shared_ptr<moxygen::MoQForwarder::Subscriber> installChannelSubscriber(
     ChannelForwarderCallback& channelCb,
     moxygen::MoQForwarder& publisherFwd,
     moxygen::SessionId channelId,
@@ -1467,6 +1469,7 @@ void installChannelSubscriber(
     channelCb.setHandle(chanHandle);
   }
   channelCb.setFilter(crossExecFilter);
+  return chanHandle;
 }
 
 // Installs finalCallback on localFwd and replays any forwardChanged/newGroupRequested
@@ -2291,26 +2294,45 @@ SubscribeError makeAddSubscriberError(RequestID requestID) {
 }
 
 // Adds a subscriber to fwd, fires any pending NEW_GROUP_REQUEST, and maps a null
-// result (forwarder draining) to INTERNAL_ERROR. Shared by the subscribe paths
-// that attach to an already-live forwarder.
-Publisher::SubscribeResult attachSubscriber(
-    MoQForwarder& fwd,
+// result (forwarder draining), or a subscriber removed during the wait, to
+// INTERNAL_ERROR. Shared by the subscribe paths that attach to an already-live
+// forwarder. While a resume is in flight, the SUBSCRIBE_OK waits for the source's
+// Largest, as a resuming REQUEST_UPDATE_OK does.
+folly::coro::Task<Publisher::SubscribeResult> attachSubscriber(
+    std::shared_ptr<MoQForwarder> fwd,
     SessionId subscriberId,
-    const SubscribeRequest& subReq,
+    SubscribeRequest subReq,
     std::shared_ptr<TrackConsumer> consumer
 ) {
-  auto subscriber = fwd.addSubscriber(subscriberId, subReq, std::move(consumer));
+  auto subscriber = fwd->addSubscriber(subscriberId, subReq, std::move(consumer));
   if (!subscriber) {
-    XLOG(ERR) << "addSubscriber returned null (draining?) for " << fwd.fullTrackName()
+    XLOG(ERR) << "addSubscriber returned null (draining?) for " << fwd->fullTrackName()
               << " reqID=" << subReq.requestID;
-    return folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
+    co_return folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
   }
-  XLOG(DBG4) << "added subscriber for ftn=" << fwd.fullTrackName();
-  fwd.tryProcessNewGroupRequest(subReq.params);
+  XLOG(DBG4) << "added subscriber for ftn=" << fwd->fullTrackName();
+  fwd->tryProcessNewGroupRequest(subReq.params);
+  // The forwarder sets joiningLocation from the publisher's reply.
+  while (subscriber->forwarder) {
+    auto ready = fwd->joiningLocationReady(*subscriber);
+    if (!ready) {
+      break;
+    }
+    co_await std::move(*ready);
+  }
+  // A PUBLISH_DONE during the wait removes the subscriber.
+  if (!subscriber->forwarder) {
+    co_return folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
+  }
+  // The SUBSCRIBE_OK reports where its joining FETCH ends.
+  if (subscriber->joiningLocation) {
+    subscriber->updateLargest(*subscriber->joiningLocation);
+  }
+  // After the wait, so a fill resolves against the source's Largest.
   if (subReq.fill) {
     subscriber->requestFill(subReq.requestID, *subReq.fill, subscriber->subscribeOk().largest);
   }
-  return subscriber;
+  co_return subscriber;
 }
 
 } // namespace
@@ -2461,6 +2483,8 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       publisherClaim = std::move(parked.claim);
     }
 
+    // The subscriber's own entry on publisherFwd: directPublisherSub or the channel.
+    std::shared_ptr<MoQForwarder::Subscriber> newSub;
     if (&localRegistry() == subscriberReg) {
       // This thread's entry holds publisherFwd, and joining FETCHes resolve against it.
       attach.directPublisherSub = publisherFwd->addSubscriber(subscriberId, subReq, consumer);
@@ -2468,6 +2492,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
         attach.error = folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
         co_return;
       }
+      newSub = attach.directPublisherSub;
     } else {
       auto cbs = buildLocalToPublisherCallbacks(
           subscriberReg,
@@ -2478,13 +2503,17 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       );
       attach.finalCallback = cbs.finalCallback;
 
-      installChannelSubscriber(
+      newSub = installChannelSubscriber(
           *cbs.channelCb,
           *publisherFwd,
           subscriberReg->channelId(),
           forward,
           crossExecFilter
       );
+      if (!newSub) {
+        attach.error = folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
+        co_return;
+      }
     }
 
     if (sr.firstSetup) {
@@ -2519,14 +2548,35 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
         publisherClaim.markReady(initial);
       }
     }
-    // Capture largest/extensions on publisherExec to set the initial state for the
-    // subscriber.  Captured but ignored when the firstSetup returned an error.
+    // A later subscriber can resume the publisher. The forwarder raises newSub's
+    // joiningLocation when it applies the publisher's reply. The first setup has nothing to
+    // resume, and its Largest comes from upstream's SUBSCRIBE_OK.
+    if (!sr.firstSetup) {
+      while (newSub->forwarder) {
+        auto ready = publisherFwd->joiningLocationReady(*newSub);
+        if (!ready) {
+          break;
+        }
+        co_await std::move(*ready);
+      }
+      // A PUBLISH_DONE during the wait removes the subscriber.
+      if (!newSub->forwarder) {
+        attach.error = folly::makeUnexpected(makeAddSubscriberError(subReq.requestID));
+        co_return;
+      }
+    }
+    // Capture largest/extensions on publisherExec to seed the local forwarder. Captured but
+    // ignored when the firstSetup returned an error.
     attach.initial = InitialTrackState::capture(*publisherFwd);
-    // Objects past upstream's Largest reached the subscriber live during the upstream
-    // SUBSCRIBE, so its fill ends at upstream's Largest.
-    attach.fillLargest = (upstreamResult && upstreamResult->hasValue())
-                             ? upstreamResult->value().largest
-                             : attach.initial.largest;
+    // The subscriber received the objects past this Largest live, so its SUBSCRIBE_OK and
+    // fill end here.
+    if (upstreamResult && upstreamResult->hasValue()) {
+      attach.joiningLargest = upstreamResult->value().largest;
+    } else {
+      // A subscriber that does not forward does not have a joiningLocation.
+      attach.joiningLargest =
+          newSub->joiningLocation ? newSub->joiningLocation : newSub->subscribeOk().largest;
+    }
   };
   if (sr.firstSetup) {
     XDCHECK_EQ(sr.firstSetup->upstream.info->executor, publisherExec);
@@ -2737,7 +2787,12 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     if (auto err = checkRangeNotInPast(readyFwd, subReq, subscriber.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(readyFwd, subscriber.sessionId, subReq, std::move(consumer));
+    co_return co_await attachSubscriber(
+        std::move(ready->forwarder),
+        subscriber.sessionId,
+        std::move(subReq),
+        std::move(consumer)
+    );
   }
 
   // This thread owns setup. The claim stays open until the tail, so same-thread attachers
@@ -2830,13 +2885,15 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     replayPendingFowarderEvents(localFwd.get(), attach.finalCallback, *pendingCb, forward);
   }
   // Also on the subscriber, so a post-SUBSCRIBE_OK joining fetch resolves.
-  attach.initial.applyTo(*sub);
+  if (attach.joiningLargest) {
+    sub->updateLargest(*attach.joiningLargest);
+  }
   if (auto* fwd = sub->forwarder) {
     fwd->tryProcessNewGroupRequest(subReq.params);
   }
   claim.markReady();
   if (subReq.fill) {
-    sub->requestFill(subReq.requestID, *subReq.fill, attach.fillLargest);
+    sub->requestFill(subReq.requestID, *subReq.fill, attach.joiningLargest);
   }
   co_return sub;
 }
@@ -2989,7 +3046,12 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     if (auto err = checkRangeNotInPast(*forwarder, subReq, requester.version)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
-    co_return attachSubscriber(*forwarder, requester.sessionId, subReq, std::move(consumer));
+    co_return co_await attachSubscriber(
+        std::move(forwarder),
+        requester.sessionId,
+        std::move(subReq),
+        std::move(consumer)
+    );
   }
 }
 
@@ -3046,6 +3108,10 @@ MoqxRelay::resolveJoiningFetchOnSubscriberExec(Fetch& fetch, const ParticipantIn
         "No subscription for joining fetch"
     });
   }
+  // A pending resume can raise the subscriber's joiningLocation.
+  if (auto largest = ready->forwarder->largestReady()) {
+    return std::move(*largest);
+  }
   auto res = ready->forwarder->resolveJoiningFetch(subscriber.sessionId, *joining);
   if (res.hasError()) {
     return folly::makeUnexpected(std::move(res.error()));
@@ -3081,6 +3147,10 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
       // Non-LF only (guarded above): the entry's ref is owned here.
       auto forwarder = fetchView->forwarder.getIfOwned();
       XCHECK(forwarder) << "joining fetch against a remote-owned entry";
+      // A pending resume can raise the subscriber's joiningLocation.
+      while (auto largest = forwarder->largestReady()) {
+        co_await std::move(*largest);
+      }
       auto res = forwarder->resolveJoiningFetch(subscriber.sessionId, *joining);
       if (res.hasError()) {
         co_return folly::makeUnexpected(res.error());
@@ -3302,6 +3372,13 @@ void MoqxRelay::forwardChangedImpl(
   if (!forward && upstreamView->active) {
     return;
   }
+  // An active track pulled by SUBSCRIBE is subscribed with Forward State 1 and is not
+  // paused, so its waiters do not need the reply, and its objects already reach the
+  // forwarder. The update still goes out, because a renewal after a refused subgroup
+  // clears that subgroup upstream.
+  if (forward && upstreamView->active && !upstreamView->isPublish) {
+    largest = {};
+  }
   XLOG(DBG1) << "Updating forward for " << ftn << " forward=" << forward;
 
   // A forward=0 OK's Largest Object is ignored.
@@ -3378,15 +3455,17 @@ void MoqxRelay::newGroupRequestedImpl(
 
 LargestCallback
 MoqxRelay::cacheUpstreamLargestCallback(const FullTrackName& ftn, ForwarderId source) {
-  // Runs on publisherExec before the resume's LargestPromise completes. A FETCH for the
-  // gap can only follow the subscriber's OK, so it reaches relayExec after this update.
+  // The resume's LargestPromise completes after the cache update, so anything that waits on
+  // the resume, such as a joining FETCH, finds the cache up to date.
   return [relay = weak_from_this(), relayExec = relayExec_, ftn, source = std::move(source)](
-             AbsoluteLocation value
-         ) {
-    runOnExec(relayExec, [relay, ftn, source, value] {
+             AbsoluteLocation value,
+             MoQForwarder::LargestPromise largest
+         ) mutable {
+    runOnExec(relayExec, [relay, ftn, source, value, largest = std::move(largest)]() mutable {
       if (auto strong = relay.lock()) {
         strong->cacheUpstreamLargest(ftn, source, value);
       }
+      largest.complete(value);
     });
   };
 }
