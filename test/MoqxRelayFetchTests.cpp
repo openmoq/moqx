@@ -1432,6 +1432,39 @@ TEST_P(MoqxRelayResumeTest, ResumeOkWaitsForPublisherReply) {
   driveIfMultiThread();
 }
 
+// The resume's OK completes only after the cache learns the publisher's Largest, so a
+// joining FETCH that follows it finds the cache up to date. relayExec is parked so the
+// cache update cannot run before the check.
+TEST_P(MoqxRelayResumeTest, ResumeOkWaitsForCacheLargest) {
+  if (GetParam() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF completes the resume off relayExec";
+  }
+  auto subSession = createMockSession();
+  auto handle = subscribe(subSession, createMockConsumer(), {3, 0});
+  ASSERT_NE(handle, nullptr);
+  pause(subSession, handle);
+
+  auto ok = startUpdate(subSession, handle, forwardUpdate(RequestID(3), true));
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+  auto gate = parkRelayExec();
+  upstream_->replyLargest({5, 2});
+  for (int i = 0; i < 20 && !ok.isReady(); ++i) {
+    exec_->driveSessionExecOnly();
+  }
+  EXPECT_FALSE(ok.isReady()) << "the OK completed before the cache update";
+
+  gate.release();
+  ASSERT_TRUE(driveUntil([&] { return ok.isReady(); }));
+  auto res = std::move(ok).get();
+  ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(okLargest(*res), (AbsoluteLocation{5, 2}));
+
+  handle->unsubscribe();
+  removeSession(subSession);
+  removeSession(publisherSession_);
+  driveIfMultiThread();
+}
+
 // An object that arrives before the publisher's REQUEST_UPDATE_OK is past the Largest
 // Object in it, so the downstream OK reports the object.
 TEST_P(MoqxRelayResumeTest, ObjectBeforePublisherReplyWins) {

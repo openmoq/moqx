@@ -42,10 +42,11 @@ void launchUpdate(folly::Executor* exec, folly::coro::Task<void> task) {
   folly::coro::co_withExecutor(folly::getKeepAliveToken(exec), std::move(task)).start();
 }
 
-using LargestCallback = folly::Function<void(moxygen::AbsoluteLocation)>;
+using LargestCallback =
+    folly::Function<void(moxygen::AbsoluteLocation, moxygen::MoQForwarder::LargestPromise)>;
 
 // Free coroutines, not inline lambdas — captures would dangle past suspension.
-// onLargest sees the Largest Object in the REQUEST_UPDATE_OK before largest completes.
+// onLargest receives the Largest Object in the REQUEST_UPDATE_OK and completes largest.
 folly::coro::Task<void> doSubscribeUpdate(
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
     bool forward,
@@ -65,9 +66,10 @@ folly::coro::Task<void> doSubscribeUpdate(
     if (param.key == folly::to_underlying(moxygen::TrackRequestParamKey::LARGEST_OBJECT) &&
         param.largestObject) {
       if (onLargest) {
-        onLargest(*param.largestObject);
+        onLargest(*param.largestObject, std::move(largest));
+      } else {
+        largest.complete(param.largestObject);
       }
-      largest.complete(param.largestObject);
       break;
     }
   }
@@ -3378,15 +3380,17 @@ void MoqxRelay::newGroupRequestedImpl(
 
 LargestCallback
 MoqxRelay::cacheUpstreamLargestCallback(const FullTrackName& ftn, ForwarderId source) {
-  // Runs on publisherExec before the resume's LargestPromise completes. A FETCH for the
-  // gap can only follow the subscriber's OK, so it reaches relayExec after this update.
+  // The resume's LargestPromise completes after the cache update, so anything that waits on
+  // the resume, such as a joining FETCH, finds the cache up to date.
   return [relay = weak_from_this(), relayExec = relayExec_, ftn, source = std::move(source)](
-             AbsoluteLocation value
-         ) {
-    runOnExec(relayExec, [relay, ftn, source, value] {
+             AbsoluteLocation value,
+             MoQForwarder::LargestPromise largest
+         ) mutable {
+    runOnExec(relayExec, [relay, ftn, source, value, largest = std::move(largest)]() mutable {
       if (auto strong = relay.lock()) {
         strong->cacheUpstreamLargest(ftn, source, value);
       }
+      largest.complete(value);
     });
   };
 }
