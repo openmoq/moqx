@@ -1,0 +1,365 @@
+/*
+ * Copyright (c) OpenMOQ contributors.
+ * This source code is licensed under the Apache 2.0 license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#include "MoqxRelay.h"
+#include "fabric/FabricChannelSessions.h"
+#include "fabric/FabricChannelTransport.h"
+#include "relay/Participant.h"
+#include "relay/PlainRouteCodec.h"
+
+#include <folly/coro/BlockingWait.h>
+#include <folly/coro/Task.h>
+#include <folly/io/async/EventBase.h>
+#include <folly/portability/GMock.h>
+#include <folly/portability/GTest.h>
+#include <moxygen/events/MoQFollyExecutorImpl.h>
+#include <moxygen/test/Mocks.h>
+
+#include <map>
+#include <memory>
+#include <vector>
+
+namespace openmoq::moqx {
+namespace {
+
+using ::testing::_;
+using ::testing::NiceMock;
+
+TEST(FabricChannelPreamble, RoundTrips) {
+  const FabricChannelPreamble preamble{.fromClient = true, .scope = 300, .streamId = 1u << 20};
+  auto bytes = preamble.encode();
+  bytes.push_back(0xaa);
+  const auto decoded = decodeChannelPreamble(bytes.data(), bytes.size());
+  ASSERT_EQ(decoded.status, DecodedChannelPreamble::Status::Ok);
+  EXPECT_TRUE(decoded.preamble.fromClient);
+  EXPECT_EQ(decoded.preamble.scope, 300);
+  EXPECT_EQ(decoded.preamble.streamId, 1u << 20);
+  EXPECT_EQ(decoded.length, bytes.size() - 1);
+}
+
+TEST(FabricChannelPreamble, WaitsForTheWholePreamble) {
+  const auto bytes = FabricChannelPreamble{.scope = 1u << 16, .streamId = 3}.encode();
+  for (size_t size = 0; size < bytes.size(); ++size) {
+    EXPECT_EQ(
+        decodeChannelPreamble(bytes.data(), size).status,
+        DecodedChannelPreamble::Status::NeedMore
+    );
+  }
+  EXPECT_EQ(
+      decodeChannelPreamble(bytes.data(), bytes.size()).status,
+      DecodedChannelPreamble::Status::Ok
+  );
+}
+
+TEST(FabricChannelPreamble, RejectsUnknownVersionAndFlags) {
+  auto bytes = FabricChannelPreamble{}.encode();
+  bytes[0] = FabricChannelPreamble::kVersion + 1;
+  EXPECT_EQ(decodeChannelPreamble(bytes.data(), 1).status, DecodedChannelPreamble::Status::Invalid);
+  bytes = FabricChannelPreamble{}.encode();
+  bytes[1] = 0x80;
+  EXPECT_EQ(
+      decodeChannelPreamble(bytes.data(), bytes.size()).status,
+      DecodedChannelPreamble::Status::Invalid
+  );
+}
+
+// Node channels between nodes on one EventBase. Each callback is queued, as moq-fabric's are.
+class LoopbackFabric {
+public:
+  explicit LoopbackFabric(folly::EventBase& evb) : evb_(evb) {}
+
+  class Node : public FabricChannelIo {
+  public:
+    Node(LoopbackFabric& fabric, uint64_t id) : fabric_(fabric), id_(id) {}
+
+    uint64_t openChannel(uint64_t node, moq::fabric::DataType type, uint8_t /*priority*/) override {
+      const auto handle = ++nextHandle_;
+      const auto channelId = ++fabric_.nextChannelId_;
+      fabric_.channels_[channelId] = Channel{id_, handle, node, true};
+      handles_[handle] = channelId;
+      opened.push_back(type);
+      return handle;
+    }
+    void sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) override {
+      const auto channelId = handles_.at(handle);
+      fabric_.evb_.runInEventBaseThread([&fabric = fabric_, channelId, bytes = std::move(bytes)] {
+        auto it = fabric.channels_.find(channelId);
+        if (it == fabric.channels_.end()) {
+          return;
+        }
+        auto& channel = it->second;
+        fabric.node(channel.to)
+            .sessions
+            ->onChannelData(channel.from, channelId, std::exchange(channel.isNew, false), bytes);
+      });
+    }
+    void closeChannel(uint64_t handle, bool reset) override {
+      const auto channelId = handles_.at(handle);
+      handles_.erase(handle);
+      fabric_.evb_.runInEventBaseThread([&fabric = fabric_, channelId, reset] {
+        auto it = fabric.channels_.find(channelId);
+        if (it == fabric.channels_.end()) {
+          return;
+        }
+        const auto to = it->second.to;
+        fabric.channels_.erase(it);
+        fabric.node(to).sessions->onInboundClosed(channelId, reset);
+      });
+    }
+    void stopInboundChannel(uint64_t channelId) override {
+      fabric_.evb_.runInEventBaseThread([&fabric = fabric_, channelId, stopper = id_] {
+        auto it = fabric.channels_.find(channelId);
+        if (it == fabric.channels_.end()) {
+          return;
+        }
+        const auto channel = it->second;
+        fabric.channels_.erase(it);
+        fabric.node(channel.from).sessions->onOutboundClosed(stopper, channel.handle);
+      });
+    }
+
+    std::shared_ptr<FabricChannelSessions> sessions;
+    std::vector<moq::fabric::DataType> opened;
+
+  private:
+    LoopbackFabric& fabric_;
+    uint64_t id_;
+    uint64_t nextHandle_{0};
+    std::map<uint64_t, uint64_t> handles_;
+  };
+
+  std::shared_ptr<Node> addNode(uint64_t id) {
+    auto node = std::make_shared<Node>(*this, id);
+    nodes_[id] = node;
+    return node;
+  }
+  Node& node(uint64_t id) { return *nodes_.at(id); }
+  size_t openChannels() const { return channels_.size(); }
+
+private:
+  struct Channel {
+    uint64_t from{0};
+    uint64_t handle{0};
+    uint64_t to{0};
+    bool isNew{true};
+  };
+  folly::EventBase& evb_;
+  uint64_t nextChannelId_{0};
+  std::map<uint64_t, Channel> channels_;
+  std::map<uint64_t, std::shared_ptr<Node>> nodes_;
+};
+
+// Answers each FETCH with three objects in group 0.
+class ThreeObjectPublisher : public moxygen::Publisher {
+public:
+  folly::coro::Task<FetchResult>
+  fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
+    ++fetches;
+    for (uint64_t id = 0; id < 3; ++id) {
+      consumer->object(0, 0, id, folly::IOBuf::copyBuffer("object"));
+    }
+    consumer->endOfFetch();
+    co_return std::make_shared<NiceMock<moxygen::MockFetchHandle>>(moxygen::FetchOk{
+        fetch.requestID,
+        moxygen::GroupOrder::OldestFirst,
+        0,
+        moxygen::AbsoluteLocation{0, 3},
+        {}
+    });
+  }
+
+  int fetches{0};
+};
+
+class FabricChannelSessionsTest : public ::testing::Test {
+protected:
+  static constexpr uint64_t kClientNode = 1;
+  static constexpr uint64_t kServerNode = 2;
+  static constexpr uint64_t kScope = 7;
+
+  void SetUp() override {
+    exec_ = std::make_shared<moxygen::MoQFollyExecutorImpl>(&evb_);
+    relay_ = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "fabric-channel", nullptr);
+    client_ = fabric_.addNode(kClientNode);
+    server_ = fabric_.addNode(kServerNode);
+    client_->sessions = std::make_shared<FabricChannelSessions>(client_, exec_, nullptr);
+    server_->sessions =
+        std::make_shared<FabricChannelSessions>(server_, exec_, [this](uint64_t scope) {
+          return scope == kScope ? relay_ : nullptr;
+        });
+  }
+
+  void TearDown() override {
+    client_->sessions->closeAll();
+    server_->sessions->closeAll();
+    drain();
+  }
+
+  template <typename T> T run(folly::coro::Task<T> task) {
+    auto future = folly::coro::co_withExecutor(exec_.get(), std::move(task)).start();
+    for (int i = 0; i < 10000 && !future.isReady(); ++i) {
+      evb_.loopOnce(EVLOOP_NONBLOCK);
+    }
+    EXPECT_TRUE(future.isReady());
+    return std::move(future).get();
+  }
+
+  void drain() {
+    for (int i = 0; i < 100; ++i) {
+      evb_.loopOnce(EVLOOP_NONBLOCK);
+    }
+  }
+
+  // Publishes the namespace of kTrack into the serving node's relay.
+  void publishOnServer(std::shared_ptr<moxygen::Publisher> publisher) {
+    auto info = std::make_shared<ParticipantInfo>();
+    info->sessionId = makeSessionId();
+    info->version = kFabricChannelVersion;
+    info->executor = exec_.get();
+    info->address = "test-publisher";
+    info->routing = plainRouting({});
+    publishHandles_.push_back(run(
+        [&]() -> folly::coro::Task<std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle>> {
+          ParticipantScope scope(Participant(info, std::move(publisher), nullptr));
+          moxygen::PublishNamespace pub;
+          pub.requestID = moxygen::RequestID(1);
+          pub.trackNamespace = kTrack.trackNamespace;
+          auto result =
+              co_await relay_->createSubscriberFilter()->publishNamespace(std::move(pub), nullptr);
+          EXPECT_TRUE(result.hasValue());
+          co_return result.hasValue() ? result.value() : nullptr;
+        }()
+    ));
+  }
+
+  folly::coro::Task<moxygen::Publisher::FetchResult>
+  fetchFromServer(std::shared_ptr<moxygen::FetchConsumer> consumer) {
+    auto session = co_await client_->sessions->clientSession(kServerNode, kScope);
+    co_return co_await session->fetch(
+        moxygen::Fetch(
+            moxygen::RequestID(0),
+            kTrack,
+            moxygen::AbsoluteLocation{0, 0},
+            moxygen::AbsoluteLocation{1, 0}
+        ),
+        std::move(consumer)
+    );
+  }
+
+  std::shared_ptr<NiceMock<moxygen::MockFetchConsumer>>
+  countingConsumer(int& objects, bool& ended) {
+    auto consumer = std::make_shared<NiceMock<moxygen::MockFetchConsumer>>();
+    // A FIN read with the last object ends the FETCH through finFetch instead of endOfFetch.
+    ON_CALL(*consumer, object(_, _, _, _, _, _, _))
+        .WillByDefault(
+            [&objects, &ended](
+                uint64_t,
+                uint64_t,
+                uint64_t,
+                moxygen::Payload,
+                moxygen::Extensions,
+                bool finFetch,
+                bool
+            ) -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
+              ++objects;
+              ended = ended || finFetch;
+              return folly::unit;
+            }
+        );
+    ON_CALL(*consumer, endOfFetch())
+        .WillByDefault([&ended]() -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
+          ended = true;
+          return folly::unit;
+        });
+    return consumer;
+  }
+
+  const moxygen::FullTrackName kTrack{moxygen::TrackNamespace({"fabric", "channel"}), "track"};
+  folly::EventBase evb_;
+  std::shared_ptr<moxygen::MoQFollyExecutorImpl> exec_;
+  std::shared_ptr<MoqxRelay> relay_;
+  LoopbackFabric fabric_{evb_};
+  std::shared_ptr<LoopbackFabric::Node> client_;
+  std::shared_ptr<LoopbackFabric::Node> server_;
+  std::vector<std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle>> publishHandles_;
+};
+
+// Two FETCHes share the client's control channel. The serving relay answers each as it would
+// any client session, opening its control channel back once and one channel per response.
+TEST_F(FabricChannelSessionsTest, FetchesShareTheControlChannel) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+
+  int objects1 = 0;
+  int objects2 = 0;
+  bool ended1 = false;
+  bool ended2 = false;
+  auto first = run(fetchFromServer(countingConsumer(objects1, ended1)));
+  ASSERT_TRUE(first.hasValue()) << first.error().reasonPhrase;
+  auto second = run(fetchFromServer(countingConsumer(objects2, ended2)));
+  ASSERT_TRUE(second.hasValue()) << second.error().reasonPhrase;
+  drain();
+
+  EXPECT_EQ(publisher->fetches, 2);
+  EXPECT_EQ(objects1, 3);
+  EXPECT_EQ(objects2, 3);
+  EXPECT_TRUE(ended1);
+  EXPECT_TRUE(ended2);
+  EXPECT_EQ(client_->sessions->sessionCount(), 1);
+  EXPECT_EQ(server_->sessions->sessionCount(), 1);
+  EXPECT_EQ(
+      client_->opened,
+      std::vector<moq::fabric::DataType>{moq::fabric::DataType::kControlSignaling}
+  );
+  EXPECT_EQ(
+      server_->opened,
+      (std::vector<moq::fabric::DataType>{
+          moq::fabric::DataType::kControlSignaling,
+          moq::fabric::DataType::kFetchNewStream,
+          moq::fabric::DataType::kFetchNewStream
+      })
+  );
+}
+
+TEST_F(FabricChannelSessionsTest, FetchOfAnUnknownTrackGetsTheRelaysError) {
+  int objects = 0;
+  bool ended = false;
+  auto result = run(fetchFromServer(countingConsumer(objects, ended)));
+  ASSERT_FALSE(result.hasValue());
+  EXPECT_EQ(objects, 0);
+  EXPECT_EQ(server_->sessions->sessionCount(), 1);
+}
+
+TEST_F(FabricChannelSessionsTest, ScopeWithoutServiceRefusesTheSession) {
+  auto session = run(folly::coro::co_invoke([&]() -> folly::coro::Task<bool> {
+    auto attempt =
+        co_await folly::coro::co_awaitTry(client_->sessions->clientSession(kServerNode, kScope + 1)
+        );
+    co_return attempt.hasValue();
+  }));
+  EXPECT_FALSE(session);
+  drain();
+  EXPECT_EQ(server_->sessions->sessionCount(), 0);
+  EXPECT_EQ(client_->sessions->sessionCount(), 0);
+}
+
+TEST_F(FabricChannelSessionsTest, ClosingTheSessionsReleasesEveryChannel) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+  int objects = 0;
+  bool ended = false;
+  ASSERT_TRUE(run(fetchFromServer(countingConsumer(objects, ended))).hasValue());
+  drain();
+
+  client_->sessions->closeAll();
+  drain();
+  EXPECT_EQ(client_->sessions->sessionCount(), 0);
+  EXPECT_EQ(server_->sessions->sessionCount(), 0);
+  EXPECT_EQ(fabric_.openChannels(), 0);
+}
+
+} // namespace
+} // namespace openmoq::moqx

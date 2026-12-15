@@ -487,6 +487,26 @@ void FabricCore::armOnWorker() {
     return;
   }
   armed_ = true;
+  if (!channels_) {
+    if (auto exec = std::dynamic_pointer_cast<moxygen::MoQExecutor>(worker_)) {
+      channels_ = std::make_shared<FabricChannelSessions>(
+          weak_from_this(),
+          std::move(exec),
+          [weak = weak_from_this()](uint64_t scope) -> std::shared_ptr<MoqxRelay> {
+            auto core = weak.lock();
+            if (!core) {
+              return nullptr;
+            }
+            for (const auto& participant : core->participants_) {
+              if (participant->scope().value == scope) {
+                return participant->relay();
+              }
+            }
+            return nullptr;
+          }
+      );
+    }
+  }
   for (const auto& pending : pendingRelays_) {
     if (auto relay = pending.relay.lock()) {
       participants_.push_back(makeParticipant(relay, pending.scope));
@@ -532,6 +552,9 @@ void FabricCore::detachOnWorker(const MoqxRelay* relay) {
   });
   if (gone) {
     gone->detach();
+    if (channels_) {
+      channels_->closeScope(gone->scope().value);
+    }
   }
   if (participants_.empty() && armed_) {
     resetPeerState();
@@ -559,6 +582,9 @@ void FabricCore::disarm() {
 
 void FabricCore::resetPeerState() {
   armed_ = false;
+  if (channels_) {
+    channels_->closeAll();
+  }
   writers_.clear();
   readers_.clear();
   peerSubs_.clear();
@@ -1193,6 +1219,148 @@ void FabricCore::handlePeerStreamClosed(
   });
 }
 
+folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
+    Scope scope,
+    moxygen::Fetch fetch,
+    std::shared_ptr<moxygen::FetchConsumer> consumer
+) {
+  auto self = shared_from_this();
+  auto refuse = [&](moxygen::FetchErrorCode code, std::string reason) {
+    return folly::makeUnexpected(moxygen::FetchError{fetch.requestID, code, std::move(reason)});
+  };
+  auto channels = channels_;
+  if (!channels) {
+    co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
+  }
+  auto name = fabricName(scope, fetch.fullTrackName);
+  if (!name) {
+    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "track name exceeds peering limits");
+  }
+  auto nodes = co_await runAsync<std::vector<uint64_t>>([name = std::move(*name)](
+                                                            moq::fabric::PeerManager& manager
+                                                        ) { return manager.OriginNodes(name); });
+  if (!nodes || nodes->empty()) {
+    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
+  }
+  const auto node = nodes->front();
+  auto session = co_await folly::coro::co_awaitTry(channels->clientSession(node, scope.value));
+  if (session.hasException()) {
+    XLOG(DBG1) << "moq-fabric FETCH has no session to node " << node << ": "
+               << session.exception().what();
+    co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "no moq-fabric session to its node");
+  }
+  co_return co_await (*session)->fetch(std::move(fetch), std::move(consumer));
+}
+
+uint64_t FabricCore::openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) {
+  const auto handle = ++nextChannelHandle_;
+  const bool queued = post([this, handle, node, type, priority](moq::fabric::PeerManager& manager) {
+    // No TTL: a stalled channel ends its MoQT session's stream, not a single send.
+    const auto result = manager.CreateNodeChannel(node, type, priority, 0);
+    if (result.status != moq::fabric::NodeChannelStatus::kOk) {
+      XLOG(DBG1) << "moq-fabric could not open a channel to node " << node;
+      outboundGone(node, handle);
+      return;
+    }
+    outboundChannels_.emplace(handle, OutboundChannel{result.channel_id, node});
+    channelHandles_.emplace(result.channel_id, handle);
+  });
+  if (!queued) {
+    // The caller records the handle when this returns, so it learns of the failure later.
+    onWorker(controlExecutor(), [node, handle](FabricCore& core) {
+      if (core.channels_) {
+        core.channels_->onOutboundClosed(node, handle);
+      }
+    });
+  }
+  return handle;
+}
+
+void FabricCore::outboundGone(uint64_t node, uint64_t handle) {
+  onWorker(controlExecutor(), [node, handle](FabricCore& core) {
+    if (core.channels_) {
+      core.channels_->onOutboundClosed(node, handle);
+    }
+  });
+}
+
+void FabricCore::sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) {
+  post([this, handle, bytes = std::move(bytes)](moq::fabric::PeerManager& manager) {
+    auto it = outboundChannels_.find(handle);
+    if (it == outboundChannels_.end()) {
+      return;
+    }
+    if (manager.SendToNodeChannel(it->second.id, bytes) != moq::fabric::NodeChannelStatus::kOk) {
+      const auto node = it->second.node;
+      channelHandles_.erase(it->second.id);
+      outboundChannels_.erase(it);
+      outboundGone(node, handle);
+    }
+  });
+}
+
+void FabricCore::closeChannel(uint64_t handle, bool reset) {
+  post([this, handle, reset](moq::fabric::PeerManager& manager) {
+    auto it = outboundChannels_.find(handle);
+    if (it == outboundChannels_.end()) {
+      return;
+    }
+    manager.CloseNodeChannel(it->second.id, reset);
+    channelHandles_.erase(it->second.id);
+    outboundChannels_.erase(it);
+  });
+}
+
+void FabricCore::stopInboundChannel(uint64_t channelId) {
+  post([channelId](moq::fabric::PeerManager& manager) { manager.CloseNodeChannel(channelId); });
+}
+
+void FabricCore::OnPeerChannelData(
+    std::uint64_t sourceNodeId,
+    std::uint64_t channelId,
+    moq::fabric::DataType type,
+    bool isNewChannel,
+    std::shared_ptr<const std::vector<uint8_t>> data
+) {
+  if (type != moq::fabric::DataType::kControlSignaling &&
+      type != moq::fabric::DataType::kFetchNewStream) {
+    if (isNewChannel) {
+      XLOG(DBG1) << "moq-fabric stopped a channel of an unused type from node " << sourceNodeId;
+      stopInboundChannel(channelId);
+    }
+    return;
+  }
+  onWorker(
+      controlExecutor(),
+      [sourceNodeId, channelId, isNewChannel, data = std::move(data)](FabricCore& core) mutable {
+        if (core.channels_) {
+          core.channels_->onChannelData(sourceNodeId, channelId, isNewChannel, std::move(data));
+        } else if (isNewChannel) {
+          core.stopInboundChannel(channelId);
+        }
+      }
+  );
+}
+
+void FabricCore::OnPeerChannelClosed(std::uint64_t nodeId, std::uint64_t channelId, bool reset) {
+  // Through callExec_, which knows the outbound ids. An inbound close reaches the worker
+  // after the channel's data, which went there directly.
+  post([this, nodeId, channelId, reset](moq::fabric::PeerManager&) {
+    if (auto h = channelHandles_.find(channelId); h != channelHandles_.end()) {
+      const auto handle = h->second;
+      channelHandles_.erase(h);
+      outboundChannels_.erase(handle);
+      outboundGone(nodeId, handle);
+      return;
+    }
+    onWorker(controlExecutor(), [channelId, reset](FabricCore& core) {
+      if (core.channels_) {
+        core.channels_->onInboundClosed(channelId, reset);
+      }
+    });
+  });
+}
+
 void FabricCore::dispatch(Scope scope, folly::FunctionRef<void(FabricParticipant&)> fn) {
   if (!armed_) {
     return;
@@ -1230,7 +1398,13 @@ folly::coro::Task<void> FabricBackend::waitForPeers(folly::Function<bool()> /*ro
 }
 
 ParticipantRouting FabricBackend::routingFor(const ParticipantInfo& info) const {
-  return plainRouting(info.routing);
+  auto routing = plainRouting(info.routing);
+  if (info.listener == kFabricChannelListener) {
+    // A peer node's request is served from this node and never sent back out to the peers.
+    routing.fromPeering = true;
+    routing.exclusion = RouteExclusion{.session = core_->sessionId(), .hop = 0};
+  }
+  return routing;
 }
 
 folly::coro::Task<void> FabricBackend::visitPeers(PeerVisitor& visitor) const {

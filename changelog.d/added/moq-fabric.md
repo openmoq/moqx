@@ -1,1 +1,1 @@
-- moqx can peer over [moq-fabric](https://github.com/Quicr/moq-fabric) instead of MoQ Cluster when the top-level [`fabric`](/docs/moq-fabric.md) block is set.
+- moqx can peer over [moq-fabric](https://github.com/Quicr/moq-fabric) instead of MoQ Cluster when the top-level [`fabric`](/docs/moq-fabric.md) block is set. A standalone `FETCH` for a peer's track is sent to its origin node over [node channels](/docs/moq-fabric.md#fetch).
