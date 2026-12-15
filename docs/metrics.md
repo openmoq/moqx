@@ -172,7 +172,7 @@ Counters with per-code breakdowns:
 | `moqx_quicPacketsSent_total` | UDP packets sent |
 | `moqx_quicPacketsDropped_total` | UDP packets dropped |
 | `moqx_quicPacketLoss_total` | Packet loss events detected |
-| `moqx_quicPacketRetransmissions_total` | Packets retransmitted |
+| `moqx_quicPacketRetransmissions_total` | STREAM and CRYPTO frames retransmitted (mvfst). A lost packet can count more than once. Packets lost to a retransmission timeout (picoquic) |
 | `moqx_quicConnectionsCreated_total` | QUIC connections created |
 | `moqx_quicConnectionsClosed_total` | QUIC connections closed |
 | `moqx_quicStreamsCreated_total` | QUIC streams created |
