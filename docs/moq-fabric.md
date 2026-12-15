@@ -227,9 +227,12 @@ node. A `FETCH` that a node answered is not sent to another.
   not reply within 5000ms", or goes to the next origin node if nothing came
   back from that node yet. The objects that follow `FETCH_OK` have no time
   limit.
-- A response channel cannot pause, so when the consumer on the requesting node
-  reports that it is blocked, the `FETCH` is reset: the consumer is reset, the
-  response channel is stopped and the serving node cancels the `FETCH`.
+- When the consumer on the requesting node reports that it is blocked, the
+  requesting node holds the rest of the response, in order, and delivers it once
+  the consumer is ready. A response channel cannot pause, so this is where
+  backpressure ends: when more than 1MiB of one `FETCH`'s response is held, the
+  `FETCH` is reset. The consumer is reset, the response channel is stopped and
+  the serving node cancels the `FETCH`.
 
 A node opens its control channels in the newest MoQT draft moqx supports (the
 drafts are listed under [`moqt_versions`](config.md#listeners)), whatever its

@@ -13,6 +13,7 @@
 #include <folly/coro/Baton.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Task.h>
+#include <folly/futures/Promise.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
@@ -346,6 +347,82 @@ public:
   int cancels{0};
 };
 
+// Answers each FETCH with count objects of size bytes in group 0 and keeps the response open
+// until cancelled.
+class ManyObjectPublisher : public moxygen::Publisher {
+public:
+  ManyObjectPublisher(uint64_t count, size_t size) : count_(count), size_(size) {}
+
+  folly::coro::Task<FetchResult>
+  fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
+    for (uint64_t id = 0; id < count_; ++id) {
+      consumer->object(0, 0, id, folly::IOBuf::copyBuffer(std::string(size_, 'x')));
+    }
+    consumer_ = std::move(consumer);
+    auto handle = std::make_shared<NiceMock<moxygen::MockFetchHandle>>(fetchOk(fetch.requestID));
+    ON_CALL(*handle, fetchCancel(_)).WillByDefault([this](moxygen::ResetStreamErrorCode) {
+      ++cancels;
+    });
+    co_return handle;
+  }
+
+  std::shared_ptr<moxygen::FetchConsumer> consumer_;
+  int cancels{0};
+
+private:
+  const uint64_t count_;
+  const size_t size_;
+};
+
+// A requesting consumer that reports BLOCKED on its first object, or on every object, and is
+// ready once the test sets ready.
+struct BlockingConsumer {
+  explicit BlockingConsumer(bool blockAlways)
+      : mock(std::make_shared<NiceMock<moxygen::MockFetchConsumer>>()) {
+    ON_CALL(*mock, object(_, _, _, _, _, _, _))
+        .WillByDefault(
+            [this, blockAlways](
+                uint64_t,
+                uint64_t,
+                uint64_t objectID,
+                moxygen::Payload,
+                moxygen::Extensions,
+                bool finFetch,
+                bool
+            ) -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
+              ids.push_back(objectID);
+              ended = ended || finFetch;
+              if (blockAlways || ids.size() == 1) {
+                return folly::makeUnexpected(
+                    moxygen::MoQPublishError(moxygen::MoQPublishError::BLOCKED, "slow")
+                );
+              }
+              return folly::unit;
+            }
+        );
+    ON_CALL(*mock, endOfFetch())
+        .WillByDefault([this]() -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
+          ended = true;
+          return folly::unit;
+        });
+    ON_CALL(*mock, reset(_)).WillByDefault([this](moxygen::ResetStreamErrorCode) { reset = true; });
+    ON_CALL(*mock, awaitReadyToConsume())
+        .WillByDefault(
+            [this]() -> folly::Expected<folly::SemiFuture<uint64_t>, moxygen::MoQPublishError> {
+              ++awaits;
+              return ready.getSemiFuture();
+            }
+        );
+  }
+
+  std::shared_ptr<NiceMock<moxygen::MockFetchConsumer>> mock;
+  folly::Promise<uint64_t> ready;
+  std::vector<uint64_t> ids;
+  bool ended{false};
+  bool reset{false};
+  int awaits{0};
+};
+
 // Answers each FETCH only once released.
 class SlowPublisher : public moxygen::Publisher {
 public:
@@ -430,12 +507,16 @@ protected:
   }
 
   void useReplyTimeout(std::chrono::milliseconds timeout) {
+    useLimits(timeout, kFabricMaxHeldBytes);
+  }
+  void useLimits(std::chrono::milliseconds timeout, size_t maxHeldBytes) {
     client_->requests = std::make_shared<FabricRequests>(
         client_,
         std::weak_ptr<FabricRequestServer>(),
         exec_,
         GetParam(),
-        timeout
+        timeout,
+        maxHeldBytes
     );
   }
 
@@ -827,45 +908,97 @@ TEST_P(FabricRequestsTest, ReplyTimeoutAfterAnEarlierReplyFails) {
   EXPECT_EQ(fabric_.openChannels(), 2);
 }
 
-// A requesting consumer that reports BLOCKED cannot pause the channel, so the FETCH is reset:
-// the consumer, the response channel, and the serving node's FETCH.
-TEST_P(FabricRequestsTest, BlockedConsumerResetsTheFetch) {
-  auto publisher = std::make_shared<PacedPublisher>(exec_.get());
+// A requesting consumer that reports BLOCKED took the call and waits: the objects after it
+// are held, and delivered in order with the end of the FETCH once the consumer is ready.
+TEST_P(FabricRequestsTest, BlockedConsumerGetsEveryObjectInOrderOnceReady) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
   publishOnServer(publisher);
-  int objects = 0;
-  bool reset = false;
-  auto consumer = std::make_shared<NiceMock<moxygen::MockFetchConsumer>>();
-  ON_CALL(*consumer, object(_, _, _, _, _, _, _))
-      .WillByDefault(
-          [&objects](
-              uint64_t,
-              uint64_t,
-              uint64_t,
-              moxygen::Payload,
-              moxygen::Extensions,
-              bool,
-              bool
-          ) -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
-            ++objects;
-            return folly::makeUnexpected(
-                moxygen::MoQPublishError(moxygen::MoQPublishError::BLOCKED, "slow")
-            );
-          }
-      );
-  ON_CALL(*consumer, reset(_)).WillByDefault([&reset](moxygen::ResetStreamErrorCode) {
-    reset = true;
-  });
-  EXPECT_CALL(*consumer, endOfFetch()).Times(0);
+  BlockingConsumer consumer(/*blockAlways=*/false);
 
-  auto result = run(fetchFromServer(consumer));
+  auto result = run(fetchFromServer(consumer.mock));
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->hasValue()) << result->error().reasonPhrase;
+  drain();
+  EXPECT_EQ(consumer.ids, std::vector<uint64_t>{0});
+  EXPECT_FALSE(consumer.ended);
+  EXPECT_EQ(consumer.awaits, 1);
+  EXPECT_EQ(client_->requests->pendingCount(), 1);
+
+  consumer.ready.setValue(0);
+  drain();
+  EXPECT_EQ(consumer.ids, (std::vector<uint64_t>{0, 1, 2}));
+  EXPECT_TRUE(consumer.ended);
+  EXPECT_FALSE(consumer.reset);
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  EXPECT_EQ(fabric_.openChannels(), 2);
+}
+
+// A consumer that stays blocked while more than the cap arrives gets the FETCH reset, and the
+// serving node cancels it.
+TEST_P(FabricRequestsTest, ConsumerBlockedPastTheCapResetsTheFetch) {
+  useLimits(kFabricReplyTimeout, 256);
+  auto publisher = std::make_shared<ManyObjectPublisher>(20, 100);
+  publishOnServer(publisher);
+  BlockingConsumer consumer(/*blockAlways=*/true);
+
+  auto result = run(fetchFromServer(consumer.mock));
   ASSERT_TRUE(result.has_value());
   drain();
-  EXPECT_EQ(objects, 1);
-  EXPECT_TRUE(reset);
+  EXPECT_EQ(consumer.ids, std::vector<uint64_t>{0});
+  EXPECT_TRUE(consumer.reset);
+  EXPECT_FALSE(consumer.ended);
+  EXPECT_EQ(publisher->cancels, 1);
   EXPECT_EQ(client_->requests->pendingCount(), 0);
   EXPECT_EQ(server_->requests->servingCount(), 0);
-  // Only the control channels are left.
   EXPECT_EQ(fabric_.openChannels(), 2);
+}
+
+// Cancelling a FETCH whose objects are held releases them and cancels at the serving node.
+TEST_P(FabricRequestsTest, CancelWhileBlockedCleansUp) {
+  auto publisher = std::make_shared<ManyObjectPublisher>(3, 100);
+  publishOnServer(publisher);
+  BlockingConsumer consumer(/*blockAlways=*/true);
+
+  auto result = run(fetchFromServer(consumer.mock));
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->hasValue()) << result->error().reasonPhrase;
+  drain();
+  EXPECT_EQ(client_->requests->pendingCount(), 1);
+  result->value()->fetchCancel(moxygen::ResetStreamErrorCode::CANCELLED);
+  drain();
+  EXPECT_EQ(publisher->cancels, 1);
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  EXPECT_EQ(server_->requests->servingCount(), 0);
+  EXPECT_EQ(fabric_.openChannels(), 2);
+
+  // The consumer's late readiness finds nothing to resume.
+  consumer.ready.setValue(0);
+  drain();
+  EXPECT_EQ(consumer.ids, std::vector<uint64_t>{0});
+}
+
+// Losing the channels while objects are held resets the consumer and releases them.
+TEST_P(FabricRequestsTest, ChannelLossWhileBlockedResetsTheConsumer) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+  BlockingConsumer consumer(/*blockAlways=*/true);
+
+  auto result = run(fetchFromServer(consumer.mock));
+  ASSERT_TRUE(result.has_value());
+  ASSERT_TRUE(result->hasValue()) << result->error().reasonPhrase;
+  drain();
+  // The response ended on the channel, but the consumer has not taken it.
+  EXPECT_EQ(client_->requests->pendingCount(), 1);
+
+  fabric_.loseEveryChannel();
+  drain();
+  EXPECT_TRUE(consumer.reset);
+  EXPECT_FALSE(consumer.ended);
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  EXPECT_EQ(client_->requests->peerCount(), 0);
+  consumer.ready.setValue(0);
+  drain();
+  EXPECT_EQ(consumer.ids, std::vector<uint64_t>{0});
 }
 
 // The serving relay does not send a peer node's FETCH back out to the fabric, even with a
