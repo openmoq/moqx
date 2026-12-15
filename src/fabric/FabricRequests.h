@@ -71,6 +71,10 @@ inline constexpr uint64_t kFabricRequestVersion = std::ranges::max(moxygen::kSup
 // How long a request waits for its reply. A FETCH's objects after FETCH_OK are not bounded.
 inline constexpr std::chrono::milliseconds kFabricReplyTimeout{5000};
 
+// The bytes of a FETCH response held for a requesting consumer that reported BLOCKED. Past
+// this the FETCH is reset: a node channel cannot pause, so backpressure ends here.
+inline constexpr size_t kFabricMaxHeldBytes = 1u << 20;
+
 // The first bytes of every channel FabricRequests opens.
 struct FabricChannelPreamble {
   static constexpr uint8_t kVersion = 1;
@@ -150,7 +154,8 @@ public:
       std::weak_ptr<FabricRequestServer> server,
       std::shared_ptr<folly::Executor> exec,
       uint64_t requestVersion = kFabricRequestVersion,
-      std::chrono::milliseconds replyTimeout = kFabricReplyTimeout
+      std::chrono::milliseconds replyTimeout = kFabricReplyTimeout,
+      size_t maxHeldBytes = kFabricMaxHeldBytes
   );
   ~FabricRequests();
 
@@ -207,6 +212,14 @@ private:
       }
     };
   };
+  // What a FETCH response read did.
+  enum class Ingest {
+    kOk,
+    // The consumer reported BLOCKED: it took the last call and waits to be ready.
+    kBlocked,
+    // The response is malformed, or the consumer refused it.
+    kFailed,
+  };
   // How a request ended without a reply.
   struct Unanswered {
     bool tryAnotherNode{false};
@@ -226,6 +239,8 @@ private:
     std::unique_ptr<ResponseReader> response;
     std::optional<uint64_t> responseChannel;
     bool responseDone{false};
+    // Waiting for the consumer's awaitReadyToConsume().
+    bool awaitingReady{false};
   };
   // A peer's FETCH this node answers.
   struct Serving {
@@ -310,6 +325,17 @@ private:
   void cancelRequest(const PeerKey& key, uint64_t transaction);
   void onResponseData(const PeerKey& key, uint64_t transaction, const uint8_t* data, size_t size);
   void onResponseClosed(const PeerKey& key, uint64_t transaction, bool reset);
+  void afterIngest(const PeerKey& key, uint64_t transaction, Ingest ingested);
+  void awaitConsumer(const PeerKey& key, uint64_t transaction, Pending& pending);
+  void onConsumerReady(const PeerKey& key, uint64_t transaction, bool failed);
+  // Ends the FETCH: resets the consumer if reset is set, fails a request still waiting for its
+  // reply, stops the response channel, and cancels at the serving node.
+  void failResponse(
+      const PeerKey& key,
+      uint64_t transaction,
+      std::string reason,
+      std::optional<moxygen::ResetStreamErrorCode> reset
+  );
 
   // Serving side.
   void serveFetch(const PeerKey& key, uint64_t transaction, moxygen::Fetch fetch);
@@ -335,6 +361,7 @@ private:
   std::shared_ptr<folly::Executor> exec_;
   const uint64_t requestVersion_;
   const std::chrono::milliseconds replyTimeout_;
+  const size_t maxHeldBytes_;
   folly::F14NodeMap<PeerKey, Peer, PeerKey::Hash> peers_;
   // Inbound channels by moq-fabric id, once their preamble is read.
   folly::F14FastMap<uint64_t, Route> routes_;

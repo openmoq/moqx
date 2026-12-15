@@ -251,17 +251,33 @@ public:
     codec_.setFetchGroupOrder(groupOrder);
   }
 
-  // False when the response cannot continue: it is malformed, or the consumer refused it.
-  bool ingest(std::unique_ptr<folly::IOBuf> data, bool eom) {
-    if (!failed_) {
-      codec_.onIngress(std::move(data), eom);
+  using Ingest = FabricRequests::Ingest;
+
+  // Bytes that arrive while the consumer is blocked are held, in order, until resume().
+  Ingest ingest(std::unique_ptr<folly::IOBuf> data, bool eom) {
+    if (failed_) {
+      return Ingest::kFailed;
     }
-    return !failed_;
+    if (blocked_) {
+      held_.append(std::move(data));
+      fin_ = fin_ || eom;
+      return Ingest::kBlocked;
+    }
+    return parse(std::move(data), eom);
+  }
+  // The consumer is ready again: parses what the codec and this reader held.
+  Ingest resume() {
+    blocked_ = false;
+    auto held = held_.move();
+    if (!held) {
+      held = folly::IOBuf::create(0);
+    }
+    return parse(std::move(held), fin_);
   }
   bool finished() const { return finished_; }
   bool malformed() const { return malformed_; }
-  // The consumer reported BLOCKED, which a node channel cannot honor.
   bool blocked() const { return blocked_; }
+  size_t heldBytes() const { return held_.chainLength(); }
 
   ParseResult onFetchHeader(moxygen::RequestID requestID) override {
     return requestID.value == transaction_ ? ParseResult::CONTINUE : fail(true);
@@ -318,6 +334,8 @@ public:
     case moxygen::ObjectStatus::END_OF_GROUP:
       return result(consumer_->endOfGroup(group, subgroup, objectID));
     case moxygen::ObjectStatus::END_OF_TRACK:
+      // Implies the end of the FETCH.
+      finished_ = true;
       return result(consumer_->endOfTrackAndGroup(group, subgroup, objectID));
     default:
       return ParseResult::CONTINUE;
@@ -354,15 +372,28 @@ private:
   }
   ParseResult result(const folly::Expected<folly::Unit, moxygen::MoQPublishError>& written) {
     if (written.hasError()) {
-      blocked_ = written.error().code == moxygen::MoQPublishError::BLOCKED;
-      return fail(false);
+      // The codec keeps the rest of its input across a BLOCKED parse.
+      return written.error().code == moxygen::MoQPublishError::BLOCKED ? ParseResult::BLOCKED
+                                                                       : fail(false);
     }
     return ParseResult::CONTINUE;
+  }
+  Ingest parse(std::unique_ptr<folly::IOBuf> data, bool eom) {
+    // The codec forgets the end of the stream when it stops for BLOCKED.
+    fin_ = fin_ || eom;
+    const auto parsed = codec_.onIngress(std::move(data), fin_);
+    if (failed_) {
+      return Ingest::kFailed;
+    }
+    blocked_ = parsed == ParseResult::BLOCKED;
+    return blocked_ ? Ingest::kBlocked : Ingest::kOk;
   }
 
   moxygen::MoQObjectStreamCodec codec_;
   const uint64_t transaction_;
   std::shared_ptr<moxygen::FetchConsumer> consumer_;
+  folly::IOBufQueue held_{folly::IOBufQueue::cacheChainLength()};
+  bool fin_{false};
   bool failed_{false};
   bool malformed_{false};
   bool blocked_{false};
@@ -573,10 +604,11 @@ FabricRequests::FabricRequests(
     std::weak_ptr<FabricRequestServer> server,
     std::shared_ptr<folly::Executor> exec,
     uint64_t requestVersion,
-    std::chrono::milliseconds replyTimeout
+    std::chrono::milliseconds replyTimeout,
+    size_t maxHeldBytes
 )
     : io_(std::move(io)), server_(std::move(server)), exec_(std::move(exec)),
-      requestVersion_(requestVersion), replyTimeout_(replyTimeout) {}
+      requestVersion_(requestVersion), replyTimeout_(replyTimeout), maxHeldBytes_(maxHeldBytes) {}
 
 FabricRequests::~FabricRequests() = default;
 
@@ -791,7 +823,7 @@ void FabricRequests::resetPeer(const PeerKey& key, std::string_view reason) {
           .tryAnotherNode = !peer.outConfirmed,
           .reason = "moq-fabric control channel closed: " + std::string(reason)
       });
-    } else if (!pending.responseDone && !(pending.response && pending.response->finished())) {
+    } else if (!(pending.response && pending.response->finished())) {
       pending.consumer->reset(moxygen::ResetStreamErrorCode::SESSION_CLOSED);
     }
   }
@@ -1235,7 +1267,8 @@ void FabricRequests::onReply(
   pending.promise.reset();
   if (auto* ok = std::get_if<moxygen::FetchOk>(&message)) {
     promise.setValue(std::move(*ok));
-    if (pending.responseDone) {
+    // A response the consumer has not taken yet stays until it does.
+    if (pending.responseDone && !(pending.response && pending.response->blocked())) {
       finishPending(key, transaction);
     }
     return;
@@ -1302,22 +1335,115 @@ void FabricRequests::onResponseData(
   if (!pending || !pending->response) {
     return;
   }
-  // Consumers reach this object only through queued tasks, so the pending entry outlives the
-  // call.
-  auto& reader = *pending->response;
-  if (reader.ingest(folly::IOBuf::copyBuffer(data, size), false)) {
+  const auto ingested = pending->response->ingest(folly::IOBuf::copyBuffer(data, size), false);
+  afterIngest(key, transaction, ingested);
+}
+
+void FabricRequests::afterIngest(const PeerKey& key, uint64_t transaction, Ingest ingested) {
+  auto* pending = findPending(key, transaction);
+  if (!pending || !pending->response) {
     return;
   }
-  std::string reason = "moq-fabric FETCH response failed";
-  if (reader.malformed()) {
-    XLOG(WARNING) << "moq-fabric got a malformed FETCH response from node " << key.node;
-    pending->consumer->reset(moxygen::ResetStreamErrorCode::INTERNAL_ERROR);
-  } else if (reader.blocked()) {
-    // A node channel cannot pause, so a consumer that cannot keep up ends the FETCH.
-    XLOG(DBG1) << "moq-fabric reset a FETCH from node " << key.node
-               << " whose consumer reported BLOCKED";
-    reason = "moq-fabric FETCH consumer could not keep up";
-    pending->consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+  auto& reader = *pending->response;
+  switch (ingested) {
+  case Ingest::kFailed:
+    if (reader.malformed()) {
+      XLOG(WARNING) << "moq-fabric got a malformed FETCH response from node " << key.node;
+      failResponse(
+          key,
+          transaction,
+          "moq-fabric FETCH response failed",
+          moxygen::ResetStreamErrorCode::INTERNAL_ERROR
+      );
+    } else {
+      // The consumer refused the call and ended itself.
+      failResponse(key, transaction, "moq-fabric FETCH response failed", std::nullopt);
+    }
+    return;
+  case Ingest::kBlocked:
+    if (reader.heldBytes() > maxHeldBytes_) {
+      // A node channel cannot pause, so this is where backpressure ends.
+      XLOG(DBG1) << "moq-fabric reset a FETCH from node " << key.node << " whose consumer stayed "
+                 << "blocked past " << maxHeldBytes_ << " bytes";
+      failResponse(
+          key,
+          transaction,
+          "moq-fabric FETCH consumer could not keep up",
+          moxygen::ResetStreamErrorCode::CANCELLED
+      );
+      return;
+    }
+    if (!pending->awaitingReady) {
+      awaitConsumer(key, transaction, *pending);
+    }
+    return;
+  case Ingest::kOk:
+    break;
+  }
+  if (!pending->responseDone) {
+    return;
+  }
+  if (!reader.finished()) {
+    pending->consumer->reset(moxygen::ResetStreamErrorCode::MALFORMED_TRACK);
+  }
+  if (!pending->promise) {
+    finishPending(key, transaction);
+  }
+}
+
+void FabricRequests::awaitConsumer(const PeerKey& key, uint64_t transaction, Pending& pending) {
+  auto ready = pending.consumer->awaitReadyToConsume();
+  if (ready.hasError()) {
+    failResponse(
+        key,
+        transaction,
+        "moq-fabric FETCH consumer could not wait",
+        moxygen::ResetStreamErrorCode::CANCELLED
+    );
+    return;
+  }
+  pending.awaitingReady = true;
+  std::move(ready.value())
+      .via(folly::getKeepAliveToken(exec_.get()))
+      .thenTry([weak = weak_from_this(), key, transaction](folly::Try<uint64_t>&& readiness) {
+        if (auto self = weak.lock()) {
+          self->onConsumerReady(key, transaction, readiness.hasException());
+        }
+      });
+}
+
+void FabricRequests::onConsumerReady(const PeerKey& key, uint64_t transaction, bool failed) {
+  // The FETCH may have ended while the consumer was blocked.
+  auto* pending = findPending(key, transaction);
+  if (!pending || !pending->response || !pending->awaitingReady) {
+    return;
+  }
+  pending->awaitingReady = false;
+  if (failed) {
+    failResponse(
+        key,
+        transaction,
+        "moq-fabric FETCH consumer could not wait",
+        moxygen::ResetStreamErrorCode::CANCELLED
+    );
+    return;
+  }
+  const auto ingested = pending->response->resume();
+  afterIngest(key, transaction, ingested);
+}
+
+void FabricRequests::failResponse(
+    const PeerKey& key,
+    uint64_t transaction,
+    std::string reason,
+    std::optional<moxygen::ResetStreamErrorCode> reset
+) {
+  auto* pending = findPending(key, transaction);
+  if (!pending) {
+    return;
+  }
+  if (reset) {
+    pending->consumer->reset(*reset);
   }
   if (pending->promise) {
     auto promise = std::move(*pending->promise);
@@ -1333,19 +1459,17 @@ void FabricRequests::onResponseClosed(const PeerKey& key, uint64_t transaction, 
     return;
   }
   pending->responseDone = true;
-  auto& reader = *pending->response;
-  if (!reset) {
-    reader.ingest(folly::IOBuf::create(0), true);
+  if (reset) {
+    if (!pending->response->finished()) {
+      pending->consumer->reset(moxygen::ResetStreamErrorCode::INTERNAL_ERROR);
+    }
+    if (!pending->promise) {
+      finishPending(key, transaction);
+    }
+    return;
   }
-  if (!reader.finished()) {
-    pending->consumer->reset(
-        reset ? moxygen::ResetStreamErrorCode::INTERNAL_ERROR
-              : moxygen::ResetStreamErrorCode::MALFORMED_TRACK
-    );
-  }
-  if (!pending->promise) {
-    finishPending(key, transaction);
-  }
+  const auto ingested = pending->response->ingest(folly::IOBuf::create(0), true);
+  afterIngest(key, transaction, ingested);
 }
 
 void FabricRequests::onInboundClosed(uint64_t channelId, bool reset) {
