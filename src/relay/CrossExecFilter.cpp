@@ -269,7 +269,12 @@ CrossExecFilter::beginSubgroup(
       subFilter->setDownstream(std::move(result.value()));
       subFilter->setKeepAlive(downstream_);
     } else {
-      XLOG(ERR) << "CrossExecFilter beginSubgroup failed: " << result.error().describe();
+      // The forwarder refuses with CANCELLED when it has no subscribers left or is draining.
+      if (result.error().code == moxygen::MoQPublishError::CANCELLED) {
+        XLOG(DBG2) << "CrossExecFilter beginSubgroup failed: " << result.error().describe();
+      } else {
+        XLOG(ERR) << "CrossExecFilter beginSubgroup failed: " << result.error().describe();
+      }
       subFilter->closeWithError(result.error());
     }
   });
