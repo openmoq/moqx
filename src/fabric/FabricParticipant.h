@@ -97,6 +97,10 @@ public:
   // routes this participant announced and is never sent back out to the fabric.
   folly::coro::Task<FetchResult>
   serveFetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer);
+  // The relay asks about a track routed here that it has no subscription for.
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override;
+  // A peer node's TRACK_STATUS, answered by the relay as from this participant like serveFetch.
+  folly::coro::Task<TrackStatusResult> serveTrackStatus(moxygen::TrackStatus trackStatus);
 
   // A local PUBLISH, delivered because of the subscribeTracks() in attach().
   PublishResult publish(

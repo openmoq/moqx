@@ -98,6 +98,8 @@ public:
   folly::coro::Task<moxygen::Publisher::FetchResult>
   fetch(Scope scope, moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer)
       override;
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+  trackStatus(Scope scope, moxygen::TrackStatus trackStatus) override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
 
   // FabricRequestServer: a peer's request, answered by the scope's participant.
@@ -105,6 +107,8 @@ public:
   folly::coro::Task<moxygen::Publisher::FetchResult>
   serveFetch(uint64_t scope, moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer)
       override;
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+  serveTrackStatus(uint64_t scope, moxygen::TrackStatus trackStatus) override;
 
   // FabricChannelIo, called on the worker. Each call queues behind the library calls.
   uint64_t openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) override;
@@ -347,6 +351,10 @@ private:
 
   // FETCH with other nodes over node channels. Made on the first arm. Worker only.
   std::shared_ptr<FabricRequests> requests_;
+  // The track's origin nodes in scope, best first. The error answers the request. Runs on the
+  // worker.
+  folly::coro::Task<folly::Expected<std::vector<uint64_t>, moxygen::RequestError>>
+  originNodes(Scope scope, moxygen::FullTrackName ftn, moxygen::RequestID requestID);
   // Handles of the channels this node opens. Worker only.
   uint64_t nextChannelHandle_{0};
   // Tells requests_ an outbound channel is gone. Called on callExec_.

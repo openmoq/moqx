@@ -1255,6 +1255,35 @@ folly::coro::Task<moxygen::Publisher::FetchResult> FabricParticipant::serveFetch
   co_return co_await relayPub->fetch(std::move(fetch), std::move(consumer));
 }
 
+folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+FabricParticipant::trackStatus(moxygen::TrackStatus trackStatus) {
+  auto self = shared_from_this();
+  auto announcer = this->announcer();
+  if (released_ || !announcer) {
+    co_return folly::makeUnexpected(moxygen::TrackStatusError{
+        trackStatus.requestID,
+        moxygen::TrackStatusErrorCode::INTERNAL_ERROR,
+        "moq-fabric participant detached"
+    });
+  }
+  co_return co_await announcer->trackStatus(scope_, std::move(trackStatus));
+}
+
+folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+FabricParticipant::serveTrackStatus(moxygen::TrackStatus trackStatus) {
+  auto self = shared_from_this();
+  auto relayPub = relayPublisher();
+  if (released_ || !info_ || !relayPub) {
+    co_return folly::makeUnexpected(moxygen::TrackStatusError{
+        trackStatus.requestID,
+        moxygen::TrackStatusErrorCode::INTERNAL_ERROR,
+        "moq-fabric participant detached"
+    });
+  }
+  ParticipantScope scope(asParticipant());
+  co_return co_await relayPub->trackStatus(std::move(trackStatus));
+}
+
 moxygen::Subscriber::PublishResult FabricParticipant::publish(
     moxygen::PublishRequest pub,
     std::shared_ptr<moxygen::SubscriptionHandle> handle

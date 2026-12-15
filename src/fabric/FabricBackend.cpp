@@ -1235,22 +1235,21 @@ void FabricCore::handlePeerStreamClosed(
   });
 }
 
-folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
-    Scope scope,
-    moxygen::Fetch fetch,
-    std::shared_ptr<moxygen::FetchConsumer> consumer
-) {
+folly::coro::Task<folly::Expected<std::vector<uint64_t>, moxygen::RequestError>>
+FabricCore::originNodes(Scope scope, moxygen::FullTrackName ftn, moxygen::RequestID requestID) {
   auto self = shared_from_this();
-  auto refuse = [&](moxygen::FetchErrorCode code, std::string reason) {
-    return folly::makeUnexpected(moxygen::FetchError{fetch.requestID, code, std::move(reason)});
+  auto refuse = [&](moxygen::RequestErrorCode code, std::string reason) {
+    return folly::makeUnexpected(moxygen::RequestError{requestID, code, std::move(reason)});
   };
-  auto requests = requests_;
-  if (!requests) {
-    co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
+  if (!requests_) {
+    co_return refuse(moxygen::RequestErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
   }
-  auto name = fabricName(scope, fetch.fullTrackName);
+  auto name = fabricName(scope, ftn);
   if (!name) {
-    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "track name exceeds peering limits");
+    co_return refuse(
+        moxygen::RequestErrorCode::DOES_NOT_EXIST,
+        "track name exceeds peering limits"
+    );
   }
   // GCC frees the captured name twice when this lambda is a temporary in the co_await.
   auto lookup = [track = std::move(*name)](moq::fabric::PeerManager& manager) {
@@ -1258,10 +1257,29 @@ folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
   };
   auto nodes = co_await runAsync<std::vector<uint64_t>>(std::move(lookup));
   if (!nodes || nodes->empty()) {
-    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
+    co_return refuse(moxygen::RequestErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
+  }
+  co_return std::move(*nodes);
+}
+
+folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
+    Scope scope,
+    moxygen::Fetch fetch,
+    std::shared_ptr<moxygen::FetchConsumer> consumer
+) {
+  auto self = shared_from_this();
+  auto nodes = co_await originNodes(scope, fetch.fullTrackName, fetch.requestID);
+  auto requests = requests_;
+  if (nodes.hasError() || !requests) {
+    co_return folly::makeUnexpected(
+        nodes.hasError()
+            ? std::move(nodes.error())
+            : moxygen::
+                  FetchError{fetch.requestID, moxygen::FetchErrorCode::INTERNAL_ERROR, "moq-fabric is not running"}
+    );
   }
   // A FETCH that a node answered is not sent again: its objects may already be on the way.
-  for (const auto node : *nodes) {
+  for (const auto node : nodes.value()) {
     // Named copies: GCC mishandles copies made inside a co_await expression.
     auto attempt = fetch;
     auto attemptConsumer = consumer;
@@ -1272,7 +1290,39 @@ folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
     }
     XLOG(DBG1) << "moq-fabric node " << node << " did not take a FETCH; trying the next";
   }
-  co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "no moq-fabric node took the FETCH");
+  co_return folly::makeUnexpected(moxygen::FetchError{
+      fetch.requestID,
+      moxygen::FetchErrorCode::INTERNAL_ERROR,
+      "no moq-fabric node took the FETCH"
+  });
+}
+
+folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+FabricCore::trackStatus(Scope scope, moxygen::TrackStatus trackStatus) {
+  auto self = shared_from_this();
+  auto nodes = co_await originNodes(scope, trackStatus.fullTrackName, trackStatus.requestID);
+  auto requests = requests_;
+  if (nodes.hasError() || !requests) {
+    co_return folly::makeUnexpected(
+        nodes.hasError()
+            ? std::move(nodes.error())
+            : moxygen::
+                  TrackStatusError{trackStatus.requestID, moxygen::TrackStatusErrorCode::INTERNAL_ERROR, "moq-fabric is not running"}
+    );
+  }
+  for (const auto node : nodes.value()) {
+    auto attempt = trackStatus;
+    auto result = co_await requests->trackStatus(node, scope.value, std::move(attempt));
+    if (result) {
+      co_return std::move(*result);
+    }
+    XLOG(DBG1) << "moq-fabric node " << node << " did not take a TRACK_STATUS; trying the next";
+  }
+  co_return folly::makeUnexpected(moxygen::TrackStatusError{
+      trackStatus.requestID,
+      moxygen::TrackStatusErrorCode::INTERNAL_ERROR,
+      "no moq-fabric node took the TRACK_STATUS"
+  });
 }
 
 bool FabricCore::servesScope(uint64_t scope) const {
@@ -1296,6 +1346,22 @@ folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::serveFetch(
   co_return folly::makeUnexpected(moxygen::FetchError{
       fetch.requestID,
       moxygen::FetchErrorCode::INTERNAL_ERROR,
+      "moq-fabric scope has no service"
+  });
+}
+
+folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+FabricCore::serveTrackStatus(uint64_t scope, moxygen::TrackStatus trackStatus) {
+  auto self = shared_from_this();
+  for (const auto& participant : participants_) {
+    if (participant->scope().value == scope && !participant->released()) {
+      auto served = participant;
+      co_return co_await served->serveTrackStatus(std::move(trackStatus));
+    }
+  }
+  co_return folly::makeUnexpected(moxygen::TrackStatusError{
+      trackStatus.requestID,
+      moxygen::TrackStatusErrorCode::INTERNAL_ERROR,
       "moq-fabric scope has no service"
   });
 }

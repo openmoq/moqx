@@ -8,6 +8,7 @@
 
 #include <folly/Executor.h>
 #include <folly/container/F14Map.h>
+#include <folly/container/F14Set.h>
 #include <folly/coro/Promise.h>
 #include <folly/coro/Task.h>
 #include <folly/futures/Promise.h>
@@ -59,6 +60,8 @@ public:
       moxygen::Fetch fetch,
       std::shared_ptr<moxygen::FetchConsumer> consumer
   ) = 0;
+  virtual folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+  serveTrackStatus(uint64_t scope, moxygen::TrackStatus trackStatus) = 0;
 };
 
 // The newest MoQT draft moxygen implements. A node writes its requests in it unless the peer
@@ -105,9 +108,9 @@ DecodedChannelPreamble decodeChannelPreamble(const uint8_t* data, size_t size);
 // request on every draft, including those whose replies carry no Request ID.
 struct FabricControlFrame {
   enum class Type : uint8_t {
-    // The sender's MoQT FETCH.
+    // The sender's MoQT FETCH or TRACK_STATUS.
     kRequest = 0,
-    // The MoQT reply to the receiver's request: FETCH_OK or REQUEST_ERROR.
+    // The MoQT reply to the receiver's request: FETCH_OK, REQUEST_OK, or REQUEST_ERROR.
     kReply = 1,
     // The requester cancels its FETCH. No payload: from draft 18 a FETCH is cancelled by
     // resetting its request stream, which the transaction stands in for.
@@ -133,11 +136,11 @@ struct DecodedControlFrame {
 };
 DecodedControlFrame decodeControlFrame(const uint8_t* data, size_t size);
 
-// FETCH between fabric nodes on moq-fabric node channels, with moxygen's MoQT encoders and
-// parsers and no MoQT session. Each node sends on one control channel per peer node and scope,
-// opened on its first message and kept for every later request and reply. Each FETCH response
-// is a channel of its own, at the FETCH's subscriber priority. The control channels of a node
-// pair are torn down together: when either closes, both close, and every request and response
+// FETCH and TRACK_STATUS between fabric nodes on moq-fabric node channels, with moxygen's MoQT
+// encoders and parsers and no MoQT session. Each node sends on one control channel per peer node
+// and scope, opened on its first message and kept for every later request and reply. Each FETCH
+// response is a channel of its own, at the FETCH's subscriber priority. The control channels of a
+// node pair are torn down together: when either closes, both close, and every request and response
 // on them ends. The next request opens new ones. Runs on one executor.
 class FabricRequests : public std::enable_shared_from_this<FabricRequests> {
 public:
@@ -163,6 +166,9 @@ public:
       moxygen::Fetch fetch,
       std::shared_ptr<moxygen::FetchConsumer> consumer
   );
+  // Sends a TRACK_STATUS to node. nullopt as for fetch().
+  folly::coro::Task<std::optional<moxygen::Publisher::TrackStatusResult>>
+  trackStatus(uint64_t node, uint64_t scope, moxygen::TrackStatus trackStatus);
 
   void onChannelData(
       uint64_t node,
@@ -206,12 +212,15 @@ private:
     bool tryAnotherNode{false};
     std::string reason;
   };
-  using Outcome = std::variant<moxygen::FetchOk, moxygen::RequestError, Unanswered>;
+  using Outcome =
+      std::variant<moxygen::FetchOk, moxygen::TrackStatusOk, moxygen::RequestError, Unanswered>;
 
   // One of this node's requests.
   struct Pending {
     // Reset once the request has its outcome.
     std::optional<folly::coro::Promise<Outcome>> promise;
+    // A TRACK_STATUS has no consumer and no response channel.
+    bool trackStatus{false};
     std::shared_ptr<moxygen::FetchConsumer> consumer;
     moxygen::GroupOrder groupOrder{moxygen::GroupOrder::OldestFirst};
     std::unique_ptr<ResponseReader> response;
@@ -237,6 +246,8 @@ private:
     // Node maps: the requests' readers and writers are held across consumer calls.
     folly::F14NodeMap<uint64_t, Pending> pending;
     folly::F14NodeMap<uint64_t, Serving> serving;
+    // The peer's TRACK_STATUS requests the relay is answering.
+    folly::F14FastSet<uint64_t> statusing;
   };
   struct Route {
     PeerKey key;
@@ -264,6 +275,8 @@ private:
       std::unique_ptr<folly::IOBuf> payload
   );
   void sendFetchReply(const PeerKey& key, uint64_t transaction, const moxygen::FetchOk& ok);
+  void
+  sendTrackStatusReply(const PeerKey& key, uint64_t transaction, const moxygen::TrackStatusOk& ok);
   void sendErrorReply(const PeerKey& key, uint64_t transaction, const moxygen::RequestError& error);
   // Closes both control channels and ends every request and response on them.
   void resetPeer(const PeerKey& key, std::string_view reason);
@@ -306,6 +319,9 @@ private:
       moxygen::Fetch fetch,
       std::shared_ptr<ResponseWriter> writer
   );
+  void serveTrackStatus(const PeerKey& key, uint64_t transaction, moxygen::TrackStatus trackStatus);
+  folly::coro::Task<void>
+  runServeTrackStatus(PeerKey key, uint64_t transaction, moxygen::TrackStatus trackStatus);
   folly::Expected<folly::Unit, moxygen::MoQPublishError>
   writeResponse(ResponseWriter& writer, bool fin);
   // Releases the response channel. announce tells the requester with a kCancel.
@@ -330,7 +346,7 @@ private:
   // FETCH responses waiting for the channel budget.
   std::vector<folly::Promise<uint64_t>> writableWaiters_;
   uint64_t nextTransaction_{0};
-  // The Request ID of each peer FETCH this node serves, unique across peers.
+  // The Request ID of each peer request this node serves, unique across peers.
   uint64_t nextServingId_{0};
 };
 

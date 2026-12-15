@@ -194,23 +194,24 @@ closes, moq-fabric resets the streams it was delivering, and moqx resets their
 subgroups. Objects that arrived from a peer are not sent back out. The payload
 cap is 1MiB.
 
-## FETCH
+## FETCH and TRACK_STATUS
 
-A standalone `FETCH` for a track a peer announced goes to the node that
-publishes it. moqx asks moq-fabric for the track's origin nodes, preferring the
-node that announced the track over one that announced a namespace above it, and
-sends the `FETCH` to that node over moq-fabric node channels, which are routed
-through the peering sessions like objects. When a node does not take the
-request, because it refuses the channel, or the channel closes or the reply
-times out before anything came back from that node, moqx tries the next origin
-node. A `FETCH` that a node answered is not sent to another.
+A standalone `FETCH` or a `TRACK_STATUS` for a track a peer announced goes to
+the node that publishes it. moqx asks moq-fabric for the track's origin nodes,
+preferring the node that announced the track over one that announced a
+namespace above it, and sends the request to that node over moq-fabric node
+channels, which are routed through the peering sessions like objects. When a
+node does not take the request, because it refuses the channel, or the channel
+closes or the reply times out before anything came back from that node, moqx
+tries the next origin node. A request that a node answered is not sent to
+another.
 
 - Each node holds one control channel to each peer node, per scope, opened on
   its first request and reused by every later one. Requests and replies travel
   on the control channels as MoQT messages, each behind a small header that
-  carries a transaction number, so the `FETCH` and its `FETCH_OK` or
-  `REQUEST_ERROR` share one channel each way.
-- The node that serves the `FETCH` opens its control channel back on its first
+  carries a transaction number, so a request and its reply share one channel
+  each way. A `TRACK_STATUS` uses nothing else.
+- The node that serves the request opens its control channel back on its first
   reply, and one new channel for each `FETCH` response. The response carries
   the objects as a MoQT fetch stream.
 - Control channels go ahead of objects. A response channel has the `FETCH`'s
@@ -222,7 +223,8 @@ node. A `FETCH` that a node answered is not sent to another.
   behind a whole `FETCH` response.
 - Cancelling a `FETCH` stops its response channel and tells the serving node,
   which cancels the `FETCH` in its relay.
-- A request waits 5 seconds for its reply (`FETCH_OK` or `REQUEST_ERROR`).
+- A request waits 5 seconds for its reply (`FETCH_OK`, the `TRACK_STATUS`
+  reply, or `REQUEST_ERROR`).
   Then it is cancelled at the serving node and fails with "moq-fabric node did
   not reply within 5000ms", or goes to the next origin node if nothing came
   back from that node yet. The objects that follow `FETCH_OK` have no time
@@ -239,15 +241,15 @@ draft. A node that does not support the draft refuses the channel and logs a
 warning, and the requester tries the next origin node. That can happen while a
 cluster runs two moqx releases that support different drafts.
 
-The serving node hands the `FETCH` to its relay as the moq-fabric participant,
+The serving node hands the request to its relay as the moq-fabric participant,
 without authorization, because peers are trusted. The relay answers from its
-cache or from the local publisher, and does not send the `FETCH` on to other
+cache or from the local publisher, and does not send the request on to other
 peers. A node refuses the control channel for a scope it has no service in. A
 joining `FETCH` is refused with `NOT_SUPPORTED`, because the subscription it
 joins exists only on the node that received it. When a peer stops a control
 channel, or the node becomes unreachable, both control channels with it close,
 its pending requests fail and the `FETCH` responses it is serving stop. The
-next `FETCH` opens new control channels.
+next request opens new control channels.
 
 ## Admin API
 

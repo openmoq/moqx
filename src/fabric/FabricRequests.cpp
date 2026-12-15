@@ -93,8 +93,13 @@ std::string draftList() {
 // The one MoQT message in a control frame's payload.
 class MessageParser : public moxygen::MoQControlCodec::ControlCallback {
 public:
-  using Message =
-      std::variant<std::monostate, moxygen::Fetch, moxygen::FetchOk, moxygen::RequestError>;
+  using Message = std::variant<
+      std::monostate,
+      moxygen::Fetch,
+      moxygen::FetchOk,
+      moxygen::TrackStatus,
+      moxygen::RequestOk,
+      moxygen::RequestError>;
 
   // allowed lists the request frames a payload can hold. okType expects the reply to the
   // request with Request ID requestID instead.
@@ -117,6 +122,11 @@ public:
   void onConnectionError(moxygen::ErrorCode /*error*/) override { failed_ = true; }
   void onFetch(moxygen::Fetch fetch) override { set(std::move(fetch)); }
   void onFetchOk(moxygen::FetchOk ok) override { set(std::move(ok)); }
+  void onTrackStatus(moxygen::TrackStatus trackStatus) override { set(std::move(trackStatus)); }
+  // TRACK_STATUS_OK arrives as REQUEST_OK.
+  void onRequestOk(moxygen::RequestOk ok, moxygen::FrameType /*type*/) override {
+    set(std::move(ok));
+  }
   void onRequestError(moxygen::RequestError error, moxygen::FrameType /*type*/) override {
     set(std::move(error));
   }
@@ -581,7 +591,7 @@ size_t FabricRequests::pendingCount() const {
 size_t FabricRequests::servingCount() const {
   size_t count = 0;
   for (const auto& [_, peer] : peers_) {
-    count += peer.serving.size();
+    count += peer.serving.size() + peer.statusing.size();
   }
   return count;
 }
@@ -672,6 +682,33 @@ void FabricRequests::sendFetchReply(
             ok.requestID,
             moxygen::RequestErrorCode::INTERNAL_ERROR,
             "moq-fabric could not encode FETCH_OK"
+        }
+    );
+    return;
+  }
+  sendControl(key, transaction, FabricControlFrame::Type::kReply, buf.move());
+}
+
+void FabricRequests::sendTrackStatusReply(
+    const PeerKey& key,
+    uint64_t transaction,
+    const moxygen::TrackStatusOk& ok
+) {
+  auto* peer = findPeer(key);
+  if (!peer || !ensureOutbound(key, *peer)) {
+    return;
+  }
+  moxygen::MoQFrameWriter writer(peer->outVersion);
+  folly::IOBufQueue buf{folly::IOBufQueue::cacheChainLength()};
+  if (writer.writeTrackStatusOk(buf, ok).hasError()) {
+    XLOG(ERR) << "moq-fabric could not encode a TRACK_STATUS_OK for node " << key.node;
+    sendErrorReply(
+        key,
+        transaction,
+        moxygen::RequestError{
+            ok.requestID,
+            moxygen::RequestErrorCode::INTERNAL_ERROR,
+            "moq-fabric could not encode TRACK_STATUS_OK"
         }
     );
     return;
@@ -868,6 +905,62 @@ folly::coro::Task<std::optional<moxygen::Publisher::FetchResult>> FabricRequests
   co_return std::make_shared<RemoteFetchHandle>(std::move(ok), weak_from_this(), key, transaction);
 }
 
+folly::coro::Task<std::optional<moxygen::Publisher::TrackStatusResult>>
+FabricRequests::trackStatus(uint64_t node, uint64_t scope, moxygen::TrackStatus trackStatus) {
+  auto self = shared_from_this();
+  const PeerKey key{node, scope};
+  const auto requestID = trackStatus.requestID;
+  auto& peer = peers_[key];
+  if (!ensureOutbound(key, peer)) {
+    eraseIfIdle(key);
+    co_return std::nullopt;
+  }
+  const auto transaction = ++nextTransaction_;
+  moxygen::MoQFrameWriter writer(peer.outVersion);
+  folly::IOBufQueue buf{folly::IOBufQueue::cacheChainLength()};
+  auto wire = std::move(trackStatus);
+  wire.requestID = moxygen::RequestID(transaction);
+  if (writer.writeTrackStatus(buf, wire).hasError()) {
+    co_return folly::makeUnexpected(moxygen::TrackStatusError{
+        requestID,
+        moxygen::TrackStatusErrorCode::INTERNAL_ERROR,
+        "moq-fabric could not encode the TRACK_STATUS"
+    });
+  }
+  Pending pending;
+  pending.trackStatus = true;
+  auto future = startRequest(key, transaction, buf.move(), std::move(pending));
+
+  auto outcome = co_await awaitReply(key, transaction, std::move(future));
+  if (!outcome) {
+    co_return folly::makeUnexpected(moxygen::TrackStatusError{
+        requestID,
+        moxygen::TrackStatusErrorCode::CANCELLED,
+        "moq-fabric TRACK_STATUS cancelled"
+    });
+  }
+  if (auto* unanswered = std::get_if<Unanswered>(&*outcome)) {
+    if (unanswered->tryAnotherNode) {
+      XLOG(DBG1) << "moq-fabric TRACK_STATUS to node " << node
+                 << " not taken: " << unanswered->reason;
+      co_return std::nullopt;
+    }
+    XLOG(DBG1) << "moq-fabric TRACK_STATUS to node " << node << " failed: " << unanswered->reason;
+    co_return folly::makeUnexpected(moxygen::TrackStatusError{
+        requestID,
+        moxygen::TrackStatusErrorCode::INTERNAL_ERROR,
+        std::move(unanswered->reason)
+    });
+  }
+  if (auto* error = std::get_if<moxygen::RequestError>(&*outcome)) {
+    error->requestID = requestID;
+    co_return folly::makeUnexpected(std::move(*error));
+  }
+  auto ok = std::get<moxygen::TrackStatusOk>(std::move(*outcome));
+  ok.requestID = requestID;
+  co_return ok;
+}
+
 void FabricRequests::finishPending(const PeerKey& key, uint64_t transaction) {
   auto* peer = findPeer(key);
   if (!peer) {
@@ -1000,7 +1093,8 @@ bool FabricRequests::acceptResponse(
 ) {
   const PeerKey key{node, preamble.scope};
   auto* pending = findPending(key, preamble.transaction);
-  if (!pending || pending->response || !moxygen::isSupportedVersion(preamble.moqtVersion)) {
+  if (!pending || pending->trackStatus || pending->response ||
+      !moxygen::isSupportedVersion(preamble.moqtVersion)) {
     XLOG(DBG1) << "moq-fabric stopped a FETCH response from node " << node
                << " with no request waiting for it";
     return false;
@@ -1078,13 +1172,20 @@ bool FabricRequests::onRequest(
     std::unique_ptr<folly::IOBuf> payload
 ) {
   auto* peer = findPeer(key);
-  if (!peer || peer->serving.contains(transaction)) {
+  if (!peer || peer->serving.contains(transaction) || peer->statusing.contains(transaction)) {
     XLOG(WARNING) << "moq-fabric got a request with a transaction in use from node " << key.node;
     resetPeer(key, "transaction in use");
     return false;
   }
-  auto message =
-      MessageParser::parse(peer->inVersion, std::move(payload), {moxygen::FrameType::FETCH});
+  auto message = MessageParser::parse(
+      peer->inVersion,
+      std::move(payload),
+      {moxygen::FrameType::FETCH, moxygen::FrameType::TRACK_STATUS}
+  );
+  if (auto* trackStatus = std::get_if<moxygen::TrackStatus>(&message)) {
+    serveTrackStatus(key, transaction, std::move(*trackStatus));
+    return true;
+  }
   auto* fetch = std::get_if<moxygen::Fetch>(&message);
   if (!fetch) {
     XLOG(WARNING) << "moq-fabric got a malformed request from node " << key.node;
@@ -1122,14 +1223,14 @@ void FabricRequests::onReply(
     return;
   }
   peer->outConfirmed = true;
+  auto& pending = it->second;
   auto message = MessageParser::parse(
       peer->inVersion,
       std::move(payload),
       std::vector<moxygen::FrameType>{},
       moxygen::RequestID(transaction),
-      moxygen::FrameType::FETCH_OK
+      pending.trackStatus ? moxygen::FrameType::REQUEST_OK : moxygen::FrameType::FETCH_OK
   );
-  auto& pending = it->second;
   auto promise = std::move(*pending.promise);
   pending.promise.reset();
   if (auto* ok = std::get_if<moxygen::FetchOk>(&message)) {
@@ -1139,7 +1240,9 @@ void FabricRequests::onReply(
     }
     return;
   }
-  if (auto* error = std::get_if<moxygen::RequestError>(&message)) {
+  if (auto* ok = std::get_if<moxygen::RequestOk>(&message)) {
+    promise.setValue(ok->toTrackStatusOk());
+  } else if (auto* error = std::get_if<moxygen::RequestError>(&message)) {
     promise.setValue(std::move(*error));
   } else {
     XLOG(WARNING) << "moq-fabric got a malformed reply from node " << key.node;
@@ -1150,6 +1253,10 @@ void FabricRequests::onReply(
 }
 
 void FabricRequests::onCancel(const PeerKey& key, uint64_t transaction) {
+  if (auto* peer = findPeer(key); peer && peer->statusing.erase(transaction) > 0) {
+    // The relay's answer to the TRACK_STATUS is dropped.
+    return;
+  }
   auto* serving = findServing(key, transaction);
   if (!serving) {
     return;
@@ -1357,6 +1464,55 @@ void FabricRequests::serveFetch(const PeerKey& key, uint64_t transaction, moxyge
       runServeFetch(key, transaction, std::move(fetch), std::move(writer))
   )
       .start();
+}
+
+void FabricRequests::serveTrackStatus(
+    const PeerKey& key,
+    uint64_t transaction,
+    moxygen::TrackStatus trackStatus
+) {
+  auto* peer = findPeer(key);
+  if (!peer || !ensureOutbound(key, *peer)) {
+    return;
+  }
+  peer->statusing.insert(transaction);
+  folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(exec_.get()),
+      runServeTrackStatus(key, transaction, std::move(trackStatus))
+  )
+      .start();
+}
+
+folly::coro::Task<void> FabricRequests::runServeTrackStatus(
+    PeerKey key,
+    uint64_t transaction,
+    moxygen::TrackStatus trackStatus
+) {
+  auto self = shared_from_this();
+  const auto wireID = trackStatus.requestID;
+  trackStatus.requestID = moxygen::RequestID(++nextServingId_);
+  moxygen::Publisher::TrackStatusResult result = folly::makeUnexpected(moxygen::TrackStatusError{
+      wireID,
+      moxygen::TrackStatusErrorCode::INTERNAL_ERROR,
+      "moq-fabric node is stopping"
+  });
+  if (auto server = server_.lock()) {
+    result = co_await server->serveTrackStatus(key.scope, std::move(trackStatus));
+  }
+  auto* peer = findPeer(key);
+  if (!peer || peer->statusing.erase(transaction) == 0) {
+    // The control channels closed while the relay worked on it.
+    co_return;
+  }
+  if (result.hasError()) {
+    auto error = std::move(result.error());
+    error.requestID = wireID;
+    sendErrorReply(key, transaction, error);
+    co_return;
+  }
+  auto ok = std::move(result.value());
+  ok.requestID = wireID;
+  sendTrackStatusReply(key, transaction, ok);
 }
 
 folly::coro::Task<void> FabricRequests::runServeFetch(

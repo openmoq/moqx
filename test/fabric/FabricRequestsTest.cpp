@@ -278,9 +278,17 @@ moxygen::FetchOk fetchOk(moxygen::RequestID requestID) {
   };
 }
 
-// Answers each FETCH with three objects in group 0.
+// Answers each FETCH with three objects in group 0, and each TRACK_STATUS with their largest.
 class ThreeObjectPublisher : public moxygen::Publisher {
 public:
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override {
+    ++trackStatuses;
+    moxygen::TrackStatusOk ok;
+    ok.requestID = trackStatus.requestID;
+    ok.largest = moxygen::AbsoluteLocation{0, 2};
+    co_return ok;
+  }
+
   folly::coro::Task<FetchResult>
   fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
     ++fetches;
@@ -292,6 +300,7 @@ public:
   }
 
   int fetches{0};
+  int trackStatuses{0};
 };
 
 // Answers each FETCH at once, then writes three objects in group 0, waiting each time the
@@ -346,9 +355,17 @@ public:
   int cancels{0};
 };
 
-// Answers each FETCH only once released.
+// Answers each FETCH and TRACK_STATUS only once released.
 class SlowPublisher : public moxygen::Publisher {
 public:
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override {
+    ++trackStatuses;
+    co_await release;
+    moxygen::TrackStatusOk ok;
+    ok.requestID = trackStatus.requestID;
+    co_return ok;
+  }
+
   folly::coro::Task<FetchResult>
   fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
     ++fetches;
@@ -359,9 +376,10 @@ public:
 
   folly::coro::Baton release;
   int fetches{0};
+  int trackStatuses{0};
 };
 
-// Serves a peer's FETCH from the relay as a plain client would, in one scope.
+// Serves a peer's requests from the relay as a plain client would, in one scope.
 class RelayServer : public FabricRequestServer {
 public:
   RelayServer(std::shared_ptr<MoqxRelay> relay, folly::Executor* exec, uint64_t scope)
@@ -373,17 +391,26 @@ public:
       moxygen::Fetch fetch,
       std::shared_ptr<moxygen::FetchConsumer> consumer
   ) override {
+    ParticipantScope participant(Participant(clientInfo(), nullptr, nullptr));
+    co_return co_await relay_->fetch(std::move(fetch), std::move(consumer));
+  }
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+  serveTrackStatus(uint64_t /*scope*/, moxygen::TrackStatus trackStatus) override {
+    ParticipantScope participant(Participant(clientInfo(), nullptr, nullptr));
+    co_return co_await relay_->trackStatus(std::move(trackStatus));
+  }
+
+private:
+  std::shared_ptr<ParticipantInfo> clientInfo() const {
     auto info = std::make_shared<ParticipantInfo>();
     info->sessionId = makeSessionId();
     info->version = kFabricRequestVersion;
     info->executor = exec_;
     info->address = "test-peer";
     info->routing = plainRouting({});
-    ParticipantScope participant(Participant(info, nullptr, nullptr));
-    co_return co_await relay_->fetch(std::move(fetch), std::move(consumer));
+    return info;
   }
 
-private:
   std::shared_ptr<MoqxRelay> relay_;
   folly::Executor* exec_;
   uint64_t scope_;
@@ -481,6 +508,13 @@ protected:
     );
     co_return co_await client_->requests
         ->fetch(kServerNode, scope, std::move(fetch), std::move(consumer));
+  }
+
+  folly::coro::Task<std::optional<moxygen::Publisher::TrackStatusResult>> trackStatusFromServer() {
+    moxygen::TrackStatus request;
+    request.requestID = moxygen::RequestID(0);
+    request.fullTrackName = kTrack;
+    co_return co_await client_->requests->trackStatus(kServerNode, kScope, std::move(request));
   }
 
   std::shared_ptr<NiceMock<moxygen::MockFetchConsumer>>
@@ -618,6 +652,10 @@ TEST_P(FabricRequestsTest, OneByteChunksStillCarryTheRequests) {
   auto publisher = std::make_shared<ThreeObjectPublisher>();
   publishOnServer(publisher);
 
+  auto status = run(trackStatusFromServer());
+  ASSERT_TRUE(status.has_value());
+  ASSERT_TRUE(status->hasValue()) << status->error().reasonPhrase;
+  EXPECT_EQ(publisher->trackStatuses, 1);
   int objects = 0;
   bool ended = false;
   auto fetch = run(fetchFromServer(countingConsumer(objects, ended)));
@@ -626,6 +664,44 @@ TEST_P(FabricRequestsTest, OneByteChunksStillCarryTheRequests) {
   drain();
   EXPECT_EQ(objects, 3);
   EXPECT_TRUE(ended);
+}
+
+// TRACK_STATUS and its reply ride the control channels alone.
+TEST_P(FabricRequestsTest, TrackStatusSharesTheControlChannel) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+
+  for (int i = 0; i < 2; ++i) {
+    auto result = run(trackStatusFromServer());
+    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(result->hasValue()) << result->error().reasonPhrase;
+    EXPECT_EQ(result->value().requestID, moxygen::RequestID(0));
+    ASSERT_TRUE(result->value().largest.has_value());
+    EXPECT_EQ(*result->value().largest, (moxygen::AbsoluteLocation{0, 2}));
+  }
+  drain();
+
+  EXPECT_EQ(publisher->trackStatuses, 2);
+  EXPECT_EQ(
+      client_->opened,
+      std::vector<moq::fabric::DataType>{moq::fabric::DataType::kControlSignaling}
+  );
+  EXPECT_EQ(
+      server_->opened,
+      std::vector<moq::fabric::DataType>{moq::fabric::DataType::kControlSignaling}
+  );
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  EXPECT_EQ(server_->requests->servingCount(), 0);
+}
+
+TEST_P(FabricRequestsTest, TrackStatusOfAnUnknownTrackGetsTheRelaysError) {
+  auto result = run(trackStatusFromServer());
+  ASSERT_TRUE(result.has_value());
+  ASSERT_FALSE(result->hasValue());
+  EXPECT_EQ(result->error().errorCode, moxygen::TrackStatusErrorCode::DOES_NOT_EXIST);
+  EXPECT_EQ(result->error().requestID, moxygen::RequestID(0));
+  drain();
+  EXPECT_EQ(server_->requests->servingCount(), 0);
 }
 
 TEST_P(FabricRequestsTest, FetchOfAnUnknownTrackGetsTheRelaysError) {
@@ -827,6 +903,41 @@ TEST_P(FabricRequestsTest, ReplyTimeoutAfterAnEarlierReplyFails) {
   EXPECT_EQ(fabric_.openChannels(), 2);
 }
 
+// TRACK_STATUS waits for its reply as long as a FETCH does: a silent node did not take it, and
+// one that answered before fails it.
+TEST_P(FabricRequestsTest, TrackStatusReplyTimeout) {
+  useReplyTimeout(std::chrono::milliseconds(50));
+  auto publisher = std::make_shared<SlowPublisher>();
+  publishOnServer(publisher);
+
+  auto silent = run(trackStatusFromServer());
+  EXPECT_FALSE(silent.has_value());
+  drain();
+  EXPECT_EQ(publisher->trackStatuses, 1);
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  // The kCancel reached the serving node, which drops the relay's answer.
+  EXPECT_EQ(server_->requests->servingCount(), 0);
+  publisher->release.post();
+  drain();
+
+  auto answered = run(trackStatusFromServer());
+  ASSERT_TRUE(answered.has_value());
+  ASSERT_TRUE(answered->hasValue()) << answered->error().reasonPhrase;
+  publisher->release.reset();
+
+  auto late = run(trackStatusFromServer());
+  ASSERT_TRUE(late.has_value());
+  ASSERT_FALSE(late->hasValue());
+  EXPECT_EQ(late->error().errorCode, moxygen::TrackStatusErrorCode::INTERNAL_ERROR);
+  EXPECT_EQ(late->error().reasonPhrase, "moq-fabric node did not reply within 50ms");
+  EXPECT_EQ(late->error().requestID, moxygen::RequestID(0));
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  publisher->release.post();
+  drain();
+  EXPECT_EQ(server_->requests->servingCount(), 0);
+  EXPECT_EQ(fabric_.openChannels(), 2);
+}
+
 // A requesting consumer that reports BLOCKED cannot pause the channel, so the FETCH is reset:
 // the consumer, the response channel, and the serving node's FETCH.
 TEST_P(FabricRequestsTest, BlockedConsumerResetsTheFetch) {
@@ -915,6 +1026,12 @@ TEST_P(FabricRequestsTest, PeerFetchIsNotSentBackToTheFabric) {
   EXPECT_EQ(peer->error().errorCode, moxygen::FetchErrorCode::DOES_NOT_EXIST);
   EXPECT_EQ(peer->error().reasonPhrase, "no upstream for fetch");
   EXPECT_EQ(objects, 0);
+
+  // Sent back to the fabric, it would fail as the local client's request does.
+  auto status = run(trackStatusFromServer());
+  ASSERT_TRUE(status.has_value());
+  ASSERT_FALSE(status->hasValue());
+  EXPECT_NE(status->error().reasonPhrase, "no moq-fabric node publishes it");
 
   server_->requests->closeAll();
   relay_->setPeering(nullptr);
