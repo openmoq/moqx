@@ -382,7 +382,7 @@ services:
 
 Authentication is configured per service under `services.<name>.auth`. When
 enabled, moqx expects MOQT `AUTHORIZATION_TOKEN` parameters whose token type
-matches the configured `token_type`. The token value is a CAT/CWT token signed
+is the C4M CAT type `1`. The token value is a CAT/CWT token signed
 with an HMAC key shared by the token issuer and the relay.
 
 ```yaml
@@ -393,7 +393,6 @@ services:
         path: {exact: "/moq-relay"}
     auth:
       enabled: true
-      token_type: 1
       hmac_keys:
         - id: "cat-dev"
           secret: "replace-with-long-random-secret"
@@ -409,7 +408,7 @@ services:
 | Field | Default | Notes |
 |---|---|---|
 | `enabled` | `false` | Enables C4M draft-02 bearer-token authorization for this service. When `false`, nothing is enforced and the other `auth` fields have no effect. |
-| `token_type` | `1` | C4M CAT token type `0x01` (draft 02 section 8.2). An explicit override is for private deployments; it does not enable the legacy CAT4MOQ wire format. The value must fit in a QUIC variable integer. |
+| `token_type` | | Deprecated and ignored, with a warning. Tokens use the C4M CAT token type `1`. |
 | `hmac_keys` | empty | HMAC verification secrets. Each entry needs a non-empty `id` and `secret`. At least one HMAC or ES256 key is required when enabled. |
 | `es256_keys` | empty | ES256 public keys: `{id, public_key_file}`. Each file must contain a PEM P-256 public key, loaded once when service auth is initialized. IDs must be unique across both key lists. Private keys and other curves are rejected. Paths resolve from the process working directory. Public-only services need no HMAC secret. |
 | `require_setup_token` | `true` | Requires a valid setup token authorizing `client_setup` during session setup. If `false`, clients can connect without setup grants; per-request actions still need an authorized token or a matching `anonymous_claim` entry. |
@@ -418,7 +417,7 @@ services:
 | `issuers` | none | CWT `iss` values this relay accepts. When set, a token must carry a matching `iss`. When omitted, `iss` is informational. Entries must be non-empty. |
 | `min_revalidation_interval_seconds` | `10` | Smallest `moqt-reval` interval, in seconds, that tokens may request. A token with a shorter interval is rejected, and `0` rejects every token carrying a nonzero `moqt-reval` (the draft's "unable to revalidate" case). See [Revalidation](#revalidation-moqt-reval). |
 | `strict_claims` | `false` | Also rejects informational `iss` (when `issuers` is unset), `sub`, `iat`, and `cti` claims. Unsupported restrictions and repeated claims are always rejected, regardless of this setting. |
-| `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the configured `token_type` a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
+| `max_tokens_per_message` | none | Required when `enabled: true`, directly or via `service_defaults.auth.max_tokens_per_message`. Caps how many `AUTHORIZATION_TOKEN` params of the CAT token type a single SETUP or request message may carry; a message over the cap is rejected outright, not truncated. Params of other token types are not counted. Bounds per-message verification cost against a client attaching many tokens to one message. Must be >= 1. |
 | `anonymous_claim` | empty | Statically-granted scopes applied to every request on this service, regardless of what token (if any) authenticated it. See [Anonymous Claim](#anonymous-claim) below. |
 
 The relay only verifies tokens; it does not call an external grant handler.
@@ -429,8 +428,7 @@ verified and matched by [catapult](https://github.com/Quicr/catapult), pinned in
 (algorithm 5) and COSE_Sign1 with ES256 (algorithm -7), with or without the COSE
 tag, and optionally inside the CWT tag (61). A protected `typ`, when present,
 must be `CAT`. The legacy CAT4MOQ token format is rejected; existing clients
-must obtain new tokens and send them with the configured `token_type` (default
-`1`).
+must obtain new tokens and send them with token type `1`.
 
 The `moqt` and `moqt-reval` claim labels are still unassigned. moqx uses the
 appendix's Private Use placeholders `-65537` and `-65538`, respectively; these
@@ -527,7 +525,7 @@ even if its `kid` matches. Tokens without `kid` are tried only against keys of
 the algorithm named in their protected header.
 
 A message (SETUP or any per-request message) may carry more than one
-`AUTHORIZATION_TOKEN` of the configured `token_type`, up to
+`AUTHORIZATION_TOKEN` of the CAT token type, up to
 `max_tokens_per_message`; a message carrying more than that is rejected
 outright. Within the cap, a request is authorized if
 any one of the tokens present verifies and covers the action; a token that

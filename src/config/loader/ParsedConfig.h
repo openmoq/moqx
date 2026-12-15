@@ -574,7 +574,9 @@ struct ParsedAuthConfig {
   };
 
   rfl::Description<"Enable per-service authorization", bool> enabled;
-  rfl::Description<"Expected MOQT AUTHORIZATION_TOKEN token type", std::optional<uint64_t>>
+  rfl::Description<
+      "Deprecated and ignored: tokens use the C4M CAT token type 1",
+      std::optional<uint64_t>>
       token_type;
   rfl::Description<"Accepted HMAC signing keys", std::optional<std::vector<HmacKey>>> hmac_keys;
   rfl::Description<"Accepted ES256 public verification keys", std::optional<std::vector<Es256Key>>>

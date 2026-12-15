@@ -230,7 +230,6 @@ template <typename Scope> void serializeTrackScope(ConfigSink& s, const Scope& s
 inline void serializeAuth(ConfigSink& s, const AuthConfig& a) {
   s.beginObject("auth");
   s.boolField("enabled", a.enabled);
-  s.uintField("token_type", a.tokenType);
   s.boolField("require_setup_token", a.requireSetupToken);
   s.boolField("allow_request_token_override", a.allowRequestTokenOverride);
   s.boolField("strict_claims", a.strictClaims);
