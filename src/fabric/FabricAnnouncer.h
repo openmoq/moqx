@@ -70,6 +70,16 @@ public:
     });
   }
 
+  // A TRACK_STATUS for a track a peer announced, sent to the node that publishes it.
+  virtual folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+  trackStatus(Scope /*scope*/, moxygen::TrackStatus trackStatus) {
+    co_return folly::makeUnexpected(moxygen::TrackStatusError{
+        trackStatus.requestID,
+        moxygen::TrackStatusErrorCode::NOT_SUPPORTED,
+        "moq-fabric TRACK_STATUS is not supported"
+    });
+  }
+
   // Session id of publishes injected from a peer, so the relay does not
   // announce those names back out.
   virtual moxygen::SessionId sessionId() const = 0;

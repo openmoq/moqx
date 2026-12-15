@@ -98,6 +98,8 @@ public:
   folly::coro::Task<moxygen::Publisher::FetchResult>
   fetch(Scope scope, moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer)
       override;
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+  trackStatus(Scope scope, moxygen::TrackStatus trackStatus) override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
 
   // FabricChannelIo, called on the worker. Each call queues behind the library calls.
@@ -336,6 +338,10 @@ private:
   std::shared_ptr<FabricChannelSessions> channels_;
   // Handles of the channels this node opens. Worker only.
   uint64_t nextChannelHandle_{0};
+  // The channel session to the track's origin node in scope, opened if needed. The error
+  // answers the request. Runs on the worker.
+  folly::coro::Task<folly::Expected<std::shared_ptr<moxygen::MoQSession>, moxygen::RequestError>>
+  originSession(Scope scope, moxygen::FullTrackName ftn, moxygen::RequestID requestID);
   // Tells the sessions an outbound channel is gone. Called on callExec_.
   void outboundGone(uint64_t node, uint64_t handle);
   // Outbound channels by handle, and handles by moq-fabric channel id. callExec_ only.
