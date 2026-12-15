@@ -11,6 +11,7 @@
 #include "relay/RelayExecUtil.h"
 #include "relay/SessionParticipant.h"
 
+#include <folly/String.h>
 #include <folly/coro/Invoke.h>
 #include <folly/io/IOBuf.h>
 #include <folly/logging/xlog.h>
@@ -21,12 +22,14 @@
 namespace openmoq::moqx {
 namespace {
 
-moxygen::Setup channelSetup() {
+moxygen::Setup channelSetup(uint64_t moqtVersion) {
   moxygen::Setup setup;
-  setup.params.insertParam(moxygen::Parameter(
-      folly::to_underlying(moxygen::SetupKey::MAX_REQUEST_ID),
-      moxygen::kDefaultMaxRequestID
-  ));
+  if (!moxygen::useBidiRequestStreams(moqtVersion)) {
+    setup.params.insertParam(moxygen::Parameter(
+        folly::to_underlying(moxygen::SetupKey::MAX_REQUEST_ID),
+        moxygen::kDefaultMaxRequestID
+    ));
+  }
   return setup;
 }
 
@@ -36,9 +39,9 @@ class ChannelSetupCallback : public moxygen::MoQSession::ServerSetupCallback {
 public:
   folly::Try<moxygen::Setup> onClientSetup(
       moxygen::Setup /*clientSetup*/,
-      const std::shared_ptr<moxygen::MoQSession>& /*session*/
+      const std::shared_ptr<moxygen::MoQSession>& session
   ) override {
-    return folly::Try<moxygen::Setup>(channelSetup());
+    return folly::Try<moxygen::Setup>(channelSetup(session->getNegotiatedVersion()));
   }
 
   folly::Expected<folly::Unit, moxygen::SessionCloseErrorCode> validateAuthority(
@@ -93,9 +96,11 @@ folly::coro::Task<void> awaitSetup(
 FabricChannelSessions::FabricChannelSessions(
     std::weak_ptr<FabricChannelIo> io,
     std::shared_ptr<moxygen::MoQExecutor> exec,
-    RelayLookup relayFor
+    RelayLookup relayFor,
+    uint64_t clientVersion
 )
-    : io_(std::move(io)), exec_(std::move(exec)), relayFor_(std::move(relayFor)) {}
+    : io_(std::move(io)), exec_(std::move(exec)), relayFor_(std::move(relayFor)),
+      clientVersion_(clientVersion) {}
 
 FabricChannelSessions::~FabricChannelSessions() = default;
 
@@ -120,11 +125,17 @@ FabricChannelSessions::clientSession(uint64_t node, uint64_t scope) {
 }
 
 FabricChannelSessions::Sessions::iterator FabricChannelSessions::openClient(const Key& key) {
-  auto transport =
-      std::make_shared<FabricChannelTransport>(io_, exec_.get(), key.node, key.scope, true);
+  auto transport = std::make_shared<FabricChannelTransport>(
+      io_,
+      exec_.get(),
+      key.node,
+      key.scope,
+      true,
+      clientVersion_
+  );
   auto session = std::make_shared<moxygen::MoQSession>(
       folly::MaybeManagedPtr<proxygen::WebTransport>(transport),
-      kFabricChannelVersion,
+      clientVersion_,
       exec_
   );
   transport->setHandler(session);
@@ -135,7 +146,7 @@ FabricChannelSessions::Sessions::iterator FabricChannelSessions::openClient(cons
   XLOG(DBG1) << "moq-fabric opening a channel session to node " << key.node << " scope "
              << key.scope;
   session->start();
-  if (session->sendSetup(channelSetup()).hasError()) {
+  if (session->sendSetup(channelSetup(clientVersion_)).hasError()) {
     session->close(moxygen::SessionCloseErrorCode::INTERNAL_ERROR);
   }
   folly::coro::co_withExecutor(folly::getKeepAliveToken(exec_.get()), awaitSetup(session, ready))
@@ -143,19 +154,36 @@ FabricChannelSessions::Sessions::iterator FabricChannelSessions::openClient(cons
   return it;
 }
 
-std::shared_ptr<FabricChannelTransport> FabricChannelSessions::acceptServer(const Key& key) {
+std::shared_ptr<FabricChannelTransport>
+FabricChannelSessions::acceptServer(const Key& key, uint64_t moqtVersion) {
+  if (!moxygen::isSupportedVersion(moqtVersion)) {
+    std::vector<uint64_t> drafts;
+    for (const auto version : moxygen::kSupportedVersions) {
+      drafts.push_back(moxygen::getDraftMajorVersion(version));
+    }
+    XLOG(WARNING) << "moq-fabric refused a channel session from node " << key.node
+                  << " in unsupported MoQT draft " << moxygen::getDraftMajorVersion(moqtVersion)
+                  << "; this node supports drafts " << folly::join(", ", drafts);
+    return nullptr;
+  }
   auto relay = relayFor_ ? relayFor_(key.scope) : nullptr;
   if (!relay) {
     XLOG(DBG1) << "moq-fabric refused a channel session for scope " << key.scope
                << " with no service";
     return nullptr;
   }
-  auto transport =
-      std::make_shared<FabricChannelTransport>(io_, exec_.get(), key.node, key.scope, false);
+  auto transport = std::make_shared<FabricChannelTransport>(
+      io_,
+      exec_.get(),
+      key.node,
+      key.scope,
+      false,
+      moqtVersion
+  );
   auto session = MoqxRelaySession::make(
       std::string(kFabricChannelListener),
       folly::MaybeManagedPtr<proxygen::WebTransport>(transport),
-      kFabricChannelVersion,
+      moqtVersion,
       setupCallback(),
       exec_
   );
@@ -177,8 +205,15 @@ std::shared_ptr<FabricChannelTransport> FabricChannelSessions::acceptServer(cons
     }
   });
   XLOG(DBG1) << "moq-fabric accepted a channel session from node " << key.node << " scope "
-             << key.scope;
+             << key.scope << " in MoQT draft " << moxygen::getDraftMajorVersion(moqtVersion);
   session->start();
+  // With unidirectional control streams the server sends its SETUP without waiting for the
+  // client's.
+  if (moxygen::useUniControlStreams(moqtVersion) &&
+      session->sendSetup(channelSetup(moqtVersion)).hasError()) {
+    session->close(moxygen::SessionCloseErrorCode::INTERNAL_ERROR);
+    return nullptr;
+  }
   return transport;
 }
 
@@ -223,14 +258,17 @@ std::shared_ptr<FabricChannelTransport> FabricChannelSessions::route(
   auto it = sessions_.find(key);
   if (it != sessions_.end() && !it->second.transport->closed()) {
     auto transport = it->second.transport;
-    return transport->onInboundChannel(channelId, preamble.streamId) ? transport : nullptr;
+    if (preamble.moqtVersion != transport->moqtVersion()) {
+      return nullptr;
+    }
+    return transport->onInboundChannel(channelId, preamble) ? transport : nullptr;
   }
-  // Only a client's control stream opens a session.
-  if (!preamble.fromClient || preamble.streamId != 0) {
+  // Only a client's control channel opens a session.
+  if (!preamble.fromClient || !preamble.control) {
     return nullptr;
   }
-  auto transport = acceptServer(key);
-  if (!transport || !transport->onInboundChannel(channelId, preamble.streamId)) {
+  auto transport = acceptServer(key, preamble.moqtVersion);
+  if (!transport || !transport->onInboundChannel(channelId, preamble)) {
     return nullptr;
   }
   return transport;
@@ -280,7 +318,7 @@ void FabricChannelSessions::onChannelData(
   auto transport = route(node, channelId, decoded.preamble);
   if (!transport) {
     XLOG(DBG1) << "moq-fabric stopped channel " << channelId << " from node " << node
-               << ": no session takes stream " << decoded.preamble.streamId;
+               << ": no session takes it";
     stopInbound(channelId);
     return;
   }

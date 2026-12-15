@@ -17,6 +17,7 @@
 #include <moxygen/MoQVersions.h>
 #include <moxygen/events/MoQExecutor.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -29,9 +30,9 @@ class MoqxRelay;
 // The listener name of a session a peer node opened over channels. Peering routes its
 // requests away from moq-fabric, so a FETCH it carries does not loop back to a peer.
 inline constexpr std::string_view kFabricChannelListener = "moq-fabric";
-// Draft 16 keeps every request on one bidirectional control stream, so the control channel
-// to a node is reused and only fetched objects open channels of their own.
-inline constexpr uint64_t kFabricChannelVersion = moxygen::kVersionDraft16;
+// The newest MoQT draft moxygen implements. A node opens its sessions in it, and the serving
+// node answers in the draft each session opened with when it supports that draft.
+inline constexpr uint64_t kFabricChannelVersion = std::ranges::max(moxygen::kSupportedVersions);
 
 // MoQT sessions with other fabric nodes, one per node, scope, and role. This node is the
 // client of the sessions it opens to send requests, and the server of those peers open to
@@ -40,10 +41,12 @@ class FabricChannelSessions : public std::enable_shared_from_this<FabricChannelS
 public:
   using RelayLookup = folly::Function<std::shared_ptr<MoqxRelay>(uint64_t scope)>;
 
+  // clientVersion is the MoQT version of the sessions this node opens.
   FabricChannelSessions(
       std::weak_ptr<FabricChannelIo> io,
       std::shared_ptr<moxygen::MoQExecutor> exec,
-      RelayLookup relayFor
+      RelayLookup relayFor,
+      uint64_t clientVersion = kFabricChannelVersion
   );
   ~FabricChannelSessions();
 
@@ -96,10 +99,10 @@ private:
 
   Sessions::iterator openClient(const Key& key);
   // The transport that takes an inbound channel, opening a server session for a new
-  // client's control stream. Null when nothing takes it.
+  // client's control channel. Null when nothing takes it.
   std::shared_ptr<FabricChannelTransport>
   route(uint64_t node, uint64_t channelId, const FabricChannelPreamble& preamble);
-  std::shared_ptr<FabricChannelTransport> acceptServer(const Key& key);
+  std::shared_ptr<FabricChannelTransport> acceptServer(const Key& key, uint64_t moqtVersion);
   void watchClose(const Key& key, const std::shared_ptr<FabricChannelTransport>& transport);
   void forget(const Key& key, const FabricChannelTransport* transport);
   void stopInbound(uint64_t channelId);
@@ -107,6 +110,7 @@ private:
   std::weak_ptr<FabricChannelIo> io_;
   std::shared_ptr<moxygen::MoQExecutor> exec_;
   RelayLookup relayFor_;
+  const uint64_t clientVersion_;
   Sessions sessions_;
   // Inbound channels whose preamble has not fully arrived.
   folly::F14FastMap<uint64_t, PendingChannel> pending_;

@@ -199,15 +199,24 @@ cap is 1MiB.
 A standalone `FETCH` or a `TRACK_STATUS` for a track a peer announced goes to
 the node that publishes it. moqx asks moq-fabric for the track's origin nodes, preferring the
 node that announced the track over one that announced a namespace above it, and
-sends the request on a MoQT `moqt-16` session it holds with that node in the
-service's scope. The session runs over moq-fabric node channels, which are
-routed through the peering sessions like objects:
+sends the request on a MoQT session it holds with that node in the service's
+scope. The session runs over moq-fabric node channels, which are routed through
+the peering sessions like objects:
 
-- The session's control stream is one channel each way. Every `FETCH`,
-  `TRACK_STATUS` and other control message to that node reuses it while the
-  session stays open, and the `TRACK_STATUS` reply comes back on it.
-- The node that serves the request opens its own control channel back on its
-  first reply, and one new channel for each `FETCH` response.
+- Each node sends on one control channel for the session. Every request and its
+  reply travel on the control channels, in small frames that name the MoQT
+  stream they belong to, so a draft that opens a stream per request still uses
+  one channel each way. Every `FETCH` and `TRACK_STATUS` to that node reuses
+  them while the session stays open.
+- The node that serves the request opens its control channel back on its first
+  reply, and one new channel for each `FETCH` response.
+
+A node opens its sessions in the newest MoQT draft moqx supports (the drafts are
+listed under [`moqt_versions`](config.md#listeners)), whatever its listeners
+offer clients. The first bytes of each channel name the draft. The serving node
+answers in that draft when it supports it. Otherwise it refuses the session,
+logs a warning, and the request fails, which can happen while a cluster runs two
+moqx releases that support different drafts.
 
 The serving node handles the session as it would any client session on a
 listener named `moq-fabric`, without authorization, because peers are trusted.

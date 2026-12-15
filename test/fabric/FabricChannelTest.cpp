@@ -20,6 +20,7 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace openmoq::moqx {
@@ -29,19 +30,41 @@ using ::testing::_;
 using ::testing::NiceMock;
 
 TEST(FabricChannelPreamble, RoundTrips) {
-  const FabricChannelPreamble preamble{.fromClient = true, .scope = 300, .streamId = 1u << 20};
+  const FabricChannelPreamble preamble{
+      .fromClient = true,
+      .scope = 300,
+      .moqtVersion = moxygen::kVersionDraft22,
+      .streamId = 1u << 20
+  };
   auto bytes = preamble.encode();
   bytes.push_back(0xaa);
   const auto decoded = decodeChannelPreamble(bytes.data(), bytes.size());
   ASSERT_EQ(decoded.status, DecodedChannelPreamble::Status::Ok);
   EXPECT_TRUE(decoded.preamble.fromClient);
+  EXPECT_FALSE(decoded.preamble.control);
   EXPECT_EQ(decoded.preamble.scope, 300);
+  EXPECT_EQ(decoded.preamble.moqtVersion, moxygen::kVersionDraft22);
   EXPECT_EQ(decoded.preamble.streamId, 1u << 20);
   EXPECT_EQ(decoded.length, bytes.size() - 1);
 }
 
+TEST(FabricChannelPreamble, ControlChannelHasNoStreamId) {
+  const FabricChannelPreamble
+      preamble{.control = true, .scope = 5, .moqtVersion = moxygen::kVersionDraft16, .streamId = 9};
+  const auto bytes = preamble.encode();
+  const auto decoded = decodeChannelPreamble(bytes.data(), bytes.size());
+  ASSERT_EQ(decoded.status, DecodedChannelPreamble::Status::Ok);
+  EXPECT_TRUE(decoded.preamble.control);
+  EXPECT_FALSE(decoded.preamble.fromClient);
+  EXPECT_EQ(decoded.preamble.moqtVersion, moxygen::kVersionDraft16);
+  EXPECT_EQ(decoded.preamble.streamId, 0);
+  EXPECT_EQ(decoded.length, bytes.size());
+}
+
 TEST(FabricChannelPreamble, WaitsForTheWholePreamble) {
-  const auto bytes = FabricChannelPreamble{.scope = 1u << 16, .streamId = 3}.encode();
+  const auto bytes =
+      FabricChannelPreamble{.scope = 1u << 16, .moqtVersion = kFabricChannelVersion, .streamId = 3}
+          .encode();
   for (size_t size = 0; size < bytes.size(); ++size) {
     EXPECT_EQ(
         decodeChannelPreamble(bytes.data(), size).status,
@@ -52,6 +75,16 @@ TEST(FabricChannelPreamble, WaitsForTheWholePreamble) {
       decodeChannelPreamble(bytes.data(), bytes.size()).status,
       DecodedChannelPreamble::Status::Ok
   );
+}
+
+TEST(FabricChannelVersion, IsTheNewestSupportedDraft) {
+  for (const auto version : moxygen::kSupportedVersions) {
+    EXPECT_LE(
+        moxygen::getDraftMajorVersion(version),
+        moxygen::getDraftMajorVersion(kFabricChannelVersion)
+    );
+  }
+  EXPECT_TRUE(moxygen::isSupportedVersion(kFabricChannelVersion));
 }
 
 TEST(FabricChannelPreamble, RejectsUnknownVersionAndFlags) {
@@ -85,16 +118,26 @@ public:
     }
     void sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) override {
       const auto channelId = handles_.at(handle);
-      fabric_.evb_.runInEventBaseThread([&fabric = fabric_, channelId, bytes = std::move(bytes)] {
-        auto it = fabric.channels_.find(channelId);
-        if (it == fabric.channels_.end()) {
-          return;
+      std::vector<std::shared_ptr<const std::vector<uint8_t>>> chunks;
+      if (fabric_.oneByteChunks) {
+        for (const auto byte : *bytes) {
+          chunks.push_back(std::make_shared<const std::vector<uint8_t>>(1, byte));
         }
-        auto& channel = it->second;
-        fabric.node(channel.to)
-            .sessions
-            ->onChannelData(channel.from, channelId, std::exchange(channel.isNew, false), bytes);
-      });
+      } else {
+        chunks.push_back(std::move(bytes));
+      }
+      for (auto& chunk : chunks) {
+        fabric_.evb_.runInEventBaseThread([&fabric = fabric_, channelId, chunk = std::move(chunk)] {
+          auto it = fabric.channels_.find(channelId);
+          if (it == fabric.channels_.end()) {
+            return;
+          }
+          auto& channel = it->second;
+          fabric.node(channel.to)
+              .sessions
+              ->onChannelData(channel.from, channelId, std::exchange(channel.isNew, false), chunk);
+        });
+      }
     }
     void closeChannel(uint64_t handle, bool reset) override {
       const auto channelId = handles_.at(handle);
@@ -138,6 +181,9 @@ public:
   }
   Node& node(uint64_t id) { return *nodes_.at(id); }
   size_t openChannels() const { return channels_.size(); }
+
+  // Delivers each sent byte as its own channel data callback.
+  bool oneByteChunks{false};
 
 private:
   struct Channel {
@@ -183,7 +229,8 @@ public:
   int trackStatuses{0};
 };
 
-class FabricChannelSessionsTest : public ::testing::Test {
+// Parameterized on the MoQT version the requesting node opens its session in.
+class FabricChannelSessionsTest : public ::testing::TestWithParam<uint64_t> {
 protected:
   static constexpr uint64_t kClientNode = 1;
   static constexpr uint64_t kServerNode = 2;
@@ -194,7 +241,8 @@ protected:
     relay_ = std::make_shared<MoqxRelay>(MoqxRelay::Config{}, "fabric-channel", nullptr);
     client_ = fabric_.addNode(kClientNode);
     server_ = fabric_.addNode(kServerNode);
-    client_->sessions = std::make_shared<FabricChannelSessions>(client_, exec_, nullptr);
+    client_->sessions =
+        std::make_shared<FabricChannelSessions>(client_, exec_, nullptr, GetParam());
     server_->sessions =
         std::make_shared<FabricChannelSessions>(server_, exec_, [this](uint64_t scope) {
           return scope == kScope ? relay_ : nullptr;
@@ -242,6 +290,14 @@ protected:
           co_return result.hasValue() ? result.value() : nullptr;
         }()
     ));
+  }
+
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult> trackStatusFromServer() {
+    auto session = co_await client_->sessions->clientSession(kServerNode, kScope);
+    moxygen::TrackStatus request;
+    request.requestID = moxygen::RequestID(0);
+    request.fullTrackName = kTrack;
+    co_return co_await session->trackStatus(std::move(request));
   }
 
   folly::coro::Task<moxygen::Publisher::FetchResult>
@@ -298,7 +354,7 @@ protected:
 
 // Two FETCHes share the client's control channel. The serving relay answers each as it would
 // any client session, opening its control channel back once and one channel per response.
-TEST_F(FabricChannelSessionsTest, FetchesShareTheControlChannel) {
+TEST_P(FabricChannelSessionsTest, FetchesShareTheControlChannel) {
   auto publisher = std::make_shared<ThreeObjectPublisher>();
   publishOnServer(publisher);
 
@@ -334,19 +390,12 @@ TEST_F(FabricChannelSessionsTest, FetchesShareTheControlChannel) {
 }
 
 // TRACK_STATUS and its reply ride the control channels alone.
-TEST_F(FabricChannelSessionsTest, TrackStatusSharesTheControlChannel) {
+TEST_P(FabricChannelSessionsTest, TrackStatusSharesTheControlChannel) {
   auto publisher = std::make_shared<ThreeObjectPublisher>();
   publishOnServer(publisher);
 
-  auto trackStatus = [&]() -> folly::coro::Task<moxygen::Publisher::TrackStatusResult> {
-    auto session = co_await client_->sessions->clientSession(kServerNode, kScope);
-    moxygen::TrackStatus request;
-    request.requestID = moxygen::RequestID(0);
-    request.fullTrackName = kTrack;
-    co_return co_await session->trackStatus(std::move(request));
-  };
   for (int i = 0; i < 2; ++i) {
-    auto result = run(trackStatus());
+    auto result = run(trackStatusFromServer());
     ASSERT_TRUE(result.hasValue()) << result.error().reasonPhrase;
     ASSERT_TRUE(result->largest.has_value());
     EXPECT_EQ(*result->largest, (moxygen::AbsoluteLocation{0, 2}));
@@ -364,7 +413,24 @@ TEST_F(FabricChannelSessionsTest, TrackStatusSharesTheControlChannel) {
   );
 }
 
-TEST_F(FabricChannelSessionsTest, FetchOfAnUnknownTrackGetsTheRelaysError) {
+// Control frames and preambles split at every byte still parse.
+TEST_P(FabricChannelSessionsTest, OneByteChunksStillCarryTheSession) {
+  fabric_.oneByteChunks = true;
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+
+  auto status = run(trackStatusFromServer());
+  ASSERT_TRUE(status.hasValue()) << status.error().reasonPhrase;
+  int objects = 0;
+  bool ended = false;
+  auto fetch = run(fetchFromServer(countingConsumer(objects, ended)));
+  ASSERT_TRUE(fetch.hasValue()) << fetch.error().reasonPhrase;
+  drain();
+  EXPECT_EQ(objects, 3);
+  EXPECT_TRUE(ended);
+}
+
+TEST_P(FabricChannelSessionsTest, FetchOfAnUnknownTrackGetsTheRelaysError) {
   int objects = 0;
   bool ended = false;
   auto result = run(fetchFromServer(countingConsumer(objects, ended)));
@@ -373,7 +439,7 @@ TEST_F(FabricChannelSessionsTest, FetchOfAnUnknownTrackGetsTheRelaysError) {
   EXPECT_EQ(server_->sessions->sessionCount(), 1);
 }
 
-TEST_F(FabricChannelSessionsTest, ScopeWithoutServiceRefusesTheSession) {
+TEST_P(FabricChannelSessionsTest, ScopeWithoutServiceRefusesTheSession) {
   auto session = run(folly::coro::co_invoke([&]() -> folly::coro::Task<bool> {
     auto attempt =
         co_await folly::coro::co_awaitTry(client_->sessions->clientSession(kServerNode, kScope + 1)
@@ -386,7 +452,7 @@ TEST_F(FabricChannelSessionsTest, ScopeWithoutServiceRefusesTheSession) {
   EXPECT_EQ(client_->sessions->sessionCount(), 0);
 }
 
-TEST_F(FabricChannelSessionsTest, ClosingTheSessionsReleasesEveryChannel) {
+TEST_P(FabricChannelSessionsTest, ClosingTheSessionsReleasesEveryChannel) {
   auto publisher = std::make_shared<ThreeObjectPublisher>();
   publishOnServer(publisher);
   int objects = 0;
@@ -400,6 +466,39 @@ TEST_F(FabricChannelSessionsTest, ClosingTheSessionsReleasesEveryChannel) {
   EXPECT_EQ(server_->sessions->sessionCount(), 0);
   EXPECT_EQ(fabric_.openChannels(), 0);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    SupportedDrafts,
+    FabricChannelSessionsTest,
+    ::testing::ValuesIn(moxygen::kSupportedVersions),
+    [](const ::testing::TestParamInfo<uint64_t>& info) {
+      return "Draft" + std::to_string(moxygen::getDraftMajorVersion(info.param));
+    }
+);
+
+// A requesting node on a draft the serving node does not support.
+using FabricChannelUnsupportedDraftTest = FabricChannelSessionsTest;
+
+TEST_P(FabricChannelUnsupportedDraftTest, RefusesTheSession) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+  auto session = run(folly::coro::co_invoke([&]() -> folly::coro::Task<bool> {
+    auto attempt =
+        co_await folly::coro::co_awaitTry(client_->sessions->clientSession(kServerNode, kScope));
+    co_return attempt.hasValue();
+  }));
+  EXPECT_FALSE(session);
+  drain();
+  EXPECT_EQ(server_->sessions->sessionCount(), 0);
+  EXPECT_EQ(client_->sessions->sessionCount(), 0);
+  EXPECT_EQ(fabric_.openChannels(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NewerDraft,
+    FabricChannelUnsupportedDraftTest,
+    ::testing::Values(kFabricChannelVersion + 1)
+);
 
 } // namespace
 } // namespace openmoq::moqx
