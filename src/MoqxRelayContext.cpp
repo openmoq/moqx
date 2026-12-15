@@ -687,7 +687,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   auto accepted = std::dynamic_pointer_cast<MoqxRelaySession>(session);
   const auto admission = accepted ? drainOf(entry).admit(accepted) : ServiceDrain::Admission::Serve;
   if (admission == ServiceDrain::Admission::Refuse) {
-    XLOG(DBG1) << "Refusing a session: service '" << entry.name << "' is draining";
+    XLOG(INFO) << "Refusing a session: service '" << entry.name << "' is draining";
     return folly::makeUnexpected(SessionCloseErrorCode::NO_ERROR);
   }
   // Wrap the relay's handlers in auth filters when grants are present (auth on);
