@@ -473,8 +473,8 @@ void FabricCore::addRelay(const std::shared_ptr<MoqxRelay>& relay, Scope scope) 
 
 void FabricCore::arm() {
   XCHECK(worker_) << "FabricCore armed without a worker executor";
-  // Callbacks queue on the worker ahead of armOnWorker. It replays the announcements and
-  // sessions they record, and its own calls find the manager.
+  // Callbacks queue on the worker ahead of armOnWorker. It replays the announcements
+  // they record, and its own calls find the manager.
   // A core built without a config does not start moq-fabric.
   if (callExec_ && !manager_) {
     startManager();
@@ -564,8 +564,6 @@ void FabricCore::resetPeerState() {
   peerSubs_.clear();
   pulls_.clear();
   sendHashes_.clear();
-  peerSessions_.clear();
-  restartStreams_ = false;
 }
 
 folly::coro::Task<std::optional<fabric::FabricStatus>> FabricCore::status() const {
@@ -767,11 +765,6 @@ void FabricCore::sendObject(Scope scope, const moxygen::FullTrackName& ftn, Fabr
     encoded = encodeFabricDatagram(moqtTrackAlias(*hash, kFabricVersion), object, kFabricVersion);
   } else {
     StreamKey key{scope, *hash, object.group, object.subgroup};
-    // No live session owns the previous stream. Keep encoding this subgroup
-    // as a new stream until one is actually open again.
-    if (restartStreams_ || peerSessions_.empty()) {
-      writers_.erase(key);
-    }
     auto it = writers_.find(key);
     const bool start = it == writers_.end();
     if (start) {
@@ -795,11 +788,6 @@ void FabricCore::sendObject(Scope scope, const moxygen::FullTrackName& ftn, Fabr
       }
     } else {
       kind = start ? moq::fabric::DataType::kNewStream : moq::fabric::DataType::kExistingStream;
-      if (start && peerSessions_.empty()) {
-        writers_.erase(key);
-      } else if (start) {
-        restartStreams_ = false;
-      }
       if (object.lastInGroup) {
         writers_.erase(key);
         finish = true;
@@ -888,44 +876,6 @@ void FabricCore::unsubscribeTrack(Scope scope, const moxygen::FullTrackName& ftn
   post([scope, hash = *hash](moq::fabric::PeerManager& manager) {
     manager.Unsubscribe(scope, hash);
   });
-}
-
-void FabricCore::OnPeerUp(std::uint64_t sessionId) {
-  XLOG(INFO) << "moq-fabric session up id=" << sessionId;
-  onWorker(controlExecutor(), [sessionId](FabricCore& core) { core.handlePeerUp(sessionId); });
-}
-
-void FabricCore::OnPeerDown(std::uint64_t sessionId) {
-  XLOG(INFO) << "moq-fabric session down id=" << sessionId;
-  onWorker(controlExecutor(), [sessionId](FabricCore& core) { core.handlePeerDown(sessionId); });
-}
-
-void FabricCore::handlePeerUp(std::uint64_t sessionId) {
-  if (sessionId == 0) {
-    return;
-  }
-  peerSessions_.insert(sessionId);
-}
-
-void FabricCore::handlePeerDown(std::uint64_t sessionId) {
-  // Ingress streams of the session end through OnPeerStreamClosed: moq-fabric
-  // reports a purged session's streams as reset.
-  if (sessionId == 0) {
-    // The dialer drops the connection before the id can be read. With one
-    // session, that was the only peer. With several, the other sessions are
-    // still named and keep their streams.
-    if (peerSessions_.size() <= 1) {
-      peerSessions_.clear();
-    }
-  } else {
-    peerSessions_.erase(sessionId);
-  }
-  if (peerSessions_.empty()) {
-    // Every remaining subgroup belonged to a session that is gone. The next
-    // object on each one has to carry the subgroup header on a new stream.
-    restartStreams_ = true;
-    writers_.clear();
-  }
 }
 
 void FabricCore::OnPeerNamespace(
