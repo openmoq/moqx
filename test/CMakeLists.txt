@@ -425,6 +425,12 @@ add_test(
 set_tests_properties(issue_es256 PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 add_test(
+  NAME moxygen_release_tag
+  COMMAND ${CMAKE_COMMAND} -P ${PROJECT_SOURCE_DIR}/test/cmake/MoxygenReleaseTagTest.cmake
+)
+set_tests_properties(moxygen_release_tag PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
+
+add_test(
   NAME validate_config
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_validate_config.sh $<TARGET_FILE:moqx>
 )
