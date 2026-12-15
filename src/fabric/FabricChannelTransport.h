@@ -32,6 +32,9 @@ public:
   virtual void closeChannel(uint64_t handle, bool reset) = 0;
   // Asks the sender of an inbound channel to stop.
   virtual void stopInboundChannel(uint64_t channelId) = 0;
+  // False while the bytes queued ahead of moq-fabric are over the channel budget. The sessions
+  // then hear FabricChannelSessions::onChannelsWritable once they drain.
+  virtual bool channelsWritable() = 0;
 };
 
 // The first bytes of every channel a channel session opens.
@@ -69,7 +72,9 @@ DecodedChannelPreamble decodeChannelPreamble(const uint8_t* data, size_t size);
 // control channel, opened on its first control write. Every bidirectional stream is a
 // transaction on the control channels, and so are the unidirectional control streams of
 // drafts that have them. Every other unidirectional stream, such as a FETCH response, is one
-// channel of its own. Datagrams are not supported. Runs on one executor.
+// channel of its own, opened at the stream's MoQT priority. Writes to those channels block
+// while FabricChannelIo::channelsWritable is false. Datagrams are not supported. Runs on one
+// executor.
 //
 // A control frame is a varint stream id, a varint type, and a varint that is the payload
 // length for kData and kFin and the error code for kReset and kStopSending. The payload
@@ -111,6 +116,8 @@ public:
   void onOutboundClosed(uint64_t handle);
   // Ends the session from below: the handler sees onSessionEnd.
   void fail(uint32_t error);
+  // The channel bytes drained below the budget. Wakes the streams waiting to write.
+  void onWritable();
 
   folly::Expected<StreamWriteHandle*, ErrorCode> createUniStream() override;
   folly::Expected<BidiStreamHandle, ErrorCode> createBidiStream() override;
@@ -159,6 +166,7 @@ private:
   void retire(Stream& stream);
   // Releases every stream and both control channels, and runs onClose_ a turn later.
   void closeStreams(bool reset);
+  bool writable() const;
   // Writes one control frame, opening the control channel first. False when it cannot.
   bool sendFrame(uint64_t streamId, FrameType type, uint64_t value, const folly::IOBuf* payload);
   void onControlData(std::unique_ptr<folly::IOBuf> data);
