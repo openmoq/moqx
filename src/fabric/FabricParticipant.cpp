@@ -1320,18 +1320,17 @@ void FabricParticipant::deliverObject(
 
 void FabricParticipant::acceptEvent(
     const moxygen::FullTrackName& ftn,
-    uint64_t sessionId,
     uint64_t streamId,
     const FabricStreamReader::Event& event
 ) {
-  const StreamKey key{sessionId, streamId};
+  const StreamKey key = streamId;
   if (event.kind == FabricStreamReader::Event::Kind::End) {
-    finishIngress(ftn, sessionId, streamId, false);
+    finishIngress(ftn, streamId, false);
     return;
   }
   if (event.kind == FabricStreamReader::Event::Kind::Subgroup) {
     // A new header on a stream id still open replaces that subgroup.
-    finishIngress(ftn, sessionId, streamId, true);
+    finishIngress(ftn, streamId, true);
     // This header supersedes an older stream for the same subgroup. That stream's subgroup is
     // reset before the new one begins, and its later data is ignored.
     SubgroupKey subgroupKey{ftn, event.object.group, event.object.subgroup};
@@ -1433,11 +1432,10 @@ void FabricParticipant::reopenIngress(const moxygen::FullTrackName& ftn) {
 
 void FabricParticipant::finishIngress(
     const moxygen::FullTrackName& ftn,
-    uint64_t sessionId,
     uint64_t streamId,
     bool reset
 ) {
-  auto it = ingressStreams_.find({sessionId, streamId});
+  auto it = ingressStreams_.find(streamId);
   if (it == ingressStreams_.end()) {
     return;
   }

@@ -72,19 +72,13 @@ public:
   void onUnsubscribe(const moxygen::FullTrackName& ftn);
 
   void deliverObject(const moxygen::FullTrackName& ftn, const FabricObject& object);
-  // sessionId is the ingress peering session. streamId is unique only on that session.
+  // streamId is assigned by moq-fabric and unique on this node across peering sessions.
   void acceptEvent(
       const moxygen::FullTrackName& ftn,
-      uint64_t sessionId,
       uint64_t streamId,
       const FabricStreamReader::Event& event
   );
-  void finishIngress(
-      const moxygen::FullTrackName& ftn,
-      uint64_t sessionId,
-      uint64_t streamId,
-      bool reset
-  );
+  void finishIngress(const moxygen::FullTrackName& ftn, uint64_t streamId, bool reset);
 
   using moxygen::Publisher::NamespacePublishHandle::namespaceMsg;
   void namespaceMsg(const moxygen::TrackNamespace& trackNamespaceSuffix) override;
@@ -194,17 +188,9 @@ private:
   void endInjectedPublish(const moxygen::FullTrackName& ftn, std::string reason);
   // Closes subgroups for a track. The publish itself stays until dropPeerTrack.
   void closePeerIngressStreams(const moxygen::FullTrackName& ftn);
-  struct StreamKey {
-    uint64_t sessionId{0};
-    uint64_t streamId{0};
-    bool operator==(const StreamKey&) const = default;
-    struct Hash {
-      size_t operator()(const StreamKey& k) const {
-        return folly::hash::hash_combine(k.sessionId, k.streamId);
-      }
-    };
-  };
-  using IngressMap = folly::F14NodeMap<StreamKey, IngressStream, StreamKey::Hash>;
+  // The moq-fabric stream id.
+  using StreamKey = uint64_t;
+  using IngressMap = folly::F14NodeMap<StreamKey, IngressStream>;
   // Erases the record and, if it is the newest stream for its subgroup, that index entry.
   IngressMap::iterator eraseIngress(IngressMap::iterator it);
   void openIngressSubgroup(IngressStream& stream);
@@ -265,8 +251,7 @@ private:
   folly::F14NodeMap<moxygen::TrackNamespace, NamespaceState, moxygen::TrackNamespace::hash>
       namespaces_;
   folly::F14NodeMap<moxygen::FullTrackName, TrackState, moxygen::FullTrackName::hash> tracks_;
-  // By (peering session, QUIC stream id) alone: looked up per object, and a stream carries one
-  // track.
+  // By moq-fabric stream id alone: looked up per object, and a stream carries one track.
   IngressMap ingressStreams_;
   struct SubgroupKey {
     moxygen::FullTrackName ftn;

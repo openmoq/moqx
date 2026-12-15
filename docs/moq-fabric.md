@@ -186,10 +186,10 @@ the subgroup header, and each following object on that stream is a MoQT
 object. A datagram is a MoQT datagram. When a local subscriber wants a track a
 peer announced, moqx subscribes on the peering session, parses those bytes
 with the client stream parser, and writes them into that publish, so the local
-subscriber gets them. A QUIC stream id is unique only on the peering session
-that carries it. Closing one session resets the subgroups that session was
-delivering. A later session that reuses the same stream id starts a new
-subgroup. Objects that arrived from a peer are not sent back out. The payload
+subscriber gets them. moq-fabric names each arriving stream with an id that is
+unique on the node, whichever peering session carries it. When a session
+closes, moq-fabric resets the streams it was delivering, and moqx resets their
+subgroups. Objects that arrived from a peer are not sent back out. The payload
 cap is 1MiB. `FETCH` stays on MoQT sessions.
 
 ## Admin API

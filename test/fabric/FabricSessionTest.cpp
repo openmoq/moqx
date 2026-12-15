@@ -104,7 +104,6 @@ moq::fabric::Config libraryConfig(const config::FabricConfig& config) {
 class StreamRecorder : public moq::fabric::Delegate {
 public:
   void OnPeerData(
-      uint64_t,
       moq::fabric::ScopeId,
       uint64_t,
       bool isNewStream,
