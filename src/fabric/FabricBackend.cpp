@@ -34,6 +34,9 @@ constexpr size_t kMaxObjectBytes = (1u << 20) + 4096;
 // Objects wait in the call queue while a sequence-file write runs. Control
 // calls are not counted and are never dropped.
 constexpr size_t kMaxQueuedObjectBytes = 8u << 20;
+// FETCH responses on node channels stop writing while the call queue holds this much,
+// objects included.
+constexpr size_t kMaxQueuedChannelBytes = 1u << 20;
 
 static_assert(
     moq::fabric::kDefaultNodeMetric == 100,
@@ -360,11 +363,41 @@ bool FabricCore::postSend(
   const auto ttl = config_.objectTtlMs;
   callExec_->add(
       [this, scope, hash, priority, ttl, type, group, subgroup, size, bytes = std::move(bytes)] {
-        calls_.wlock()->queuedBytes -= size;
+        releaseQueued(size, 0);
         manager_->SendData(scope, hash, priority, ttl, type, group, subgroup, bytes);
       }
   );
   return true;
+}
+
+void FabricCore::releaseQueued(size_t objectBytes, size_t channelBytes) {
+  bool drained = false;
+  {
+    auto calls = calls_.wlock();
+    calls->queuedBytes -= objectBytes;
+    calls->queuedChannelBytes -= channelBytes;
+    if (calls->channelsBlocked &&
+        calls->queuedBytes + calls->queuedChannelBytes < kMaxQueuedChannelBytes) {
+      calls->channelsBlocked = false;
+      drained = true;
+    }
+  }
+  if (drained) {
+    onWorker(controlExecutor(), [](FabricCore& core) {
+      if (core.channels_) {
+        core.channels_->onChannelsWritable();
+      }
+    });
+  }
+}
+
+bool FabricCore::channelsWritable() {
+  auto calls = calls_.wlock();
+  if (calls->stopped || calls->queuedBytes + calls->queuedChannelBytes < kMaxQueuedChannelBytes) {
+    return true;
+  }
+  calls->channelsBlocked = true;
+  return false;
 }
 
 void FabricCore::postEndSubgroup(
@@ -1244,17 +1277,17 @@ FabricCore::originSession(Scope scope, moxygen::FullTrackName ftn, moxygen::Requ
   if (!nodes || nodes->empty()) {
     co_return refuse(moxygen::RequestErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
   }
-  const auto node = nodes->front();
-  auto session = co_await folly::coro::co_awaitTry(channels->clientSession(node, scope.value));
-  if (session.hasException()) {
-    XLOG(DBG1) << "moq-fabric has no session to node " << node << ": "
-               << session.exception().what();
-    co_return refuse(
-        moxygen::RequestErrorCode::INTERNAL_ERROR,
-        "no moq-fabric session to its node"
-    );
+  // A request that reached a node is not sent again: a FETCH's objects may already be on the way.
+  for (const auto node : *nodes) {
+    auto session = co_await folly::coro::co_awaitTry(channels->clientSession(node, scope.value));
+    if (session.hasException()) {
+      XLOG(DBG1) << "moq-fabric has no session to node " << node << ": "
+                 << session.exception().what();
+      continue;
+    }
+    co_return std::move(*session);
   }
-  co_return std::move(*session);
+  co_return refuse(moxygen::RequestErrorCode::INTERNAL_ERROR, "no moq-fabric session to its nodes");
 }
 
 folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
@@ -1311,7 +1344,15 @@ void FabricCore::outboundGone(uint64_t node, uint64_t handle) {
 }
 
 void FabricCore::sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) {
-  post([this, handle, bytes = std::move(bytes)](moq::fabric::PeerManager& manager) {
+  const size_t size = bytes->size();
+  auto calls = calls_.wlock();
+  if (calls->stopped || !manager_) {
+    return;
+  }
+  calls->queuedChannelBytes += size;
+  callExec_->add([this, handle, size, bytes = std::move(bytes)] {
+    releaseQueued(0, size);
+    auto& manager = *manager_;
     auto it = outboundChannels_.find(handle);
     if (it == outboundChannels_.end()) {
       return;

@@ -107,6 +107,8 @@ public:
   void sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) override;
   void closeChannel(uint64_t handle, bool reset) override;
   void stopInboundChannel(uint64_t channelId) override;
+  // Counts objects too, so live objects never queue behind more than the budget of FETCH data.
+  bool channelsWritable() override;
 
   // Peer events with names already checked against the peering limits. Run on the
   // worker. encoding is the publisher draft: 16, 18, or 22.
@@ -269,7 +271,12 @@ private:
   struct CallQueue {
     bool stopped{false};
     size_t queuedBytes{0};
+    size_t queuedChannelBytes{0};
+    // A channel session saw channelsWritable() false and waits for the queue to drain.
+    bool channelsBlocked{false};
   };
+  // Called on callExec_ as queued bytes leave for moq-fabric.
+  void releaseQueued(size_t objectBytes, size_t channelBytes);
   mutable folly::Synchronized<CallQueue> calls_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> callExec_;
   // Outside the constructor and shutdown(), used only on callExec_.

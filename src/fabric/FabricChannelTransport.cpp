@@ -8,7 +8,9 @@
 
 #include <folly/OperationCancelled.h>
 #include <folly/logging/xlog.h>
+#include <moxygen/MoQTypes.h>
 #include <moxygen/MoQVersions.h>
+#include <quic/priority/HTTPPriorityQueue.h>
 
 #include <algorithm>
 #include <limits>
@@ -22,7 +24,6 @@ using FrameType = FabricChannelTransport::FrameType;
 
 // MoQT control messages go ahead of fetched objects on every hop.
 constexpr uint8_t kControlPriority = 1;
-constexpr uint8_t kDataPriority = 2;
 
 constexpr uint64_t kMaxVarint = (uint64_t(1) << 62) - 1;
 constexpr uint8_t kFlagFromClient = 1;
@@ -64,6 +65,16 @@ size_t readVarint(const uint8_t* data, size_t size, uint64_t& value) {
     value = (value << 8) | data[i];
   }
   return length;
+}
+
+// The stream's MoQT subscriber priority, which moxygen encodes in the urgency and the top five
+// bits of the order. Lower goes first, as for the priority of an object stream.
+uint8_t channelPriority(const quic::PriorityQueue::Priority& priority) {
+  if (!priority.isInitialized()) {
+    return moxygen::kDefaultPriority;
+  }
+  const quic::HTTPPriorityQueue::Priority http(priority);
+  return static_cast<uint8_t>((http->urgency << 5) | (http->order >> 27));
 }
 
 folly::exception_wrapper streamError(uint32_t code) {
@@ -219,7 +230,7 @@ public:
     if (deliveryCallback) {
       deliveryCallback->onByteEvent(id(), written_);
     }
-    return FCState::UNBLOCKED;
+    return control_ || fin || transport_.writable() ? FCState::UNBLOCKED : FCState::BLOCKED;
   }
 
   folly::Expected<folly::Unit, ErrorCode> resetStream(uint32_t error, bool /*reliable*/) override {
@@ -245,7 +256,22 @@ public:
     if (writeDone_) {
       return folly::makeUnexpected(ErrorCode::SEND_ERROR);
     }
-    return folly::makeSemiFuture<uint64_t>(std::numeric_limits<uint32_t>::max());
+    // Control frames are small, and a stalled control stream would stall every request.
+    if (control_ || transport_.writable()) {
+      return folly::makeSemiFuture<uint64_t>(std::numeric_limits<uint32_t>::max());
+    }
+    if (writable_) {
+      return folly::makeUnexpected(ErrorCode::GENERIC_ERROR);
+    }
+    auto [promise, future] = folly::makePromiseContract<uint64_t>();
+    writable_ = std::move(promise);
+    return std::move(future);
+  }
+
+  void wake() {
+    if (writable_) {
+      std::exchange(writable_, std::nullopt)->setValue(std::numeric_limits<uint32_t>::max());
+    }
   }
 
   void deliver(std::unique_ptr<folly::IOBuf> data) {
@@ -312,6 +338,7 @@ public:
       std::exchange(promise_, std::nullopt)
           ->setException(folly::make_exception_wrapper<folly::OperationCancelled>());
     }
+    cancelWritable();
   }
 
 private:
@@ -321,8 +348,12 @@ private:
       return false;
     }
     if (!outbound_) {
-      outbound_ =
-          io->openChannel(transport_.node_, moq::fabric::DataType::kFetchNewStream, kDataPriority);
+      // moxygen sets the priority before the stream's first write.
+      outbound_ = io->openChannel(
+          transport_.node_,
+          moq::fabric::DataType::kFetchNewStream,
+          channelPriority(StreamWriteHandle::getPriority())
+      );
       transport_.outbound_.emplace(*outbound_, id());
       auto preamble = transport_.preamble();
       preamble.streamId = id();
@@ -354,8 +385,16 @@ private:
       transport_.outbound_.erase(*outbound_);
       outbound_.reset();
     }
+    cancelWritable();
     if (done()) {
       transport_.retire(*this);
+    }
+  }
+
+  void cancelWritable() {
+    if (writable_) {
+      std::exchange(writable_, std::nullopt)
+          ->setException(folly::make_exception_wrapper<folly::OperationCancelled>());
     }
   }
 
@@ -370,6 +409,7 @@ private:
   bool readDone_{false};
   bool writeDone_{false};
   std::optional<folly::Promise<StreamData>> promise_;
+  std::optional<folly::Promise<uint64_t>> writable_;
   uint64_t written_{0};
 };
 
@@ -450,6 +490,17 @@ void FabricChannelTransport::closeStreams(bool reset) {
   payload_.reset();
   if (onClose_) {
     exec_->add([onClose = std::move(onClose_)]() mutable { onClose(); });
+  }
+}
+
+bool FabricChannelTransport::writable() const {
+  auto io = io_.lock();
+  return !io || io->channelsWritable();
+}
+
+void FabricChannelTransport::onWritable() {
+  for (auto& [_, stream] : streams_) {
+    stream->wake();
   }
 }
 

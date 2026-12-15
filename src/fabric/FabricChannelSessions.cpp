@@ -357,6 +357,12 @@ void FabricChannelSessions::onOutboundClosed(uint64_t node, uint64_t handle) {
   }
 }
 
+void FabricChannelSessions::onChannelsWritable() {
+  for (const auto& [_, entry] : sessions_) {
+    entry.transport->onWritable();
+  }
+}
+
 void FabricChannelSessions::closeScope(uint64_t scope) {
   std::vector<std::shared_ptr<moxygen::MoQSession>> sessions;
   for (const auto& [key, entry] : sessions_) {

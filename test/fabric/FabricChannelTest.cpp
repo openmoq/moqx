@@ -5,6 +5,7 @@
  */
 
 #include "MoqxRelay.h"
+#include "fabric/FabricBackend.h"
 #include "fabric/FabricChannelSessions.h"
 #include "fabric/FabricChannelTransport.h"
 #include "relay/Participant.h"
@@ -108,12 +109,13 @@ public:
   public:
     Node(LoopbackFabric& fabric, uint64_t id) : fabric_(fabric), id_(id) {}
 
-    uint64_t openChannel(uint64_t node, moq::fabric::DataType type, uint8_t /*priority*/) override {
+    uint64_t openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) override {
       const auto handle = ++nextHandle_;
       const auto channelId = ++fabric_.nextChannelId_;
       fabric_.channels_[channelId] = Channel{id_, handle, node, true};
       handles_[handle] = channelId;
       opened.push_back(type);
+      priorities.push_back(priority);
       return handle;
     }
     void sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) override {
@@ -163,9 +165,12 @@ public:
         fabric.node(channel.from).sessions->onOutboundClosed(stopper, channel.handle);
       });
     }
+    bool channelsWritable() override { return writable; }
 
     std::shared_ptr<FabricChannelSessions> sessions;
     std::vector<moq::fabric::DataType> opened;
+    std::vector<uint8_t> priorities;
+    bool writable{true};
 
   private:
     LoopbackFabric& fabric_;
@@ -227,6 +232,46 @@ public:
 
   int fetches{0};
   int trackStatuses{0};
+};
+
+// Answers each FETCH at once, then writes three objects in group 0, waiting each time the
+// consumer reports it is blocked.
+class PacedPublisher : public moxygen::Publisher {
+public:
+  explicit PacedPublisher(folly::Executor* exec) : exec_(exec) {}
+
+  folly::coro::Task<FetchResult>
+  fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
+    folly::coro::co_withExecutor(exec_, write(std::move(consumer))).start();
+    co_return std::make_shared<NiceMock<moxygen::MockFetchHandle>>(moxygen::FetchOk{
+        fetch.requestID,
+        moxygen::GroupOrder::OldestFirst,
+        0,
+        moxygen::AbsoluteLocation{0, 3},
+        {}
+    });
+  }
+
+private:
+  static folly::coro::Task<void> write(std::shared_ptr<moxygen::FetchConsumer> consumer) {
+    for (uint64_t id = 0; id < 3; ++id) {
+      auto written = consumer->object(0, 0, id, folly::IOBuf::copyBuffer("object"));
+      if (written) {
+        continue;
+      }
+      if (written.error().code != moxygen::MoQPublishError::BLOCKED) {
+        co_return;
+      }
+      auto ready = consumer->awaitReadyToConsume();
+      if (!ready) {
+        co_return;
+      }
+      co_await std::move(*ready);
+    }
+    consumer->endOfFetch();
+  }
+
+  folly::Executor* exec_;
 };
 
 // Parameterized on the MoQT version the requesting node opens its session in.
@@ -300,14 +345,17 @@ protected:
     co_return co_await session->trackStatus(std::move(request));
   }
 
-  folly::coro::Task<moxygen::Publisher::FetchResult>
-  fetchFromServer(std::shared_ptr<moxygen::FetchConsumer> consumer) {
+  folly::coro::Task<moxygen::Publisher::FetchResult> fetchFromServer(
+      std::shared_ptr<moxygen::FetchConsumer> consumer,
+      uint8_t priority = moxygen::kDefaultPriority
+  ) {
     auto session = co_await client_->sessions->clientSession(kServerNode, kScope);
     moxygen::Fetch fetch(
         moxygen::RequestID(0),
         kTrack,
         moxygen::AbsoluteLocation{0, 0},
-        moxygen::AbsoluteLocation{1, 0}
+        moxygen::AbsoluteLocation{1, 0},
+        priority
     );
     co_return co_await session->fetch(std::move(fetch), std::move(consumer));
   }
@@ -466,6 +514,92 @@ TEST_P(FabricChannelSessionsTest, ClosingTheSessionsReleasesEveryChannel) {
   EXPECT_EQ(client_->sessions->sessionCount(), 0);
   EXPECT_EQ(server_->sessions->sessionCount(), 0);
   EXPECT_EQ(fabric_.openChannels(), 0);
+}
+
+// A response channel carries the FETCH's priority, so it competes with object streams as an
+// object of that priority does. The control channel goes ahead of it.
+TEST_P(FabricChannelSessionsTest, ResponseChannelTakesTheFetchPriority) {
+  publishOnServer(std::make_shared<ThreeObjectPublisher>());
+  constexpr uint8_t kPriority = 64;
+  int objects = 0;
+  bool ended = false;
+  auto fetch = run(fetchFromServer(countingConsumer(objects, ended), kPriority));
+  ASSERT_TRUE(fetch.hasValue()) << fetch.error().reasonPhrase;
+  drain();
+  ASSERT_EQ(server_->opened.size(), 2);
+  EXPECT_EQ(server_->opened[1], moq::fabric::DataType::kFetchNewStream);
+  EXPECT_EQ(server_->priorities[1], kPriority);
+  EXPECT_LT(server_->priorities[0], kPriority);
+}
+
+// A FETCH response stops writing while the queued channel bytes are over the budget, and
+// resumes once they drain.
+TEST_P(FabricChannelSessionsTest, ResponseWaitsForTheChannelBudget) {
+  publishOnServer(std::make_shared<PacedPublisher>(exec_.get()));
+  server_->writable = false;
+  int objects = 0;
+  bool ended = false;
+  auto fetch = run(fetchFromServer(countingConsumer(objects, ended)));
+  ASSERT_TRUE(fetch.hasValue()) << fetch.error().reasonPhrase;
+  drain();
+  EXPECT_EQ(objects, 1);
+  EXPECT_FALSE(ended);
+
+  server_->writable = true;
+  server_->sessions->onChannelsWritable();
+  drain();
+  EXPECT_EQ(objects, 3);
+  EXPECT_TRUE(ended);
+}
+
+// The serving relay does not send a peer node's FETCH back out to the fabric, even with a
+// fabric route for the track: the FETCH fails there.
+TEST_P(FabricChannelSessionsTest, PeerFetchIsNotSentBackToTheFabric) {
+  const FabricAnnouncer::Scope scope{kScope};
+  auto core = std::make_shared<FabricCore>();
+  core->setWorker(exec_);
+  core->addRelay(relay_, scope);
+  core->arm();
+  FabricBackend backend(relay_, core, scope);
+  relay_->setPeering(&backend);
+  drain();
+  core->onNamespace(scope, kTrack.trackNamespace.trackNamespace, 16, false);
+  drain();
+  ASSERT_TRUE(relay_->findNamespacePublisher(kTrack.trackNamespace).has_value());
+
+  // A local client's FETCH is sent to the fabric, which has no node for it in this test.
+  auto local =
+      run(folly::coro::co_invoke([&]() -> folly::coro::Task<moxygen::Publisher::FetchResult> {
+        auto info = std::make_shared<ParticipantInfo>();
+        info->sessionId = makeSessionId();
+        info->version = kFabricChannelVersion;
+        info->executor = exec_.get();
+        info->address = "test-subscriber";
+        info->routing = plainRouting({});
+        ParticipantScope participant(Participant(info, nullptr, nullptr));
+        moxygen::Fetch fetch(
+            moxygen::RequestID(0),
+            kTrack,
+            moxygen::AbsoluteLocation{0, 0},
+            moxygen::AbsoluteLocation{1, 0}
+        );
+        auto consumer = std::make_shared<NiceMock<moxygen::MockFetchConsumer>>();
+        co_return co_await relay_->fetch(std::move(fetch), std::move(consumer));
+      }));
+  ASSERT_FALSE(local.hasValue());
+  EXPECT_EQ(local.error().reasonPhrase, "no moq-fabric node publishes it");
+
+  int objects = 0;
+  bool ended = false;
+  auto peer = run(fetchFromServer(countingConsumer(objects, ended)));
+  ASSERT_FALSE(peer.hasValue());
+  EXPECT_EQ(peer.error().errorCode, moxygen::FetchErrorCode::DOES_NOT_EXIST);
+  EXPECT_EQ(peer.error().reasonPhrase, "no upstream for fetch");
+  EXPECT_EQ(objects, 0);
+
+  relay_->setPeering(nullptr);
+  core->disarm();
+  drain();
 }
 
 INSTANTIATE_TEST_SUITE_P(

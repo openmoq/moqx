@@ -200,8 +200,10 @@ A standalone `FETCH` or a `TRACK_STATUS` for a track a peer announced goes to
 the node that publishes it. moqx asks moq-fabric for the track's origin nodes, preferring the
 node that announced the track over one that announced a namespace above it, and
 sends the request on a MoQT session it holds with that node in the service's
-scope. The session runs over moq-fabric node channels, which are routed through
-the peering sessions like objects:
+scope. When no session to a node opens, it tries the next origin node. A
+request that reached a node is not sent to another. The session runs over
+moq-fabric node channels, which are routed through the peering sessions like
+objects:
 
 - Each node sends on one control channel for the session. Every request and its
   reply travel on the control channels, in small frames that name the MoQT
@@ -210,6 +212,13 @@ the peering sessions like objects:
   them while the session stays open.
 - The node that serves the request opens its control channel back on its first
   reply, and one new channel for each `FETCH` response.
+- Control channels go ahead of objects. A response channel has the `FETCH`'s
+  subscriber priority, on the same scale as an object's priority, so a
+  `FETCH` at the default priority does not go ahead of objects at the default
+  priority.
+- A response stops writing while 1MiB of objects and channel data waits to be
+  handed to moq-fabric, and resumes as it drains, so live objects do not queue
+  behind a whole `FETCH` response.
 
 A node opens its sessions in the newest MoQT draft moqx supports (the drafts are
 listed under [`moqt_versions`](config.md#listeners)), whatever its listeners

@@ -67,6 +67,8 @@ public:
   void onInboundClosed(uint64_t channelId, bool reset);
   // An outbound channel to node failed to open, or was stopped or lost.
   void onOutboundClosed(uint64_t node, uint64_t handle);
+  // The queued channel bytes drained below FabricChannelIo's budget.
+  void onChannelsWritable();
 
   void closeScope(uint64_t scope);
   void closeAll();
