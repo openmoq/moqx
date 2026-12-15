@@ -59,7 +59,7 @@ public:
   bool requireSetupToken() const { return config_.requireSetupToken; }
   bool allowRequestTokenOverride() const { return config_.allowRequestTokenOverride; }
 
-  // Caps how many AUTHORIZATION_TOKEN params of the configured tokenType()
+  // Caps how many AUTHORIZATION_TOKEN params of tokenType()
   // one message may carry; a message over the cap is rejected outright, not
   // truncated. Params of other token types are not counted. 0 would reject
   // every message carrying a matching token. Config validation requires >=1

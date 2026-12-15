@@ -599,7 +599,7 @@
                     "type": "boolean"
                 },
                 "token_type": {
-                    "description": "Expected MOQT AUTHORIZATION_TOKEN token type",
+                    "description": "Deprecated and ignored: tokens use the C4M CAT token type 1",
                     "anyOf": [
                         {
                             "type": "integer"

@@ -1,0 +1,1 @@
+- [`auth.token_type`](/docs/config.md#authentication-and-authorization) is deprecated and ignored, with a warning. Tokens always use the C4M CAT token type `1`; a service that set another type now expects type `1`.
