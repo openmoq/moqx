@@ -183,7 +183,9 @@ Objects use that same split. When a peer subscribes to a locally published
 track, each object the publisher writes is sent on the peering session with
 the same MoQT framing a client session uses. A new subgroup stream starts with
 the subgroup header, and each following object on that stream is a MoQT
-object. A datagram is a MoQT datagram. When a local subscriber wants a track a
+object. A datagram is a MoQT datagram. moqx does not track peering sessions:
+when a session closes mid-subgroup, the rest of that subgroup is not sent to
+the peers it reached, and the next subgroup starts a new stream. When a local subscriber wants a track a
 peer announced, moqx subscribes on the peering session, parses those bytes
 with the client stream parser, and writes them into that publish, so the local
 subscriber gets them. moq-fabric names each arriving stream with an id that is

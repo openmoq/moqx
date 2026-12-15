@@ -285,7 +285,7 @@ protected:
   std::shared_ptr<FabricCore> core_;
 };
 
-// The core sees the session come up, so a subgroup's objects share one stream and header.
+// A subgroup's objects share one stream and header.
 TEST_F(FabricSessionTest, SubgroupKeepsOneHeader) {
   ASSERT_NO_FATAL_FAILURE(start());
   sendUntilDelivered();

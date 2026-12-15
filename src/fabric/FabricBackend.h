@@ -15,7 +15,6 @@
 #include <folly/Function.h>
 #include <folly/Synchronized.h>
 #include <folly/container/F14Map.h>
-#include <folly/container/F14Set.h>
 #include <folly/coro/Promise.h>
 #include <folly/coro/Task.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -113,8 +112,6 @@ public:
   );
 
   // moq::fabric::Delegate. These run on peering threads and queue the event on the worker.
-  void OnPeerUp(std::uint64_t sessionId) override;
-  void OnPeerDown(std::uint64_t sessionId) override;
   void OnPeerNamespace(
       Scope scope,
       const std::vector<std::vector<uint8_t>>& nameSpace,
@@ -183,7 +180,7 @@ private:
 
   // Where a track's events run. Every track maps to the one worker today.
   folly::Executor* executorFor(uint64_t trackHash) const;
-  // Where namespace, session, and lifecycle events run.
+  // Where namespace and lifecycle events run.
   folly::Executor* controlExecutor() const;
   // Queues fn on exec with the core held, so the task can outlive its caller.
   void onWorker(folly::Executor* exec, folly::Function<void(FabricCore&)> fn);
@@ -191,8 +188,6 @@ private:
   void armOnWorker();
   void detachOnWorker(const MoqxRelay* relay);
   void resetPeerState();
-  void handlePeerUp(std::uint64_t sessionId);
-  void handlePeerDown(std::uint64_t sessionId);
   void handlePeerUnsubscribe(Scope scope, std::uint64_t trackHash);
   void handlePeerData(
       Scope scope,
@@ -315,10 +310,6 @@ private:
       std::shared_ptr<const std::vector<uint8_t>> data
   );
   bool armed_{false};
-  // Session ids that have reached connected. Empty means the next subgroup
-  // object has to open a new stream: the previous one died with the session.
-  folly::F14FastSet<uint64_t> peerSessions_;
-  bool restartStreams_{false};
 };
 
 // The PeeringBackend installed for each service when the process selected moq-fabric.
