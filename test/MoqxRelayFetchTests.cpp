@@ -1432,9 +1432,9 @@ TEST_P(MoqxRelayResumeTest, ResumeOkWaitsForPublisherReply) {
   driveIfMultiThread();
 }
 
-// An object that arrives before the publisher's REQUEST_UPDATE_OK is past the Largest
-// Object in it, so the downstream OK reports the object.
-TEST_P(MoqxRelayResumeTest, ObjectBeforePublisherReplyWins) {
+// The subscriber receives an object that arrives before the publisher's REQUEST_UPDATE_OK,
+// so the downstream OK reports the publisher's Largest Object, not the object.
+TEST_P(MoqxRelayResumeTest, PublisherReplyWinsOverEarlierObject) {
   auto subSession = createMockSession();
   auto consumer = createMockConsumer();
   std::atomic<bool> gotObject{false};
@@ -1462,7 +1462,7 @@ TEST_P(MoqxRelayResumeTest, ObjectBeforePublisherReplyWins) {
   ASSERT_TRUE(driveUntil([&] { return ok.isReady(); }));
   auto res = std::move(ok).get();
   ASSERT_TRUE(res.hasValue());
-  EXPECT_EQ(okLargest(*res), (AbsoluteLocation{5, 3}));
+  EXPECT_EQ(okLargest(*res), (AbsoluteLocation{5, 2}));
 
   EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
   handle->unsubscribe();
