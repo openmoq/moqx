@@ -1,0 +1,1 @@
+- A FETCH that the relay cache answered, or forwarded upstream in descending group order, got a FETCH_OK without the track's properties, such as TIMESCALE. It now carries the properties the cache holds for the track.

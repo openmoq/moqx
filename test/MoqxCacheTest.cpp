@@ -67,6 +67,12 @@ Extensions makeGroupGapExtensions(uint64_t gap) {
   return ext;
 }
 
+Extensions makeTrackProperties() {
+  Extensions ext;
+  ext.insertMutableExtension(Extension{0x40, 7});
+  return ext;
+}
+
 Fetch getFetch(
     AbsoluteLocation start,
     AbsoluteLocation end,
@@ -636,6 +642,47 @@ CO_TEST_F(MoqxCacheTest, TestFetchAllHit) {
     EXPECT_GT(stats[0].lastWrite.time_since_epoch().count(), 0);
   }
 }
+
+// Served entirely from the cache: the fetch runs past the end of track.
+CO_TEST_F(MoqxCacheTest, TestFetchFromCacheCarriesTrackProperties) {
+  cache_.setTrackState(kTestTrackName, std::nullopt, makeTrackProperties());
+  populateCacheRange({0, 0}, {0, 5});
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(0, 0, 5, 0, ObjectStatus::END_OF_TRACK), nullptr);
+  writeback.reset();
+
+  expectFetchObjects({0, 0}, {0, 5}, false);
+  EXPECT_CALL(*consumer_, endOfTrackAndGroup(0, 0, 5)).WillOnce(Return(folly::unit));
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 0}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().extensions.getIntExtension(0x40), 7u);
+}
+
+// The track exists without a Largest, so a descending fetch goes upstream and the cache wraps
+// the upstream FETCH_OK.
+CO_TEST_F(MoqxCacheTest, TestFetchNewestFirstMissCarriesTrackProperties) {
+  cache_.setTrackState(kTestTrackName, std::nullopt, noExtensions());
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillOnce([this](Fetch, std::shared_ptr<FetchConsumer> consumer) {
+        upstreamFetchConsumer_ = std::move(consumer);
+        upstreamFetchHandle_ = std::make_shared<moxygen::MockFetchHandle>(FetchOk{
+            0,
+            GroupOrder::NewestFirst,
+            false,
+            AbsoluteLocation{1, 0},
+            makeTrackProperties()
+        });
+        return folly::coro::makeTask<Publisher::FetchResult>(upstreamFetchHandle_);
+      });
+  auto res = co_await cache_
+                 .fetch(getFetch({1, 0}, {2, 0}, GroupOrder::NewestFirst), consumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().extensions.getIntExtension(0x40), 7u);
+  EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+  upstreamFetchConsumer_->endOfFetch();
+  co_await folly::coro::co_reschedule_on_current_executor;
+}
+
 CO_TEST_F(MoqxCacheTest, TestFetchAllHitEOG) {
   populateCacheRange({0, 0}, {0, 11}, 10, 1, 1, true);
   expectFetchObjects({0, 0}, {0, 11}, false, 10, 1, 1, true);
