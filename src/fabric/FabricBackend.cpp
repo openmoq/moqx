@@ -1236,9 +1236,11 @@ folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
   if (!name) {
     co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "track name exceeds peering limits");
   }
-  auto nodes = co_await runAsync<std::vector<uint64_t>>([name = std::move(*name)](
-                                                            moq::fabric::PeerManager& manager
-                                                        ) { return manager.OriginNodes(name); });
+  // GCC frees the captured name twice when this lambda is a temporary in the co_await.
+  auto lookup = [track = std::move(*name)](moq::fabric::PeerManager& manager) {
+    return manager.OriginNodes(track);
+  };
+  auto nodes = co_await runAsync<std::vector<uint64_t>>(std::move(lookup));
   if (!nodes || nodes->empty()) {
     co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
   }
