@@ -44,6 +44,8 @@ public:
     ++data_->quicPacketsDropped_;
   }
   void onPacketLoss() override { ++data_->quicPacketLoss_; }
+  void onPacketLossByTimeout() override { ++data_->quicPacketLossByTimeout_; }
+  void onPacketLossByReorderingThreshold() override { ++data_->quicPacketLossByReorder_; }
   void onPacketRetransmission() override { ++data_->quicPacketRetransmissions_; }
   void onNewConnection() override {
     ++data_->quicConnectionsCreated_;
@@ -96,8 +98,6 @@ public:
   }
 
   // --- Untracked callbacks (no-op) ---
-  void onPacketLossByTimeout() override {}
-  void onPacketLossByReorderingThreshold() override {}
   void onRxDelaySample(uint64_t) override {}
   void onDuplicatedPacketReceived() override {}
   void onOutOfOrderPacketReceived() override {}

@@ -1,0 +1,1 @@
+- `moqx_quicPacketLossByTimeout_total` and `moqx_quicPacketLossByReorder_total` count mvfst packets declared lost by the loss timeout and by the reordering threshold. See [QUIC counters](/docs/metrics.md#quic-transport-layer--counters).
