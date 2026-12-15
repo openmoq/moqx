@@ -143,7 +143,6 @@ folly::coro::Task<void> UpstreamProvider::reconnectLoop() {
     try {
       co_await folly::coro::co_withCancellation(stopSource_.getToken(), getOrConnectSession());
       XLOG(DBG1) << "UpstreamProvider::reconnectLoop connected, session=" << session_.get();
-      reconnectBackoff_ = std::chrono::milliseconds(0);
       co_return; // Connected — exit. onMoQSessionClosed()/goaway() will respawn.
     } catch (const std::exception&) {
       // A cancelled connect is not a stop signal: MoQSession cancels its own
@@ -151,12 +150,24 @@ folly::coro::Task<void> UpstreamProvider::reconnectLoop() {
       if (stopped_) {
         co_return;
       }
-      reconnectBackoff_ =
-          reconnectBackoff_.count() == 0
-              ? kInitialReconnectBackoff
-              : std::min(reconnectBackoff_ * 2, std::chrono::milliseconds(kMaxReconnectBackoff));
+      reconnectBackoff_ = nextReconnectBackoff();
     }
   }
+}
+
+std::chrono::milliseconds UpstreamProvider::nextReconnectBackoff() const {
+  return reconnectBackoff_.count() == 0
+             ? kInitialReconnectBackoff
+             : std::min(reconnectBackoff_ * 2, std::chrono::milliseconds(kMaxReconnectBackoff));
+}
+
+// A session that ends before the initial backoff has passed counts as a failed connect, so an
+// upstream that refuses every session at SETUP is redialed on the backoff schedule.
+std::chrono::milliseconds UpstreamProvider::backoffAfterSessionEnd() const {
+  if (std::chrono::steady_clock::now() - sessionStart_ >= kInitialReconnectBackoff) {
+    return std::chrono::milliseconds(0);
+  }
+  return nextReconnectBackoff();
 }
 
 void UpstreamProvider::close() {
@@ -341,7 +352,7 @@ void UpstreamProvider::goaway(Goaway goaway) {
 
   resetSession();
   if (!stopped_) {
-    reconnectBackoff_ = std::chrono::milliseconds(0);
+    reconnectBackoff_ = backoffAfterSessionEnd();
     co_withExecutor(exec_.get(), reconnectLoop()).start();
   }
 }
@@ -356,7 +367,7 @@ void UpstreamProvider::onMoQSessionClosed(
              << " wtError=" << (wtError ? *wtError : 0);
   resetSession();
   if (!stopped_) {
-    reconnectBackoff_ = std::chrono::milliseconds(0);
+    reconnectBackoff_ = backoffAfterSessionEnd();
     co_withExecutor(exec_.get(), reconnectLoop()).start();
   }
 }
@@ -500,6 +511,7 @@ folly::coro::Task<void> UpstreamProvider::doConnect() {
   client_ = std::move(client);
   session_ = client_->moqSession_;
   XCHECK(session_) << "setupMoQSession succeeded but session is null";
+  sessionStart_ = std::chrono::steady_clock::now();
 
   // Register for close notifications
   session_->setSessionCloseCallback(this);
