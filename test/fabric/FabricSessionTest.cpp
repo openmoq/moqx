@@ -194,7 +194,13 @@ protected:
     dir_ = tmpl;
   }
 
-  void TearDown() override { fs::remove_all(dir_); }
+  // The core's moq-fabric threads write sequence files under dir_ until it shuts down.
+  void TearDown() override {
+    if (core_) {
+      core_->shutdown();
+    }
+    fs::remove_all(dir_);
+  }
 
   // moq-fabric saves subscribe sequences next to the certificate, so each node
   // has its own copy.
@@ -674,15 +680,13 @@ TEST_F(FabricSessionTest, FetchReachesTheOriginNodesRelay) {
             ParticipantScope scope(
                 Participant(testParticipantInfo(requesterExec.get()), nullptr, nullptr)
             );
-            co_return co_await requesterRelay->fetch(
-                moxygen::Fetch(
-                    moxygen::RequestID(0),
-                    ftn,
-                    moxygen::AbsoluteLocation{0, 0},
-                    moxygen::AbsoluteLocation{1, 0}
-                ),
-                consumer
+            moxygen::Fetch fetch(
+                moxygen::RequestID(0),
+                ftn,
+                moxygen::AbsoluteLocation{0, 0},
+                moxygen::AbsoluteLocation{1, 0}
             );
+            co_return co_await requesterRelay->fetch(std::move(fetch), consumer);
           })
       )
           .start()

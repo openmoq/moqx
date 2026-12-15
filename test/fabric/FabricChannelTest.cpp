@@ -286,15 +286,13 @@ protected:
   folly::coro::Task<moxygen::Publisher::FetchResult>
   fetchFromServer(std::shared_ptr<moxygen::FetchConsumer> consumer) {
     auto session = co_await client_->sessions->clientSession(kServerNode, kScope);
-    co_return co_await session->fetch(
-        moxygen::Fetch(
-            moxygen::RequestID(0),
-            kTrack,
-            moxygen::AbsoluteLocation{0, 0},
-            moxygen::AbsoluteLocation{1, 0}
-        ),
-        std::move(consumer)
+    moxygen::Fetch fetch(
+        moxygen::RequestID(0),
+        kTrack,
+        moxygen::AbsoluteLocation{0, 0},
+        moxygen::AbsoluteLocation{1, 0}
     );
+    co_return co_await session->fetch(std::move(fetch), std::move(consumer));
   }
 
   std::shared_ptr<NiceMock<moxygen::MockFetchConsumer>>
