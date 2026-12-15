@@ -1219,37 +1219,61 @@ void FabricCore::handlePeerStreamClosed(
   });
 }
 
-folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
-    Scope scope,
-    moxygen::Fetch fetch,
-    std::shared_ptr<moxygen::FetchConsumer> consumer
-) {
+folly::coro::Task<folly::Expected<std::shared_ptr<moxygen::MoQSession>, moxygen::RequestError>>
+FabricCore::originSession(Scope scope, moxygen::FullTrackName ftn, moxygen::RequestID requestID) {
   auto self = shared_from_this();
-  auto refuse = [&](moxygen::FetchErrorCode code, std::string reason) {
-    return folly::makeUnexpected(moxygen::FetchError{fetch.requestID, code, std::move(reason)});
+  auto refuse = [&](moxygen::RequestErrorCode code, std::string reason) {
+    return folly::makeUnexpected(moxygen::RequestError{requestID, code, std::move(reason)});
   };
   auto channels = channels_;
   if (!channels) {
-    co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
+    co_return refuse(moxygen::RequestErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
   }
-  auto name = fabricName(scope, fetch.fullTrackName);
+  auto name = fabricName(scope, ftn);
   if (!name) {
-    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "track name exceeds peering limits");
+    co_return refuse(
+        moxygen::RequestErrorCode::DOES_NOT_EXIST,
+        "track name exceeds peering limits"
+    );
   }
   auto nodes = co_await runAsync<std::vector<uint64_t>>([name = std::move(*name)](
                                                             moq::fabric::PeerManager& manager
                                                         ) { return manager.OriginNodes(name); });
   if (!nodes || nodes->empty()) {
-    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
+    co_return refuse(moxygen::RequestErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
   }
   const auto node = nodes->front();
   auto session = co_await folly::coro::co_awaitTry(channels->clientSession(node, scope.value));
   if (session.hasException()) {
-    XLOG(DBG1) << "moq-fabric FETCH has no session to node " << node << ": "
+    XLOG(DBG1) << "moq-fabric has no session to node " << node << ": "
                << session.exception().what();
-    co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "no moq-fabric session to its node");
+    co_return refuse(
+        moxygen::RequestErrorCode::INTERNAL_ERROR,
+        "no moq-fabric session to its node"
+    );
   }
-  co_return co_await (*session)->fetch(std::move(fetch), std::move(consumer));
+  co_return std::move(*session);
+}
+
+folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
+    Scope scope,
+    moxygen::Fetch fetch,
+    std::shared_ptr<moxygen::FetchConsumer> consumer
+) {
+  auto session = co_await originSession(scope, fetch.fullTrackName, fetch.requestID);
+  if (session.hasError()) {
+    co_return folly::makeUnexpected(std::move(session.error()));
+  }
+  co_return co_await session.value()->fetch(std::move(fetch), std::move(consumer));
+}
+
+folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+FabricCore::trackStatus(Scope scope, moxygen::TrackStatus trackStatus) {
+  auto session = co_await originSession(scope, trackStatus.fullTrackName, trackStatus.requestID);
+  if (session.hasError()) {
+    co_return folly::makeUnexpected(std::move(session.error()));
+  }
+  co_return co_await session.value()->trackStatus(std::move(trackStatus));
 }
 
 uint64_t FabricCore::openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) {

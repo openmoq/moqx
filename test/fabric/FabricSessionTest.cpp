@@ -194,7 +194,13 @@ protected:
     dir_ = tmpl;
   }
 
-  void TearDown() override { fs::remove_all(dir_); }
+  // The core's moq-fabric threads write sequence files under dir_ until it shuts down.
+  void TearDown() override {
+    if (core_) {
+      core_->shutdown();
+    }
+    fs::remove_all(dir_);
+  }
 
   // moq-fabric saves subscribe sequences next to the certificate, so each node
   // has its own copy.
@@ -560,7 +566,16 @@ public:
     });
   }
 
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override {
+    ++trackStatuses;
+    moxygen::TrackStatusOk ok;
+    ok.requestID = trackStatus.requestID;
+    ok.largest = moxygen::AbsoluteLocation{0, 2};
+    co_return ok;
+  }
+
   std::atomic<int> fetches{0};
+  std::atomic<int> trackStatuses{0};
 };
 
 // Counts the objects of a FETCH. Runs on the requesting node's worker.
@@ -691,6 +706,27 @@ TEST_F(FabricSessionTest, FetchReachesTheOriginNodesRelay) {
   EXPECT_TRUE(waitFor([&] { return consumer->ended.load(); }));
   EXPECT_EQ(consumer->objects.load(), 3);
   EXPECT_EQ(publisher->fetches.load(), 1);
+
+  // TRACK_STATUS takes the same session to the origin node.
+  auto status =
+      folly::coro::co_withExecutor(
+          requesterExec.get(),
+          folly::coro::co_invoke([&]() -> folly::coro::Task<moxygen::Publisher::TrackStatusResult> {
+            ParticipantScope scope(
+                Participant(testParticipantInfo(requesterExec.get()), nullptr, nullptr)
+            );
+            moxygen::TrackStatus request;
+            request.requestID = moxygen::RequestID(1);
+            request.fullTrackName = ftn;
+            co_return co_await requesterRelay->trackStatus(std::move(request));
+          })
+      )
+          .start()
+          .get(10s);
+  ASSERT_TRUE(status.hasValue()) << status.error().reasonPhrase;
+  ASSERT_TRUE(status->largest.has_value());
+  EXPECT_EQ(*status->largest, (moxygen::AbsoluteLocation{0, 2}));
+  EXPECT_EQ(publisher->trackStatuses.load(), 1);
 
   originWorker.getEventBase()->runInEventBaseThreadAndWait([&] {
     if (published) {

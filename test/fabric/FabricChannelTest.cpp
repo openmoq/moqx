@@ -171,7 +171,16 @@ public:
     });
   }
 
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override {
+    ++trackStatuses;
+    moxygen::TrackStatusOk ok;
+    ok.requestID = trackStatus.requestID;
+    ok.largest = moxygen::AbsoluteLocation{0, 2};
+    co_return ok;
+  }
+
   int fetches{0};
+  int trackStatuses{0};
 };
 
 class FabricChannelSessionsTest : public ::testing::Test {
@@ -321,6 +330,37 @@ TEST_F(FabricChannelSessionsTest, FetchesShareTheControlChannel) {
           moq::fabric::DataType::kFetchNewStream,
           moq::fabric::DataType::kFetchNewStream
       })
+  );
+}
+
+// TRACK_STATUS and its reply ride the control channels alone.
+TEST_F(FabricChannelSessionsTest, TrackStatusSharesTheControlChannel) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+
+  auto trackStatus = [&]() -> folly::coro::Task<moxygen::Publisher::TrackStatusResult> {
+    auto session = co_await client_->sessions->clientSession(kServerNode, kScope);
+    moxygen::TrackStatus request;
+    request.requestID = moxygen::RequestID(0);
+    request.fullTrackName = kTrack;
+    co_return co_await session->trackStatus(std::move(request));
+  };
+  for (int i = 0; i < 2; ++i) {
+    auto result = run(trackStatus());
+    ASSERT_TRUE(result.hasValue()) << result.error().reasonPhrase;
+    ASSERT_TRUE(result->largest.has_value());
+    EXPECT_EQ(*result->largest, (moxygen::AbsoluteLocation{0, 2}));
+  }
+  drain();
+
+  EXPECT_EQ(publisher->trackStatuses, 2);
+  EXPECT_EQ(
+      client_->opened,
+      std::vector<moq::fabric::DataType>{moq::fabric::DataType::kControlSignaling}
+  );
+  EXPECT_EQ(
+      server_->opened,
+      std::vector<moq::fabric::DataType>{moq::fabric::DataType::kControlSignaling}
   );
 }
 

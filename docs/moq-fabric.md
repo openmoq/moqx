@@ -194,27 +194,28 @@ closes, moq-fabric resets the streams it was delivering, and moqx resets their
 subgroups. Objects that arrived from a peer are not sent back out. The payload
 cap is 1MiB.
 
-## FETCH
+## FETCH and TRACK_STATUS
 
-A standalone `FETCH` for a track a peer announced goes to the node that
-publishes it. moqx asks moq-fabric for the track's origin nodes, preferring the
+A standalone `FETCH` or a `TRACK_STATUS` for a track a peer announced goes to
+the node that publishes it. moqx asks moq-fabric for the track's origin nodes, preferring the
 node that announced the track over one that announced a namespace above it, and
-sends the `FETCH` on a MoQT `moqt-16` session it holds with that node in the
+sends the request on a MoQT `moqt-16` session it holds with that node in the
 service's scope. The session runs over moq-fabric node channels, which are
 routed through the peering sessions like objects:
 
-- The session's control stream is one channel each way. Every `FETCH` and other
-  control message to that node reuses it while the session stays open.
-- The node that serves the `FETCH` opens its own control channel back on its
+- The session's control stream is one channel each way. Every `FETCH`,
+  `TRACK_STATUS` and other control message to that node reuses it while the
+  session stays open, and the `TRACK_STATUS` reply comes back on it.
+- The node that serves the request opens its own control channel back on its
   first reply, and one new channel for each `FETCH` response.
 
 The serving node handles the session as it would any client session on a
 listener named `moq-fabric`, without authorization, because peers are trusted.
-Its relay answers the `FETCH` from its cache or from the local publisher, and
-does not send it on to other peers. A joining `FETCH` is refused with
+Its relay answers from its cache or from the local publisher, and does not send
+the request on to other peers. A joining `FETCH` is refused with
 `NOT_SUPPORTED`, because the subscription it joins exists only on the node that
 received it. When a peer stops the control channel, or the node becomes
-unreachable, the session closes and its pending requests fail. The next `FETCH`
+unreachable, the session closes and its pending requests fail. The next request
 opens a new session.
 
 ## Admin API
