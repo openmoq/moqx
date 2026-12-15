@@ -201,9 +201,9 @@ publishes it. moqx asks moq-fabric for the track's origin nodes, preferring the
 node that announced the track over one that announced a namespace above it, and
 sends the `FETCH` to that node over moq-fabric node channels, which are routed
 through the peering sessions like objects. When a node does not take the
-request, because it refuses the channel or the channel closes before any reply
-on it, moqx tries the next origin node. A `FETCH` that a node answered is not
-sent to another.
+request, because it refuses the channel, or the channel closes or the reply
+times out before anything came back from that node, moqx tries the next origin
+node. A `FETCH` that a node answered is not sent to another.
 
 - Each node holds one control channel to each peer node, per scope, opened on
   its first request and reused by every later one. Requests and replies travel
@@ -222,6 +222,14 @@ sent to another.
   behind a whole `FETCH` response.
 - Cancelling a `FETCH` stops its response channel and tells the serving node,
   which cancels the `FETCH` in its relay.
+- A request waits 5 seconds for its reply (`FETCH_OK` or `REQUEST_ERROR`).
+  Then it is cancelled at the serving node and fails with "moq-fabric node did
+  not reply within 5000ms", or goes to the next origin node if nothing came
+  back from that node yet. The objects that follow `FETCH_OK` have no time
+  limit.
+- A response channel cannot pause, so when the consumer on the requesting node
+  reports that it is blocked, the `FETCH` is reset: the consumer is reset, the
+  response channel is stopped and the serving node cancels the `FETCH`.
 
 A node opens its control channels in the newest MoQT draft moqx supports (the
 drafts are listed under [`moqt_versions`](config.md#listeners)), whatever its

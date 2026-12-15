@@ -21,6 +21,7 @@
 #include <moxygen/Publisher.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -63,6 +64,9 @@ public:
 // The newest MoQT draft moxygen implements. A node writes its requests in it unless the peer
 // opened its control channel first, in a draft this node also supports.
 inline constexpr uint64_t kFabricRequestVersion = std::ranges::max(moxygen::kSupportedVersions);
+
+// How long a request waits for its reply. A FETCH's objects after FETCH_OK are not bounded.
+inline constexpr std::chrono::milliseconds kFabricReplyTimeout{5000};
 
 // The first bytes of every channel FabricRequests opens.
 struct FabricChannelPreamble {
@@ -142,7 +146,8 @@ public:
       std::weak_ptr<FabricChannelIo> io,
       std::weak_ptr<FabricRequestServer> server,
       std::shared_ptr<folly::Executor> exec,
-      uint64_t requestVersion = kFabricRequestVersion
+      uint64_t requestVersion = kFabricRequestVersion,
+      std::chrono::milliseconds replyTimeout = kFabricReplyTimeout
   );
   ~FabricRequests();
 
@@ -150,8 +155,8 @@ public:
   FabricRequests& operator=(const FabricRequests&) = delete;
 
   // Sends a standalone FETCH to node. nullopt when the node never took it: the control
-  // channel failed to open, or closed before the node answered anything on it. The caller can
-  // then try another node.
+  // channel failed to open, or closed or timed out before the node answered anything on it.
+  // The caller can then try another node.
   folly::coro::Task<std::optional<moxygen::Publisher::FetchResult>> fetch(
       uint64_t node,
       uint64_t scope,
@@ -278,7 +283,18 @@ private:
 
   // Requester side.
   void finishPending(const PeerKey& key, uint64_t transaction);
-  void cancelFetch(const PeerKey& key, uint64_t transaction);
+  // Records the request and writes it. The future gets its outcome.
+  folly::coro::Future<Outcome> startRequest(
+      const PeerKey& key,
+      uint64_t transaction,
+      std::unique_ptr<folly::IOBuf> message,
+      Pending pending
+  );
+  // The request's outcome, Unanswered after replyTimeout_. nullopt when the caller was
+  // cancelled.
+  folly::coro::Task<std::optional<Outcome>>
+  awaitReply(PeerKey key, uint64_t transaction, folly::coro::Future<Outcome> reply);
+  void cancelRequest(const PeerKey& key, uint64_t transaction);
   void onResponseData(const PeerKey& key, uint64_t transaction, const uint8_t* data, size_t size);
   void onResponseClosed(const PeerKey& key, uint64_t transaction, bool reset);
 
@@ -302,6 +318,7 @@ private:
   // The worker, held as the participants hold it, for the tasks this queues.
   std::shared_ptr<folly::Executor> exec_;
   const uint64_t requestVersion_;
+  const std::chrono::milliseconds replyTimeout_;
   folly::F14NodeMap<PeerKey, Peer, PeerKey::Hash> peers_;
   // Inbound channels by moq-fabric id, once their preamble is read.
   folly::F14FastMap<uint64_t, Route> routes_;

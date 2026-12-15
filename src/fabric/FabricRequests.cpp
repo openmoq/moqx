@@ -8,6 +8,8 @@
 
 #include <folly/String.h>
 #include <folly/coro/Invoke.h>
+#include <folly/coro/Timeout.h>
+#include <folly/futures/Future.h>
 #include <folly/io/IOBufQueue.h>
 #include <folly/logging/xlog.h>
 #include <moxygen/MoQCodec.h>
@@ -248,6 +250,8 @@ public:
   }
   bool finished() const { return finished_; }
   bool malformed() const { return malformed_; }
+  // The consumer reported BLOCKED, which a node channel cannot honor.
+  bool blocked() const { return blocked_; }
 
   ParseResult onFetchHeader(moxygen::RequestID requestID) override {
     return requestID.value == transaction_ ? ParseResult::CONTINUE : fail(true);
@@ -339,8 +343,8 @@ private:
     return ParseResult::ERROR_TERMINATE;
   }
   ParseResult result(const folly::Expected<folly::Unit, moxygen::MoQPublishError>& written) {
-    // A node channel cannot pause, so a consumer that reports BLOCKED keeps receiving.
-    if (written.hasError() && written.error().code != moxygen::MoQPublishError::BLOCKED) {
+    if (written.hasError()) {
+      blocked_ = written.error().code == moxygen::MoQPublishError::BLOCKED;
       return fail(false);
     }
     return ParseResult::CONTINUE;
@@ -351,6 +355,7 @@ private:
   std::shared_ptr<moxygen::FetchConsumer> consumer_;
   bool failed_{false};
   bool malformed_{false};
+  bool blocked_{false};
   bool finished_{false};
 };
 
@@ -533,7 +538,7 @@ public:
     if (auto owner = owner_.lock()) {
       owner->exec_->add([weak = owner_, key = key_, transaction = transaction_] {
         if (auto self = weak.lock()) {
-          self->cancelFetch(key, transaction);
+          self->cancelRequest(key, transaction);
         }
       });
     }
@@ -557,10 +562,11 @@ FabricRequests::FabricRequests(
     std::weak_ptr<FabricChannelIo> io,
     std::weak_ptr<FabricRequestServer> server,
     std::shared_ptr<folly::Executor> exec,
-    uint64_t requestVersion
+    uint64_t requestVersion,
+    std::chrono::milliseconds replyTimeout
 )
     : io_(std::move(io)), server_(std::move(server)), exec_(std::move(exec)),
-      requestVersion_(requestVersion) {}
+      requestVersion_(requestVersion), replyTimeout_(replyTimeout) {}
 
 FabricRequests::~FabricRequests() = default;
 
@@ -762,6 +768,46 @@ void FabricRequests::eraseIfIdle(const PeerKey& key) {
   }
 }
 
+folly::coro::Future<FabricRequests::Outcome> FabricRequests::startRequest(
+    const PeerKey& key,
+    uint64_t transaction,
+    std::unique_ptr<folly::IOBuf> message,
+    Pending pending
+) {
+  auto [promise, future] = folly::coro::makePromiseContract<Outcome>();
+  pending.promise.emplace(std::move(promise));
+  peers_[key].pending.emplace(transaction, std::move(pending));
+  sendControl(key, transaction, FabricControlFrame::Type::kRequest, std::move(message));
+  return std::move(future);
+}
+
+folly::coro::Task<std::optional<FabricRequests::Outcome>>
+FabricRequests::awaitReply(PeerKey key, uint64_t transaction, folly::coro::Future<Outcome> reply) {
+  auto self = shared_from_this();
+  auto timed = folly::coro::timeout(std::move(reply), replyTimeout_);
+  auto outcome = co_await folly::coro::co_awaitTry(std::move(timed));
+  if (outcome.hasValue()) {
+    co_return std::move(outcome.value());
+  }
+  if (!outcome.exception().is_compatible_with<folly::FutureTimeout>()) {
+    cancelRequest(key, transaction);
+    co_return std::nullopt;
+  }
+  // The node took the request if anything came back from it: a reply on this control channel,
+  // or the start of this FETCH's response.
+  auto* peer = findPeer(key);
+  auto* pending = findPending(key, transaction);
+  const bool heard = (peer && peer->outConfirmed) || (pending && pending->response);
+  XLOG(DBG1) << "moq-fabric request to node " << key.node << " got no reply in "
+             << replyTimeout_.count() << "ms";
+  cancelRequest(key, transaction);
+  co_return Unanswered{
+      .tryAnotherNode = !heard,
+      .reason =
+          "moq-fabric node did not reply within " + std::to_string(replyTimeout_.count()) + "ms"
+  };
+}
+
 folly::coro::Task<std::optional<moxygen::Publisher::FetchResult>> FabricRequests::fetch(
     uint64_t node,
     uint64_t scope,
@@ -788,16 +834,13 @@ folly::coro::Task<std::optional<moxygen::Publisher::FetchResult>> FabricRequests
         "moq-fabric could not encode the FETCH"
     });
   }
-  auto [promise, future] = folly::coro::makePromiseContract<Outcome>();
-  auto& pending = peer.pending[transaction];
-  pending.promise.emplace(std::move(promise));
-  pending.consumer = consumer;
+  Pending pending;
+  pending.consumer = std::move(consumer);
   pending.groupOrder = fetch.groupOrder;
-  sendControl(key, transaction, FabricControlFrame::Type::kRequest, buf.move());
+  auto future = startRequest(key, transaction, buf.move(), std::move(pending));
 
-  auto outcome = co_await folly::coro::co_awaitTry(std::move(future));
-  if (outcome.hasException()) {
-    cancelFetch(key, transaction);
+  auto outcome = co_await awaitReply(key, transaction, std::move(future));
+  if (!outcome) {
     co_return folly::makeUnexpected(moxygen::FetchError{
         requestID,
         moxygen::FetchErrorCode::CANCELLED,
@@ -806,6 +849,7 @@ folly::coro::Task<std::optional<moxygen::Publisher::FetchResult>> FabricRequests
   }
   if (auto* unanswered = std::get_if<Unanswered>(&*outcome)) {
     if (unanswered->tryAnotherNode) {
+      XLOG(DBG1) << "moq-fabric FETCH to node " << node << " not taken: " << unanswered->reason;
       co_return std::nullopt;
     }
     XLOG(DBG1) << "moq-fabric FETCH to node " << node << " failed: " << unanswered->reason;
@@ -840,7 +884,7 @@ void FabricRequests::finishPending(const PeerKey& key, uint64_t transaction) {
   peer->pending.erase(it);
 }
 
-void FabricRequests::cancelFetch(const PeerKey& key, uint64_t transaction) {
+void FabricRequests::cancelRequest(const PeerKey& key, uint64_t transaction) {
   if (!findPending(key, transaction)) {
     return;
   }
@@ -1157,16 +1201,23 @@ void FabricRequests::onResponseData(
   if (reader.ingest(folly::IOBuf::copyBuffer(data, size), false)) {
     return;
   }
+  std::string reason = "moq-fabric FETCH response failed";
   if (reader.malformed()) {
     XLOG(WARNING) << "moq-fabric got a malformed FETCH response from node " << key.node;
     pending->consumer->reset(moxygen::ResetStreamErrorCode::INTERNAL_ERROR);
+  } else if (reader.blocked()) {
+    // A node channel cannot pause, so a consumer that cannot keep up ends the FETCH.
+    XLOG(DBG1) << "moq-fabric reset a FETCH from node " << key.node
+               << " whose consumer reported BLOCKED";
+    reason = "moq-fabric FETCH consumer could not keep up";
+    pending->consumer->reset(moxygen::ResetStreamErrorCode::CANCELLED);
   }
   if (pending->promise) {
     auto promise = std::move(*pending->promise);
     pending->promise.reset();
-    promise.setValue(Unanswered{.reason = "moq-fabric FETCH response failed"});
+    promise.setValue(Unanswered{.reason = std::move(reason)});
   }
-  cancelFetch(key, transaction);
+  cancelRequest(key, transaction);
 }
 
 void FabricRequests::onResponseClosed(const PeerKey& key, uint64_t transaction, bool reset) {

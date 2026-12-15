@@ -20,6 +20,7 @@
 #include <moxygen/test/Mocks.h>
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <string>
@@ -418,11 +419,24 @@ protected:
 
   template <typename T> T run(folly::coro::Task<T> task) {
     auto future = folly::coro::co_withExecutor(exec_.get(), std::move(task)).start();
-    for (int i = 0; i < 10000 && !future.isReady(); ++i) {
+    // Bounded by time too: a reply timeout fires on the timekeeper's thread.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (int i = 0; !future.isReady() && (i < 10000 || std::chrono::steady_clock::now() < deadline);
+         ++i) {
       evb_.loopOnce(EVLOOP_NONBLOCK);
     }
     EXPECT_TRUE(future.isReady());
     return std::move(future).get();
+  }
+
+  void useReplyTimeout(std::chrono::milliseconds timeout) {
+    client_->requests = std::make_shared<FabricRequests>(
+        client_,
+        std::weak_ptr<FabricRequestServer>(),
+        exec_,
+        GetParam(),
+        timeout
+    );
   }
 
   void drain() {
@@ -762,6 +776,96 @@ TEST_P(FabricRequestsTest, ChannelLossFailsPendingRequests) {
   ASSERT_TRUE(next.has_value());
   EXPECT_TRUE(next->hasValue()) << next->error().reasonPhrase;
   EXPECT_EQ(client_->openedOf(moq::fabric::DataType::kControlSignaling), 2);
+}
+
+// A node that never answers anything on the channel did not take the request: after the reply
+// timeout the FETCH is cancelled there and the caller can try another node.
+TEST_P(FabricRequestsTest, ReplyTimeoutFromASilentNodeIsNotTaken) {
+  useReplyTimeout(std::chrono::milliseconds(50));
+  auto publisher = std::make_shared<SlowPublisher>();
+  publishOnServer(publisher);
+  int objects = 0;
+  bool ended = false;
+  auto result = run(fetchFromServer(countingConsumer(objects, ended)));
+  EXPECT_FALSE(result.has_value());
+  drain();
+  EXPECT_EQ(publisher->fetches, 1);
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  // The kCancel reached the serving node, which cancels the FETCH once its relay answers.
+  EXPECT_EQ(server_->requests->servingCount(), 0);
+  publisher->release.post();
+  drain();
+  EXPECT_EQ(server_->openedOf(moq::fabric::DataType::kFetchNewStream), 0);
+  EXPECT_EQ(objects, 0);
+}
+
+// A node that already answered on the channel took the request, so a timeout fails it.
+TEST_P(FabricRequestsTest, ReplyTimeoutAfterAnEarlierReplyFails) {
+  useReplyTimeout(std::chrono::milliseconds(50));
+  auto publisher = std::make_shared<SlowPublisher>();
+  publishOnServer(publisher);
+  publisher->release.post();
+  int objects = 0;
+  bool ended = false;
+  auto first = run(fetchFromServer(countingConsumer(objects, ended)));
+  ASSERT_TRUE(first.has_value() && first->hasValue());
+  drain();
+  publisher->release.reset();
+
+  auto second = run(fetchFromServer(countingConsumer(objects, ended)));
+  ASSERT_TRUE(second.has_value());
+  ASSERT_FALSE(second->hasValue());
+  EXPECT_EQ(second->error().errorCode, moxygen::FetchErrorCode::INTERNAL_ERROR);
+  EXPECT_EQ(second->error().reasonPhrase, "moq-fabric node did not reply within 50ms");
+  EXPECT_EQ(second->error().requestID, moxygen::RequestID(0));
+  drain();
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  EXPECT_EQ(server_->requests->servingCount(), 0);
+  publisher->release.post();
+  drain();
+  // The control channels stay up for the next request.
+  EXPECT_EQ(fabric_.openChannels(), 2);
+}
+
+// A requesting consumer that reports BLOCKED cannot pause the channel, so the FETCH is reset:
+// the consumer, the response channel, and the serving node's FETCH.
+TEST_P(FabricRequestsTest, BlockedConsumerResetsTheFetch) {
+  auto publisher = std::make_shared<PacedPublisher>(exec_.get());
+  publishOnServer(publisher);
+  int objects = 0;
+  bool reset = false;
+  auto consumer = std::make_shared<NiceMock<moxygen::MockFetchConsumer>>();
+  ON_CALL(*consumer, object(_, _, _, _, _, _, _))
+      .WillByDefault(
+          [&objects](
+              uint64_t,
+              uint64_t,
+              uint64_t,
+              moxygen::Payload,
+              moxygen::Extensions,
+              bool,
+              bool
+          ) -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
+            ++objects;
+            return folly::makeUnexpected(
+                moxygen::MoQPublishError(moxygen::MoQPublishError::BLOCKED, "slow")
+            );
+          }
+      );
+  ON_CALL(*consumer, reset(_)).WillByDefault([&reset](moxygen::ResetStreamErrorCode) {
+    reset = true;
+  });
+  EXPECT_CALL(*consumer, endOfFetch()).Times(0);
+
+  auto result = run(fetchFromServer(consumer));
+  ASSERT_TRUE(result.has_value());
+  drain();
+  EXPECT_EQ(objects, 1);
+  EXPECT_TRUE(reset);
+  EXPECT_EQ(client_->requests->pendingCount(), 0);
+  EXPECT_EQ(server_->requests->servingCount(), 0);
+  // Only the control channels are left.
+  EXPECT_EQ(fabric_.openChannels(), 2);
 }
 
 // The serving relay does not send a peer node's FETCH back out to the fabric, even with a
