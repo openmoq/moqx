@@ -145,7 +145,7 @@ void deliverPeerObject(
   FabricStreamReader reader(moxygen::kVersionDraft18);
   ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), true));
   for (const auto& event : reader.take()) {
-    participant.acceptEvent(ftn, 1, streamId, event);
+    participant.acceptEvent(ftn, streamId, event);
   }
 }
 
@@ -628,7 +628,7 @@ TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
     ASSERT_TRUE(encoded.has_value());
     ASSERT_TRUE(stream.reader.ingest(encoded->data(), encoded->size(), false));
     for (const auto& event : stream.reader.take()) {
-      peering->acceptEvent(kTestTrackName, 1, streamId, event);
+      peering->acceptEvent(kTestTrackName, streamId, event);
     }
   };
   send(11, 1, "old");
@@ -654,7 +654,7 @@ TEST_P(MoQRelayTest, FabricReopenSkipsSupersededStream) {
   // After the newer stream ends, the older one stays retired.
   FabricStreamReader::Event end;
   end.kind = FabricStreamReader::Event::Kind::End;
-  peering->acceptEvent(kTestTrackName, 1, 12, end);
+  peering->acceptEvent(kTestTrackName, 12, end);
   update(false);
   begins = 0;
   update(true);
@@ -698,7 +698,7 @@ TEST_P(MoQRelayTest, FabricHeaderWhilePausedOpensOnResume) {
   ASSERT_TRUE(encoded.has_value());
   ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), false));
   for (const auto& event : reader.take()) {
-    peering->acceptEvent(kTestTrackName, 1, 11, event);
+    peering->acceptEvent(kTestTrackName, 11, event);
   }
   EXPECT_EQ(begins, 0);
 
@@ -740,7 +740,7 @@ TEST_P(MoQRelayTest, FabricResubscribeReopensRememberedSubgroup) {
   ASSERT_TRUE(encoded.has_value());
   ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), false));
   for (const auto& event : reader.take()) {
-    peering->acceptEvent(kTestTrackName, 1, 11, event);
+    peering->acceptEvent(kTestTrackName, 11, event);
   }
   ASSERT_EQ(begins, 1);
 
@@ -1038,7 +1038,7 @@ TEST_P(MoQRelayTest, FabricAnnounceBeforeWithdrawKeepsTrack) {
   ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), false));
   auto events = reader.take();
   for (const auto& event : events) {
-    peering->acceptEvent(kTestTrackName, 1, 40, event);
+    peering->acceptEvent(kTestTrackName, 40, event);
   }
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(gotMu);
@@ -1645,7 +1645,7 @@ TEST_P(MoQRelayTest, FabricDeliversObjectsToLocalSubscriber) {
   ASSERT_TRUE(reader.ingest(encoded->data(), encoded->size(), true));
   auto events = reader.take();
   for (const auto& event : events) {
-    peering->acceptEvent(kTestTrackName, 1, 11, event);
+    peering->acceptEvent(kTestTrackName, 11, event);
   }
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(gotMu);
@@ -1717,7 +1717,7 @@ TEST_P(MoQRelayTest, FabricResubscribeReceivesOpenSubgroup) {
     }
     auto events = reader.take();
     for (const auto& event : events) {
-      peering->acceptEvent(kTestTrackName, 1, 11, event);
+      peering->acceptEvent(kTestTrackName, 11, event);
     }
   };
   deliver(8, "ping", true);
@@ -1840,7 +1840,7 @@ TEST_P(MoQRelayTest, FabricOldStreamDoesNotResetNewSubgroup) {
     }
     auto events = reader.take();
     for (const auto& event : events) {
-      peering->acceptEvent(kTestTrackName, 1, streamId, event);
+      peering->acceptEvent(kTestTrackName, streamId, event);
     }
   };
   FabricSubgroupWriter firstWriter(1, moxygen::kVersionDraft18);
@@ -1867,13 +1867,11 @@ TEST_P(MoQRelayTest, FabricOldStreamDoesNotResetNewSubgroup) {
   exec_->drive();
 }
 
-// The same QUIC stream id on two peering sessions is two subgroups. An object
-// still arriving on the first session must not write into the second, and
-// closing the first must not reset the second.
-// Stream ids are per fabric session. Both sessions use stream 11. Their
-// subgroups differ: the forwarder keeps one live copy of a group and subgroup,
-// and a second copy resets the first consumer.
-TEST_P(MoQRelayTest, FabricStreamIdIsScopedToSession) {
+// Two streams of one track are two subgroups. An object still arriving on the
+// first must not write into the second, and closing the first must not reset
+// the second. Their subgroups differ: the forwarder keeps one live copy of a
+// group and subgroup, and a second copy resets the first consumer.
+TEST_P(MoQRelayTest, FabricStreamsOfOneTrackStayApart) {
   auto announcer = std::make_shared<RecordingAnnouncer>();
   auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
   ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
@@ -1948,8 +1946,7 @@ TEST_P(MoQRelayTest, FabricStreamIdIsScopedToSession) {
     return announcer->subscribed.size() == 1u;
   }));
 
-  constexpr uint64_t kStreamId = 11;
-  auto deliver = [&](uint64_t sessionId,
+  auto deliver = [&](uint64_t streamId,
                      FabricSubgroupWriter& writer,
                      FabricStreamReader& reader,
                      uint64_t objectId,
@@ -1969,18 +1966,18 @@ TEST_P(MoQRelayTest, FabricStreamIdIsScopedToSession) {
     }
     auto events = reader.take();
     for (const auto& event : events) {
-      peering->acceptEvent(kTestTrackName, sessionId, kStreamId, event);
+      peering->acceptEvent(kTestTrackName, streamId, event);
     }
   };
   FabricSubgroupWriter firstWriter(1, moxygen::kVersionDraft18);
   FabricStreamReader firstReader(moxygen::kVersionDraft18);
   FabricSubgroupWriter secondWriter(1, moxygen::kVersionDraft18);
   FabricStreamReader secondReader(moxygen::kVersionDraft18);
-  deliver(7, firstWriter, firstReader, 1, "old1", true, 1);
+  deliver(11, firstWriter, firstReader, 1, "old1", true, 1);
   exec_->drive();
-  deliver(8, secondWriter, secondReader, 1, "new1", true, 2);
+  deliver(12, secondWriter, secondReader, 1, "new1", true, 2);
   ASSERT_TRUE(driveUntil([&] { return opened.load() == 2; }));
-  deliver(7, firstWriter, firstReader, 2, "late", false, 1);
+  deliver(11, firstWriter, firstReader, 2, "late", false, 1);
   exec_->drive();
   EXPECT_EQ(opened.load(), 2);
   {
@@ -1988,11 +1985,11 @@ TEST_P(MoQRelayTest, FabricStreamIdIsScopedToSession) {
     EXPECT_EQ(firstGot, "late");
     EXPECT_EQ(secondGot, "new1");
   }
-  peering->finishIngress(kTestTrackName, 7, kStreamId, true);
+  peering->finishIngress(kTestTrackName, 11, true);
   exec_->drive();
   EXPECT_EQ(firstResets.load(), 1);
   EXPECT_EQ(secondResets.load(), 0);
-  deliver(8, secondWriter, secondReader, 2, "live", false, 2);
+  deliver(12, secondWriter, secondReader, 2, "live", false, 2);
   ASSERT_TRUE(driveUntil([&] {
     std::lock_guard<std::mutex> lock(gotMu);
     return secondGot == "live";
@@ -2043,7 +2040,7 @@ TEST_P(MoQRelayTest, FabricOpenSubgroupDisconnectUnpulls) {
   header.object.group = 3;
   header.object.subgroup = 1;
   header.object.priority = 4;
-  peering->acceptEvent(kTestTrackName, 1, 11, header);
+  peering->acceptEvent(kTestTrackName, 11, header);
   ASSERT_TRUE(driveUntil([&] { return opened.load(); }));
 
   removeSession(subscriber);

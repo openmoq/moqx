@@ -131,20 +131,14 @@ public:
   ) override;
   void OnPeerUnsubscribe(Scope scope, std::uint64_t trackHash, bool subscribersRemain) override;
   void OnPeerData(
-      std::uint64_t sessionId,
       Scope scope,
       std::uint64_t trackHash,
       bool isNewStream,
       std::optional<std::uint64_t> streamId,
       std::shared_ptr<const std::vector<uint8_t>> data
   ) override;
-  void OnPeerStreamClosed(
-      std::uint64_t sessionId,
-      Scope scope,
-      std::uint64_t trackHash,
-      std::uint64_t streamId,
-      bool reset
-  ) override;
+  void OnPeerStreamClosed(Scope scope, std::uint64_t trackHash, std::uint64_t streamId, bool reset)
+      override;
 
 private:
   using Call = folly::Function<void(moq::fabric::PeerManager&)>;
@@ -201,20 +195,14 @@ private:
   void handlePeerDown(std::uint64_t sessionId);
   void handlePeerUnsubscribe(Scope scope, std::uint64_t trackHash);
   void handlePeerData(
-      std::uint64_t sessionId,
       Scope scope,
       std::uint64_t trackHash,
       bool isNewStream,
       std::optional<std::uint64_t> streamId,
       std::shared_ptr<const std::vector<uint8_t>> data
   );
-  void handlePeerStreamClosed(
-      std::uint64_t sessionId,
-      Scope scope,
-      std::uint64_t trackHash,
-      std::uint64_t streamId,
-      bool reset
-  );
+  void
+  handlePeerStreamClosed(Scope scope, std::uint64_t trackHash, std::uint64_t streamId, bool reset);
 
   // Runs fn for every participant in scope. The participants share the core's worker.
   void dispatch(Scope scope, folly::FunctionRef<void(FabricParticipant&)> fn);
@@ -301,16 +289,15 @@ private:
   // Namespaces peers have announced and not withdrawn, in announce order.
   std::vector<ScopedNamespace> activePeerNamespaces_;
   folly::F14FastMap<StreamKey, std::unique_ptr<FabricSubgroupWriter>, StreamKey::Hash> writers_;
-  // A QUIC stream id is unique only on the ingress session that carries it.
+  // moq-fabric assigns the stream id, unique on this node across peering sessions.
   struct ReaderKey {
-    uint64_t sessionId{0};
     Scope scope;
     uint64_t hash{0};
     uint64_t streamId{0};
     bool operator==(const ReaderKey&) const = default;
     struct Hash {
       size_t operator()(const ReaderKey& k) const {
-        return folly::hash::hash_combine(k.sessionId, k.scope.value, k.hash, k.streamId);
+        return folly::hash::hash_combine(k.scope.value, k.hash, k.streamId);
       }
     };
   };
@@ -324,7 +311,6 @@ private:
   // Parses data on an open stream and passes its events to the participants in its scope.
   void ingestStream(
       Readers::iterator reader,
-      uint64_t sessionId,
       uint64_t streamId,
       std::shared_ptr<const std::vector<uint8_t>> data
   );

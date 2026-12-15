@@ -908,13 +908,8 @@ void FabricCore::handlePeerUp(std::uint64_t sessionId) {
 }
 
 void FabricCore::handlePeerDown(std::uint64_t sessionId) {
-  struct OpenStream {
-    Scope scope;
-    moxygen::FullTrackName ftn;
-    uint64_t sessionId{0};
-    uint64_t streamId{0};
-  };
-  std::vector<OpenStream> open;
+  // Ingress streams of the session end through OnPeerStreamClosed: moq-fabric
+  // reports a purged session's streams as reset.
   if (sessionId == 0) {
     // The dialer drops the connection before the id can be read. With one
     // session, that was the only peer. With several, the other sessions are
@@ -925,36 +920,11 @@ void FabricCore::handlePeerDown(std::uint64_t sessionId) {
   } else {
     peerSessions_.erase(sessionId);
   }
-  const bool last = peerSessions_.empty();
-  if (last) {
+  if (peerSessions_.empty()) {
     // Every remaining subgroup belonged to a session that is gone. The next
     // object on each one has to carry the subgroup header on a new stream.
     restartStreams_ = true;
     writers_.clear();
-  }
-  for (auto it = readers_.begin(); it != readers_.end();) {
-    // A named session closes only its own streams. Stream ids are reused by
-    // the sessions that are still up. Session id 0 cannot be matched, so
-    // those streams stay until this node has no session left.
-    const bool drop = last || (sessionId != 0 && it->first.sessionId == sessionId);
-    if (!drop) {
-      ++it;
-      continue;
-    }
-    open.push_back(
-        OpenStream{it->first.scope, it->second.ftn, it->first.sessionId, it->first.streamId}
-    );
-    it = readers_.erase(it);
-  }
-  if (!open.empty()) {
-    XLOG(INFO) << "moq-fabric closed " << open.size()
-               << (last ? " ingress streams after the last peer session"
-                        : " ingress streams from a closed peer session");
-  }
-  for (const auto& stream : open) {
-    dispatch(stream.scope, [&](FabricParticipant& participant) {
-      participant.finishIngress(stream.ftn, stream.sessionId, stream.streamId, true);
-    });
   }
 }
 
@@ -1132,7 +1102,6 @@ void FabricCore::handlePeerUnsubscribe(Scope scope, std::uint64_t trackHash) {
 }
 
 void FabricCore::OnPeerData(
-    std::uint64_t sessionId,
     Scope scope,
     std::uint64_t trackHash,
     bool isNewStream,
@@ -1148,15 +1117,13 @@ void FabricCore::OnPeerData(
   }
   onWorker(
       executorFor(trackHash),
-      [sessionId, scope, trackHash, isNewStream, streamId, data = std::move(data)](FabricCore& core
-      ) mutable {
-        core.handlePeerData(sessionId, scope, trackHash, isNewStream, streamId, std::move(data));
+      [scope, trackHash, isNewStream, streamId, data = std::move(data)](FabricCore& core) mutable {
+        core.handlePeerData(scope, trackHash, isNewStream, streamId, std::move(data));
       }
   );
 }
 
 void FabricCore::handlePeerData(
-    std::uint64_t sessionId,
     Scope scope,
     std::uint64_t trackHash,
     bool isNewStream,
@@ -1168,12 +1135,12 @@ void FabricCore::handlePeerData(
   }
   // Bytes on a stream already open go to its reader, even after the pull ended.
   if (streamId && !isNewStream) {
-    auto reader = readers_.find(ReaderKey{sessionId, scope, trackHash, *streamId});
+    auto reader = readers_.find(ReaderKey{scope, trackHash, *streamId});
     if (reader == readers_.end()) {
       XLOG(DBG1) << "moq-fabric dropped stream bytes with no open stream";
       return;
     }
-    ingestStream(reader, sessionId, *streamId, std::move(data));
+    ingestStream(reader, *streamId, std::move(data));
     return;
   }
   auto pull = pulls_.find(TrackKey{scope, trackHash});
@@ -1205,15 +1172,14 @@ void FabricCore::handlePeerData(
   }
   // The subgroup header on this new stream replaces any subgroup still open on its id.
   auto [reader, _] = readers_.insert_or_assign(
-      ReaderKey{sessionId, scope, trackHash, *streamId},
+      ReaderKey{scope, trackHash, *streamId},
       IngressReader{std::make_unique<FabricStreamReader>(*version), ftn}
   );
-  ingestStream(reader, sessionId, *streamId, std::move(data));
+  ingestStream(reader, *streamId, std::move(data));
 }
 
 void FabricCore::ingestStream(
     Readers::iterator reader,
-    uint64_t sessionId,
     uint64_t streamId,
     std::shared_ptr<const std::vector<uint8_t>> data
 ) {
@@ -1223,35 +1189,30 @@ void FabricCore::ingestStream(
     readers_.erase(reader);
     XLOG(WARNING) << "moq-fabric dropped a stream that could not be decoded";
     dispatch(scope, [&](FabricParticipant& participant) {
-      participant.finishIngress(ftn, sessionId, streamId, true);
+      participant.finishIngress(ftn, streamId, true);
     });
     return;
   }
   const auto& ftn = reader->second.ftn;
   for (const auto& event : reader->second.parser->take()) {
     dispatch(scope, [&](FabricParticipant& participant) {
-      participant.acceptEvent(ftn, sessionId, streamId, event);
+      participant.acceptEvent(ftn, streamId, event);
     });
   }
 }
 
 void FabricCore::OnPeerStreamClosed(
-    std::uint64_t sessionId,
     Scope scope,
     std::uint64_t trackHash,
     std::uint64_t streamId,
     bool reset
 ) {
-  onWorker(
-      executorFor(trackHash),
-      [sessionId, scope, trackHash, streamId, reset](FabricCore& core) {
-        core.handlePeerStreamClosed(sessionId, scope, trackHash, streamId, reset);
-      }
-  );
+  onWorker(executorFor(trackHash), [scope, trackHash, streamId, reset](FabricCore& core) {
+    core.handlePeerStreamClosed(scope, trackHash, streamId, reset);
+  });
 }
 
 void FabricCore::handlePeerStreamClosed(
-    std::uint64_t sessionId,
     Scope scope,
     std::uint64_t trackHash,
     std::uint64_t streamId,
@@ -1260,7 +1221,7 @@ void FabricCore::handlePeerStreamClosed(
   if (!armed_) {
     return;
   }
-  auto reader = readers_.find(ReaderKey{sessionId, scope, trackHash, streamId});
+  auto reader = readers_.find(ReaderKey{scope, trackHash, streamId});
   if (reader == readers_.end()) {
     return;
   }
@@ -1274,11 +1235,11 @@ void FabricCore::handlePeerStreamClosed(
   readers_.erase(reader);
   for (const auto& event : events) {
     dispatch(scope, [&](FabricParticipant& participant) {
-      participant.acceptEvent(ftn, sessionId, streamId, event);
+      participant.acceptEvent(ftn, streamId, event);
     });
   }
   dispatch(scope, [&](FabricParticipant& participant) {
-    participant.finishIngress(ftn, sessionId, streamId, reset);
+    participant.finishIngress(ftn, streamId, reset);
   });
 }
 
