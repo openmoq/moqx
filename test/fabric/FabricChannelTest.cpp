@@ -342,7 +342,10 @@ protected:
     return consumer;
   }
 
-  const moxygen::FullTrackName kTrack{moxygen::TrackNamespace({"fabric", "channel"}), "track"};
+  const moxygen::FullTrackName kTrack{
+      moxygen::TrackNamespace(std::vector<std::string>{"fabric", "channel"}),
+      "track"
+  };
   folly::EventBase evb_;
   std::shared_ptr<moxygen::MoQFollyExecutorImpl> exec_;
   std::shared_ptr<MoqxRelay> relay_;
