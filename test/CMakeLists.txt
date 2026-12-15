@@ -195,6 +195,7 @@ moqx_add_gtest(moqx_admin_stats_test
     stats/BoundedHistogramTest.cpp
     stats/MoQStatsCollectorTest.cpp
     stats/PicoQuicStatsCollectorTest.cpp
+    stats/QuicStatsCollectorTest.cpp
     stats/TrackStatsRegistryTest.cpp
     stats/TrackStatsTest.cpp
     util/ForEachExecTest.cpp
