@@ -428,8 +428,9 @@ private:
       uint64_t group
   );
 
-  // Posts the Largest from a resume's REQUEST_UPDATE_OK to the cache on relayExec_.
-  folly::Function<void(moxygen::AbsoluteLocation)>
+  // Posts the Largest from a resume's REQUEST_UPDATE_OK to the cache on relayExec_, and
+  // completes the resume's LargestPromise there once the cache has it.
+  folly::Function<void(moxygen::AbsoluteLocation, moxygen::MoQForwarder::LargestPromise)>
   cacheUpstreamLargestCallback(const moxygen::FullTrackName& ftn, ForwarderId source);
   void cacheUpstreamLargest(
       const moxygen::FullTrackName& ftn,
