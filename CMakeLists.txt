@@ -469,6 +469,8 @@ add_library(moqx_core STATIC
   src/admin/ReloadHandler.cpp
   src/fabric/FabricJson.cpp
   src/fabric/FabricBackend.cpp
+  src/fabric/FabricChannelSessions.cpp
+  src/fabric/FabricChannelTransport.cpp
   src/fabric/FabricLog.cpp
   src/fabric/FabricParticipant.cpp
   src/fabric/FabricObject.cpp

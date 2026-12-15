@@ -192,7 +192,40 @@ subscriber gets them. moq-fabric names each arriving stream with an id that is
 unique on the node, whichever peering session carries it. When a session
 closes, moq-fabric resets the streams it was delivering, and moqx resets their
 subgroups. Objects that arrived from a peer are not sent back out. The payload
-cap is 1MiB. `FETCH` stays on MoQT sessions.
+cap is 1MiB.
+
+## FETCH
+
+A standalone `FETCH` for a track a peer announced goes to the node that
+publishes it. moqx asks moq-fabric for the track's origin nodes, preferring the
+node that announced the track over one that announced a namespace above it, and
+sends the `FETCH` on a MoQT session it holds with that node in the service's
+scope. The session runs over moq-fabric node channels, which are routed through
+the peering sessions like objects:
+
+- Each node sends on one control channel for the session. Every request and its
+  reply travel on the control channels, in small frames that name the MoQT
+  stream they belong to, so a draft that opens a stream per request still uses
+  one channel each way. Every `FETCH` to that node reuses them while the session
+  stays open.
+- The node that serves the `FETCH` opens its control channel back on its first
+  reply, and one new channel for each `FETCH` response.
+
+A node opens its sessions in the newest MoQT draft moqx supports (the drafts are
+listed under [`moqt_versions`](config.md#listeners)), whatever its listeners
+offer clients. The first bytes of each channel name the draft. The serving node
+answers in that draft when it supports it. Otherwise it refuses the session,
+logs a warning, and the `FETCH` fails, which can happen while a cluster runs two
+moqx releases that support different drafts.
+
+The serving node handles the session as it would any client session on a
+listener named `moq-fabric`, without authorization, because peers are trusted.
+Its relay answers the `FETCH` from its cache or from the local publisher, and
+does not send it on to other peers. A joining `FETCH` is refused with
+`NOT_SUPPORTED`, because the subscription it joins exists only on the node that
+received it. When a peer stops the control channel, or the node becomes
+unreachable, the session closes and its pending requests fail. The next `FETCH`
+opens a new session.
 
 ## Admin API
 

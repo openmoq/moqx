@@ -8,8 +8,10 @@
 
 #include "fabric/FabricObject.h"
 
+#include <folly/coro/Task.h>
 #include <moq/fabric/types.h>
 #include <moxygen/MoQTypes.h>
+#include <moxygen/Publisher.h>
 
 #include <memory>
 
@@ -54,6 +56,19 @@ public:
   // Local subscribers want a track a peer announced.
   virtual void subscribeTrack(Scope /*scope*/, const moxygen::FullTrackName& /*ftn*/) {}
   virtual void unsubscribeTrack(Scope /*scope*/, const moxygen::FullTrackName& /*ftn*/) {}
+
+  // A standalone FETCH for a track a peer announced, sent to the node that publishes it.
+  virtual folly::coro::Task<moxygen::Publisher::FetchResult> fetch(
+      Scope /*scope*/,
+      moxygen::Fetch fetch,
+      std::shared_ptr<moxygen::FetchConsumer> /*consumer*/
+  ) {
+    co_return folly::makeUnexpected(moxygen::FetchError{
+        fetch.requestID,
+        moxygen::FetchErrorCode::NOT_SUPPORTED,
+        "moq-fabric FETCH is not supported"
+    });
+  }
 
   // Session id of publishes injected from a peer, so the relay does not
   // announce those names back out.
