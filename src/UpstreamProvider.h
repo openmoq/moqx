@@ -227,6 +227,8 @@ private:
   // Tries to connect, retrying with exponential backoff until success or stop().
   // Exits once connected; onMoQSessionClosed()/goaway() spawn it again on drop.
   folly::coro::Task<void> reconnectLoop();
+  std::chrono::milliseconds nextReconnectBackoff() const;
+  std::chrono::milliseconds backoffAfterSessionEnd() const;
 
   State state_{State::Disconnected};
   std::unique_ptr<moxygen::MoQClient> client_;
@@ -259,9 +261,12 @@ private:
   // Cancelled by stop() to break the reconnect loop out of backoff sleeps.
   folly::CancellationSource stopSource_;
 
-  // Current backoff before next connect attempt. Reset to 0 on success,
-  // doubled on failure (capped at kMaxReconnectBackoff).
+  // Current backoff before next connect attempt. Reset to 0 when a session that outlived the
+  // initial backoff ends. Doubled, up to kMaxReconnectBackoff, on a failed connect or a session
+  // that ends sooner.
   std::chrono::milliseconds reconnectBackoff_{0};
+  // When setup completed. backoffAfterSessionEnd() measures the session's age from it.
+  std::chrono::steady_clock::time_point sessionStart_;
 };
 
 } // namespace openmoq::moqx
