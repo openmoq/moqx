@@ -552,9 +552,17 @@ jobs:
             *) echo "ERROR: moqx does not report $TAG" >&2; exit 1 ;;
           esac
 
+      # App tokens last an hour, and an optimized build can take longer.
+      - name: Generate upload token
+        id: upload-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.OMOQ_APP_ID }}
+          private-key: ${{ secrets.OMOQ_APP_PRIV_KEY }}
+
       - name: Upload to release
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.upload-token.outputs.token }}
           TAG: ${{ needs.validate.outputs.tag }}
         run: |
           gh release upload "$TAG" "moqx-${{ matrix.platform }}.tar.gz" --clobber
