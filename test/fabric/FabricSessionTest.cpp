@@ -8,6 +8,8 @@
 #include "MoqxRelayContext.h"
 #include "fabric/FabricBackend.h"
 #include "fabric/FabricObject.h"
+#include "relay/Participant.h"
+#include "relay/PlainRouteCodec.h"
 
 #include <folly/CancellationToken.h>
 #include <folly/ScopeGuard.h>
@@ -17,6 +19,7 @@
 #include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
+#include <moxygen/test/Mocks.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -191,7 +194,13 @@ protected:
     dir_ = tmpl;
   }
 
-  void TearDown() override { fs::remove_all(dir_); }
+  // The core's moq-fabric threads write sequence files under dir_ until it shuts down.
+  void TearDown() override {
+    if (core_) {
+      core_->shutdown();
+    }
+    fs::remove_all(dir_);
+  }
 
   // moq-fabric saves subscribe sequences next to the certificate, so each node
   // has its own copy.
@@ -536,6 +545,168 @@ TEST_F(FabricSessionTest, ResetSubgroupsStartsNewStreams) {
   EXPECT_TRUE(waitFor([&] { return recorder_.hasStreamStartingAt(group, 1); }));
   EXPECT_FALSE(recorder_.undecodable());
   stop();
+}
+
+// Answers each FETCH with three objects in group 0.
+class ThreeObjectPublisher : public moxygen::Publisher {
+public:
+  folly::coro::Task<FetchResult>
+  fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
+    ++fetches;
+    for (uint64_t id = 0; id < 3; ++id) {
+      consumer->object(0, 0, id, folly::IOBuf::copyBuffer("object"));
+    }
+    consumer->endOfFetch();
+    co_return std::make_shared<::testing::NiceMock<moxygen::MockFetchHandle>>(moxygen::FetchOk{
+        fetch.requestID,
+        moxygen::GroupOrder::OldestFirst,
+        0,
+        moxygen::AbsoluteLocation{0, 3},
+        {}
+    });
+  }
+
+  std::atomic<int> fetches{0};
+};
+
+// Counts the objects of a FETCH. Runs on the requesting node's worker.
+class CountingFetchConsumer : public ::testing::NiceMock<moxygen::MockFetchConsumer> {
+public:
+  CountingFetchConsumer() {
+    ON_CALL(
+        *this,
+        object(
+            ::testing::_,
+            ::testing::_,
+            ::testing::_,
+            ::testing::_,
+            ::testing::_,
+            ::testing::_,
+            ::testing::_
+        )
+    )
+        .WillByDefault(
+            [this](
+                uint64_t,
+                uint64_t,
+                uint64_t,
+                moxygen::Payload,
+                moxygen::Extensions,
+                bool finFetch,
+                bool
+            ) -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
+              ++objects;
+              ended = ended || finFetch;
+              return folly::unit;
+            }
+        );
+    ON_CALL(*this, endOfFetch())
+        .WillByDefault([this]() -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
+          ended = true;
+          return folly::unit;
+        });
+  }
+
+  std::atomic<int> objects{0};
+  std::atomic<bool> ended{false};
+};
+
+std::shared_ptr<ParticipantInfo> testParticipantInfo(folly::Executor* exec) {
+  auto info = std::make_shared<ParticipantInfo>();
+  info->sessionId = makeSessionId();
+  info->version = moxygen::kVersionDraft16;
+  info->executor = exec;
+  info->address = "test";
+  info->routing = plainRouting({});
+  return info;
+}
+
+// A FETCH that reaches one node's relay for a namespace published on another node travels
+// to that node over channels. Its relay serves the FETCH as for any client session.
+TEST_F(FabricSessionTest, FetchReachesTheOriginNodesRelay) {
+  folly::ScopedEventBaseThread originWorker{"fabric-origin"};
+  auto originExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(originWorker.getEventBase());
+  auto requesterExec = std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase());
+  auto originRelay = std::make_shared<MoqxRelay>();
+  auto requesterRelay = std::make_shared<MoqxRelay>();
+
+  const uint16_t originPort = ephemeralUdpPort();
+  auto origin = std::make_shared<FabricCore>(makeConfig("origin", originPort));
+  origin->addRelay(originRelay, {});
+  origin->setWorker(originExec);
+  origin->arm();
+  auto config = makeConfig("requester", ephemeralUdpPort());
+  config.peers = {{"127.0.0.1", originPort, std::nullopt}};
+  core_ = std::make_shared<FabricCore>(config);
+  core_->addRelay(requesterRelay, {});
+  core_->setWorker(requesterExec);
+  core_->arm();
+  ASSERT_TRUE(waitFor([&] { return connected(*core_) && connected(*origin); }));
+
+  const moxygen::TrackNamespace ns{{"origin"}};
+  const moxygen::FullTrackName ftn{ns, "track"};
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  auto published =
+      folly::coro::co_withExecutor(
+          originExec.get(),
+          folly::coro::co_invoke(
+              [&](
+              ) -> folly::coro::Task<std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle>> {
+                ParticipantScope scope(
+                    Participant(testParticipantInfo(originExec.get()), publisher, nullptr)
+                );
+                moxygen::PublishNamespace pub;
+                pub.requestID = moxygen::RequestID(1);
+                pub.trackNamespace = ns;
+                auto result = co_await originRelay->publishNamespace(std::move(pub), nullptr);
+                co_return result.hasValue() ? result.value() : nullptr;
+              }
+          )
+      )
+          .start()
+          .get(10s);
+  ASSERT_NE(published, nullptr);
+  ASSERT_TRUE(waitFor([&] {
+    bool routed = false;
+    onWorker([&] { routed = requesterRelay->findNamespacePublisher(ns).has_value(); });
+    return routed;
+  }));
+
+  auto consumer = std::make_shared<CountingFetchConsumer>();
+  auto result =
+      folly::coro::co_withExecutor(
+          requesterExec.get(),
+          folly::coro::co_invoke([&]() -> folly::coro::Task<moxygen::Publisher::FetchResult> {
+            ParticipantScope scope(
+                Participant(testParticipantInfo(requesterExec.get()), nullptr, nullptr)
+            );
+            moxygen::Fetch fetch(
+                moxygen::RequestID(0),
+                ftn,
+                moxygen::AbsoluteLocation{0, 0},
+                moxygen::AbsoluteLocation{1, 0}
+            );
+            co_return co_await requesterRelay->fetch(std::move(fetch), consumer);
+          })
+      )
+          .start()
+          .get(10s);
+  ASSERT_TRUE(result.hasValue()) << result.error().reasonPhrase;
+  EXPECT_TRUE(waitFor([&] { return consumer->ended.load(); }));
+  EXPECT_EQ(consumer->objects.load(), 3);
+  EXPECT_EQ(publisher->fetches.load(), 1);
+
+  originWorker.getEventBase()->runInEventBaseThreadAndWait([&] {
+    if (published) {
+      published->publishNamespaceDone();
+    }
+  });
+  core_->disarm();
+  origin->disarm();
+  onWorker([] {});
+  originWorker.getEventBase()->runInEventBaseThreadAndWait([] {});
+  core_->shutdown();
+  origin->shutdown();
 }
 
 } // namespace

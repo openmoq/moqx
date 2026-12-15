@@ -90,6 +90,14 @@ public:
       std::shared_ptr<moxygen::TrackConsumer> callback
   ) override;
 
+  // The relay asks for past objects of a track routed here. Standalone FETCH only.
+  folly::coro::Task<FetchResult>
+  fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override;
+  // A peer node's FETCH, served by the relay as from this participant, so it skips the
+  // routes this participant announced and is never sent back out to the fabric.
+  folly::coro::Task<FetchResult>
+  serveFetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer);
+
   // A local PUBLISH, delivered because of the subscribeTracks() in attach().
   PublishResult publish(
       moxygen::PublishRequest pub,

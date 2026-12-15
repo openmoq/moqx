@@ -162,6 +162,7 @@ moqx_add_gtest(moqx_relay_unit_test
     relay/SessionParticipantTest.cpp
     fabric/FabricJsonTest.cpp
     fabric/FabricObjectTest.cpp
+    fabric/FabricRequestsTest.cpp
     fabric/FabricSessionTest.cpp
     fabric/FabricLogTest.cpp
   LIBS

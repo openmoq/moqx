@@ -34,6 +34,9 @@ constexpr size_t kMaxObjectBytes = (1u << 20) + 4096;
 // Objects wait in the call queue while a sequence-file write runs. Control
 // calls are not counted and are never dropped.
 constexpr size_t kMaxQueuedObjectBytes = 8u << 20;
+// FETCH responses on node channels stop writing while the call queue holds this much,
+// objects included.
+constexpr size_t kMaxQueuedChannelBytes = 1u << 20;
 
 static_assert(
     moq::fabric::kDefaultNodeMetric == 100,
@@ -360,11 +363,41 @@ bool FabricCore::postSend(
   const auto ttl = config_.objectTtlMs;
   callExec_->add(
       [this, scope, hash, priority, ttl, type, group, subgroup, size, bytes = std::move(bytes)] {
-        calls_.wlock()->queuedBytes -= size;
+        releaseQueued(size, 0);
         manager_->SendData(scope, hash, priority, ttl, type, group, subgroup, bytes);
       }
   );
   return true;
+}
+
+void FabricCore::releaseQueued(size_t objectBytes, size_t channelBytes) {
+  bool drained = false;
+  {
+    auto calls = calls_.wlock();
+    calls->queuedBytes -= objectBytes;
+    calls->queuedChannelBytes -= channelBytes;
+    if (calls->channelsBlocked &&
+        calls->queuedBytes + calls->queuedChannelBytes < kMaxQueuedChannelBytes) {
+      calls->channelsBlocked = false;
+      drained = true;
+    }
+  }
+  if (drained) {
+    onWorker(controlExecutor(), [](FabricCore& core) {
+      if (core.requests_) {
+        core.requests_->onChannelsWritable();
+      }
+    });
+  }
+}
+
+bool FabricCore::channelsWritable() {
+  auto calls = calls_.wlock();
+  if (calls->stopped || calls->queuedBytes + calls->queuedChannelBytes < kMaxQueuedChannelBytes) {
+    return true;
+  }
+  calls->channelsBlocked = true;
+  return false;
 }
 
 void FabricCore::postEndSubgroup(
@@ -487,6 +520,9 @@ void FabricCore::armOnWorker() {
     return;
   }
   armed_ = true;
+  if (!requests_) {
+    requests_ = std::make_shared<FabricRequests>(weak_from_this(), weak_from_this(), worker_);
+  }
   for (const auto& pending : pendingRelays_) {
     if (auto relay = pending.relay.lock()) {
       participants_.push_back(makeParticipant(relay, pending.scope));
@@ -532,6 +568,9 @@ void FabricCore::detachOnWorker(const MoqxRelay* relay) {
   });
   if (gone) {
     gone->detach();
+    if (requests_) {
+      requests_->closeScope(gone->scope().value);
+    }
   }
   if (participants_.empty() && armed_) {
     resetPeerState();
@@ -559,6 +598,9 @@ void FabricCore::disarm() {
 
 void FabricCore::resetPeerState() {
   armed_ = false;
+  if (requests_) {
+    requests_->closeAll();
+  }
   writers_.clear();
   readers_.clear();
   peerSubs_.clear();
@@ -1190,6 +1232,188 @@ void FabricCore::handlePeerStreamClosed(
   }
   dispatch(scope, [&](FabricParticipant& participant) {
     participant.finishIngress(ftn, streamId, reset);
+  });
+}
+
+folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
+    Scope scope,
+    moxygen::Fetch fetch,
+    std::shared_ptr<moxygen::FetchConsumer> consumer
+) {
+  auto self = shared_from_this();
+  auto refuse = [&](moxygen::FetchErrorCode code, std::string reason) {
+    return folly::makeUnexpected(moxygen::FetchError{fetch.requestID, code, std::move(reason)});
+  };
+  auto requests = requests_;
+  if (!requests) {
+    co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
+  }
+  auto name = fabricName(scope, fetch.fullTrackName);
+  if (!name) {
+    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "track name exceeds peering limits");
+  }
+  // GCC frees the captured name twice when this lambda is a temporary in the co_await.
+  auto lookup = [track = std::move(*name)](moq::fabric::PeerManager& manager) {
+    return manager.OriginNodes(track);
+  };
+  auto nodes = co_await runAsync<std::vector<uint64_t>>(std::move(lookup));
+  if (!nodes || nodes->empty()) {
+    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
+  }
+  // A FETCH that a node answered is not sent again: its objects may already be on the way.
+  for (const auto node : *nodes) {
+    // Named copies: GCC mishandles copies made inside a co_await expression.
+    auto attempt = fetch;
+    auto attemptConsumer = consumer;
+    auto result =
+        co_await requests->fetch(node, scope.value, std::move(attempt), std::move(attemptConsumer));
+    if (result) {
+      co_return std::move(*result);
+    }
+    XLOG(DBG1) << "moq-fabric node " << node << " did not take a FETCH; trying the next";
+  }
+  co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "no moq-fabric node took the FETCH");
+}
+
+bool FabricCore::servesScope(uint64_t scope) const {
+  return std::any_of(participants_.begin(), participants_.end(), [scope](const auto& participant) {
+    return participant->scope().value == scope && !participant->released();
+  });
+}
+
+folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::serveFetch(
+    uint64_t scope,
+    moxygen::Fetch fetch,
+    std::shared_ptr<moxygen::FetchConsumer> consumer
+) {
+  auto self = shared_from_this();
+  for (const auto& participant : participants_) {
+    if (participant->scope().value == scope && !participant->released()) {
+      auto served = participant;
+      co_return co_await served->serveFetch(std::move(fetch), std::move(consumer));
+    }
+  }
+  co_return folly::makeUnexpected(moxygen::FetchError{
+      fetch.requestID,
+      moxygen::FetchErrorCode::INTERNAL_ERROR,
+      "moq-fabric scope has no service"
+  });
+}
+
+uint64_t FabricCore::openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) {
+  const auto handle = ++nextChannelHandle_;
+  const bool queued = post([this, handle, node, type, priority](moq::fabric::PeerManager& manager) {
+    // No TTL: a stalled channel ends its control channel or FETCH response, not a single send.
+    const auto result = manager.CreateNodeChannel(node, type, priority, 0);
+    if (result.status != moq::fabric::NodeChannelStatus::kOk) {
+      XLOG(DBG1) << "moq-fabric could not open a channel to node " << node;
+      outboundGone(node, handle);
+      return;
+    }
+    outboundChannels_.emplace(handle, OutboundChannel{result.channel_id, node});
+    channelHandles_.emplace(result.channel_id, handle);
+  });
+  if (!queued) {
+    // The caller records the handle when this returns, so it learns of the failure later.
+    onWorker(controlExecutor(), [node, handle](FabricCore& core) {
+      if (core.requests_) {
+        core.requests_->onOutboundClosed(node, handle);
+      }
+    });
+  }
+  return handle;
+}
+
+void FabricCore::outboundGone(uint64_t node, uint64_t handle) {
+  onWorker(controlExecutor(), [node, handle](FabricCore& core) {
+    if (core.requests_) {
+      core.requests_->onOutboundClosed(node, handle);
+    }
+  });
+}
+
+void FabricCore::sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) {
+  const size_t size = bytes->size();
+  auto calls = calls_.wlock();
+  if (calls->stopped || !manager_) {
+    return;
+  }
+  calls->queuedChannelBytes += size;
+  callExec_->add([this, handle, size, bytes = std::move(bytes)] {
+    releaseQueued(0, size);
+    auto& manager = *manager_;
+    auto it = outboundChannels_.find(handle);
+    if (it == outboundChannels_.end()) {
+      return;
+    }
+    if (manager.SendToNodeChannel(it->second.id, bytes) != moq::fabric::NodeChannelStatus::kOk) {
+      const auto node = it->second.node;
+      channelHandles_.erase(it->second.id);
+      outboundChannels_.erase(it);
+      outboundGone(node, handle);
+    }
+  });
+}
+
+void FabricCore::closeChannel(uint64_t handle, bool reset) {
+  post([this, handle, reset](moq::fabric::PeerManager& manager) {
+    auto it = outboundChannels_.find(handle);
+    if (it == outboundChannels_.end()) {
+      return;
+    }
+    manager.CloseNodeChannel(it->second.id, reset);
+    channelHandles_.erase(it->second.id);
+    outboundChannels_.erase(it);
+  });
+}
+
+void FabricCore::stopInboundChannel(uint64_t channelId) {
+  post([channelId](moq::fabric::PeerManager& manager) { manager.CloseNodeChannel(channelId); });
+}
+
+void FabricCore::OnPeerChannelData(
+    std::uint64_t sourceNodeId,
+    std::uint64_t channelId,
+    moq::fabric::DataType type,
+    bool isNewChannel,
+    std::shared_ptr<const std::vector<uint8_t>> data
+) {
+  if (type != moq::fabric::DataType::kControlSignaling &&
+      type != moq::fabric::DataType::kFetchNewStream) {
+    if (isNewChannel) {
+      XLOG(DBG1) << "moq-fabric stopped a channel of an unused type from node " << sourceNodeId;
+      stopInboundChannel(channelId);
+    }
+    return;
+  }
+  onWorker(
+      controlExecutor(),
+      [sourceNodeId, channelId, isNewChannel, data = std::move(data)](FabricCore& core) mutable {
+        if (core.requests_) {
+          core.requests_->onChannelData(sourceNodeId, channelId, isNewChannel, std::move(data));
+        } else if (isNewChannel) {
+          core.stopInboundChannel(channelId);
+        }
+      }
+  );
+}
+
+void FabricCore::OnPeerChannelClosed(std::uint64_t nodeId, std::uint64_t channelId, bool reset) {
+  // Through callExec_, which knows the outbound ids. An inbound close reaches the worker
+  // after the channel's data, which went there directly.
+  post([this, nodeId, channelId, reset](moq::fabric::PeerManager&) {
+    if (auto h = channelHandles_.find(channelId); h != channelHandles_.end()) {
+      const auto handle = h->second;
+      channelHandles_.erase(h);
+      outboundChannels_.erase(handle);
+      outboundGone(nodeId, handle);
+      return;
+    }
+    onWorker(controlExecutor(), [channelId, reset](FabricCore& core) {
+      if (core.requests_) {
+        core.requests_->onInboundClosed(channelId, reset);
+      }
+    });
   });
 }
 
