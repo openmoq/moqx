@@ -709,5 +709,63 @@ TEST_F(FabricSessionTest, FetchReachesTheOriginNodesRelay) {
   origin->shutdown();
 }
 
+// A FETCH waiting for its origin nodes when the core disarms does not open a session after
+// the disarm closed them.
+TEST_F(FabricSessionTest, FetchAfterDisarmOpensNoSession) {
+  const uint16_t port = ephemeralUdpPort();
+  subscriber_ =
+      std::make_unique<moq::fabric::PeerManager>(libraryConfig(makeConfig("subscriber", port)));
+  moq::fabric::TrackName name;
+  name.name_space = {{'p', 'e', 'e', 'r'}};
+  name.name = {'t'};
+  subscriber_->Announce(name, moq::fabric::Announcement::kTrack, moq::fabric::Encoding::kMoqt18);
+
+  auto relay = std::make_shared<MoqxRelay>();
+  auto exec = std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase());
+  auto config = makeConfig("publisher", ephemeralUdpPort());
+  config.peers = {{"127.0.0.1", port, std::nullopt}};
+  core_ = std::make_shared<FabricCore>(config);
+  core_->addRelay(relay, {});
+  core_->setWorker(exec);
+  core_->arm();
+  const moxygen::FullTrackName ftn{moxygen::TrackNamespace{{"peer"}}, "t"};
+  ASSERT_TRUE(waitFor([&] {
+    bool published = false;
+    onWorker([&] { published = relay->findPublishState(ftn).publisher.has_value(); });
+    return published;
+  }));
+
+  folly::Baton<> release;
+  bool released = false;
+  ASSERT_TRUE(core_->postForTesting([&] { release.wait(); }));
+  SCOPE_EXIT {
+    if (!released) {
+      release.post();
+    }
+  };
+  moxygen::Fetch fetch(
+      moxygen::RequestID(0),
+      ftn,
+      moxygen::AbsoluteLocation{0, 0},
+      moxygen::AbsoluteLocation{1, 0}
+  );
+  auto result = folly::coro::co_withExecutor(
+                    exec.get(),
+                    core_->fetch({}, std::move(fetch), std::make_shared<CountingFetchConsumer>())
+  )
+                    .start();
+  // The FETCH waits for its origin nodes behind the held call.
+  onWorker([] {});
+  core_->disarm();
+  onWorker([] {});
+  released = true;
+  release.post();
+
+  auto fetched = std::move(result).get(10s);
+  ASSERT_FALSE(fetched.hasValue());
+  EXPECT_EQ(fetched.error().reasonPhrase, "moq-fabric stopped serving it");
+  stop();
+}
+
 } // namespace
 } // namespace openmoq::moqx

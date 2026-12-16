@@ -598,6 +598,35 @@ TEST_P(FabricChannelSessionsTest, ClosingTheSessionsReleasesEveryChannel) {
   EXPECT_EQ(fabric_.openChannels(), 0);
 }
 
+// A node that restarts opens a new session before this node sees the old one end. Its control
+// channel replaces the stale session instead of being refused.
+TEST_P(FabricChannelSessionsTest, RestartedNodeReplacesItsStaleSession) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+  int objects1 = 0;
+  bool ended1 = false;
+  ASSERT_TRUE(run(fetchFromServer(countingConsumer(objects1, ended1))).hasValue());
+  drain();
+
+  // The old process sends nothing more, as after a crash, and its channels stay open.
+  auto crashed = std::exchange(
+      client_->sessions,
+      std::make_shared<FabricChannelSessions>(client_, exec_, nullptr, GetParam())
+  );
+  int objects2 = 0;
+  bool ended2 = false;
+  auto second = run(fetchFromServer(countingConsumer(objects2, ended2)));
+  ASSERT_TRUE(second.hasValue()) << second.error().reasonPhrase;
+  drain();
+  EXPECT_EQ(objects2, 3);
+  EXPECT_TRUE(ended2);
+  EXPECT_EQ(publisher->fetches, 2);
+  EXPECT_EQ(server_->sessions->sessionCount(), 1);
+
+  crashed->closeAll();
+  drain();
+}
+
 // A response channel carries the FETCH's priority, so it competes with object streams as an
 // object of that priority does. The control channel goes ahead of it.
 TEST_P(FabricChannelSessionsTest, ResponseChannelTakesTheFetchPriority) {
