@@ -723,8 +723,17 @@ jobs:
 
       - name: Push
         run: |
-          IMAGE="ghcr.io/${{ github.repository }}"
-          docker push "${IMAGE}:${{ needs.validate.outputs.tag }}-${{ matrix.arch }}"
+          IMAGE="ghcr.io/${{ github.repository }}:${{ needs.validate.outputs.tag }}-${{ matrix.arch }}"
+          # GHCR pushes fail transiently; a repeat skips the layers already there.
+          for attempt in 1 2 3; do
+            docker push "$IMAGE" && exit
+            echo "::warning::docker push $IMAGE attempt ${attempt}/3 failed"
+            if [ "$attempt" -lt 3 ]; then
+              sleep $(( attempt * 10 ))
+            fi
+          done
+          echo "::error::docker push $IMAGE failed after 3 attempts"
+          exit 1
 
   release-image-manifest:
     needs: [validate, release-image]
