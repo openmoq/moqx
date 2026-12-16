@@ -81,8 +81,8 @@ struct FabricChannelStreams : proxygen::detail::WtStreamManager::EgressCallback 
 };
 
 // One MoQT session to one fabric node, carried on node channels. WtStreamManager holds the
-// streams. Each end opens one control channel on its first control write, and sends QMUX
-// records on it for every bidirectional stream and the unidirectional control stream. Every
+// streams. Each end opens one control channel when the session starts, and sends QMUX records
+// on it for every bidirectional stream and the unidirectional control stream. Every
 // other unidirectional stream, such as a FETCH response, has a channel of its own at the
 // stream's MoQT priority, so one stalled stream does not delay the others. Writes to those
 // channels wait while FabricChannelIo::channelsWritable is false. Datagrams are not
@@ -127,6 +127,7 @@ public:
   void onWritable();
 
   folly::Expected<StreamWriteHandle*, ErrorCode> createUniStream() noexcept override;
+  folly::Expected<BidiStreamHandle, ErrorCode> createBidiStream() noexcept override;
   folly::Expected<folly::Unit, ErrorCode> sendDatagram(std::unique_ptr<folly::IOBuf> datagram
   ) noexcept override;
   const folly::SocketAddress& getLocalAddress() const override { return address_; }
@@ -140,7 +141,7 @@ private:
   public:
     using proxygen::qmux::QmuxCodec::Callback::Callback;
     void onConnectionClose(proxygen::qmux::QxConnectionClose close) noexcept override;
-    void onTransportParameters(proxygen::qmux::QxTransportParams) noexcept override {}
+    void onTransportParameters(proxygen::qmux::QxTransportParams params) noexcept override;
     void onPing(proxygen::qmux::QxPing) noexcept override {}
     void onPong(proxygen::qmux::QxPing) noexcept override {}
   };
@@ -158,6 +159,10 @@ private:
       std::unique_ptr<folly::IOBuf> data,
       bool fin
   );
+  // Sets the send windows of every stream from the peer's transport parameters.
+  void onPeerParams(const proxygen::qmux::QxTransportParams& params);
+  // Grants the stream its send window from the peer's transport parameters, if they have arrived.
+  void grantSend(uint64_t streamId);
   // Hands the peer streams that the last input opened to the handler.
   void notifyPeerStreams();
   // Releases every channel, and runs onClose_ a turn later.
@@ -177,6 +182,7 @@ private:
   std::optional<uint64_t> controlUni_;
   std::optional<uint64_t> controlOut_; // handle
   std::optional<uint64_t> controlIn_;  // channel id
+  std::optional<proxygen::qmux::QxTransportParams> peerParams_;
   Frames frames_;
   proxygen::qmux::QmuxCodec codec_;
   folly::F14FastMap<uint64_t, uint64_t> inbound_;    // channel id to stream id

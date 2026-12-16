@@ -19,6 +19,8 @@
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/test/Mocks.h>
 
+#include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -225,34 +227,49 @@ public:
   int fetches{0};
 };
 
-// Answers each FETCH at once, then writes three objects in group 0, waiting each time the
-// consumer reports it is blocked.
+// Answers each FETCH at once, then writes objects in group 0, three by default, waiting each
+// time the consumer reports it is blocked.
 class PacedPublisher : public moxygen::Publisher {
 public:
-  explicit PacedPublisher(folly::Executor* exec) : exec_(exec) {}
+  explicit PacedPublisher(folly::Executor* exec, uint64_t objects = 3, size_t objectSize = 6)
+      : exec_(exec), objects_(objects), objectSize_(objectSize) {}
 
   folly::coro::Task<FetchResult>
   fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override {
-    folly::coro::co_withExecutor(exec_, write(std::move(consumer))).start();
+    folly::coro::co_withExecutor(exec_, write(std::move(consumer), objects_, objectSize_, written))
+        .start();
     co_return std::make_shared<NiceMock<moxygen::MockFetchHandle>>(moxygen::FetchOk{
         fetch.requestID,
         moxygen::GroupOrder::OldestFirst,
         0,
-        moxygen::AbsoluteLocation{0, 3},
+        moxygen::AbsoluteLocation{0, objects_},
         {}
     });
   }
 
+  // The objects the serving relay has taken.
+  std::shared_ptr<uint64_t> written = std::make_shared<uint64_t>(0);
+
 private:
-  static folly::coro::Task<void> write(std::shared_ptr<moxygen::FetchConsumer> consumer) {
-    for (uint64_t id = 0; id < 3; ++id) {
-      auto written = consumer->object(0, 0, id, folly::IOBuf::copyBuffer("object"));
-      if (written) {
+  static folly::coro::Task<void> write(
+      std::shared_ptr<moxygen::FetchConsumer> consumer,
+      uint64_t objects,
+      size_t objectSize,
+      std::shared_ptr<uint64_t> written
+  ) {
+    for (uint64_t id = 0; id < objects; ++id) {
+      auto payload = folly::IOBuf::create(objectSize);
+      payload->append(objectSize);
+      std::memset(payload->writableData(), 'o', objectSize);
+      auto result = consumer->object(0, 0, id, std::move(payload));
+      if (result) {
+        ++*written;
         continue;
       }
-      if (written.error().code != moxygen::MoQPublishError::BLOCKED) {
+      if (result.error().code != moxygen::MoQPublishError::BLOCKED) {
         co_return;
       }
+      ++*written;
       auto ready = consumer->awaitReadyToConsume();
       if (!ready) {
         co_return;
@@ -263,6 +280,8 @@ private:
   }
 
   folly::Executor* exec_;
+  uint64_t objects_;
+  size_t objectSize_;
 };
 
 // Parameterized on the MoQT version the requesting node opens its session in.
@@ -343,31 +362,65 @@ protected:
     co_return co_await session->fetch(std::move(fetch), std::move(consumer));
   }
 
-  std::shared_ptr<NiceMock<moxygen::MockFetchConsumer>>
-  countingConsumer(int& objects, bool& ended) {
+  using ObjectResult = folly::Expected<folly::Unit, moxygen::MoQPublishError>;
+
+  // Counts whole objects, including those that arrive in pieces. onObject sets the result of
+  // each completed object.
+  std::shared_ptr<NiceMock<moxygen::MockFetchConsumer>> countingConsumer(
+      int& objects,
+      bool& ended,
+      std::function<ObjectResult(int)> onObject = [](int) -> ObjectResult { return folly::unit; }
+  ) {
     auto consumer = std::make_shared<NiceMock<moxygen::MockFetchConsumer>>();
+    auto completed = [&objects, onObject = std::move(onObject)] { return onObject(++objects); };
+    auto remaining = std::make_shared<uint64_t>(0);
     // A FIN read with the last object ends the FETCH through finFetch instead of endOfFetch.
     ON_CALL(*consumer, object(_, _, _, _, _, _, _))
+        .WillByDefault([&ended, completed](
+                           uint64_t,
+                           uint64_t,
+                           uint64_t,
+                           moxygen::Payload,
+                           moxygen::Extensions,
+                           bool finFetch,
+                           bool
+                       ) {
+          ended = ended || finFetch;
+          return completed();
+        });
+    ON_CALL(*consumer, beginObject(_, _, _, _, _, _))
         .WillByDefault(
-            [&objects, &ended](
+            [remaining](
                 uint64_t,
                 uint64_t,
                 uint64_t,
-                moxygen::Payload,
-                moxygen::Extensions,
-                bool finFetch,
-                bool
-            ) -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
-              ++objects;
-              ended = ended || finFetch;
+                uint64_t length,
+                moxygen::Payload initial,
+                moxygen::Extensions
+            ) -> ObjectResult {
+              *remaining = length - (initial ? initial->computeChainDataLength() : 0);
               return folly::unit;
             }
         );
-    ON_CALL(*consumer, endOfFetch())
-        .WillByDefault([&ended]() -> folly::Expected<folly::Unit, moxygen::MoQPublishError> {
-          ended = true;
-          return folly::unit;
-        });
+    ON_CALL(*consumer, objectPayload(_, _))
+        .WillByDefault(
+            [&ended, completed, remaining](moxygen::Payload payload, bool finFetch)
+                -> folly::Expected<moxygen::ObjectPublishStatus, moxygen::MoQPublishError> {
+              ended = ended || finFetch;
+              *remaining -= payload ? payload->computeChainDataLength() : 0;
+              if (*remaining > 0) {
+                return moxygen::ObjectPublishStatus::IN_PROGRESS;
+              }
+              if (auto result = completed(); !result) {
+                return folly::makeUnexpected(result.error());
+              }
+              return moxygen::ObjectPublishStatus::DONE;
+            }
+        );
+    ON_CALL(*consumer, endOfFetch()).WillByDefault([&ended]() -> ObjectResult {
+      ended = true;
+      return folly::unit;
+    });
     return consumer;
   }
 
@@ -507,6 +560,43 @@ TEST_P(FabricChannelSessionsTest, ResponseWaitsForTheChannelBudget) {
   server_->sessions->onChannelsWritable();
   drain();
   EXPECT_EQ(objects, 3);
+  EXPECT_TRUE(ended);
+}
+
+// A requesting consumer that reports BLOCKED stops the serving node once the stream's window
+// is full. The rest of the FETCH arrives when the consumer is ready.
+TEST_P(FabricChannelSessionsTest, BlockedRequesterStallsTheServingNode) {
+  constexpr uint64_t kObjects = 32;
+  auto publisher = std::make_shared<PacedPublisher>(exec_.get(), kObjects, 512 * 1024);
+  publishOnServer(publisher);
+  int objects = 0;
+  bool ended = false;
+  // The consumer reports BLOCKED when the first object completes.
+  auto consumer = countingConsumer(objects, ended, [](int count) -> ObjectResult {
+    if (count == 1) {
+      return folly::makeUnexpected(moxygen::MoQPublishError(moxygen::MoQPublishError::BLOCKED));
+    }
+    return folly::unit;
+  });
+  folly::Promise<uint64_t> ready;
+  ON_CALL(*consumer, awaitReadyToConsume())
+      .WillByDefault(
+          [&ready]() -> folly::Expected<folly::SemiFuture<uint64_t>, moxygen::MoQPublishError> {
+            return ready.getSemiFuture();
+          }
+      );
+  auto fetch = run(fetchFromServer(consumer));
+  ASSERT_TRUE(fetch.hasValue()) << fetch.error().reasonPhrase;
+  drain();
+  EXPECT_EQ(objects, 1);
+  EXPECT_LT(*publisher->written, kObjects);
+  EXPECT_FALSE(ended);
+
+  ready.setValue(0);
+  for (int i = 0; i < 20 && !ended; ++i) {
+    drain();
+  }
+  EXPECT_EQ(objects, kObjects);
   EXPECT_TRUE(ended);
 }
 
