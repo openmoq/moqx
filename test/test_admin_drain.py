@@ -25,8 +25,9 @@ TRACK = "date"
 # sessions open during a drain.
 SUBSCRIBED = r" SUBSCRIBE \S+ \S+ \S+ rx .* ok "
 DESTINATION = "moqt://relay-b.test:4433"
-# mvfst's text for CONNECTION_REFUSED.
-CONNECTION_REFUSED = r"Server busy"
+# What a client prints when its QUIC connection is refused. Only the WebTransport
+# client names the error: "Server busy" is mvfst's text for CONNECTION_REFUSED.
+CONNECTION_REFUSED = r"Server busy|QuicTransportException: Client closed by peer"
 # Far above what the test takes, so the deadline plays no part in it.
 TIMEOUT_MS = 60000
 # A client that leaves by itself does so at once, so a long window costs nothing.
