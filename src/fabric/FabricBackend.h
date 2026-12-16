@@ -8,6 +8,8 @@
 
 #include "config/FabricConfig.h"
 #include "fabric/FabricAnnouncer.h"
+#include "fabric/FabricChannelSessions.h"
+#include "fabric/FabricChannelTransport.h"
 #include "fabric/FabricParticipant.h"
 #include "fabric/FabricStatus.h"
 #include "peering/PeeringBackend.h"
@@ -41,6 +43,7 @@ std::string moqPeerToken(std::string_view host, uint16_t port);
 // delivered to those participants. moq-fabric does not open a MoQT session,
 // so this is not a MoqtRelayBackend.
 class FabricCore : public FabricAnnouncer,
+                   public FabricChannelIo,
                    public moq::fabric::Delegate,
                    public std::enable_shared_from_this<FabricCore> {
 public:
@@ -91,6 +94,10 @@ public:
   void resetSubgroups(Scope scope, const moxygen::FullTrackName& ftn) override;
   void subscribeTrack(Scope scope, const moxygen::FullTrackName& ftn) override;
   void unsubscribeTrack(Scope scope, const moxygen::FullTrackName& ftn) override;
+  // Sent on this node's channel session to the track's origin node. Runs on the worker.
+  folly::coro::Task<moxygen::Publisher::FetchResult>
+  fetch(Scope scope, moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer)
+      override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
 
   // Peer events with names already checked against the peering limits. Run on the
@@ -136,8 +143,24 @@ public:
   ) override;
   void OnPeerStreamClosed(Scope scope, std::uint64_t trackHash, std::uint64_t streamId, bool reset)
       override;
+  void OnPeerChannelData(
+      std::uint64_t sourceNodeId,
+      std::uint64_t channelId,
+      moq::fabric::DataType type,
+      bool isNewChannel,
+      std::shared_ptr<const std::vector<uint8_t>> data
+  ) override;
+  void OnPeerChannelClosed(std::uint64_t nodeId, std::uint64_t channelId, bool reset) override;
 
 private:
+  // FabricChannelIo, called on the worker. Each call queues behind the library calls.
+  uint64_t openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) override;
+  void sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) override;
+  void closeChannel(uint64_t handle, bool reset) override;
+  void stopInboundChannel(uint64_t channelId) override;
+  // Counts objects too, so live objects never queue behind more than the budget of FETCH data.
+  bool channelsWritable() override;
+
   using Call = folly::Function<void(moq::fabric::PeerManager&)>;
   // Every library call runs on callExec_, in order. Subscribe writes moq-fabric's
   // sequence file, so it and everything queued behind it stay off relay threads.
@@ -246,7 +269,12 @@ private:
   struct CallQueue {
     bool stopped{false};
     size_t queuedBytes{0};
+    size_t queuedChannelBytes{0};
+    // A channel session saw channelsWritable() false and waits for the queue to drain.
+    bool channelsBlocked{false};
   };
+  // Called on callExec_ as queued bytes leave for moq-fabric.
+  void releaseQueued(size_t objectBytes, size_t channelBytes);
   mutable folly::Synchronized<CallQueue> calls_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> callExec_;
   // Outside the constructor and shutdown(), used only on callExec_.
@@ -310,6 +338,20 @@ private:
       std::shared_ptr<const std::vector<uint8_t>> data
   );
   bool armed_{false};
+
+  // MoQT sessions with other nodes over node channels. Made on the first arm. Worker only.
+  std::shared_ptr<FabricChannelSessions> channels_;
+  // Handles of the channels this node opens. Worker only.
+  uint64_t nextChannelHandle_{0};
+  // Tells the sessions an outbound channel is gone. Called on callExec_.
+  void outboundGone(uint64_t node, uint64_t handle);
+  // Outbound channels by handle, and handles by moq-fabric channel id. callExec_ only.
+  struct OutboundChannel {
+    uint64_t id{0};
+    uint64_t node{0};
+  };
+  folly::F14FastMap<uint64_t, OutboundChannel> outboundChannels_;
+  folly::F14FastMap<uint64_t, uint64_t> channelHandles_;
 };
 
 // The PeeringBackend installed for each service when the process selected moq-fabric.

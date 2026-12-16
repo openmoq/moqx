@@ -226,6 +226,7 @@ public:
 
   // Set before the relay serves requests.
   void setPeering(PeeringBackend* peering) { peering_ = peering; }
+  const PeeringBackend* peering() const { return peering_; }
 
   // Serves a SUBSCRIBE that arrives before any publisher has announced the track.
   // The peering participant pulls the track so a publisher that starts later is

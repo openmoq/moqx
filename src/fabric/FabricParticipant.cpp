@@ -1216,6 +1216,28 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> FabricParticipant::subscr
   co_return handle;
 }
 
+folly::coro::Task<moxygen::Publisher::FetchResult>
+FabricParticipant::fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) {
+  auto self = shared_from_this();
+  auto announcer = this->announcer();
+  if (released_ || !announcer) {
+    co_return folly::makeUnexpected(moxygen::FetchError{
+        fetch.requestID,
+        moxygen::FetchErrorCode::INTERNAL_ERROR,
+        "moq-fabric participant detached"
+    });
+  }
+  // A joining FETCH names a subscription on this hop, which the origin node does not have.
+  if (std::holds_alternative<moxygen::JoiningFetch>(fetch.args)) {
+    co_return folly::makeUnexpected(moxygen::FetchError{
+        fetch.requestID,
+        moxygen::FetchErrorCode::NOT_SUPPORTED,
+        "moq-fabric serves standalone FETCH only"
+    });
+  }
+  co_return co_await announcer->fetch(scope_, std::move(fetch), std::move(consumer));
+}
+
 moxygen::Subscriber::PublishResult FabricParticipant::publish(
     moxygen::PublishRequest pub,
     std::shared_ptr<moxygen::SubscriptionHandle> handle

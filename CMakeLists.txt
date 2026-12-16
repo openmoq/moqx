@@ -469,6 +469,8 @@ add_library(moqx_core STATIC
   src/admin/ReloadHandler.cpp
   src/fabric/FabricJson.cpp
   src/fabric/FabricBackend.cpp
+  src/fabric/FabricChannelSessions.cpp
+  src/fabric/FabricChannelTransport.cpp
   src/fabric/FabricLog.cpp
   src/fabric/FabricParticipant.cpp
   src/fabric/FabricObject.cpp
@@ -537,6 +539,11 @@ target_link_libraries(moqx_core PUBLIC
   proxygen::proxygenhttpserver
   proxygen::proxygen_http_coro_client_http_client_lib
   proxygen::proxygen_http_coro_client_http_connpool
+  # The moq-fabric channel transport.
+  proxygen::proxygen_http_webtransport_wt_stream_manager
+  proxygen::proxygen_http_webtransport_wt_util
+  proxygen::proxygen_transport_qmux_qmux_codec
+  proxygen::proxygen_transport_qmux_qmux_framer
   # Workaround: proxygen_utils_trace uses proxygen_utils_trace_event_types but omits this
   # dep from its cmake config (meta/proxygen#677).
   proxygen::proxygen_utils_trace
