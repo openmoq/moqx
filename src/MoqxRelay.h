@@ -537,9 +537,41 @@ private:
       SubscriptionRegistry::SpliceRef splice
   );
 
-  // A PUBLISH for a live published track becomes another input of its splice. Unset when the
-  // PUBLISH takes the track over instead. SingleThread and RelayExec modes.
+  // LocalForwarder mode's PUBLISH_OK, on the publisher's executor: joins a live track's splice
+  // or starts the track, then points shell at the input.
+  folly::coro::Task<folly::Expected<moxygen::PublishOk, moxygen::PublishError>> replyToLocalPublish(
+      moxygen::PublishRequest pub,
+      std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
+      Participant publisher,
+      std::shared_ptr<moxygen::TrackConsumerFilter> shell
+  );
+
+  // The splice a PUBLISH for a live published track joins. Unset when the PUBLISH takes the track
+  // over instead.
+  std::optional<folly::Expected<SubscriptionRegistry::SpliceView, moxygen::PublishError>>
+  spliceToJoin(const moxygen::PublishRequest& pub, const Participant& publisher);
+  // Records the PUBLISH as the source feeding input. Unset if the entry was replaced since view.
+  std::optional<moxygen::PublishOk> addSpliceSource(
+      const moxygen::PublishRequest& pub,
+      std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
+      const Participant& publisher,
+      const SubscriptionRegistry::SpliceView& view,
+      const TrackSplice::Input& input
+  );
+  // SingleThread and RelayExec modes, where the splice is on the relay executor.
   std::optional<moxygen::Subscriber::PublishResult> joinTrackSplice(
+      moxygen::PublishRequest& pub,
+      std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
+      const Participant& publisher
+  );
+  // An input on another executor's splice, for a LocalForwarder PUBLISH.
+  struct LocalJoin {
+    std::shared_ptr<moxygen::TrackConsumer> consumer;
+    folly::Executor* exec;
+    moxygen::PublishOk ok;
+  };
+  folly::coro::Task<std::optional<folly::Expected<LocalJoin, moxygen::PublishError>>>
+  joinSpliceOnRelayExec(
       moxygen::PublishRequest& pub,
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
       const Participant& publisher

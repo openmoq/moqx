@@ -723,12 +723,19 @@ MoqxRelay::~MoqxRelay() {
 
 void MoqxRelay::releaseFabricPublications() {
   auto drop = [this] {
-    registry_.removeSourcesIf([](const auto&, const SubscriptionRegistry::Source& source) {
-      // Cluster peers also set fromPeering, and they carry relay hops. Fabric
-      // publications are the ones whose handle is bound to this relay.
-      const auto& routing = source.participant.info->routing;
-      return routing.fromPeering && !routing.relayHops;
-    });
+    auto removed =
+        registry_.removeSourcesIf([](const auto&, const SubscriptionRegistry::Source& source) {
+          // Cluster peers also set fromPeering, and they carry relay hops. Fabric
+          // publications are the ones whose handle is bound to this relay.
+          const auto& routing = source.participant.info->routing;
+          return routing.fromPeering && !routing.relayHops;
+        });
+    // The publication's own publishDone no longer finds its entry to unpublish it.
+    for (const auto& r : removed) {
+      if (r.erased && r.isPublish) {
+        namespaceTree_.unpublishTrack(r.ftn.trackNamespace, r.ftn.trackName);
+      }
+    }
   };
   // Run the drop on the relay executor when there is one, so an ExecBound
   // release posts while that executor can still drain it.
@@ -875,6 +882,51 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
     return folly::makeUnexpected(std::move(*err));
   }
 
+  // The session sends the shell nothing before the reply, and the reply points it at a splice
+  // input once the relay has decided whether this PUBLISH joins a live track or starts one.
+  auto shell = std::make_shared<TrackConsumerFilter>(nullptr);
+  auto reply = folly::coro::co_invoke(
+      [relay = shared_from_this(),
+       pub = std::move(pub),
+       handle = std::move(handle),
+       publisher,
+       shell]() mutable -> folly::coro::Task<folly::Expected<PublishOk, PublishError>> {
+        co_return co_await relay->replyToLocalPublish(
+            std::move(pub),
+            std::move(handle),
+            std::move(publisher),
+            std::move(shell)
+        );
+      }
+  );
+  return PublishConsumerAndReplyTask{std::move(shell), std::move(reply)};
+}
+
+folly::coro::Task<folly::Expected<PublishOk, PublishError>> MoqxRelay::replyToLocalPublish(
+    PublishRequest pub,
+    std::shared_ptr<Publisher::SubscriptionHandle> handle,
+    Participant publisher,
+    std::shared_ptr<TrackConsumerFilter> shell
+) {
+  auto joined = co_await folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(relayExec_),
+      joinSpliceOnRelayExec(pub, handle, publisher)
+  );
+  // Back on the publisher's executor.
+  if (joined) {
+    if (joined->hasError()) {
+      co_return folly::makeUnexpected(std::move(joined->error()));
+    }
+    auto& join = joined->value();
+    shell->setDownstream(
+        isOnExecutor(join.exec) ? std::move(join.consumer)
+                                : CrossExecFilter::create(join.exec, std::move(join.consumer))
+    );
+    co_return std::move(join.ok);
+  }
+
+  // TODO: a second PUBLISH that also finds no entry during this one's relay hops replaces it.
+  // A pending entry would let it join instead.
   auto localPubFwd = std::make_shared<MoQForwarder>(pub.fullTrackName);
   // Install the new forwarder and return the identity of the one that was displaced, if any.
   // Either a publisher or a subscriber forwarder could be displaced. Either way, the relay exec
@@ -894,40 +946,26 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
   auto publisherRef = makeForwarderRef(localPubFwd, publisher.info->executor);
   auto ftn = pub.fullTrackName;
   auto splice = makePublishSplice(ftn, std::move(localPubFwd), publisher.info->executor);
-  auto consumer = std::move(splice->addInput()->consumer);
-  auto reply = folly::coro::co_invoke(
-      [exec = relayExec_,
-       relay = shared_from_this(),
-       ftn = std::move(ftn),
-       displacedTicket = std::move(install.displaced),
-       pub = std::move(pub),
-       handle = std::move(handle),
-       publisher,
-       publisherRef = std::move(publisherRef),
-       crossExecFilter,
-       splice = SubscriptionRegistry::SpliceRef{splice, splice.get(), publisher.info->executor}](
-      ) mutable -> folly::coro::Task<folly::Expected<PublishOk, PublishError>> {
-        auto result = co_await folly::coro::co_awaitTry(folly::coro::co_withExecutor(
-            folly::getKeepAliveToken(exec),
-            relay->registerPublishOnRelayExec(
-                std::move(pub),
-                std::move(handle),
-                std::move(publisher),
-                std::move(publisherRef),
-                std::move(crossExecFilter),
-                std::move(splice)
-            )
-        ));
-        // Now that the new forwarder has been registered on relayExec_, it's safe to discard the
-        // last strong reference to a displaced entry.
-        (void)relay->localRegistry().takeDisplaced(ftn, std::move(displacedTicket));
+  shell->setDownstream(std::move(splice->addInput()->consumer));
+  SubscriptionRegistry::SpliceRef spliceRef{splice, splice.get(), publisher.info->executor};
+  splice.reset();
+  auto result = co_await folly::coro::co_awaitTry(folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(relayExec_),
+      registerPublishOnRelayExec(
+          std::move(pub),
+          std::move(handle),
+          std::move(publisher),
+          std::move(publisherRef),
+          std::move(crossExecFilter),
+          std::move(spliceRef)
+      )
+  ));
+  // Now that the new forwarder has been registered on relayExec_, it's safe to discard the
+  // last strong reference to a displaced entry.
+  (void)localRegistry().takeDisplaced(ftn, std::move(install.displaced));
 
-        // This can throw if there was an error.
-        co_return std::move(result).value();
-      }
-  );
-
-  return PublishConsumerAndReplyTask{std::move(consumer), std::move(reply)};
+  // This can throw if there was an error.
+  co_return std::move(result).value();
 }
 
 // Runs on relayExec_. Registers publisherRef in the registry and wires
@@ -1943,11 +1981,8 @@ std::optional<SubscriptionRegistry::Source> MoqxRelay::removeSpliceSource(
   return removed;
 }
 
-std::optional<Subscriber::PublishResult> MoqxRelay::joinTrackSplice(
-    PublishRequest& pub,
-    std::shared_ptr<Publisher::SubscriptionHandle>& handle,
-    const Participant& publisher
-) {
+std::optional<folly::Expected<SubscriptionRegistry::SpliceView, PublishError>>
+MoqxRelay::spliceToJoin(const PublishRequest& pub, const Participant& publisher) {
   XDCHECK(onRelayExec());
   // Peers do not join a track yet: a cluster peer's PUBLISH replaces it, and the fabric's is
   // refused.
@@ -1978,42 +2013,116 @@ std::optional<Subscriber::PublishResult> MoqxRelay::joinTrackSplice(
         "track already published on this session"
     });
   }
-  auto splice = view->splice.splice.lock();
+  return std::move(*view);
+}
+
+std::optional<PublishOk> MoqxRelay::addSpliceSource(
+    const PublishRequest& pub,
+    std::shared_ptr<Publisher::SubscriptionHandle>& handle,
+    const Participant& publisher,
+    const SubscriptionRegistry::SpliceView& view,
+    const TrackSplice::Input& input
+) {
+  XDCHECK(onRelayExec());
+  const auto& ftn = pub.fullTrackName;
+  if (!registry_.addSource(
+          ftn,
+          view.epoch,
+          SubscriptionRegistry::Source{
+              publisher,
+              pub.requestID,
+              {std::move(handle), publisher.info->executor},
+              input.id
+          }
+      )) {
+    return std::nullopt;
+  }
+  XLOG(DBG1) << "PUBLISH joins " << ftn << " as input " << input.id;
+  if (input.evicted) {
+    if (auto evicted = removeSpliceSource(ftn, view.splice.id, *input.evicted)) {
+      evicted->handle.post([](const auto& h) { h->unsubscribe(); });
+    }
+  }
+  if (cache_ && pub.largest) {
+    cache_->updateLargest(ftn, *pub.largest);
+  }
+  return PublishOk{
+      pub.requestID,
+      view.forwarding,
+      kDefaultPriority,
+      pub.groupOrder,
+      LocationFilter::range(kLocationMin, {kLocationMax.group, 0})
+  };
+}
+
+std::optional<Subscriber::PublishResult> MoqxRelay::joinTrackSplice(
+    PublishRequest& pub,
+    std::shared_ptr<Publisher::SubscriptionHandle>& handle,
+    const Participant& publisher
+) {
+  auto target = spliceToJoin(pub, publisher);
+  if (!target || target->hasError()) {
+    return target ? std::make_optional<Subscriber::PublishResult>(
+                        folly::makeUnexpected(std::move(target->error()))
+                    )
+                  : std::nullopt;
+  }
+  const auto& view = target->value();
+  auto splice = view.splice.splice.lock();
   auto input = splice ? splice->addInput() : std::nullopt;
   if (!input) {
     return std::nullopt; // the track has ended, so this PUBLISH takes its place
   }
-  XLOG(DBG1) << "PUBLISH joins " << ftn << " as input " << input->id;
-  if (input->evicted) {
-    if (auto evicted = removeSpliceSource(ftn, splice.get(), *input->evicted)) {
-      evicted->handle.post([](const auto& h) { h->unsubscribe(); });
-    }
-  }
-  registry_.addSource(
-      ftn,
-      view->epoch,
-      SubscriptionRegistry::Source{
-          publisher,
-          pub.requestID,
-          {std::move(handle), publisher.info->executor},
-          input->id
-      }
-  );
-  if (cache_ && pub.largest) {
-    cache_->updateLargest(ftn, *pub.largest);
-  }
+  auto ok = addSpliceSource(pub, handle, publisher, view, *input);
+  XCHECK(ok) << "the entry for " << pub.fullTrackName << " changed without a suspension";
   return PublishConsumerAndReplyTask{
       std::move(input->consumer),
       folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
-          folly::Expected<PublishOk, PublishError>(PublishOk{
-              pub.requestID,
-              view->forwarding,
-              kDefaultPriority,
-              pub.groupOrder,
-              LocationFilter::range(kLocationMin, {kLocationMax.group, 0})
-          })
+          folly::Expected<PublishOk, PublishError>(std::move(*ok))
       )
   };
+}
+
+folly::coro::Task<std::optional<folly::Expected<MoqxRelay::LocalJoin, PublishError>>>
+MoqxRelay::joinSpliceOnRelayExec(
+    PublishRequest& pub,
+    std::shared_ptr<Publisher::SubscriptionHandle>& handle,
+    const Participant& publisher
+) {
+  auto target = spliceToJoin(pub, publisher);
+  if (!target) {
+    co_return std::nullopt;
+  }
+  if (target->hasError()) {
+    co_return folly::makeUnexpected(std::move(target->error()));
+  }
+  auto view = std::move(target->value());
+  auto input = co_await folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(view.splice.exec),
+      folly::coro::co_invoke(
+          [weak = view.splice.splice]() -> folly::coro::Task<std::optional<TrackSplice::Input>> {
+            auto splice = weak.lock();
+            co_return splice ? splice->addInput() : std::nullopt;
+          }
+      )
+  );
+  if (!input) {
+    co_return std::nullopt; // the track has ended, so this PUBLISH takes its place
+  }
+  auto ok = addSpliceSource(pub, handle, publisher, view, *input);
+  if (!ok) {
+    // A new publication took the name during the hop: drop the input and start the track over.
+    view.splice.exec->add([weak = view.splice.splice,
+                           id = input->id,
+                           consumer = std::move(input->consumer)]() mutable {
+      if (auto splice = weak.lock()) {
+        splice->removeInput(id);
+      }
+      consumer.reset();
+    });
+    co_return std::nullopt;
+  }
+  co_return LocalJoin{std::move(input->consumer), view.splice.exec, std::move(*ok)};
 }
 
 SubscriptionRegistry::FilterChainResult

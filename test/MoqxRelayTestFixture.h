@@ -308,6 +308,9 @@ protected:
       bool addToState = true
   );
 
+  // Starts reply on exec_ and drives until it completes.
+  void awaitPublishReply(folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply);
+
   std::shared_ptr<TrackConsumer> doPublish(
       std::shared_ptr<MoQSession> session,
       const FullTrackName& trackName,

@@ -1229,8 +1229,6 @@ SubscribeNamespace topOneSubscription() {
 // and the replaced publisher finishing late does not take it out again. A second publisher that
 // joins the track instead is not offered again, and the first one finishing keeps the track.
 TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
-  // TODO: LocalForwarder joins too, once its PUBLISH flow decides root or input first.
-  const bool joins = relayMode() != RelayMode::LocalForwarderMT;
   auto publisherSession = createMockSession();
   auto replacementSession = createMockSession();
   auto otherPublisherSession = createMockSession();
@@ -1255,15 +1253,11 @@ TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
   auto replacedConsumer = doPublish(publisherSession, kTestTrackName);
   ASSERT_TRUE(driveUntil([&] { return offeredFirst == 1; }));
   doPublish(replacementSession, kTestTrackName);
-  if (joins) {
-    for (int i = 0; i < 20; ++i) {
-      exec_->drive();
-      driveIfMultiThread();
-    }
-    EXPECT_EQ(offeredFirst, 1) << "offered a track the viewer already has";
-  } else {
-    EXPECT_TRUE(driveUntil([&] { return offeredFirst == 2; })) << "never offered the replacement";
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
   }
+  EXPECT_EQ(offeredFirst, 1) << "offered a track the viewer already has";
 
   doPublish(otherPublisherSession, otherTrack);
   replacedConsumer->publishDone(

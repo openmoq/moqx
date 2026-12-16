@@ -20,13 +20,6 @@ PublishDone trackEnded() {
 
 class MultiPublishTest : public MoQRelayTest {
 protected:
-  void SetUp() override {
-    MoQRelayTest::SetUp();
-    if (relayMode() == RelayMode::LocalForwarderMT) {
-      GTEST_SKIP() << "TODO: LocalForwarder joins in a later commit";
-    }
-  }
-
   // A subscriber whose subgroups all go to sg.
   std::shared_ptr<MockTrackConsumer> subscriberConsumer(std::shared_ptr<MockSubgroupConsumer> sg) {
     ON_CALL(*sg, object(_, _, _, _))
