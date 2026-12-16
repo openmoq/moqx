@@ -2522,11 +2522,11 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
     // Capture largest/extensions on publisherExec to set the initial state for the
     // subscriber.  Captured but ignored when the firstSetup returned an error.
     attach.initial = InitialTrackState::capture(*publisherFwd);
-    // Objects past upstream's Largest reached the subscriber live during the upstream
-    // SUBSCRIBE, so its fill ends at upstream's Largest.
-    attach.fillLargest = (upstreamResult && upstreamResult->hasValue())
-                             ? upstreamResult->value().largest
-                             : attach.initial.largest;
+    // The subscriber received the objects past this Largest live, so its SUBSCRIBE_OK and
+    // fill end here.
+    attach.joiningLargest = (upstreamResult && upstreamResult->hasValue())
+                                ? upstreamResult->value().largest
+                                : attach.initial.largest;
   };
   if (sr.firstSetup) {
     XDCHECK_EQ(sr.firstSetup->upstream.info->executor, publisherExec);
@@ -2830,13 +2830,15 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     replayPendingFowarderEvents(localFwd.get(), attach.finalCallback, *pendingCb, forward);
   }
   // Also on the subscriber, so a post-SUBSCRIBE_OK joining fetch resolves.
-  attach.initial.applyTo(*sub);
+  if (attach.joiningLargest) {
+    sub->updateLargest(*attach.joiningLargest);
+  }
   if (auto* fwd = sub->forwarder) {
     fwd->tryProcessNewGroupRequest(subReq.params);
   }
   claim.markReady();
   if (subReq.fill) {
-    sub->requestFill(subReq.requestID, *subReq.fill, attach.fillLargest);
+    sub->requestFill(subReq.requestID, *subReq.fill, attach.joiningLargest);
   }
   co_return sub;
 }
