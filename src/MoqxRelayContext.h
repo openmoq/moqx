@@ -282,8 +282,8 @@ public:
   };
 
   // Adds services to a running context. Each service is either applied or dropped; failures are
-  // reported in `errors`. Fails for every service once the whole relay is draining. Call from the
-  // main EventBase only, one call at a time.
+  // reported in `errors`. Fails for every service if the whole relay is draining, or starts to
+  // before they are added. Call from the main EventBase only, one call at a time.
   folly::coro::Task<AddResult>
   addServicesAsync(folly::F14FastMap<std::string, config::ServiceConfig> newServices);
 
@@ -360,7 +360,7 @@ private:
   // Every access takes the lock: main writes under wlock(), everyone else reads under rlock().
   folly::Synchronized<ServiceTable> services_;
   // Set once the whole relay drains. On main only.
-  std::optional<DrainRequest> relayDrain_;
+  bool relayDraining_{false};
   // Listeners that can refuse connections and still accept them. On main only.
   std::vector<std::pair<std::string, std::function<void()>>> connectionRefusals_;
   // Cancelled by stop(). Teardown can free the context and the I/O threads while a drain waits.

@@ -776,6 +776,11 @@ public:
 
   MoqxRelayContext& ctx() { return ctx_; }
 
+  // Holds one I/O thread until `release` is posted.
+  void blockIoThread(folly::Baton<>& release) {
+    io_.getAllEventBases().front()->runInEventBaseThread([&release] { release.wait(); });
+  }
+
   // Purges `name` from the admin thread, which has no view, as the admin route does.
   folly::Expected<size_t, MoqxRelayContext::PurgeError> purgeFromAdmin(const std::string& name) {
     FullTrackName ftn{TrackNamespace({"live"}), "video"};
@@ -1165,6 +1170,42 @@ TEST_F(MoqxRelayContextDrainTest, NoServiceIsAddedWhileTheRelayDrains) {
   ASSERT_EQ(refused.errors.size(), 1u);
   EXPECT_EQ(refused.errors[0].service, "d");
   EXPECT_THAT(states(), ElementsAre(State::Drained, State::Drained, State::Drained));
+}
+
+// Binding track stats suspends the addition, so a drain can start before the service is added.
+TEST_F(MoqxRelayContextTest, AddServices_FailsWhenTheRelayStartsDrainingMeanwhile) {
+  LiveContext live({{"old", makeService("old.example.com")}}, true, /*trackStats=*/true);
+  int refusals = 0;
+  live.ctx().setConnectionRefusal(std::string(kListener), [&] { ++refusals; });
+  folly::coro::blockingWait(live.ctx().drain("old", drainRequest()));
+
+  folly::TimedDrivableExecutor main;
+  folly::Baton<> release;
+  live.blockIoThread(release);
+  auto added = folly::coro::co_withExecutor(
+                   &main,
+                   live.ctx().addServicesAsync({newService("new", "new.example.com")})
+  )
+                   .start();
+  main.drain();
+  EXPECT_FALSE(added.isReady());
+  auto drained =
+      folly::coro::co_withExecutor(&main, live.ctx().drain("", drainRequest("moqt://relay-b:4433")))
+          .start();
+  main.drain();
+  release.post();
+
+  auto result = std::move(added).via(&main).getVia(&main, std::chrono::seconds(5));
+  EXPECT_THAT(result.applied, IsEmpty());
+  ASSERT_EQ(result.errors.size(), 1u);
+  EXPECT_EQ(result.errors[0].service, "new");
+  EXPECT_EQ(result.errors[0].message, "the relay is draining");
+
+  auto statuses = std::move(drained).via(&main).getVia(&main, std::chrono::seconds(5));
+  ASSERT_TRUE(statuses.has_value());
+  EXPECT_EQ(statuses->size(), 1u);
+  EXPECT_EQ(refusals, 1);
+  EXPECT_THAT(live.matchEverywhere("new.example.com"), Each(Eq(std::nullopt)));
 }
 
 } // namespace
