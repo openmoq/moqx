@@ -20,6 +20,7 @@
 #include "relay/PublisherCrossExecFilter.h"
 #include "relay/SubscriberCrossExecFilter.h"
 #include "relay/TrackEventCallback.h"
+#include "relay/TrackSplice.h"
 #include "relay/TrackStatsFilter.h"
 #include "relay/WeakRelayForwarderCallback.h"
 #include <algorithm>
@@ -921,7 +922,11 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
       }
   );
 
-  auto consumer = std::static_pointer_cast<TrackConsumer>(std::move(localPubFwd));
+  auto consumer = spliceFirstSource(
+      localPubFwd->fullTrackName(),
+      std::move(localPubFwd),
+      publisher.info->executor
+  );
   return PublishConsumerAndReplyTask{std::move(consumer), std::move(reply)};
 }
 
@@ -978,7 +983,7 @@ MoqxRelay::publish(PublishRequest pub, std::shared_ptr<Publisher::SubscriptionHa
     return folly::makeUnexpected(setup.error());
   }
   return PublishConsumerAndReplyTask{
-      std::move(setup.value().consumer),
+      spliceFirstSource(forwarder->fullTrackName(), std::move(setup.value().consumer), relayExec()),
       folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
           folly::Expected<PublishOk, PublishError>(std::move(setup.value().publishOk))
       )
@@ -1866,6 +1871,18 @@ private:
   std::shared_ptr<IngestCounters> ingest_;
 };
 
+std::shared_ptr<TrackConsumer> MoqxRelay::spliceFirstSource(
+    const FullTrackName& ftn,
+    std::shared_ptr<TrackConsumer> root,
+    folly::Executor* exec
+) {
+  // Every session and the fabric worker run on an MoQExecutor; the splice's hold timer uses it.
+  auto* timers = dynamic_cast<moxygen::MoQExecutor*>(exec);
+  XCHECK(timers) << "the root executor for " << ftn << " is not an MoQExecutor";
+  auto splice = TrackSplice::create(ftn, std::move(root), *timers, {});
+  return std::move(splice->addInput()->consumer);
+}
+
 SubscriptionRegistry::FilterChainResult
 MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForwarder> forwarder) {
   if (mode() == Mode::LocalForwarder) {
@@ -2556,7 +2573,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
           upstream->publisher(),
           publisherExec,
           std::move(setup.upstreamSubReq),
-          std::move(setup.upstreamConsumer),
+          spliceFirstSource(ftn, std::move(setup.upstreamConsumer), publisherExec),
           publisherFwd,
           setup.clientRequestID
       );
@@ -3033,7 +3050,7 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
         *upstreamPublisher,
         upstream->info->executor,
         std::move(subReq),
-        first->consumer,
+        spliceFirstSource(ftn, first->consumer, relayExec()),
         first->forwarder,
         clientRequestID
     );

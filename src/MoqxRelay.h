@@ -539,6 +539,14 @@ private:
       std::shared_ptr<moxygen::MoQForwarder> forwarder
   );
 
+  // Puts a TrackSplice in front of a track's root and returns the consumer for its first source.
+  // Runs on exec, the root's executor.
+  static std::shared_ptr<moxygen::TrackConsumer> spliceFirstSource(
+      const moxygen::FullTrackName& ftn,
+      std::shared_ptr<moxygen::TrackConsumer> root,
+      folly::Executor* exec
+  );
+
   // Get or create the PropertyRanking for propertyType on node, the tracksTree_
   // node at ns. A new ranking registers the tracks already published under ns.
   std::shared_ptr<PropertyRanking> getOrCreateRanking(
