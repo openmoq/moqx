@@ -156,15 +156,22 @@ private:
     // The consumer of the current egress. A replaced egress's callbacks name another one.
     // Compared, never dereferenced.
     const FabricEgressTrack* egressConsumer{nullptr};
+    // A publisher announced a namespace covering the track while our SUBSCRIBE through the
+    // relay was open. When that SUBSCRIBE ends, a new one reaches the new publisher.
+    bool newPublisher{false};
+    // A peer ended the routed subscribe's track. Its PUBLISH_DONE waits for the open subgroups.
+    bool ended{false};
 
     void clearIngress() {
       ingress = nullptr;
       injectedPublish = false;
+      ended = false;
     }
     void clearEgress() {
       egress = nullptr;
       egressFromPublish = false;
       egressConsumer = nullptr;
+      newPublisher = false;
     }
     bool idle() const {
       return peerSources == 0 && injectAttempt == 0 && !ingress && !pulled && !peerSubscribed &&
@@ -200,6 +207,10 @@ private:
   // Erases the record and, if it is the newest stream for its subgroup, that index entry.
   IngressMap::iterator eraseIngress(IngressMap::iterator it);
   void openIngressSubgroup(IngressStream& stream);
+  // A peer sent the track end for ftn. A routed subscribe gets PUBLISH_DONE once its open
+  // subgroups have finished.
+  void onPeerTrackEnd(const moxygen::FullTrackName& ftn);
+  void finishEndedTrack(const moxygen::FullTrackName& ftn);
   std::shared_ptr<moxygen::TrackConsumer> ingressConsumer(const moxygen::FullTrackName& ftn) const;
   // forward=0 for ftn: resets its open subgroups and keeps their headers, since
   // moq-fabric keeps sending them.
@@ -215,6 +226,8 @@ private:
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
   // Callbacks from an egress consumer. Each acts only while consumer is the track's current one.
   TrackState* currentEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
+  // Whether consumer's objects and subgroup ends go to the peers.
+  bool forwardsEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
   void egressObject(
       const moxygen::FullTrackName& ftn,
       const FabricEgressTrack* consumer,

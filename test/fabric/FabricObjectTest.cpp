@@ -172,6 +172,25 @@ TEST(FabricObjectTest, SubgroupFinIsNotEndOfGroup) {
   EXPECT_TRUE(events[1].object.lastInGroup);
 }
 
+// The header flags of the stream's first object are written, and the reader reports them.
+TEST(FabricObjectTest, SubgroupHeaderCarriesTheStartingObjectsFlags) {
+  auto object = sampleObject();
+  object.subgroupEndsGroup = true;
+  object.beginsWithFirstObject = true;
+  FabricSubgroupWriter writer(42, moxygen::kVersionDraft18);
+  auto bytes = writer.write(object, true);
+  ASSERT_TRUE(bytes.has_value());
+  FabricStreamReader reader(moxygen::kVersionDraft18);
+  ASSERT_TRUE(feed(reader, *bytes, true));
+  auto events = reader.take();
+  ASSERT_GE(events.size(), 2u);
+  EXPECT_TRUE(events[0].options.hasEndOfGroup);
+  EXPECT_TRUE(events[0].options.beginsWithFirstObject);
+  EXPECT_EQ(events[1].object.objectId, 4u);
+  EXPECT_EQ(events[1].object.payload, object.payload);
+  EXPECT_TRUE(events[1].object.lastInGroup);
+}
+
 TEST(FabricObjectTest, EndOfGroupSurvivesSplitDelivery) {
   const auto bytes = rawSubgroup(true, moxygen::ObjectStatus::NORMAL, "hi");
   const std::vector<uint8_t> head(bytes.begin(), bytes.end() - 1);

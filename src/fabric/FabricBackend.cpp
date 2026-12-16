@@ -816,6 +816,10 @@ void FabricCore::sendObject(Scope scope, const moxygen::FullTrackName& ftn, Fabr
   if (!hash || !armed_) {
     return;
   }
+  if (object.group == kFabricTrackEndGroup) {
+    XLOG(WARNING) << "moq-fabric dropped an object in the group it reserves for track end";
+    return;
+  }
   std::optional<std::vector<uint8_t>> encoded;
   auto kind = moq::fabric::DataType::kDatagram;
   bool finish = false;
@@ -897,6 +901,45 @@ void FabricCore::endSubgroup(
   if (writers_.erase(StreamKey{scope, *hash, group, subgroup}) > 0) {
     postEndSubgroup(scope, *hash, group, subgroup, reset);
   }
+}
+
+void FabricCore::endTrack(Scope scope, const moxygen::FullTrackName& ftn) {
+  auto hash = sendHash(ftn);
+  if (!hash || !armed_) {
+    return;
+  }
+  FabricObject marker;
+  marker.status = static_cast<uint8_t>(moxygen::ObjectStatus::END_OF_TRACK);
+  // The lowest priority, so peers mostly get it after the track's last subgroups.
+  marker.priority = 255;
+  marker.group = kFabricTrackEndGroup;
+  marker.lastInGroup = true;
+  FabricSubgroupWriter writer(moqtTrackAlias(*hash, kFabricVersion), kFabricVersion);
+  auto encoded = writer.write(marker, true);
+  if (!encoded || encoded->empty()) {
+    XLOG(WARNING) << "moq-fabric could not encode a track end";
+    return;
+  }
+  // Not counted against the object budget: dropping it would leave the subscribers waiting.
+  post([scope,
+        hash = *hash,
+        priority = marker.priority,
+        ttl = config_.objectTtlMs,
+        bytes = std::make_shared<const std::vector<uint8_t>>(std::move(*encoded))](
+           moq::fabric::PeerManager& manager
+       ) {
+    manager.SendData(
+        scope,
+        hash,
+        priority,
+        ttl,
+        moq::fabric::DataType::kNewStream,
+        kFabricTrackEndGroup,
+        0,
+        bytes
+    );
+    manager.EndSubgroup(scope, hash, kFabricTrackEndGroup, 0, false);
+  });
 }
 
 void FabricCore::subscribeTrack(Scope scope, const moxygen::FullTrackName& ftn) {
