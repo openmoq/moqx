@@ -262,6 +262,9 @@ void FabricChannelTransport::flush() {
         io->stopInboundChannel(it->second);
         inbound_.erase(it->second);
         inStreams_.erase(it);
+        // The peer's close of this channel no longer reaches the stream, so end its ingress
+        // here. Otherwise the stream stays half closed until the session ends.
+        streams.onResetStream({.streamId = stop->streamId, .err = stop->err});
         continue;
       }
     }
