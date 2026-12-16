@@ -121,6 +121,16 @@ public:
   virtual bool alive() const = 0;
 };
 
+// The parts of a service's config the relay uses, fixed for its life. Outside MoqxRelay so its
+// member defaults apply to the constructor's default argument.
+struct MoqxRelayConfig {
+  config::CacheConfig cache;
+  // Tracks kept unpaused upstream until their publisher ends them.
+  std::vector<config::ActiveTrackRule> activeTracks;
+  // PUBLISHes merged into one track. Past it, a new one removes the longest idle.
+  size_t maxPublishersPerTrack{2};
+};
+
 class MoqxRelay : public moxygen::Publisher,
                   public moxygen::Subscriber,
                   public std::enable_shared_from_this<MoqxRelay>,
@@ -139,12 +149,7 @@ public:
   // Below kMaxNamespaceMatches, so a filter from the wire never counts toward that limit.
   static constexpr uint64_t kMaxTopTracks = 100;
 
-  // The parts of a service's config the relay uses, fixed for its life.
-  struct Config {
-    config::CacheConfig cache;
-    // Tracks kept unpaused upstream until their publisher ends them.
-    std::vector<config::ActiveTrackRule> activeTracks;
-  };
+  using Config = MoqxRelayConfig;
 
   // relayExec, when set, is owned by the relay and isolates all state on it;
   // null runs everything on the calling thread. useLocalForwarders (requires
@@ -158,7 +163,8 @@ public:
       std::chrono::milliseconds idleTimeout = kDefaultIdleTimeout,
       std::chrono::milliseconds activityThreshold = kDefaultActivityThreshold
   )
-      : activeTracks_(std::move(relayConfig.activeTracks)), relayID_(std::move(relayID)),
+      : activeTracks_(std::move(relayConfig.activeTracks)),
+        maxPublishersPerTrack_(relayConfig.maxPublishersPerTrack), relayID_(std::move(relayID)),
         ownedRelayExec_(std::move(relayExec)), relayExec_(ownedRelayExec_.get()),
         useLocalForwarders_(useLocalForwarders), maxDeselected_(maxDeselected),
         idleTimeout_(idleTimeout), activityThreshold_(activityThreshold) {
@@ -527,7 +533,22 @@ private:
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
       Participant publisher,
       ForwarderRef publisherRef,
-      std::shared_ptr<CrossExecFilter> relayChainFilter
+      std::shared_ptr<CrossExecFilter> relayChainFilter,
+      SubscriptionRegistry::SpliceRef splice
+  );
+
+  // A PUBLISH for a live published track becomes another input of its splice. Unset when the
+  // PUBLISH takes the track over instead. SingleThread and RelayExec modes.
+  std::optional<moxygen::Subscriber::PublishResult> joinTrackSplice(
+      moxygen::PublishRequest& pub,
+      std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
+      const Participant& publisher
+  );
+  // Drops the source feeding input, and records the first one left as the publisher.
+  std::optional<SubscriptionRegistry::Source> removeSpliceSource(
+      const moxygen::FullTrackName& ftn,
+      const TrackSplice* splice,
+      TrackSplice::InputId input
   );
 
   // TRACK_FILTER support
@@ -539,9 +560,20 @@ private:
       std::shared_ptr<moxygen::MoQForwarder> forwarder
   );
 
-  // Puts a TrackSplice in front of a track's root and returns the consumer for its first source.
-  // Runs on exec, the root's executor.
-  static std::shared_ptr<moxygen::TrackConsumer> spliceFirstSource(
+  // Puts a TrackSplice in front of a track's root. Runs on exec, the root's executor.
+  std::shared_ptr<TrackSplice> makeSplice(
+      const moxygen::FullTrackName& ftn,
+      std::shared_ptr<moxygen::TrackConsumer> root,
+      folly::Executor* exec
+  );
+  // makeSplice() for a subscribe-path root, returning the consumer for its one source.
+  std::shared_ptr<moxygen::TrackConsumer> spliceFirstSource(
+      const moxygen::FullTrackName& ftn,
+      std::shared_ptr<moxygen::TrackConsumer> root,
+      folly::Executor* exec
+  );
+  // makeSplice() for a published track: each source's publishDone drops it from the entry.
+  std::shared_ptr<TrackSplice> makePublishSplice(
       const moxygen::FullTrackName& ftn,
       std::shared_ptr<moxygen::TrackConsumer> root,
       folly::Executor* exec
@@ -571,6 +603,7 @@ private:
 
   moxygen::TrackNamespace allowedNamespacePrefix_;
   const std::vector<config::ActiveTrackRule> activeTracks_;
+  const size_t maxPublishersPerTrack_;
   // Operational identity used by relay authentication and upstream routing.
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
@@ -673,8 +706,7 @@ private:
       const moxygen::FullTrackName& ftn,
       UpstreamOk& upstreamOk,
       SubscriptionRegistry::UpstreamSubscribePending& pending,
-      std::shared_ptr<const ParticipantInfo> upstream,
-      std::shared_ptr<moxygen::Publisher> upstreamPublisher,
+      Participant upstream,
       moxygen::RequestID clientRequestID
   );
 

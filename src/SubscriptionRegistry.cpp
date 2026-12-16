@@ -27,18 +27,11 @@ bool hasHandle(const SubscriptionRegistry::Sources& sources) {
 bool SubscriptionRegistry::UpstreamSubscribePending::complete(
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
     moxygen::RequestID requestID,
-    std::shared_ptr<const ParticipantInfo> upstream,
-    std::shared_ptr<moxygen::Publisher> publisher
+    Participant upstream
 ) {
   active_ = false;
-  return registry_->completeSubscription(
-      ftn_,
-      epoch_,
-      std::move(handle),
-      requestID,
-      std::move(upstream),
-      std::move(publisher)
-  );
+  return registry_
+      ->completeSubscription(ftn_, epoch_, std::move(handle), requestID, std::move(upstream));
 }
 
 SubscriptionRegistry::UpstreamSubscribePending::~UpstreamSubscribePending() {
@@ -113,17 +106,14 @@ bool SubscriptionRegistry::completeSubscription(
     EntryEpoch epoch,
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
     moxygen::RequestID requestID,
-    std::shared_ptr<const ParticipantInfo> upstream,
-    std::shared_ptr<moxygen::Publisher> publisher
+    Participant upstream
 ) {
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end() || it->second.epoch != epoch) {
     return false;
   }
   auto& rsub = it->second;
-  rsub.sources.push_back(
-      Source{std::move(upstream), std::move(publisher), requestID, std::move(handle)}
-  );
+  rsub.sources.push_back(Source{std::move(upstream), requestID, std::move(handle)});
   rsub.promise.setValue(folly::unit);
   return true;
 }
@@ -139,8 +129,7 @@ void SubscriptionRegistry::failAndRemove(const moxygen::FullTrackName& ftn, Entr
 SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
     const moxygen::FullTrackName& ftn,
     ForwarderRef forwarder,
-    std::shared_ptr<const ParticipantInfo> publisherInfo,
-    std::shared_ptr<moxygen::Publisher> publisher,
+    Participant publisher,
     moxygen::RequestID requestID,
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
     folly::FunctionRef<FilterChainResult()> chainBuilder,
@@ -160,7 +149,7 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
     subscriptions_.erase(it);
   }
 
-  auto* publisherExec = publisherInfo->executor;
+  auto* publisherExec = publisher.info->executor;
   auto [emplaceIt, inserted] = subscriptions_.emplace(
       std::piecewise_construct,
       std::forward_as_tuple(ftn),
@@ -168,12 +157,8 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   );
   auto& rsub = emplaceIt->second;
   rsub.promise.setValue(folly::unit);
-  rsub.sources.push_back(Source{
-      std::move(publisherInfo),
-      std::move(publisher),
-      requestID,
-      {std::move(handle), publisherExec}
-  });
+  rsub.sources.push_back(Source{std::move(publisher), requestID, {std::move(handle), publisherExec}}
+  );
   rsub.isPublish = true;
   rsub.active = active;
 
@@ -225,7 +210,7 @@ SubscriptionRegistry::getUpstreamView(const moxygen::FullTrackName& ftn) const {
   const auto* source = rsub.sources.empty() ? nullptr : &rsub.sources.front();
   return UpstreamView{
       rsub.forwarder,
-      source ? source->publisher : nullptr,
+      source ? source->participant.publisher : nullptr,
       hasHandle(rsub.sources),
       source ? source->requestID : moxygen::RequestID(0),
       rsub.forwarder.ownerExec(),
@@ -241,7 +226,7 @@ SubscriptionRegistry::upstreamSessionId(const moxygen::FullTrackName& ftn) const
   if (it == subscriptions_.end() || it->second.sources.empty()) {
     return std::nullopt;
   }
-  return it->second.sources.front().participant->sessionId;
+  return it->second.sources.front().participant.info->sessionId;
 }
 
 std::optional<SubscriptionRegistry::FetchView>
@@ -255,7 +240,75 @@ SubscriptionRegistry::getFetchView(const moxygen::FullTrackName& ftn) const {
     return FetchView{rsub.forwarder, nullptr, moxygen::RequestID(0), rsub.promise.isFulfilled()};
   }
   const auto& source = rsub.sources.front();
-  return FetchView{rsub.forwarder, source.publisher, source.requestID, rsub.promise.isFulfilled()};
+  return FetchView{
+      rsub.forwarder,
+      source.participant.publisher,
+      source.requestID,
+      rsub.promise.isFulfilled()
+  };
+}
+
+std::optional<SubscriptionRegistry::SpliceView>
+SubscriptionRegistry::getSpliceView(const moxygen::FullTrackName& ftn) const {
+  auto it = subscriptions_.find(ftn);
+  if (it == subscriptions_.end() || !it->second.splice.id) {
+    return std::nullopt;
+  }
+  const auto& rsub = it->second;
+  return SpliceView{rsub.splice, rsub.epoch, rsub.isPublish, rsub.forwarding};
+}
+
+void SubscriptionRegistry::setSplice(const moxygen::FullTrackName& ftn, SpliceRef splice) {
+  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
+    it->second.splice = std::move(splice);
+  }
+}
+
+void SubscriptionRegistry::setForwarding(const moxygen::FullTrackName& ftn, bool forwarding) {
+  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
+    it->second.forwarding = forwarding;
+  }
+}
+
+bool SubscriptionRegistry::addSource(
+    const moxygen::FullTrackName& ftn,
+    EntryEpoch epoch,
+    Source source
+) {
+  auto it = subscriptions_.find(ftn);
+  if (it == subscriptions_.end() || it->second.epoch != epoch) {
+    return false;
+  }
+  it->second.sources.push_back(std::move(source));
+  return true;
+}
+
+std::optional<SubscriptionRegistry::Source> SubscriptionRegistry::removeSource(
+    const moxygen::FullTrackName& ftn,
+    const TrackSplice* splice,
+    TrackSplice::InputId input
+) {
+  auto it = subscriptions_.find(ftn);
+  if (it == subscriptions_.end() || it->second.splice.id != splice) {
+    return std::nullopt;
+  }
+  auto& sources = it->second.sources;
+  auto source = std::find_if(sources.begin(), sources.end(), [&](const Source& s) {
+    return s.input == input;
+  });
+  if (source == sources.end()) {
+    return std::nullopt;
+  }
+  auto removed = std::move(*source);
+  sources.erase(source);
+  return removed;
+}
+
+const SubscriptionRegistry::Source*
+SubscriptionRegistry::firstSource(const moxygen::FullTrackName& ftn) const {
+  auto it = subscriptions_.find(ftn);
+  return it != subscriptions_.end() && !it->second.sources.empty() ? &it->second.sources.front()
+                                                                   : nullptr;
 }
 
 ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrackName& ftn) {

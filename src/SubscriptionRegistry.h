@@ -11,6 +11,7 @@
 #include "relay/Participant.h"
 #include "relay/RecentGroupWindow.h"
 #include "relay/TopNFilter.h"
+#include "relay/TrackSplice.h"
 #include <folly/Function.h>
 #include <folly/Range.h>
 #include <folly/container/F14Map.h>
@@ -71,11 +72,12 @@ public:
 
   // One upstream feeding an entry: a PUBLISH, or the relay's SUBSCRIBE.
   struct Source {
-    std::shared_ptr<const ParticipantInfo> participant;
-    std::shared_ptr<moxygen::Publisher> publisher;
+    Participant participant;
     moxygen::RequestID requestID{0};
-    // Bound to participant->executor: the handle keeps the publisher's session alive.
+    // Bound to the participant's executor: the handle keeps the publisher's session alive.
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
+    // The source's input on the entry's splice.
+    TrackSplice::InputId input{0};
   };
   using Sources = folly::small_vector<Source, 1>;
 
@@ -110,8 +112,7 @@ public:
     bool complete(
         ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
         moxygen::RequestID requestID,
-        std::shared_ptr<const ParticipantInfo> upstream,
-        std::shared_ptr<moxygen::Publisher> publisher
+        Participant upstream
     );
 
     ~UpstreamSubscribePending();
@@ -173,13 +174,47 @@ public:
   PublishEntry createFromPublish(
       const moxygen::FullTrackName& ftn,
       ForwarderRef forwarder,
-      std::shared_ptr<const ParticipantInfo> publisherInfo,
-      std::shared_ptr<moxygen::Publisher> publisher,
+      Participant publisher,
       moxygen::RequestID requestID,
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
       folly::FunctionRef<FilterChainResult()> chainBuilder,
       bool active = false
   );
+
+  // === Splice inputs ===
+
+  // The entry's splice. Its sources' consumers own it, so the entry does not keep the track's
+  // chain alive. Lock it only on exec. make_shared keeps the address reserved while this lives,
+  // so `id` cannot name a later splice.
+  struct SpliceRef {
+    std::weak_ptr<TrackSplice> splice;
+    const TrackSplice* id{nullptr};
+    folly::Executor* exec{nullptr};
+  };
+
+  // What a PUBLISH joining the entry's splice needs.
+  struct SpliceView {
+    SpliceRef splice;
+    EntryEpoch epoch;
+    bool isPublish;
+    // The last forward state sent to the sources.
+    bool forwarding;
+  };
+  // Unset without an entry, or before the entry has a splice.
+  std::optional<SpliceView> getSpliceView(const moxygen::FullTrackName& ftn) const;
+  void setSplice(const moxygen::FullTrackName& ftn, SpliceRef splice);
+  void setForwarding(const moxygen::FullTrackName& ftn, bool forwarding);
+  // False if the entry is gone or replaced.
+  bool addSource(const moxygen::FullTrackName& ftn, EntryEpoch epoch, Source source);
+  // Unset unless the entry's splice is `splice`. Leaves the entry in place even when it has no
+  // source left; the track's end removes it.
+  std::optional<Source> removeSource(
+      const moxygen::FullTrackName& ftn,
+      const TrackSplice* splice,
+      TrackSplice::InputId input
+  );
+  // The source the namespace tree records as the track's publisher.
+  const Source* firstSource(const moxygen::FullTrackName& ftn) const;
 
   // === Lookup ===
 
@@ -295,6 +330,9 @@ private:
     EntryEpoch epoch;
     // Empty until the first SUBSCRIBE_OK, and after the publisher terminates.
     Sources sources;
+    // Unset on a subscribe-path entry.
+    SpliceRef splice;
+    bool forwarding{false};
     folly::coro::SharedPromise<folly::Unit> promise;
     bool isPublish{false};
     // The track matches the relay's active_tracks, decided when the entry is created.
@@ -313,8 +351,7 @@ private:
       EntryEpoch epoch,
       ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
       moxygen::RequestID requestID,
-      std::shared_ptr<const ParticipantInfo> upstream,
-      std::shared_ptr<moxygen::Publisher> publisher
+      Participant upstream
   );
 
   // Called by UpstreamSubscribePending destructor on failure.

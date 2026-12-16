@@ -83,6 +83,7 @@ set_source_files_properties(AuthTest.cpp AuthTokenIssuerTest.cpp PROPERTIES
 moqx_add_gtest(moqx_relay_test
   SRCS
     MoqxRelayPublishTests.cpp
+    MoqxRelayMultiPublishTests.cpp
     MoqxRelaySubscribeTests.cpp
     MoqxRelaySubNsTests.cpp
     MoqxRelayDataPlaneTests.cpp

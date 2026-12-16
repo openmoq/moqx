@@ -411,8 +411,11 @@ void expectNeverToldToStopForwarding(
 // A replaced publisher's forwarder can empty long after its replacement registered, here because
 // a subscriber still has a subgroup open on it. That onEmpty is not about the replacement.
 TEST_P(MoQRelayTest, LateOnEmptyFromAReplacedForwarderLeavesTheReplacementForwarding) {
+  // A cluster peer's PUBLISH replaces the track. A client's PUBLISH would join it.
+  resetRelay(config::CacheConfig{.maxCachedTracks = 0}, "", /*relayHopID=*/900);
   auto oldSession = createMockSession();
   auto newSession = createMockSession();
+  negotiateCluster(*newSession);
   auto oldSubscriber = createMockSession();
   auto newSubscriber = createMockSession();
   doPublishNamespace(oldSession, kTestNamespace);
@@ -462,8 +465,11 @@ TEST_P(MoQRelayTest, LateOnEmptyFromAReplacedForwarderLeavesTheReplacementForwar
 // Draining a replaced forwarder can drop its forwarding count to zero while others remain, which
 // is not about the replacement either.
 TEST_P(MoQRelayTest, ForwardChangeFromADrainedForwarderLeavesTheReplacementForwarding) {
+  // A cluster peer's PUBLISH replaces the track. A client's PUBLISH would join it.
+  resetRelay(config::CacheConfig{.maxCachedTracks = 0}, "", /*relayHopID=*/900);
   auto oldSession = createMockSession();
   auto newSession = createMockSession();
+  negotiateCluster(*newSession);
   auto forwardingSubscriber = createMockSession();
   doPublishNamespace(oldSession, kTestNamespace);
   ASSERT_NE(doPublishWithHandle(oldSession, kTestTrackName, makePublishHandle()), nullptr);
@@ -1220,8 +1226,11 @@ SubscribeNamespace topOneSubscription() {
 } // namespace
 
 // A replacement is a new track to the rankings: top-N subscribers of the old one are offered it,
-// and the replaced publisher finishing late does not take it out again.
+// and the replaced publisher finishing late does not take it out again. A second publisher that
+// joins the track instead is not offered again, and the first one finishing keeps the track.
 TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
+  // TODO: LocalForwarder joins too, once its PUBLISH flow decides root or input first.
+  const bool joins = relayMode() != RelayMode::LocalForwarderMT;
   auto publisherSession = createMockSession();
   auto replacementSession = createMockSession();
   auto otherPublisherSession = createMockSession();
@@ -1246,7 +1255,15 @@ TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
   auto replacedConsumer = doPublish(publisherSession, kTestTrackName);
   ASSERT_TRUE(driveUntil([&] { return offeredFirst == 1; }));
   doPublish(replacementSession, kTestTrackName);
-  EXPECT_TRUE(driveUntil([&] { return offeredFirst == 2; })) << "never offered the replacement";
+  if (joins) {
+    for (int i = 0; i < 20; ++i) {
+      exec_->drive();
+      driveIfMultiThread();
+    }
+    EXPECT_EQ(offeredFirst, 1) << "offered a track the viewer already has";
+  } else {
+    EXPECT_TRUE(driveUntil([&] { return offeredFirst == 2; })) << "never offered the replacement";
+  }
 
   doPublish(otherPublisherSession, otherTrack);
   replacedConsumer->publishDone(
@@ -1268,8 +1285,11 @@ TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
 
 // The replaced publisher finishing late must not take the track from its replacement.
 TEST_P(MoQRelayTest, LatePublishDoneFromAReplacedPublisherLeavesTheReplacement) {
+  // A cluster peer's PUBLISH replaces the track. A client's PUBLISH would join it.
+  resetRelay(config::CacheConfig{.maxCachedTracks = 0}, "", /*relayHopID=*/900);
   auto oldPublisher = createMockSession();
   auto newPublisher = createMockSession();
+  negotiateCluster(*newPublisher);
   auto subSession = createMockSession();
   auto oldConsumer = doPublish(oldPublisher, kTestTrackName);
   doPublish(newPublisher, kTestTrackName);
