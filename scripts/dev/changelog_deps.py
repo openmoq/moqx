@@ -12,7 +12,7 @@ from pathlib import Path
 
 from changelog_util import ROOT, die, run
 
-PINS = "MOXYGEN_REV CATAPULT_REV YAMLCPP_VERSION REFLECTCPP_VERSION".split()
+PINS = "MOXYGEN_REV CATAPULT_REV YAMLCPP_VERSION REFLECTCPP_VERSION MOQX_OPENSSL_VERSION".split()
 
 
 def pin(name, cmake_dir=None):
@@ -63,4 +63,7 @@ def dependencies(since):
     if "REFLECTCPP_VERSION" in changed:
         v = pin("REFLECTCPP_VERSION")
         lines.append(link("reflect-cpp", v, f"getml/reflect-cpp/releases/tag/{v}"))
+    if "MOQX_OPENSSL_VERSION" in changed:
+        v = pin("MOQX_OPENSSL_VERSION")
+        lines.append(link("OpenSSL", v, f"openssl/openssl/releases/tag/openssl-{v}"))
     return "\n".join(["## Dependencies", "", *lines]) if lines else ""

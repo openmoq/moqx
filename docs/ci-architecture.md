@@ -237,6 +237,11 @@ linked; common system libraries stay dynamic.
 **Dynamic (all platforms):** OpenSSL, glog, gflags, double-conversion, libevent,
 zstd, libunwind, libc, libstdc++
 
+The `moqx-linux-*` release tarballs link OpenSSL statically. With `optimize` it is
+the version pinned in `cmake/dependencies.cmake`, built by
+[`scripts/build-openssl.sh`](/scripts/build-openssl.sh); without it, the runner
+image's.
+
 ---
 
 ## Cost Summary (GitHub-hosted minutes per event)

@@ -130,6 +130,11 @@ When a release branch needs to absorb fixes from `main`:
 
 > TODO (Alan): formal version tagging policy. Today, snapshot releases are the only published artifact. A tagged `vX.Y.Z` release flow (analogous to moxygen's `version release` workflow) is planned — see [issue TBD].
 
+### OpenSSL
+
+The optimized tarballs link OpenSSL statically, so a fix in OpenSSL reaches their users only through a moqx release.
+Before tagging, compare `MOQX_OPENSSL_VERSION` in [`cmake/dependencies.cmake`](/cmake/dependencies.cmake) with the [latest 3.5.x](https://github.com/openssl/openssl/releases) and bump it and its hash if it is behind.
+
 ### Changelog
 
 Before tagging `vX.Y.Z`, land a PR on the branch being released that updates [CHANGELOG.md](/CHANGELOG.md):
