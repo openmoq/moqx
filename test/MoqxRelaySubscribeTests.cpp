@@ -247,6 +247,38 @@ TEST_P(MoQRelayTest, FirstSubscriberViaUpstreamSubscribeReceivesData) {
   driveIfMultiThread();
 }
 
+TEST_P(MoQRelayTest, RepeatedPublishNamespaceKeepsTheUpstreamSubscribe) {
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+  EXPECT_CALL(*upstreamHandle, unsubscribe(_)).Times(0);
+  EXPECT_CALL(*publisherSession, subscribe(_, _)).WillOnce([&](const SubscribeRequest&, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(
+        folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(upstreamHandle)
+    );
+  });
+  auto handle = subscribeToTrack(subSession, kTestTrackName, createMockConsumer());
+  ASSERT_NE(handle, nullptr);
+
+  PublishNamespace again;
+  again.trackNamespace = kTestNamespace;
+  again.requestID = RequestID(2);
+  doPublishNamespaceMsg(publisherSession, std::move(again), /*addToState=*/false);
+  drainExecs();
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(upstreamHandle.get()));
+
+  removeSession(publisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
 // The only subscriber pausing itself pauses the upstream SUBSCRIBE (#1149).
 TEST_P(MoQRelayTest, ASolePausedSubscriberPausesAnUpstreamSubscribe) {
   auto publisherSession = createMockSession();
