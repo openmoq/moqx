@@ -57,21 +57,25 @@ private:
   folly::IOBufQueue out_{folly::IOBufQueue::cacheChainLength()};
 };
 
-// Flow control is off. The channel budget paces writes, and WtStreamManager reports BLOCKED once
-// a stream buffers 64KiB.
+// The bytes a peer can send on one stream ahead of what this end has read.
+constexpr uint64_t kStreamWindow = 4 * 1024 * 1024;
+
+// Connection flow control is off because a reset channel drops the bytes in flight, which
+// would leak connection credit. Send windows start at 0 until the peer's transport parameters
+// arrive.
 constexpr proxygen::detail::WtStreamManager::WtConfig kStreamConfig{
     .selfMaxStreamsBidi = kMaxVarint,
     .selfMaxStreamsUni = kMaxVarint,
     .selfMaxConnData = kMaxVarint,
-    .selfMaxStreamDataBidiLocal = kMaxVarint,
-    .selfMaxStreamDataBidiRemote = kMaxVarint,
-    .selfMaxStreamDataUni = kMaxVarint,
+    .selfMaxStreamDataBidiLocal = kStreamWindow,
+    .selfMaxStreamDataBidiRemote = kStreamWindow,
+    .selfMaxStreamDataUni = kStreamWindow,
     .peerMaxStreamsBidi = kMaxVarint,
     .peerMaxStreamsUni = kMaxVarint,
     .peerMaxConnData = kMaxVarint,
-    .peerMaxStreamDataBidiLocal = kMaxVarint,
-    .peerMaxStreamDataBidiRemote = kMaxVarint,
-    .peerMaxStreamDataUni = kMaxVarint,
+    .peerMaxStreamDataBidiLocal = 0,
+    .peerMaxStreamDataBidiRemote = 0,
+    .peerMaxStreamDataUni = 0,
 };
 
 void appendVarint(std::vector<uint8_t>& out, uint64_t value) {
@@ -175,7 +179,26 @@ FabricChannelTransport::FabricChannelTransport(
 )
     : FabricChannelStreams(client), WtSessionBase(exec, streams), io_(std::move(io)), exec_(exec),
       node_(node), scope_(scope), client_(client), moqtVersion_(moqtVersion),
-      frames_(streams, *this), codec_(&frames_) {}
+      frames_(streams, *this), codec_(&frames_) {
+  // The peer's send windows stay at 0 until these arrive.
+  if (auto io = io_.lock()) {
+    folly::IOBufQueue frame{folly::IOBufQueue::cacheChainLength()};
+    proxygen::qmux::writeTransportParams(
+        frame,
+        {.initialMaxStreamDataBidiLocal = kStreamWindow,
+         .initialMaxStreamDataBidiRemote = kStreamWindow,
+         .initialMaxStreamDataUni = kStreamWindow}
+    );
+    Records records;
+    records.add(frame);
+    sendControl(*io, records.take());
+  }
+}
+
+void FabricChannelTransport::Frames::onTransportParameters(proxygen::qmux::QxTransportParams params
+) noexcept {
+  static_cast<FabricChannelTransport&>(wtSess_).onPeerParams(params);
+}
 
 void FabricChannelTransport::Frames::onConnectionClose(proxygen::qmux::QxConnectionClose close
 ) noexcept {
@@ -330,8 +353,35 @@ void FabricChannelTransport::sendStream(
   }
 }
 
+void FabricChannelTransport::onPeerParams(const proxygen::qmux::QxTransportParams& params) {
+  if (peerParams_) {
+    return;
+  }
+  peerParams_ = params;
+  for (const auto id : streams.streamIds()) {
+    grantSend(id);
+  }
+}
+
+void FabricChannelTransport::grantSend(uint64_t streamId) {
+  if (!peerParams_ || !streams.getEgressHandle(streamId)) {
+    return;
+  }
+  const bool local = ((streamId & 1) == 0) == client_;
+  uint64_t window = peerParams_->initialMaxStreamDataUni;
+  if ((streamId & 2) == 0) {
+    // The peer's limits are relative to the peer, so a stream that this end opened is remote to it.
+    window = local ? peerParams_->initialMaxStreamDataBidiRemote
+                   : peerParams_->initialMaxStreamDataBidiLocal;
+  }
+  streams.onMaxData(proxygen::detail::WtStreamManager::MaxStreamData{{window}, streamId});
+}
+
 void FabricChannelTransport::notifyPeerStreams() {
   auto ids = std::move(peerStreams.peerStreams);
+  for (const auto id : ids) {
+    grantSend(id);
+  }
   auto handler = handler_.lock();
   if (!handler) {
     return;
@@ -482,6 +532,18 @@ FabricChannelTransport::createUniStream() noexcept {
   // A session that has a unidirectional control stream opens it first, in start().
   if (stream && !controlUni_ && moxygen::useUniControlStreams(moqtVersion_)) {
     controlUni_ = (*stream)->getID();
+  }
+  if (stream) {
+    grantSend((*stream)->getID());
+  }
+  return stream;
+}
+
+folly::Expected<proxygen::WebTransport::BidiStreamHandle, ErrorCode>
+FabricChannelTransport::createBidiStream() noexcept {
+  auto stream = WtSessionBase::createBidiStream();
+  if (stream) {
+    grantSend(stream->writeHandle->getID());
   }
   return stream;
 }
