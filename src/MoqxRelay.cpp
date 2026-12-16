@@ -520,56 +520,29 @@ void endReplacedTrack(const ForwarderRef& forwarder, std::string reason = "upstr
 } // namespace
 
 void MoqxRelay::dropSubscriptionsFrom(const TrackNamespace& ns, SessionId sessionId) {
-  auto servedBySession = [&](const SubscriptionRegistry::EntryView& e) {
-    return e.ftn.trackNamespace.startsWith(ns) && e.upstream && e.upstream->sessionId == sessionId;
-  };
-  // A pulled active track outlives its subscribers, so nothing else would end it. Ending it can
-  // call back into the registry, so that waits until the iteration is over.
-  std::vector<ForwarderRef> pulledActive;
-  registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
-    if (e.active && !e.isPublish && servedBySession(e)) {
-      pulledActive.push_back(e.forwarder);
-    }
+  auto removed = registry_.removeSourcesIf([&](const auto& e, const auto& source) {
+    return e.ftn.trackNamespace.startsWith(ns) && source.participant->sessionId == sessionId;
   });
-  for (const auto& forwarder : pulledActive) {
-    registry_.postToHandle(forwarder.track().ftn, [](const auto& handle) {
-      handle->unsubscribe();
-    });
-  }
-  registry_.removeIf([&](const SubscriptionRegistry::EntryView& e) {
-    if (servedBySession(e)) {
-      XLOG(DBG4) << "Erasing subscription to " << e.ftn;
-      return true;
+  for (auto& r : removed) {
+    XLOG(DBG4) << "Erasing subscription to " << r.ftn;
+    // A pulled active track outlives its subscribers, so nothing else would end it.
+    if (r.erased && r.active && !r.isPublish) {
+      r.source.handle.post([](const auto& handle) { handle->unsubscribe(); });
+      endReplacedTrack(r.forwarder);
     }
-    return false;
-  });
-  for (const auto& forwarder : pulledActive) {
-    endReplacedTrack(forwarder);
   }
 }
 
 void MoqxRelay::endSubscriptions(
-    folly::FunctionRef<bool(const SubscriptionRegistry::EntryView&)> matches
+    folly::FunctionRef<
+        bool(const SubscriptionRegistry::EntryView&, const SubscriptionRegistry::Source&)> matches
 ) {
-  // Ending a track can call back into the registry, so that waits until the iteration is over.
-  std::vector<ForwarderRef> ended;
-  registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
-    if (matches(e)) {
-      ended.push_back(e.forwarder);
+  for (auto& r : registry_.removeSourcesIf(matches)) {
+    r.source.handle.post([](const auto& handle) { handle->unsubscribe(); });
+    if (r.erased) {
+      XLOG(DBG1) << "Ending subscription to " << r.ftn;
+      endReplacedTrack(r.forwarder);
     }
-  });
-  if (ended.empty()) {
-    return;
-  }
-  for (const auto& forwarder : ended) {
-    registry_.postToHandle(forwarder.track().ftn, [](const auto& handle) {
-      handle->unsubscribe();
-    });
-  }
-  registry_.removeIf(matches);
-  for (const auto& forwarder : ended) {
-    XLOG(DBG1) << "Ending subscription to " << forwarder.track().ftn;
-    endReplacedTrack(forwarder);
   }
 }
 
@@ -578,9 +551,9 @@ void MoqxRelay::endFallbackSubscriptions(const TrackNamespace& ns) {
     return;
   }
   const auto fallback = peeringFallback_->info->sessionId;
-  endSubscriptions([&](const SubscriptionRegistry::EntryView& e) {
-    return !e.isPublish && e.ftn.trackNamespace.startsWith(ns) && e.upstream &&
-           e.upstream->sessionId == fallback &&
+  endSubscriptions([&](const auto& e, const SubscriptionRegistry::Source& source) {
+    return !e.isPublish && e.ftn.trackNamespace.startsWith(ns) &&
+           source.participant->sessionId == fallback &&
            !namespaceTree_.hasRouteAlongPath(e.ftn.trackNamespace, fallback, [](const auto&) {
              return true;
            });
@@ -749,13 +722,10 @@ MoqxRelay::~MoqxRelay() {
 
 void MoqxRelay::releaseFabricPublications() {
   auto drop = [this] {
-    registry_.removeIf([](const SubscriptionRegistry::EntryView& entry) {
-      if (!entry.upstream) {
-        return false;
-      }
+    registry_.removeSourcesIf([](const auto&, const SubscriptionRegistry::Source& source) {
       // Cluster peers also set fromPeering, and they carry relay hops. Fabric
       // publications are the ones whose handle is bound to this relay.
-      const auto& routing = entry.upstream->routing;
+      const auto& routing = source.participant->routing;
       return routing.fromPeering && !routing.relayHops;
     });
   };
@@ -1058,9 +1028,15 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   if (publishEntry.evicted) {
     XLOG(DBG1) << "New publisher for existing subscription";
     auto& evicted = *publishEntry.evicted;
-    // Null handle => previous publisher already terminated and onPublishDone() tore it down; skip.
-    if (evicted.handle) {
-      evicted.handle.post([](const auto& handle) { handle->unsubscribe(); });
+    // No handle => previous publisher already terminated and onPublishDone() tore it down; skip.
+    bool live = false;
+    for (const auto& source : evicted.sources) {
+      if (source.handle) {
+        live = true;
+        source.handle.post([](const auto& handle) { handle->unsubscribe(); });
+      }
+    }
+    if (live) {
       endReplacedTrack(evicted.forwarder, kPublisherReplacedReason);
     }
   }
@@ -3442,16 +3418,17 @@ void MoqxRelay::forwardChangedImpl(
   }
   XLOG(DBG1) << "Updating forward for " << ftn << " forward=" << forward;
 
-  // A forward=0 OK's Largest Object is ignored.
-  LargestCallback onLargest =
-      forward ? cacheUpstreamLargestCallback(ftn, upstreamView->forwarder.id()) : nullptr;
-  registry_.launchOnHandle(
-      ftn,
-      [forward, largest = std::move(largest), onLargest = std::move(onLargest)](const auto& handle
-      ) mutable {
-        return doSubscribeUpdate(handle, forward, std::move(largest), std::move(onLargest));
-      }
-  );
+  // The first source completes the forwarder's LargestPromise; every source's OK reaches the
+  // cache. A forward=0 OK's Largest Object is ignored.
+  registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
+    LargestCallback onLargest =
+        forward ? cacheUpstreamLargestCallback(ftn, upstreamView->forwarder.id()) : nullptr;
+    source.handle.launch([forward,
+                          largest = std::exchange(largest, {}),
+                          onLargest = std::move(onLargest)](const auto& handle) mutable {
+      return doSubscribeUpdate(handle, forward, std::move(largest), std::move(onLargest));
+    });
+  });
 }
 
 void MoqxRelay::newGroupRequested(MoQForwarder* forwarder, uint64_t group) {
@@ -3760,8 +3737,8 @@ void MoqxRelay::dumpState(RelayStateVisitor& visitor) const {
   visitor.onSubscriptionsBegin();
   registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
     std::string sourceAddr;
-    if (e.upstream) {
-      sourceAddr = e.upstream->address;
+    if (!e.sources.empty()) {
+      sourceAddr = e.sources.front().participant->address;
     }
     // Counted by RelayIngestFilter on this executor rather than read off the
     // forwarder, which in LocalForwarder mode is owned by another one. There

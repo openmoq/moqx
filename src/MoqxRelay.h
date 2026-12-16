@@ -584,10 +584,14 @@ private:
       const ParticipantInfo& subscriber,
       const NamespaceNode::NamespaceSubscriberInfo& info
   ) const;
-  // Erases subscriptions under ns whose upstream is sessionId.
+  // Drops sessionId as a source of the subscriptions under ns.
   void dropSubscriptionsFrom(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId);
-  // Ends each matching subscription. Its subscribers get PUBLISH_DONE and subscribe again.
-  void endSubscriptions(folly::FunctionRef<bool(const SubscriptionRegistry::EntryView&)> matches);
+  // Unsubscribes each matching source. A subscription left without one ends: its subscribers get
+  // PUBLISH_DONE and subscribe again.
+  void endSubscriptions(
+      folly::FunctionRef<
+          bool(const SubscriptionRegistry::EntryView&, const SubscriptionRegistry::Source&)> matches
+  );
   // Ends the subscriptions under ns that the peering fallback serves without a route of
   // its own. A local publisher is not reached through the fallback.
   void endFallbackSubscriptions(const moxygen::TrackNamespace& ns);

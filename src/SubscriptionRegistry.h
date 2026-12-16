@@ -12,15 +12,18 @@
 #include "relay/RecentGroupWindow.h"
 #include "relay/TopNFilter.h"
 #include <folly/Function.h>
+#include <folly/Range.h>
 #include <folly/container/F14Map.h>
 #include <folly/coro/SharedPromise.h>
 #include <folly/coro/Task.h>
+#include <folly/small_vector.h>
 #include <moxygen/relay/MoQForwarder.h>
 
 #include <chrono>
 #include <memory>
 #include <optional>
 #include <variant>
+#include <vector>
 
 namespace openmoq::moqx {
 
@@ -66,6 +69,16 @@ public:
     std::shared_ptr<IngestCounters> ingest;
   };
 
+  // One upstream feeding an entry: a PUBLISH, or the relay's SUBSCRIBE.
+  struct Source {
+    std::shared_ptr<const ParticipantInfo> participant;
+    std::shared_ptr<moxygen::Publisher> publisher;
+    moxygen::RequestID requestID{0};
+    // Bound to participant->executor: the handle keeps the publisher's session alive.
+    ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
+  };
+  using Sources = folly::small_vector<Source, 1>;
+
   // === Subscribe path ===
 
   // Represents the window between emplacing a new subscription entry and the
@@ -92,7 +105,7 @@ public:
 
     // Re-finds by ftn and checks the epoch, so a reconnecting publisher that
     // replaced the entry during the caller's co_await suspension is not mistaken
-    // for it. Sets handle, requestID, upstream, publisher; fulfills
+    // for it. Adds the upstream as the entry's source; fulfills
     // promise. Returns false if entry is gone or replaced.
     bool complete(
         ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
@@ -143,8 +156,8 @@ public:
 
   struct Evicted {
     ForwarderRef forwarder;
-    // May be null. Bound to the old publisher's session exec.
-    ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
+    // Empty once the old publisher has terminated.
+    Sources sources;
     // The old chain's filter, which still feeds the rankings until retired.
     std::shared_ptr<TopNFilter> topNFilter;
   };
@@ -195,17 +208,20 @@ public:
     bool active;
   };
   std::optional<UpstreamView> getUpstreamView(const moxygen::FullTrackName& ftn) const;
-  // Runs fn(handle) on the publisher's executor, if there is a handle.
-  template <typename Fn> void postToHandle(const moxygen::FullTrackName& ftn, Fn fn) const {
+  template <typename Fn> void forEachSource(const moxygen::FullTrackName& ftn, Fn fn) const {
     if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
-      it->second.handle.post(std::move(fn));
+      for (const auto& source : it->second.sources) {
+        fn(source);
+      }
     }
   }
-  // Starts fn(handle), a Task<void>, on the publisher's executor, if there is a handle.
+  // Runs fn(handle) on each source's executor, for each source with a handle.
+  template <typename Fn> void postToHandle(const moxygen::FullTrackName& ftn, Fn fn) const {
+    forEachSource(ftn, [&](const Source& source) { source.handle.post(fn); });
+  }
+  // Starts fn(handle), a Task<void>, on each source's executor, for each source with a handle.
   template <typename Fn> void launchOnHandle(const moxygen::FullTrackName& ftn, Fn fn) const {
-    if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
-      it->second.handle.launch(std::move(fn));
-    }
+    forEachSource(ftn, [&](const Source& source) { source.handle.launch(fn); });
   }
   // Unset while the first subscribe is still in flight.
   std::optional<moxygen::SessionId> upstreamSessionId(const moxygen::FullTrackName& ftn) const;
@@ -224,7 +240,7 @@ public:
   // LF mode: replaces the entry's ref once ownership is anchored elsewhere (the
   // publisher exec's LocalForwarderRegistry), so the relay exec holds no strong ref.
 
-  // Clears handle + upstream. Erases if no subscribers remain (returns empty).
+  // Drops the sources. Erases if no subscribers remain (returns empty).
   // If subscribers remain, entry persists; caller must call remove() from onEmpty.
   ForwarderRef onPublisherTerminated(const moxygen::FullTrackName& ftn);
 
@@ -241,22 +257,33 @@ public:
   struct EntryView {
     const moxygen::FullTrackName& ftn;
     const ForwarderRef& forwarder;
-    std::shared_ptr<const ParticipantInfo> upstream;
+    folly::Range<const Source*> sources;
     bool isPublish;
     std::chrono::steady_clock::time_point lastObjectTime;
     const IngestCounters& ingest;
     bool active;
   };
 
-  void removeIf(folly::FunctionRef<bool(const EntryView&)> predicate);
+  struct RemovedSource {
+    moxygen::FullTrackName ftn;
+    ForwarderRef forwarder;
+    Source source;
+    bool isPublish;
+    bool active;
+    // The entry had no source left, so it was erased.
+    bool erased;
+  };
+  // Removes each source that matches. Callers act on the result after the walk, since ending a
+  // track can call back into the registry.
+  std::vector<RemovedSource>
+  removeSourcesIf(folly::FunctionRef<bool(const EntryView&, const Source&)> matches);
 
   void forEach(folly::FunctionRef<void(const EntryView&)> fn) const;
 
 private:
   struct RelaySubscription {
-    RelaySubscription(ForwarderRef f, std::shared_ptr<const ParticipantInfo> u, EntryEpoch e)
-        : forwarder(std::move(f)), epoch(e), upstream(std::move(u)),
-          lastObjectTime(std::chrono::steady_clock::now()) {}
+    RelaySubscription(ForwarderRef f, EntryEpoch e)
+        : forwarder(std::move(f)), epoch(e), lastObjectTime(std::chrono::steady_clock::now()) {}
     // The publisher's filter chain can outlive this entry.
     ~RelaySubscription() {
       if (topNFilter) {
@@ -266,11 +293,8 @@ private:
 
     ForwarderRef forwarder;
     EntryEpoch epoch;
-    std::shared_ptr<const ParticipantInfo> upstream;
-    std::shared_ptr<moxygen::Publisher> publisher;
-    moxygen::RequestID requestID{0};
-    // Bound to upstream->executor: the handle keeps the publisher's session alive.
-    ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
+    // Empty until the first SUBSCRIBE_OK, and after the publisher terminates.
+    Sources sources;
     folly::coro::SharedPromise<folly::Unit> promise;
     bool isPublish{false};
     // The track matches the relay's active_tracks, decided when the entry is created.
@@ -280,6 +304,8 @@ private:
     std::chrono::steady_clock::time_point lastObjectTime;
     std::shared_ptr<IngestCounters> ingest;
   };
+
+  static EntryView viewOf(const moxygen::FullTrackName& ftn, const RelaySubscription& rsub);
 
   // Called by UpstreamSubscribePending::complete().
   bool completeSubscription(

@@ -14,6 +14,14 @@
 
 namespace openmoq::moqx {
 
+namespace {
+bool hasHandle(const SubscriptionRegistry::Sources& sources) {
+  return std::any_of(sources.begin(), sources.end(), [](const auto& source) {
+    return static_cast<bool>(source.handle);
+  });
+}
+} // namespace
+
 // === UpstreamSubscribePending ===
 
 bool SubscriptionRegistry::UpstreamSubscribePending::complete(
@@ -67,7 +75,7 @@ SubscriptionRegistry::getOrCreateFromSubscribe(
     auto [emplaceIt, inserted] = subscriptions_.emplace(
         std::piecewise_construct,
         std::forward_as_tuple(ftn),
-        std::forward_as_tuple(*std::move(ref), nullptr, epoch)
+        std::forward_as_tuple(*std::move(ref), epoch)
     );
     emplaceIt->second.topNFilter = topNFilter;
     emplaceIt->second.chainHead = chainHead;
@@ -113,10 +121,9 @@ bool SubscriptionRegistry::completeSubscription(
     return false;
   }
   auto& rsub = it->second;
-  rsub.handle = std::move(handle);
-  rsub.requestID = requestID;
-  rsub.upstream = std::move(upstream);
-  rsub.publisher = std::move(publisher);
+  rsub.sources.push_back(
+      Source{std::move(upstream), std::move(publisher), requestID, std::move(handle)}
+  );
   rsub.promise.setValue(folly::unit);
   return true;
 }
@@ -147,7 +154,7 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   if (it != subscriptions_.end()) {
     evicted = Evicted{
         std::move(it->second.forwarder),
-        std::move(it->second.handle),
+        std::move(it->second.sources),
         it->second.topNFilter
     };
     subscriptions_.erase(it);
@@ -157,13 +164,16 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   auto [emplaceIt, inserted] = subscriptions_.emplace(
       std::piecewise_construct,
       std::forward_as_tuple(ftn),
-      std::forward_as_tuple(std::move(forwarder), std::move(publisherInfo), nextEpoch())
+      std::forward_as_tuple(std::move(forwarder), nextEpoch())
   );
   auto& rsub = emplaceIt->second;
   rsub.promise.setValue(folly::unit);
-  rsub.requestID = requestID;
-  rsub.handle = {std::move(handle), publisherExec};
-  rsub.publisher = std::move(publisher);
+  rsub.sources.push_back(Source{
+      std::move(publisherInfo),
+      std::move(publisher),
+      requestID,
+      {std::move(handle), publisherExec}
+  });
   rsub.isPublish = true;
   rsub.active = active;
 
@@ -178,7 +188,7 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
 
 bool SubscriptionRegistry::holdsHandles() const {
   return std::any_of(subscriptions_.begin(), subscriptions_.end(), [](const auto& entry) {
-    return static_cast<bool>(entry.second.handle);
+    return hasHandle(entry.second.sources);
   });
 }
 
@@ -212,12 +222,13 @@ SubscriptionRegistry::getUpstreamView(const moxygen::FullTrackName& ftn) const {
     return std::nullopt;
   }
   const auto& rsub = it->second;
+  const auto* source = rsub.sources.empty() ? nullptr : &rsub.sources.front();
   return UpstreamView{
       rsub.forwarder,
-      rsub.publisher,
-      static_cast<bool>(rsub.handle),
-      rsub.requestID,
-      rsub.upstream ? rsub.upstream->executor : nullptr,
+      source ? source->publisher : nullptr,
+      hasHandle(rsub.sources),
+      source ? source->requestID : moxygen::RequestID(0),
+      rsub.forwarder.ownerExec(),
       rsub.isPublish,
       rsub.promise.isFulfilled(),
       rsub.active
@@ -227,10 +238,10 @@ SubscriptionRegistry::getUpstreamView(const moxygen::FullTrackName& ftn) const {
 std::optional<moxygen::SessionId>
 SubscriptionRegistry::upstreamSessionId(const moxygen::FullTrackName& ftn) const {
   auto it = subscriptions_.find(ftn);
-  if (it == subscriptions_.end() || !it->second.upstream) {
+  if (it == subscriptions_.end() || it->second.sources.empty()) {
     return std::nullopt;
   }
-  return it->second.upstream->sessionId;
+  return it->second.sources.front().participant->sessionId;
 }
 
 std::optional<SubscriptionRegistry::FetchView>
@@ -240,7 +251,11 @@ SubscriptionRegistry::getFetchView(const moxygen::FullTrackName& ftn) const {
     return std::nullopt;
   }
   const auto& rsub = it->second;
-  return FetchView{rsub.forwarder, rsub.publisher, rsub.requestID, rsub.promise.isFulfilled()};
+  if (rsub.sources.empty()) {
+    return FetchView{rsub.forwarder, nullptr, moxygen::RequestID(0), rsub.promise.isFulfilled()};
+  }
+  const auto& source = rsub.sources.front();
+  return FetchView{rsub.forwarder, source.publisher, source.requestID, rsub.promise.isFulfilled()};
 }
 
 ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrackName& ftn) {
@@ -249,9 +264,7 @@ ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrac
     return {};
   }
   auto& rsub = it->second;
-  rsub.handle.reset();
-  rsub.upstream.reset();
-  rsub.publisher.reset();
+  rsub.sources.clear();
   // Non-LF only: the entry's ref is owned there, so reading inline is legal.
   auto forwarder = rsub.forwarder.getIfOwned();
   XCHECK(forwarder) << "onPublisherTerminated on a remote-owned entry: " << ftn;
@@ -283,36 +296,62 @@ const IngestCounters& ingestOr(const std::shared_ptr<IngestCounters>& p) {
 }
 } // namespace
 
-void SubscriptionRegistry::removeIf(folly::FunctionRef<bool(const EntryView&)> predicate) {
+SubscriptionRegistry::EntryView
+SubscriptionRegistry::viewOf(const moxygen::FullTrackName& ftn, const RelaySubscription& rsub) {
+  return EntryView{
+      ftn,
+      rsub.forwarder,
+      folly::Range<const Source*>(rsub.sources.data(), rsub.sources.size()),
+      rsub.isPublish,
+      rsub.lastObjectTime,
+      ingestOr(rsub.ingest),
+      rsub.active
+  };
+}
+
+std::vector<SubscriptionRegistry::RemovedSource> SubscriptionRegistry::removeSourcesIf(
+    folly::FunctionRef<bool(const EntryView&, const Source&)> matches
+) {
+  std::vector<RemovedSource> removed;
   for (auto it = subscriptions_.begin(); it != subscriptions_.end();) {
-    EntryView view{
-        it->first,
-        it->second.forwarder,
-        it->second.upstream,
-        it->second.isPublish,
-        it->second.lastObjectTime,
-        ingestOr(it->second.ingest),
-        it->second.active
-    };
-    if (predicate(view)) {
+    auto& rsub = it->second;
+    folly::small_vector<size_t, 1> hits;
+    const auto view = viewOf(it->first, rsub);
+    for (size_t i = 0; i < rsub.sources.size(); ++i) {
+      if (matches(view, rsub.sources[i])) {
+        hits.push_back(i);
+      }
+    }
+    if (hits.empty()) {
+      ++it;
+      continue;
+    }
+    // Back to front, so each erase leaves the remaining indices valid.
+    for (auto hit = hits.rbegin(); hit != hits.rend(); ++hit) {
+      auto source = rsub.sources.begin() + *hit;
+      removed.push_back(RemovedSource{
+          it->first,
+          rsub.forwarder,
+          std::move(*source),
+          rsub.isPublish,
+          rsub.active,
+          false
+      });
+      rsub.sources.erase(source);
+    }
+    if (rsub.sources.empty()) {
+      removed.back().erased = true;
       it = subscriptions_.erase(it);
     } else {
       ++it;
     }
   }
+  return removed;
 }
 
 void SubscriptionRegistry::forEach(folly::FunctionRef<void(const EntryView&)> fn) const {
   for (const auto& [ftn, rsub] : subscriptions_) {
-    fn(EntryView{
-        ftn,
-        rsub.forwarder,
-        rsub.upstream,
-        rsub.isPublish,
-        rsub.lastObjectTime,
-        ingestOr(rsub.ingest),
-        rsub.active
-    });
+    fn(viewOf(ftn, rsub));
   }
 }
 

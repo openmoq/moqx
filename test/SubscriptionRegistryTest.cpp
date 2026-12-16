@@ -211,7 +211,8 @@ TEST(SubscriptionRegistryTest, EvictedHandleReleasesOnItsExecutor) {
       publishChain
   );
   ASSERT_TRUE(entry.evicted.has_value());
-  EXPECT_TRUE(entry.evicted->handle);
+  ASSERT_EQ(entry.evicted->sources.size(), 1u);
+  EXPECT_TRUE(entry.evicted->sources.front().handle);
 
   entry.evicted.reset();
   EXPECT_FALSE(released.expired()) << "released off its executor";
@@ -265,6 +266,53 @@ TEST(SubscriptionRegistryTest, OnPublisherTerminatedErasesEmptyEntry) {
   auto result = registry.onPublisherTerminated(kFtn);
   EXPECT_FALSE(static_cast<bool>(result));
   EXPECT_FALSE(registry.exists(kFtn));
+}
+
+// === removeSourcesIf ===
+
+// An entry still waiting for its first SUBSCRIBE_OK has no source to match.
+TEST(SubscriptionRegistryTest, RemoveSourcesIfErasesAnEntryLeftWithoutSources) {
+  SubscriptionRegistry registry;
+  auto upstream = upstreamInfo();
+  registry.createFromPublish(
+      kFtn,
+      ForwarderRef::owned(std::make_shared<MoQForwarder>(kFtn, std::nullopt)),
+      upstream,
+      nullptr,
+      RequestID(3),
+      nullptr,
+      publishChain
+  );
+  const FullTrackName pendingFtn{kTestNs, "pending"};
+  auto pending = std::get<SubscriptionRegistry::FirstSubscriber>(
+      registry.getOrCreateFromSubscribe(pendingFtn, nullptr, subscribeChain, ownedRef)
+  );
+
+  auto removed = registry.removeSourcesIf([&](const auto&, const auto& source) {
+    return source.participant == upstream;
+  });
+  ASSERT_EQ(removed.size(), 1u);
+  EXPECT_EQ(removed[0].ftn, kFtn);
+  EXPECT_EQ(removed[0].source.requestID, RequestID(3));
+  EXPECT_TRUE(removed[0].isPublish);
+  EXPECT_TRUE(removed[0].erased);
+  EXPECT_FALSE(registry.exists(kFtn));
+  EXPECT_TRUE(registry.exists(pendingFtn));
+}
+
+TEST(SubscriptionRegistryTest, RemoveSourcesIfKeepsUnmatchedEntries) {
+  SubscriptionRegistry registry;
+  registry.createFromPublish(
+      kFtn,
+      ForwarderRef::owned(std::make_shared<MoQForwarder>(kFtn, std::nullopt)),
+      upstreamInfo(),
+      nullptr,
+      RequestID(0),
+      nullptr,
+      publishChain
+  );
+  EXPECT_TRUE(registry.removeSourcesIf([](const auto&, const auto&) { return false; }).empty());
+  EXPECT_EQ(registry.upstreamSessionId(kFtn), upstreamInfo()->sessionId);
 }
 
 // === Activity target ===
