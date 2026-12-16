@@ -808,41 +808,47 @@ folly::coro::Task<void> FabricParticipant::publishPeerTrack(moxygen::FullTrackNa
     releaseAttempt();
     co_return;
   }
-  // A subscribe that the relay routed here during the publish keeps its consumer.
-  if (auto& injected = tracks_[ftn]; !injected.ingress) {
-    injected.ingress = published->consumer;
-    injected.injectedPublish = true;
-    handle->setConsumer(published->consumer);
-  }
   XLOG(DBG1) << "moq-fabric injected track ftn=" << safeName(ftn);
+  // As with a session, the relay's consumer is not used before its reply succeeds, and after
+  // that it gets exactly one publishDone.
+  auto consumer = std::move(published->consumer);
   auto reply = co_await std::move(published->reply);
-  if (released_) {
-    if (reply.hasValue()) {
-      published->consumer->publishDone(moxygen::PublishDone{
-          moxygen::RequestID(0),
-          moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
-          0,
-          "moq-fabric participant detached"
-      });
+  if (reply.hasError()) {
+    if (!released_) {
+      releaseAttempt();
+      XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
+                    << " reason=" << reply.error().reasonPhrase;
     }
     co_return;
   }
-  if (reply.hasError()) {
-    // A newer attempt may have installed its own injection since this one was refused.
-    if (currentAttempt() == attempt) {
-      endInjectedPublish(ftn, "moq-fabric track registration failed");
-    }
-    releaseAttempt();
-    XLOG(WARNING) << "moq-fabric track registration failed ftn=" << safeName(ftn)
-                  << " reason=" << reply.error().reasonPhrase;
+  auto endUnused = [&](const char* reason) {
+    consumer->publishDone(moxygen::PublishDone{
+        moxygen::RequestID(0),
+        moxygen::PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+        0,
+        reason
+    });
+  };
+  if (released_) {
+    endUnused("moq-fabric participant detached");
     co_return;
   }
   if (currentAttempt() != attempt) {
+    endUnused("moq-fabric track withdrawn");
     if (currentAttempt() == 0) {
       dropPeerTrack(ftn);
     }
     co_return;
   }
+  // A subscribe that the relay routed here during the publish keeps its consumer.
+  auto& injected = *findTrack(ftn);
+  if (injected.ingress) {
+    endUnused("moq-fabric track already subscribed");
+    co_return;
+  }
+  injected.ingress = consumer;
+  injected.injectedPublish = true;
+  handle->setConsumer(consumer);
   // Subscribers already attached are reported on PUBLISH_OK, not a later update.
   if (reply.value().forward) {
     handle->setForward(true);
