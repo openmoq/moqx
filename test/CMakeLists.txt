@@ -196,6 +196,7 @@ moqx_add_gtest(moqx_admin_stats_test
     stats/BoundedHistogramTest.cpp
     stats/MoQStatsCollectorTest.cpp
     stats/PicoQuicStatsCollectorTest.cpp
+    stats/QuicStatsCollectorTest.cpp
     stats/TrackStatsRegistryTest.cpp
     stats/TrackStatsTest.cpp
     util/ForEachExecTest.cpp
@@ -424,6 +425,12 @@ add_test(
     $<TARGET_FILE:moqx-issuer> ${OPENSSL_PROGRAM}
 )
 set_tests_properties(issue_es256 PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
+
+add_test(
+  NAME moxygen_release_tag
+  COMMAND ${CMAKE_COMMAND} -P ${PROJECT_SOURCE_DIR}/test/cmake/MoxygenReleaseTagTest.cmake
+)
+set_tests_properties(moxygen_release_tag PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
 
 add_test(
   NAME validate_config

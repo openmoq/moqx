@@ -58,9 +58,30 @@ function(moqx_moxygen_tags_at_pin OUT_VAR)
   set(${OUT_VAR} "${_matched}" PARENT_SCOPE)
 endfunction()
 
+# Pick the release tag from the tags that point at the pin: a non-snapshot tag
+# such as an immutable v* release first, then a snapshot-<sha12> tag. A *-latest
+# pointer is never picked, because its release has no assets.
+function(moqx_moxygen_pick_release_tag OUT_VAR)
+  set(_tag "")
+  foreach(_t IN LISTS ARGN)
+    if(NOT _t MATCHES "^snapshot")
+      set(_tag "${_t}")
+      break()
+    endif()
+  endforeach()
+  if(_tag STREQUAL "")
+    foreach(_t IN LISTS ARGN)
+      if(NOT _t MATCHES "-latest$")
+        set(_tag "${_t}")
+        break()
+      endif()
+    endforeach()
+  endif()
+  set(${OUT_VAR} "${_tag}" PARENT_SCOPE)
+endfunction()
+
 # Return the release tag whose assets belong to MOXYGEN_REV. GitHub keeps no
-# commit->release index, so this asks the remote which tags point at the pin, and
-# prefers an immutable v* release over a mutable snapshot-*.
+# commit->release index, so this asks the remote which tags point at the pin.
 function(moqx_moxygen_release_tag OUT_VAR)
   # An explicit tag wins and needs no remote read; the fetch verifies the
   # release's commit against the pin either way.
@@ -69,24 +90,16 @@ function(moqx_moxygen_release_tag OUT_VAR)
     return()
   endif()
   moqx_moxygen_tags_at_pin(_matched)
-  set(_tag "")
-  foreach(_t IN LISTS _matched)
-    if(NOT _t MATCHES "^snapshot")
-      set(_tag "${_t}")
-      break()
-    endif()
-  endforeach()
-  if(_tag STREQUAL "" AND _matched)
-    list(GET _matched 0 _tag)
-  endif()
+  moqx_moxygen_pick_release_tag(_tag ${_matched})
   if(_tag STREQUAL "")
     message(FATAL_ERROR
-      "moxygen: no tag on ${MOXYGEN_REPOSITORY} points at the pinned MOXYGEN_REV\n"
+      "moxygen: no release tag on ${MOXYGEN_REPOSITORY} points at the pinned MOXYGEN_REV\n"
       "  ${MOXYGEN_REV}\n"
       "so no release publishes a prebuilt for it and there is nothing to fetch.\n"
-      "Expected when the rev's only tag was a rolling snapshot-* that has since\n"
-      "moved on. -DMOXYGEN_RELEASE_TAG cannot rescue it: that release's assets\n"
-      "moved with the tag.\n"
+      "Expected when the rev was never published, or its snapshot-<sha12> release\n"
+      "was removed. Also expected when the only tag is a *-latest pointer, whose\n"
+      "release has no assets, as while the rev's snapshot release is still a\n"
+      "draft. Re-run configure once moxygen's publish run finishes.\n"
       "\n"
       "Build moxygen from source instead:\n"
       "  scripts/configure.sh --moxygen from-source && scripts/build.sh\n"

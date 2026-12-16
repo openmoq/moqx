@@ -605,6 +605,46 @@ TEST_F(UpstreamProviderTest, SessionCloseTriggersProactiveReconnect) {
   );
 }
 
+// A session that ends right after it connects, as when the upstream refuses it at SETUP, is
+// redialed after the initial backoff. One that outlived the backoff is redialed at once.
+TEST_F(UpstreamProviderTest, ShortSessionIsRedialedAfterBackoff) {
+  folly::coro::blockingWait(
+      [&]() -> folly::coro::Task<void> {
+        co_await provider_->start();
+        auto first = provider_->currentSession();
+        if (!first) {
+          ADD_FAILURE() << "no session";
+          co_return;
+        }
+        first->close(SessionCloseErrorCode::NO_ERROR);
+
+        co_await folly::coro::sleep(std::chrono::milliseconds(500));
+        EXPECT_EQ(provider_->currentSession(), nullptr);
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!provider_->currentSession() && std::chrono::steady_clock::now() < deadline) {
+          co_await folly::coro::sleep(std::chrono::milliseconds(10));
+        }
+        auto second = provider_->currentSession();
+        if (!second) {
+          ADD_FAILURE() << "no session";
+          co_return;
+        }
+        EXPECT_NE(second, first);
+
+        co_await folly::coro::sleep(std::chrono::milliseconds(1100));
+        second->close(SessionCloseErrorCode::NO_ERROR);
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (!provider_->currentSession() && std::chrono::steady_clock::now() < deadline) {
+          co_await folly::coro::sleep(std::chrono::milliseconds(10));
+        }
+        EXPECT_NE(provider_->currentSession(), nullptr);
+        EXPECT_NE(provider_->currentSession(), second);
+      }(),
+      &clientEvb()
+  );
+}
+
 TEST_F(UpstreamProviderTest, GoawayResetsSession) {
   allowSubscribe();
 

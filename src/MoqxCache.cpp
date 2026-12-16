@@ -1846,9 +1846,13 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
         co_return std::move(res.value());
       } else {
         auto okEnd = track->fetchOkEnd(standalone->start, standalone->end);
-        fetchHandle = std::make_shared<FetchHandle>(
-            FetchOk{fetch.requestID, fetch.groupOrder, okEnd.endOfTrack, okEnd.endLocation, {}}
-        );
+        fetchHandle = std::make_shared<FetchHandle>(FetchOk{
+            fetch.requestID,
+            fetch.groupOrder,
+            okEnd.endOfTrack,
+            okEnd.endLocation,
+            track->extensions
+        });
         fetchHandle->setUpstreamFetchHandle(res.value());
         co_return fetchHandle;
       }
@@ -1863,9 +1867,13 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   if (!fetchHandle) {
     XLOG(DBG1) << "Fetch completed entirely from cache";
     auto okEnd = track->fetchOkEnd(standalone->start, standalone->end);
-    co_return std::make_shared<FetchHandle>(
-        FetchOk{fetch.requestID, fetch.groupOrder, okEnd.endOfTrack, okEnd.endLocation, {}}
-    );
+    co_return std::make_shared<FetchHandle>(FetchOk{
+        fetch.requestID,
+        fetch.groupOrder,
+        okEnd.endOfTrack,
+        okEnd.endLocation,
+        track->extensions
+    });
   }
   co_return nullptr;
 }
