@@ -296,7 +296,16 @@ public:
     });
   }
 
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override {
+    ++trackStatuses;
+    moxygen::TrackStatusOk ok;
+    ok.requestID = trackStatus.requestID;
+    ok.largest = moxygen::AbsoluteLocation{0, 2};
+    co_return ok;
+  }
+
   int fetches{0};
+  int trackStatuses{0};
 };
 
 // Answers each FETCH at once, then writes objects in group 0, three by default, waiting each
@@ -417,6 +426,14 @@ protected:
           co_return result.hasValue() ? result.value() : nullptr;
         }()
     ));
+  }
+
+  folly::coro::Task<moxygen::Publisher::TrackStatusResult> trackStatusFromServer() {
+    auto session = co_await client_->sessions->clientSession(kServerNode, kScope);
+    moxygen::TrackStatus request;
+    request.requestID = moxygen::RequestID(0);
+    request.fullTrackName = kTrack;
+    co_return co_await session->trackStatus(std::move(request));
   }
 
   folly::coro::Task<moxygen::Publisher::FetchResult> fetchFromServer(
@@ -546,12 +563,38 @@ TEST_P(FabricChannelSessionsTest, FetchesShareTheControlChannel) {
   );
 }
 
+// TRACK_STATUS and its reply ride the control channels alone.
+TEST_P(FabricChannelSessionsTest, TrackStatusSharesTheControlChannel) {
+  auto publisher = std::make_shared<ThreeObjectPublisher>();
+  publishOnServer(publisher);
+
+  for (int i = 0; i < 2; ++i) {
+    auto result = run(trackStatusFromServer());
+    ASSERT_TRUE(result.hasValue()) << result.error().reasonPhrase;
+    ASSERT_TRUE(result->largest.has_value());
+    EXPECT_EQ(*result->largest, (moxygen::AbsoluteLocation{0, 2}));
+  }
+  drain();
+
+  EXPECT_EQ(publisher->trackStatuses, 2);
+  EXPECT_EQ(
+      client_->opened,
+      std::vector<moq::fabric::DataType>{moq::fabric::DataType::kControlSignaling}
+  );
+  EXPECT_EQ(
+      server_->opened,
+      std::vector<moq::fabric::DataType>{moq::fabric::DataType::kControlSignaling}
+  );
+}
+
 // Control frames and preambles split at every byte still parse.
 TEST_P(FabricChannelSessionsTest, OneByteChunksStillCarryTheSession) {
   fabric_.oneByteChunks = true;
   auto publisher = std::make_shared<ThreeObjectPublisher>();
   publishOnServer(publisher);
 
+  auto status = run(trackStatusFromServer());
+  ASSERT_TRUE(status.hasValue()) << status.error().reasonPhrase;
   int objects = 0;
   bool ended = false;
   auto fetch = run(fetchFromServer(countingConsumer(objects, ended)));

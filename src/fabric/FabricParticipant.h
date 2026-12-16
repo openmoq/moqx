@@ -93,6 +93,8 @@ public:
   // The relay asks for past objects of a track routed here. Standalone FETCH only.
   folly::coro::Task<FetchResult>
   fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override;
+  // The relay asks about a track routed here that it has no subscription for.
+  folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override;
 
   // A local PUBLISH, delivered because of the subscribeTracks() in attach().
   PublishResult publish(

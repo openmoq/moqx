@@ -1252,22 +1252,22 @@ void FabricCore::handlePeerStreamClosed(
   });
 }
 
-folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
-    Scope scope,
-    moxygen::Fetch fetch,
-    std::shared_ptr<moxygen::FetchConsumer> consumer
-) {
+folly::coro::Task<folly::Expected<std::shared_ptr<moxygen::MoQSession>, moxygen::RequestError>>
+FabricCore::originSession(Scope scope, moxygen::FullTrackName ftn, moxygen::RequestID requestID) {
   auto self = shared_from_this();
-  auto refuse = [&](moxygen::FetchErrorCode code, std::string reason) {
-    return folly::makeUnexpected(moxygen::FetchError{fetch.requestID, code, std::move(reason)});
+  auto refuse = [&](moxygen::RequestErrorCode code, std::string reason) {
+    return folly::makeUnexpected(moxygen::RequestError{requestID, code, std::move(reason)});
   };
   auto channels = channels_;
   if (!channels) {
-    co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
+    co_return refuse(moxygen::RequestErrorCode::INTERNAL_ERROR, "moq-fabric is not running");
   }
-  auto name = fabricName(scope, fetch.fullTrackName);
+  auto name = fabricName(scope, ftn);
   if (!name) {
-    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "track name exceeds peering limits");
+    co_return refuse(
+        moxygen::RequestErrorCode::DOES_NOT_EXIST,
+        "track name exceeds peering limits"
+    );
   }
   // GCC frees the captured name twice when this lambda is a temporary in the co_await.
   auto lookup = [track = std::move(*name)](moq::fabric::PeerManager& manager) {
@@ -1275,7 +1275,7 @@ folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
   };
   auto nodes = co_await runAsync<std::vector<uint64_t>>(std::move(lookup));
   if (!nodes || nodes->empty()) {
-    co_return refuse(moxygen::FetchErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
+    co_return refuse(moxygen::RequestErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
   }
   // The scope can detach or the core disarm during a wait. Their close has run, so a session
   // opened after it would never be closed.
@@ -1284,20 +1284,41 @@ folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
              return participant->scope() == scope;
            });
   };
-  // A FETCH that reached a node is not sent again: its objects may already be on the way.
+  // A request that reached a node is not sent again: a FETCH's objects may already be on the way.
   for (const auto node : *nodes) {
     if (!serves()) {
-      co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "moq-fabric stopped serving it");
+      co_return refuse(moxygen::RequestErrorCode::INTERNAL_ERROR, "moq-fabric stopped serving it");
     }
     auto session = co_await folly::coro::co_awaitTry(channels->clientSession(node, scope.value));
     if (session.hasException()) {
-      XLOG(DBG1) << "moq-fabric FETCH has no session to node " << node << ": "
+      XLOG(DBG1) << "moq-fabric has no session to node " << node << ": "
                  << session.exception().what();
       continue;
     }
-    co_return co_await (*session)->fetch(std::move(fetch), std::move(consumer));
+    co_return std::move(*session);
   }
-  co_return refuse(moxygen::FetchErrorCode::INTERNAL_ERROR, "no moq-fabric session to its nodes");
+  co_return refuse(moxygen::RequestErrorCode::INTERNAL_ERROR, "no moq-fabric session to its nodes");
+}
+
+folly::coro::Task<moxygen::Publisher::FetchResult> FabricCore::fetch(
+    Scope scope,
+    moxygen::Fetch fetch,
+    std::shared_ptr<moxygen::FetchConsumer> consumer
+) {
+  auto session = co_await originSession(scope, fetch.fullTrackName, fetch.requestID);
+  if (session.hasError()) {
+    co_return folly::makeUnexpected(std::move(session.error()));
+  }
+  co_return co_await session.value()->fetch(std::move(fetch), std::move(consumer));
+}
+
+folly::coro::Task<moxygen::Publisher::TrackStatusResult>
+FabricCore::trackStatus(Scope scope, moxygen::TrackStatus trackStatus) {
+  auto session = co_await originSession(scope, trackStatus.fullTrackName, trackStatus.requestID);
+  if (session.hasError()) {
+    co_return folly::makeUnexpected(std::move(session.error()));
+  }
+  co_return co_await session.value()->trackStatus(std::move(trackStatus));
 }
 
 uint64_t FabricCore::openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) {
