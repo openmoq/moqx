@@ -1406,6 +1406,37 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeMovesToALessSpecificNamespaceAfterWithd
   removeSession(broader);
 }
 
+// The empty namespace, which draft 18 allows, covers every track, so it takes over too.
+TEST_P(MoQRelayTest, FabricRelaySubscribeMovesToTheEmptyNamespaceAfterWithdrawal) {
+  relay_->setAllowedNamespacePrefix(TrackNamespace(std::vector<std::string>{}));
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publisher = createMockSession();
+  auto root = createMockSession(kVersionDraft18);
+  auto probe = expectRelaySubscribe(*publisher);
+  auto rootProbe = expectRelaySubscribe(*root);
+  auto nsHandle = doPublishNamespace(publisher, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return probe->subscribed.load(); }));
+
+  doPublishNamespace(root, TrackNamespace(std::vector<std::string>{}));
+  driveIfMultiThread();
+  nsHandle->publishNamespaceDone();
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  probe->consumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "done"}
+  );
+  EXPECT_TRUE(driveUntil([&] { return rootProbe->subscribed.load(); }));
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_TRUE(announcer->endedTracks.empty());
+  }
+  removeSession(publisher);
+  removeSession(root);
+}
+
 // When the less specific namespace is withdrawn too, no publisher routes the track, so the
 // track's end reaches the peers instead of a subscribe that nothing serves.
 TEST_P(MoQRelayTest, FabricRelaySubscribeEndsTheTrackAfterEveryRouteIsWithdrawn) {

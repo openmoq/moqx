@@ -1100,7 +1100,8 @@ void FabricParticipant::routeByLessSpecific(const moxygen::TrackNamespace& withd
     }
     // With no namespace left to route the track, its end goes to the peers.
     track.newPublisher = false;
-    for (auto size = parts.size(); size-- > 1;) {
+    // Down to the empty namespace, which draft 18 and later allow.
+    for (auto size = parts.size(); size-- > 0;) {
       const auto* state = findNamespace(moxygen::TrackNamespace(
           std::vector<std::string>(parts.begin(), parts.begin() + static_cast<ptrdiff_t>(size))
       ));
