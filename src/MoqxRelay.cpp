@@ -481,10 +481,10 @@ std::shared_ptr<Subscriber::PublishNamespaceHandle> MoqxRelay::doPublishNamespac
   }
   if (!fromPeering) {
     endFallbackSubscriptions(pubNs.trackNamespace);
-    // Every pulled track under the namespace gets this publisher as another source.
+    // Every track under the namespace gets this publisher as another source.
     std::vector<FullTrackName> pulled;
     registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
-      if (!e.isPublish && e.ftn.trackNamespace.startsWith(pubNs.trackNamespace)) {
+      if (e.ftn.trackNamespace.startsWith(pubNs.trackNamespace)) {
         pulled.push_back(e.ftn);
       }
     });
@@ -994,6 +994,7 @@ folly::coro::Task<folly::Expected<PublishOk, PublishError>> MoqxRelay::registerP
     co_return folly::makeUnexpected(setup.error());
   }
   registry_.setSplice(ftn, std::move(splice));
+  subscribeStandbys(ftn);
 
   auto topNView = registry_.getTopNView(ftn);
   XCHECK(topNView && topNView->chainHead)
@@ -1034,8 +1035,11 @@ MoqxRelay::publish(PublishRequest pub, std::shared_ptr<Publisher::SubscriptionHa
   if (setup.hasError()) {
     return folly::makeUnexpected(setup.error());
   }
+  auto consumer =
+      spliceRoot(forwarder->fullTrackName(), std::move(setup.value().consumer), relayExec());
+  subscribeStandbys(forwarder->fullTrackName());
   return PublishConsumerAndReplyTask{
-      spliceRoot(forwarder->fullTrackName(), std::move(setup.value().consumer), relayExec()),
+      std::move(consumer),
       folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
           folly::Expected<PublishOk, PublishError>(std::move(setup.value().publishOk))
       )
@@ -2058,39 +2062,45 @@ bool MoqxRelay::joinSplice(
   return true;
 }
 
-std::optional<folly::Expected<SubscriptionRegistry::SpliceView, PublishError>>
-MoqxRelay::spliceToJoin(const PublishRequest& pub, const Participant& publisher) {
+std::optional<MoqxRelay::SpliceTarget>
+MoqxRelay::spliceTarget(const FullTrackName& ftn, const ParticipantInfo& joiner) {
   XDCHECK(onRelayExec());
-  // Peers do not join a track yet: a cluster peer's PUBLISH replaces it, and the fabric's is
-  // refused.
-  if (publisher.info->routing.fromPeering) {
+  // Peers do not merge with a track yet, as a joiner or as one of its sources.
+  if (joiner.routing.fromPeering) {
     return std::nullopt;
   }
-  const auto& ftn = pub.fullTrackName;
   auto view = registry_.getSpliceView(ftn);
-  if (!view || !view->isPublish) {
+  if (!view || !view->isReady) {
     return std::nullopt;
   }
-  const auto session = publisher.info->sessionId;
   bool sameSession = false;
   bool fromPeer = false;
   registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
-    sameSession = sameSession || source.participant.info->sessionId == session;
+    sameSession = sameSession || source.participant.info->sessionId == joiner.sessionId;
     fromPeer = fromPeer || source.participant.info->routing.fromPeering;
   });
-  // Nor does a PUBLISH join a peer's track yet: it replaces it.
   if (fromPeer) {
     return std::nullopt;
   }
+  return SpliceTarget{std::move(*view), sameSession};
+}
+
+std::optional<folly::Expected<SubscriptionRegistry::SpliceView, PublishError>>
+MoqxRelay::spliceToJoin(const PublishRequest& pub, const Participant& publisher) {
+  auto target = spliceTarget(pub.fullTrackName, *publisher.info);
+  // TODO: a PUBLISH joins a pulled track once its forwarder can outlive its subscribers.
+  if (!target || !target->view.isPublish) {
+    return std::nullopt;
+  }
   // Draft 22 lets one session publish a track more than once.
-  if (sameSession && getDraftMajorVersion(publisher.info->version) < 22) {
+  if (target->sameSession && getDraftMajorVersion(publisher.info->version) < 22) {
     return folly::makeUnexpected(PublishError{
         pub.requestID,
         PublishErrorCode::DUPLICATE_SUBSCRIPTION,
         "track already published on this session"
     });
   }
-  return std::move(*view);
+  return std::move(target->view);
 }
 
 std::optional<PublishOk> MoqxRelay::joinSpliceAsPublish(
@@ -2182,25 +2192,13 @@ MoqxRelay::joinSpliceOnRelayExec(
 
 void MoqxRelay::subscribeStandbys(const FullTrackName& ftn) {
   XDCHECK(onRelayExec());
-  auto view = registry_.getSpliceView(ftn);
-  if (!view || view->isPublish || !view->isReady) {
-    return;
-  }
   const auto* node = namespaceTree_.findRouteNode(ftn.trackNamespace);
   if (!node) {
     return;
   }
   for (const auto& route : node->routes()) {
-    // Peers do not join a track yet.
-    if (route.fromPeering) {
-      continue;
-    }
-    bool subscribed = false;
-    registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
-      subscribed =
-          subscribed || source.participant.info->sessionId == route.participant.info->sessionId;
-    });
-    if (!subscribed) {
+    auto target = spliceTarget(ftn, *route.participant.info);
+    if (target && !target->sameSession) {
       launchUpdate(
           relayExec(),
           folly::coro::co_invoke(

@@ -174,7 +174,7 @@ TEST_P(MoQRelayTest, FabricAnnouncesLocalPublishAndNamespace) {
     EXPECT_EQ(announcer->tracks[0], kTestTrackName);
   }
 
-  // A second publisher replaces the non-cluster route. The first done must not
+  // A second publisher's route coexists with the first. The first done must not
   // withdraw the namespace while the second publisher remains.
   firstHandle->publishNamespaceDone();
   driveIfMultiThread();

@@ -183,8 +183,17 @@ std::shared_ptr<MockMoQSession>
 MoQRelayTest::createMockSessionOn(std::shared_ptr<moxygen::MoQExecutor> exec, uint64_t version) {
   auto session = std::make_shared<NiceMock<MockMoQSession>>(std::move(exec));
   ON_CALL(*session, getNegotiatedVersion()).WillByDefault(Return(version));
+  // A publisher without the track. The relay subscribes every publisher of a namespace.
+  ON_CALL(*session, subscribe(_, _)).WillByDefault(refuseSubscribe);
   getOrCreateMockState(session);
   return session;
+}
+
+folly::coro::Task<Publisher::SubscribeResult>
+MoQRelayTest::refuseSubscribe(SubscribeRequest req, std::shared_ptr<TrackConsumer>) {
+  co_return folly::makeUnexpected(
+      SubscribeError{req.requestID, SubscribeErrorCode::DOES_NOT_EXIST, "no such track"}
+  );
 }
 
 SubscribeRequest

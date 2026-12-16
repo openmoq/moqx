@@ -546,6 +546,14 @@ private:
       std::shared_ptr<moxygen::TrackConsumerFilter> shell
   );
 
+  // The splice that a local source of ftn joins, and whether joiner's session already feeds it.
+  // Unset when joiner or one of the sources is a peer, or the entry is not ready.
+  struct SpliceTarget {
+    SubscriptionRegistry::SpliceView view;
+    bool sameSession;
+  };
+  std::optional<SpliceTarget>
+  spliceTarget(const moxygen::FullTrackName& ftn, const ParticipantInfo& joiner);
   // The splice a PUBLISH for a live published track joins. Unset when the PUBLISH takes the track
   // over instead.
   std::optional<folly::Expected<SubscriptionRegistry::SpliceView, moxygen::PublishError>>
@@ -617,7 +625,7 @@ private:
       const SubscriptionRegistry::SpliceView& view,
       SubscriptionRegistry::Source source
   );
-  // Subscribes a pulled track at each local route of its namespace that is not a source yet.
+  // Subscribes a track at each local route of its namespace that is not a source yet.
   void subscribeStandbys(const moxygen::FullTrackName& ftn);
   folly::coro::Task<void> subscribeStandby(moxygen::FullTrackName ftn, Participant route);
 

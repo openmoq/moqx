@@ -753,7 +753,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
                 "upstream session cancelled"
             });
           }
-      );
+      )
+      // The standby SUBSCRIBE once the reconnecting PUBLISH starts the track.
+      .WillRepeatedly(refuseSubscribe);
 
   withSessionContext(subscriberSession, [&]() {
     SubscribeRequest sub;
@@ -848,7 +850,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
             ok.groupOrder = GroupOrder::OldestFirst;
             co_return std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
           }
-      );
+      )
+      // The standby SUBSCRIBE once the reconnecting PUBLISH starts the track.
+      .WillRepeatedly(refuseSubscribe);
 
   withSessionContext(subscriberSession, [&]() {
     SubscribeRequest sub;
@@ -1002,7 +1006,9 @@ TEST_P(MoQRelayTest, ReplacedSubscribeOkLeavesCacheLargest) {
             ok.largest = AbsoluteLocation{5, 0};
             co_return std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
           }
-      );
+      )
+      // The standby SUBSCRIBE once the reconnecting PUBLISH starts the track.
+      .WillRepeatedly(refuseSubscribe);
 
   withSessionContext(subscriberSession, [&]() {
     SubscribeRequest sub;

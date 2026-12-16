@@ -111,6 +111,9 @@ protected:
   std::vector<folly::Function<void()>> teardowns_;
 
   std::shared_ptr<MockMoQSession> createMockSession(uint64_t version = kVersionDraft16);
+  // A mock session's default SUBSCRIBE answer.
+  static folly::coro::Task<Publisher::SubscribeResult>
+  refuseSubscribe(SubscribeRequest req, std::shared_ptr<TrackConsumer> consumer);
   // A session whose executor is some other iothread, for tests that split publisher and
   // subscriber across threads.
   std::shared_ptr<MockMoQSession> createMockSessionOn(

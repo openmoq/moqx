@@ -252,7 +252,9 @@ protected:
                 );
               }
           );
-        });
+        })
+        // The standby SUBSCRIBE once the reconnecting PUBLISH starts the track.
+        .WillRepeatedly(refuseSubscribe);
     auto releaseGate = folly::makeGuard([&]() noexcept { gate.post(); });
     // A failed write removes the first subscriber, as when its session goes away.
     auto firstConsumer = createMockConsumer();
