@@ -196,7 +196,9 @@ gcc-11 fails on the stack at `-O3` there; set `CC`, `CXX` and, for `train.sh`,
 
 Those releases link the OpenSSL pinned in
 [`cmake/dependencies.cmake`](/cmake/dependencies.cmake) instead of the system's. To
-do the same, build it first and keep `OPENSSL_ROOT_DIR` set for every step above:
+do the same, build it first and keep `OPENSSL_ROOT_DIR` set for every step above.
+Add `--clean` to the first configure if the stack was already built against another
+OpenSSL, since its build dir caches the library paths:
 
 ```bash
 export OPENSSL_ROOT_DIR="$PWD/.scratch/openssl"
