@@ -103,14 +103,6 @@ public:
   trackStatus(Scope scope, moxygen::TrackStatus trackStatus) override;
   moxygen::SessionId sessionId() const override { return sessionId_; }
 
-  // FabricChannelIo, called on the worker. Each call queues behind the library calls.
-  uint64_t openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) override;
-  void sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) override;
-  void closeChannel(uint64_t handle, bool reset) override;
-  void stopInboundChannel(uint64_t channelId) override;
-  // Counts objects too, so live objects never queue behind more than the budget of FETCH data.
-  bool channelsWritable() override;
-
   // Peer events with names already checked against the peering limits. Run on the
   // worker. encoding is the publisher draft: 16, 18, or 22.
   void
@@ -164,6 +156,14 @@ public:
   void OnPeerChannelClosed(std::uint64_t nodeId, std::uint64_t channelId, bool reset) override;
 
 private:
+  // FabricChannelIo, called on the worker. Each call queues behind the library calls.
+  uint64_t openChannel(uint64_t node, moq::fabric::DataType type, uint8_t priority) override;
+  void sendChannel(uint64_t handle, std::shared_ptr<const std::vector<uint8_t>> bytes) override;
+  void closeChannel(uint64_t handle, bool reset) override;
+  void stopInboundChannel(uint64_t channelId) override;
+  // Counts objects too, so live objects never queue behind more than the budget of FETCH data.
+  bool channelsWritable() override;
+
   using Call = folly::Function<void(moq::fabric::PeerManager&)>;
   // Every library call runs on callExec_, in order. Subscribe writes moq-fabric's
   // sequence file, so it and everything queued behind it stay off relay threads.

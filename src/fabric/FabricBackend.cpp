@@ -1319,8 +1319,18 @@ FabricCore::originSession(Scope scope, moxygen::FullTrackName ftn, moxygen::Requ
   if (!nodes || nodes->empty()) {
     co_return refuse(moxygen::RequestErrorCode::DOES_NOT_EXIST, "no moq-fabric node publishes it");
   }
+  // The scope can detach or the core disarm during a wait. Their close has run, so a session
+  // opened after it would never be closed.
+  auto serves = [&] {
+    return armed_ && std::ranges::any_of(participants_, [&](const auto& participant) {
+             return participant->scope() == scope;
+           });
+  };
   // A request that reached a node is not sent again: a FETCH's objects may already be on the way.
   for (const auto node : *nodes) {
+    if (!serves()) {
+      co_return refuse(moxygen::RequestErrorCode::INTERNAL_ERROR, "moq-fabric stopped serving it");
+    }
     auto session = co_await folly::coro::co_awaitTry(channels->clientSession(node, scope.value));
     if (session.hasException()) {
       XLOG(DBG1) << "moq-fabric has no session to node " << node << ": "
@@ -1368,11 +1378,7 @@ uint64_t FabricCore::openChannel(uint64_t node, moq::fabric::DataType type, uint
   });
   if (!queued) {
     // The caller records the handle when this returns, so it learns of the failure later.
-    onWorker(controlExecutor(), [node, handle](FabricCore& core) {
-      if (core.channels_) {
-        core.channels_->onOutboundClosed(node, handle);
-      }
-    });
+    outboundGone(node, handle);
   }
   return handle;
 }
