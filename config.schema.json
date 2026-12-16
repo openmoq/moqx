@@ -2448,6 +2448,17 @@
                         }
                     ]
                 },
+                "max_publishers_per_track": {
+                    "description": "Most PUBLISHes merged into one track; past it, a new PUBLISH removes the one that has been idle longest (default 2, minimum 1)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "scope_id": {
                     "description": "The service's moq-fabric scope; no two services may use the same one. A service without one does not peer over fabric",
                     "anyOf": [

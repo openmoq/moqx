@@ -544,6 +544,7 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
       s.endObject();
     }
     s.endArray();
+    s.uintField("max_publishers_per_track", svc.maxPublishersPerTrack);
     if (svc.scopeId) {
       s.uintField("scope_id", *svc.scopeId);
     } else {

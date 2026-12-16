@@ -264,7 +264,11 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
           : nullptr;
   auto* evb = relayThread ? relayThread->getEventBase() : nullptr;
   auto relay = std::make_shared<MoqxRelay>(
-      MoqxRelay::Config{.cache = svc.cache, .activeTracks = svc.activeTracks},
+      MoqxRelay::Config{
+          .cache = svc.cache,
+          .activeTracks = svc.activeTracks,
+          .maxPublishersPerTrack = svc.maxPublishersPerTrack
+      },
       relayID_,
       evb ? std::make_shared<moxygen::MoQFollyExecutorImpl>(evb) : nullptr,
       useLocalForwarders_ && evb != nullptr,

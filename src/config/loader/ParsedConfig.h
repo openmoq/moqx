@@ -747,6 +747,11 @@ struct ParsedServiceConfig {
       std::optional<std::vector<ActiveTrack>>>
       active_tracks;
   rfl::Description<
+      "Most PUBLISHes merged into one track; past it, a new PUBLISH removes the one that has "
+      "been idle longest (default 2, minimum 1)",
+      std::optional<uint32_t>>
+      max_publishers_per_track;
+  rfl::Description<
       "The service's moq-fabric scope; no two services may use the same one. A service "
       "without one does not peer over fabric",
       std::optional<uint64_t>>

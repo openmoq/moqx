@@ -65,7 +65,7 @@ static_assert(
     "MvfstConfig::L4S changed — update serializeMvfst()"
 );
 static_assert(
-    rfl::num_fields<ServiceConfig> == 10,
+    rfl::num_fields<ServiceConfig> == 11,
     "ServiceConfig changed — update serializeConfig()"
 );
 static_assert(
@@ -360,6 +360,15 @@ TEST(ConfigSerializerTest, SerializesActiveTracks) {
   EXPECT_EQ(sink.scalars["services.default.active_tracks.*.namespace_segments.[]"], "contrib");
   EXPECT_EQ(sink.scalars["services.default.active_tracks.*.namespace_match_mode"], "prefix");
   EXPECT_EQ(sink.scalars["services.default.active_tracks.*.track_name"], "null");
+}
+
+TEST(ConfigSerializerTest, SerializesMaxPublishersPerTrack) {
+  Config cfg = makeFullConfig();
+  cfg.services.at("default").maxPublishersPerTrack = 3;
+
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+  EXPECT_EQ(sink.scalars["services.default.max_publishers_per_track"], "3");
 }
 
 TEST(ConfigSerializerTest, SerializesUpstreamsList) {

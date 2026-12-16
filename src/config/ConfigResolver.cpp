@@ -952,6 +952,10 @@ void validateService(
     );
   }
 
+  if (svc.max_publishers_per_track.value() == 0u) {
+    errors.push_back("Service '" + name + "': max_publishers_per_track must be >= 1");
+  }
+
   // Validate per-service upstream if present.
   if (svc.upstream.value().has_value()) {
     validateUpstream(*svc.upstream.value(), errors);
@@ -1704,6 +1708,7 @@ ServiceConfig resolveService(
       .maxSubscriptionBufferKb = maxSubscriptionBufferKb,
       .accessLog = std::move(accessLog),
       .activeTracks = resolveActiveTracks(svc),
+      .maxPublishersPerTrack = svc.max_publishers_per_track.value().value_or(2),
       .scopeId = svc.scope_id.value(),
   };
 }

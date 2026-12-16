@@ -57,6 +57,7 @@ services:                  # required; at least one
     upstream: { ... }
     access_log: { ... }
     active_tracks: [ ... ] # optional
+    max_publishers_per_track: 2 # optional
     scope_id: 1            # optional; with fabric, the service peers in this scope
 
 admin:                     # optional; omit to disable the admin server
@@ -352,6 +353,16 @@ services:
   subscriber takes are dropped.
 - Any authorized subscriber can start a pulled active track, so list only the
   namespaces that need a standby.
+
+### Publishers per Track
+
+Clients that PUBLISH the same track feed it together: subscribers get each
+object once, from whichever publisher sends it first, and the track continues
+while any publisher remains. The publishers must send the same objects under
+the same IDs. `max_publishers_per_track` (default 2, minimum 1) limits how many
+the relay merges; past it, a new PUBLISH removes the publisher that has been
+idle longest. A PUBLISH from a cluster peer or over fabric still replaces the
+track.
 
 ### Scope ID
 

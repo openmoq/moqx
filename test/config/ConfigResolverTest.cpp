@@ -3019,6 +3019,25 @@ TEST(ResolveConfig, ScopeIdIsOptionalWithoutFabric) {
   EXPECT_FALSE(result.value().config.services.at("default").scopeId);
 }
 
+TEST(ResolveConfig, MaxPublishersPerTrackDefaultsToTwo) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.services.at("default").maxPublishersPerTrack, 2u);
+}
+
+TEST(ResolveConfig, MaxPublishersPerTrackIsAtLeastOne) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().at("default").max_publishers_per_track = uint32_t{1};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.services.at("default").maxPublishersPerTrack, 1u);
+
+  cfg.services.value().at("default").max_publishers_per_track = uint32_t{0};
+  result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("max_publishers_per_track must be >= 1"));
+}
+
 TEST(ResolveConfig, FabricRejectsEncryptedKey) {
   FabricTlsFiles files("key-encrypted.pem");
   auto result = resolveConfig(makeFabricConfig(files));
