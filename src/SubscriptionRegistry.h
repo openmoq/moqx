@@ -81,41 +81,41 @@ public:
   };
   using Sources = folly::small_vector<Source, 1>;
 
-  // === Subscribe path ===
+  // What a new entry starts with: where its forwarder lives, and who feeds it. The source is
+  // recorded at once, and PendingEntry::complete() fills in its handle.
+  struct FirstSource {
+    ForwarderRef forwarder;
+    Participant participant;
+  };
 
-  // Represents the window between emplacing a new subscription entry and the
-  // upstream subscribe completing. complete() closes it on success; the destructor
-  // closes it on failure (sets exception on promise, erases entry).
-  // Does NOT undo addSubscriber() — only cleans up the registry entry.
-  class UpstreamSubscribePending {
+  // The window between creating an entry and its first source going live: a first SUBSCRIBE
+  // waiting for SUBSCRIBE_OK, or a first PUBLISH installing its forwarder. complete() closes it
+  // on success. The destructor closes it on failure: it fails the promise and erases the entry.
+  // It does not undo addSubscriber().
+  class PendingEntry {
   public:
-    UpstreamSubscribePending(
-        SubscriptionRegistry* registry,
-        moxygen::FullTrackName ftn,
-        EntryEpoch epoch
-    )
+    PendingEntry(SubscriptionRegistry* registry, moxygen::FullTrackName ftn, EntryEpoch epoch)
         : registry_(registry), ftn_(std::move(ftn)), epoch_(epoch) {}
 
-    UpstreamSubscribePending(UpstreamSubscribePending&& o) noexcept
+    PendingEntry(PendingEntry&& o) noexcept
         : registry_(o.registry_), ftn_(std::move(o.ftn_)), epoch_(o.epoch_), active_(o.active_) {
       o.active_ = false;
     }
 
-    UpstreamSubscribePending& operator=(UpstreamSubscribePending&&) = delete;
-    UpstreamSubscribePending(const UpstreamSubscribePending&) = delete;
-    UpstreamSubscribePending& operator=(const UpstreamSubscribePending&) = delete;
+    PendingEntry& operator=(PendingEntry&&) = delete;
+    PendingEntry(const PendingEntry&) = delete;
+    PendingEntry& operator=(const PendingEntry&) = delete;
 
     // Re-finds by ftn and checks the epoch, so a reconnecting publisher that
     // replaced the entry during the caller's co_await suspension is not mistaken
-    // for it. Adds the upstream as the entry's source; fulfills
-    // promise. Returns false if entry is gone or replaced.
+    // for it. Gives the first source its handle and fulfills the promise. Returns false if the
+    // entry is gone or replaced.
     bool complete(
         ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
-        moxygen::RequestID requestID,
-        Participant upstream
+        moxygen::RequestID requestID
     );
 
-    ~UpstreamSubscribePending();
+    ~PendingEntry();
 
   private:
     SubscriptionRegistry* registry_;
@@ -124,31 +124,33 @@ public:
     bool active_{true};
   };
 
+  // === Subscribe path ===
+
   struct FirstSubscriber {
     // The only strong handle the caller gets; the entry itself holds a ForwarderRef.
     std::shared_ptr<moxygen::MoQForwarder> forwarder;
     std::shared_ptr<moxygen::TrackConsumer> consumer;
-    UpstreamSubscribePending pending;
+    PendingEntry pending;
   };
 
   struct SubsequentSubscriber {
     ForwarderRef forwarder;
   };
 
-  // refMaker found no publisher to build a ref against; the map is untouched.
+  // firstSource found no publisher to build a ref against; the map is untouched.
   struct NoPublisher {};
 
   // Synchronous. First path: creates entry, calls chainBuilder, returns
   // FirstSubscriber immediately. Subsequent path: returns a Task that
   // co_awaits the promise then re-finds (throws on first-subscriber failure).
-  // refMaker runs only on the first path and owns the decision to proceed.
+  // firstSource runs only on the first path and owns the decision to proceed.
   std::variant<FirstSubscriber, folly::coro::Task<SubsequentSubscriber>, NoPublisher>
   getOrCreateFromSubscribe(
       const moxygen::FullTrackName& ftn,
       std::shared_ptr<moxygen::MoQForwarder::Callback> callback,
       folly::FunctionRef<FilterChainResult(std::shared_ptr<moxygen::MoQForwarder>)> chainBuilder,
-      folly::FunctionRef<std::optional<ForwarderRef>(const std::shared_ptr<moxygen::MoQForwarder>&)>
-          refMaker,
+      folly::FunctionRef<std::optional<FirstSource>(const std::shared_ptr<moxygen::MoQForwarder>&)>
+          firstSource,
       std::optional<moxygen::AbsoluteLocation> largest = std::nullopt,
       bool active = false
   );
@@ -166,17 +168,16 @@ public:
   struct PublishEntry {
     std::shared_ptr<moxygen::TrackConsumer> consumer;
     std::optional<Evicted> evicted;
+    // complete() adds the PUBLISH as the entry's first source.
+    PendingEntry pending;
   };
 
-  // Creates entry, pre-fulfills promise, wires activity tracking. `forwarder` is what the entry
-  // stores (remote in LF mode; owned otherwise). Evicts any prior entry before emplacing — caller
-  // must call publishDone/unsubscribe on evicted data.
+  // Creates a pending entry and wires activity tracking. The first source's forwarder is what the
+  // entry stores (remote in LF mode; owned otherwise). Evicts any prior entry before emplacing —
+  // caller must call publishDone/unsubscribe on evicted data.
   PublishEntry createFromPublish(
       const moxygen::FullTrackName& ftn,
-      ForwarderRef forwarder,
-      Participant publisher,
-      moxygen::RequestID requestID,
-      std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
+      FirstSource first,
       folly::FunctionRef<FilterChainResult()> chainBuilder,
       bool active = false
   );
@@ -197,7 +198,6 @@ public:
     SpliceRef splice;
     EntryEpoch epoch;
     bool isPublish;
-    bool isReady;
     // The last forward state sent to the sources.
     bool forwarding;
   };
@@ -259,7 +259,7 @@ public:
   template <typename Fn> void launchOnHandle(const moxygen::FullTrackName& ftn, Fn fn) const {
     forEachSource(ftn, [&](const Source& source) { source.handle.launch(fn); });
   }
-  // Unset while the first subscribe is still in flight.
+  // The first source's session, also while the entry is pending.
   std::optional<moxygen::SessionId> upstreamSessionId(const moxygen::FullTrackName& ftn) const;
 
   // For fetch()
@@ -310,8 +310,8 @@ public:
     // The entry had no source left, so it was erased.
     bool erased;
   };
-  // Removes each source that matches. Callers act on the result after the walk, since ending a
-  // track can call back into the registry.
+  // Removes each source that matches, skipping pending entries. Callers act on the result after
+  // the walk, since ending a track can call back into the registry.
   std::vector<RemovedSource>
   removeSourcesIf(folly::FunctionRef<bool(const EntryView&, const Source&)> matches);
 
@@ -347,16 +347,15 @@ private:
 
   static EntryView viewOf(const moxygen::FullTrackName& ftn, const RelaySubscription& rsub);
 
-  // Called by UpstreamSubscribePending::complete().
+  // Called by PendingEntry::complete().
   bool completeSubscription(
       const moxygen::FullTrackName& ftn,
       EntryEpoch epoch,
       ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
-      moxygen::RequestID requestID,
-      Participant upstream
+      moxygen::RequestID requestID
   );
 
-  // Called by UpstreamSubscribePending destructor on failure.
+  // Called by PendingEntry destructor on failure.
   void failAndRemove(const moxygen::FullTrackName& ftn, EntryEpoch epoch);
 
   // Standalone coroutine for the subsequent-subscriber path. Parameters are

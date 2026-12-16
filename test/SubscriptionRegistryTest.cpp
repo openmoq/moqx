@@ -29,15 +29,6 @@ SubscriptionRegistry::FilterChainResult subscribeChain(std::shared_ptr<MoQForwar
   return {std::static_pointer_cast<TrackConsumer>(f), nullptr};
 }
 
-// The relay exec owns the forwarder in every non-LF mode; these tests model that.
-std::optional<ForwarderRef> ownedRef(const std::shared_ptr<MoQForwarder>& f) {
-  return ForwarderRef::owned(f);
-}
-
-std::optional<ForwarderRef> noRef(const std::shared_ptr<MoQForwarder>&) {
-  return std::nullopt;
-}
-
 // The upstream's facts. A release runs on the handle's own executor, not on this one.
 std::shared_ptr<const ParticipantInfo> upstreamInfo() {
   return std::make_shared<const ParticipantInfo>(
@@ -49,11 +40,37 @@ Participant upstreamParticipant(std::shared_ptr<const ParticipantInfo> info = up
   return Participant(std::move(info), nullptr, nullptr);
 }
 
+// The relay exec owns the forwarder in every non-LF mode; these tests model that.
+std::optional<SubscriptionRegistry::FirstSource> ownedRef(const std::shared_ptr<MoQForwarder>& f) {
+  return SubscriptionRegistry::FirstSource{ForwarderRef::owned(f), upstreamParticipant()};
+}
+
+std::optional<SubscriptionRegistry::FirstSource> noRef(const std::shared_ptr<MoQForwarder>&) {
+  return std::nullopt;
+}
+
+// A PUBLISH's entry, completed as the relay does once the publisher's forwarder is installed.
+SubscriptionRegistry::PublishEntry publishEntry(
+    SubscriptionRegistry& registry,
+    ForwarderRef forwarder,
+    Participant publisher,
+    RequestID requestID,
+    folly::FunctionRef<SubscriptionRegistry::FilterChainResult()> chain
+) {
+  auto entry =
+      registry.createFromPublish(kFtn, {std::move(forwarder), std::move(publisher)}, chain);
+  EXPECT_TRUE(entry.pending.complete({}, requestID));
+  return entry;
+}
+
 // LF mode: the entry holds only a weak ref, and the publisher exec's registry is what
 // keeps the forwarder alive. Nothing here plays that part, so the forwarder can die
 // while the entry is still present.
-std::optional<ForwarderRef> remoteRef(const std::shared_ptr<MoQForwarder>& f) {
-  return ForwarderRef::remote(f, folly::getKeepAliveToken(&folly::InlineExecutor::instance()));
+std::optional<SubscriptionRegistry::FirstSource> remoteRef(const std::shared_ptr<MoQForwarder>& f) {
+  return SubscriptionRegistry::FirstSource{
+      ForwarderRef::remote(f, folly::getKeepAliveToken(&folly::InlineExecutor::instance())),
+      upstreamParticipant()
+  };
 }
 
 // Chain for publish-path tests: createFromPublish dereferences topNFilter.
@@ -75,7 +92,7 @@ TEST(SubscriptionRegistryTest, AwaitSubsequentSucceeds) {
       registry.getOrCreateFromSubscribe(kFtn, nullptr, subscribeChain, ownedRef)
   );
 
-  EXPECT_TRUE(first.pending.complete({}, RequestID(0), upstreamParticipant()));
+  EXPECT_TRUE(first.pending.complete({}, RequestID(0)));
 
   folly::EventBase evb;
   auto sub = folly::coro::blockingWait(std::move(task), &evb);
@@ -90,7 +107,7 @@ TEST(SubscriptionRegistryTest, DeclinedRefMakerCreatesNothing) {
   EXPECT_FALSE(registry.exists(kFtn));
 }
 
-// === UpstreamSubscribePending ===
+// === PendingEntry ===
 
 TEST(SubscriptionRegistryTest, PendingDestructorRemovesEntry) {
   SubscriptionRegistry registry;
@@ -128,7 +145,7 @@ TEST(SubscriptionRegistryTest, PendingCompleteReturnsFalseWhenEntryGone) {
 
   registry.remove(kFtn); // simulate publisher replacing the entry mid-subscribe
 
-  EXPECT_FALSE(first.pending.complete({}, RequestID(0), upstreamParticipant()));
+  EXPECT_FALSE(first.pending.complete({}, RequestID(0)));
 }
 
 // Regression: awaitSubsequent must re-find after suspension; erased entry throws.
@@ -154,7 +171,7 @@ TEST(SubscriptionRegistryTest, AwaitSubsequentHandlesErasedEntry) {
       std::move(std::get<folly::coro::Task<SubscriptionRegistry::SubsequentSubscriber>>(token2));
 
   // Upstream subscribe succeeds — fulfills the promise.
-  EXPECT_TRUE(first.pending.complete({}, RequestID(0), upstreamParticipant()));
+  EXPECT_TRUE(first.pending.complete({}, RequestID(0)));
 
   // Entry is erased before the subsequent coroutine resumes.
   registry.remove(kFtn);
@@ -171,15 +188,14 @@ TEST(SubscriptionRegistryTest, CreateFromPublishEvictsSubscribeEntry) {
       registry.getOrCreateFromSubscribe(kFtn, nullptr, subscribeChain, ownedRef)
   );
   auto originalForwarder = first.forwarder;
-  first.pending.complete({}, RequestID(0), upstreamParticipant());
+  first.pending.complete({}, RequestID(0));
 
   auto newForwarder = std::make_shared<MoQForwarder>(kFtn, std::nullopt);
-  auto entry = registry.createFromPublish(
-      kFtn,
+  auto entry = publishEntry(
+      registry,
       ForwarderRef::owned(newForwarder),
       upstreamParticipant(),
       RequestID(1),
-      nullptr,
       publishChain
   );
 
@@ -202,14 +218,13 @@ TEST(SubscriptionRegistryTest, EvictedHandleReleasesOnItsExecutor) {
   folly::ManualExecutor upstreamExec;
   auto handle = std::make_shared<Handle>();
   std::weak_ptr<Handle> released = handle;
-  first.pending.complete({std::move(handle), &upstreamExec}, RequestID(0), upstreamParticipant());
+  first.pending.complete({std::move(handle), &upstreamExec}, RequestID(0));
 
-  auto entry = registry.createFromPublish(
-      kFtn,
+  auto entry = publishEntry(
+      registry,
       ForwarderRef::owned(std::make_shared<MoQForwarder>(kFtn, std::nullopt)),
       upstreamParticipant(),
       RequestID(1),
-      nullptr,
       publishChain
   );
   ASSERT_TRUE(entry.evicted.has_value());
@@ -255,12 +270,11 @@ TEST(SubscriptionRegistryTest, PendingDestructorRemovesEntryAfterRemoteForwarder
 TEST(SubscriptionRegistryTest, OnPublisherTerminatedErasesEmptyEntry) {
   SubscriptionRegistry registry;
   auto forwarder = std::make_shared<MoQForwarder>(kFtn, std::nullopt);
-  registry.createFromPublish(
-      kFtn,
+  publishEntry(
+      registry,
       ForwarderRef::owned(forwarder),
       upstreamParticipant(),
       RequestID(0),
-      nullptr,
       publishChain
   );
 
@@ -275,12 +289,11 @@ TEST(SubscriptionRegistryTest, OnPublisherTerminatedErasesEmptyEntry) {
 TEST(SubscriptionRegistryTest, RemoveSourcesIfErasesAnEntryLeftWithoutSources) {
   SubscriptionRegistry registry;
   auto upstream = upstreamInfo();
-  registry.createFromPublish(
-      kFtn,
+  publishEntry(
+      registry,
       ForwarderRef::owned(std::make_shared<MoQForwarder>(kFtn, std::nullopt)),
       upstreamParticipant(upstream),
       RequestID(3),
-      nullptr,
       publishChain
   );
   const FullTrackName pendingFtn{kTestNs, "pending"};
@@ -302,12 +315,11 @@ TEST(SubscriptionRegistryTest, RemoveSourcesIfErasesAnEntryLeftWithoutSources) {
 
 TEST(SubscriptionRegistryTest, RemoveSourcesIfKeepsUnmatchedEntries) {
   SubscriptionRegistry registry;
-  registry.createFromPublish(
-      kFtn,
+  publishEntry(
+      registry,
       ForwarderRef::owned(std::make_shared<MoQForwarder>(kFtn, std::nullopt)),
       upstreamParticipant(),
       RequestID(0),
-      nullptr,
       publishChain
   );
   EXPECT_TRUE(registry.removeSourcesIf([](const auto&, const auto&) { return false; }).empty());
@@ -324,12 +336,11 @@ TEST(SubscriptionRegistryTest, ErasedEntryIsNotActivityTarget) {
   ext.insertMutableExtension(Extension{kProp, 1});
 
   auto publishWithFilter = [](SubscriptionRegistry& registry, std::shared_ptr<TopNFilter>& out) {
-    registry.createFromPublish(
-        kFtn,
+    publishEntry(
+        registry,
         ForwarderRef::owned(std::make_shared<MoQForwarder>(kFtn, std::nullopt)),
         upstreamParticipant(),
         RequestID(0),
-        nullptr,
         [&out] {
           out = std::make_shared<TopNFilter>(kFtn, nullptr);
           out->registerObserver(kProp, PropertyObserver{});

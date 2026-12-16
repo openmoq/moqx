@@ -22,19 +22,17 @@ bool hasHandle(const SubscriptionRegistry::Sources& sources) {
 }
 } // namespace
 
-// === UpstreamSubscribePending ===
+// === PendingEntry ===
 
-bool SubscriptionRegistry::UpstreamSubscribePending::complete(
+bool SubscriptionRegistry::PendingEntry::complete(
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
-    moxygen::RequestID requestID,
-    Participant upstream
+    moxygen::RequestID requestID
 ) {
   active_ = false;
-  return registry_
-      ->completeSubscription(ftn_, epoch_, std::move(handle), requestID, std::move(upstream));
+  return registry_->completeSubscription(ftn_, epoch_, std::move(handle), requestID);
 }
 
-SubscriptionRegistry::UpstreamSubscribePending::~UpstreamSubscribePending() {
+SubscriptionRegistry::PendingEntry::~PendingEntry() {
   if (active_) {
     registry_->failAndRemove(ftn_, epoch_);
   }
@@ -50,16 +48,16 @@ SubscriptionRegistry::getOrCreateFromSubscribe(
     const moxygen::FullTrackName& ftn,
     std::shared_ptr<moxygen::MoQForwarder::Callback> callback,
     folly::FunctionRef<FilterChainResult(std::shared_ptr<moxygen::MoQForwarder>)> chainBuilder,
-    folly::FunctionRef<std::optional<ForwarderRef>(const std::shared_ptr<moxygen::MoQForwarder>&)>
-        refMaker,
+    folly::FunctionRef<std::optional<FirstSource>(const std::shared_ptr<moxygen::MoQForwarder>&)>
+        firstSource,
     std::optional<moxygen::AbsoluteLocation> largest,
     bool active
 ) {
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end()) {
     auto forwarder = std::make_shared<moxygen::MoQForwarder>(ftn, largest);
-    auto ref = refMaker(forwarder);
-    if (!ref) {
+    auto first = firstSource(forwarder);
+    if (!first) {
       return NoPublisher{};
     }
     const EntryEpoch epoch = nextEpoch();
@@ -68,17 +66,14 @@ SubscriptionRegistry::getOrCreateFromSubscribe(
     auto [emplaceIt, inserted] = subscriptions_.emplace(
         std::piecewise_construct,
         std::forward_as_tuple(ftn),
-        std::forward_as_tuple(*std::move(ref), epoch)
+        std::forward_as_tuple(std::move(first->forwarder), epoch)
     );
+    emplaceIt->second.sources.push_back(Source{std::move(first->participant)});
     emplaceIt->second.topNFilter = topNFilter;
     emplaceIt->second.chainHead = chainHead;
     emplaceIt->second.ingest = ingest;
     emplaceIt->second.active = active;
-    return FirstSubscriber{
-        forwarder,
-        std::move(consumer),
-        UpstreamSubscribePending{this, ftn, epoch}
-    };
+    return FirstSubscriber{forwarder, std::move(consumer), PendingEntry{this, ftn, epoch}};
   }
 
   // Subsequent subscriber: await in a proper coroutine function (not a lambda)
@@ -105,15 +100,22 @@ bool SubscriptionRegistry::completeSubscription(
     const moxygen::FullTrackName& ftn,
     EntryEpoch epoch,
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
-    moxygen::RequestID requestID,
-    Participant upstream
+    moxygen::RequestID requestID
 ) {
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end() || it->second.epoch != epoch) {
     return false;
   }
   auto& rsub = it->second;
-  rsub.sources.push_back(Source{std::move(upstream), requestID, std::move(handle)});
+  // A source that joined while the entry was pending can have evicted the first.
+  auto first = std::find_if(rsub.sources.begin(), rsub.sources.end(), [](const Source& source) {
+    return source.input == 0;
+  });
+  if (first == rsub.sources.end()) {
+    return false;
+  }
+  first->requestID = requestID;
+  first->handle = std::move(handle);
   rsub.promise.setValue(folly::unit);
   return true;
 }
@@ -128,10 +130,7 @@ void SubscriptionRegistry::failAndRemove(const moxygen::FullTrackName& ftn, Entr
 
 SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
     const moxygen::FullTrackName& ftn,
-    ForwarderRef forwarder,
-    Participant publisher,
-    moxygen::RequestID requestID,
-    std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
+    FirstSource first,
     folly::FunctionRef<FilterChainResult()> chainBuilder,
     bool active
 ) {
@@ -149,16 +148,14 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
     subscriptions_.erase(it);
   }
 
-  auto* publisherExec = publisher.info->executor;
+  const EntryEpoch epoch = nextEpoch();
   auto [emplaceIt, inserted] = subscriptions_.emplace(
       std::piecewise_construct,
       std::forward_as_tuple(ftn),
-      std::forward_as_tuple(std::move(forwarder), nextEpoch())
+      std::forward_as_tuple(std::move(first.forwarder), epoch)
   );
   auto& rsub = emplaceIt->second;
-  rsub.promise.setValue(folly::unit);
-  rsub.sources.push_back(Source{std::move(publisher), requestID, {std::move(handle), publisherExec}}
-  );
+  rsub.sources.push_back(Source{std::move(first.participant)});
   rsub.isPublish = true;
   rsub.active = active;
 
@@ -168,7 +165,7 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
   rsub.ingest = ingest;
   topNFilter->setActivityTarget(&rsub.lastObjectTime);
 
-  return PublishEntry{std::move(consumer), std::move(evicted)};
+  return PublishEntry{std::move(consumer), std::move(evicted), PendingEntry{this, ftn, epoch}};
 }
 
 bool SubscriptionRegistry::holdsHandles() const {
@@ -255,13 +252,7 @@ SubscriptionRegistry::getSpliceView(const moxygen::FullTrackName& ftn) const {
     return std::nullopt;
   }
   const auto& rsub = it->second;
-  return SpliceView{
-      rsub.splice,
-      rsub.epoch,
-      rsub.isPublish,
-      rsub.promise.isFulfilled(),
-      rsub.forwarding
-  };
+  return SpliceView{rsub.splice, rsub.epoch, rsub.isPublish, rsub.forwarding};
 }
 
 void SubscriptionRegistry::setSplice(const moxygen::FullTrackName& ftn, SpliceRef splice) {
@@ -374,6 +365,10 @@ std::vector<SubscriptionRegistry::RemovedSource> SubscriptionRegistry::removeSou
   std::vector<RemovedSource> removed;
   for (auto it = subscriptions_.begin(); it != subscriptions_.end();) {
     auto& rsub = it->second;
+    if (!rsub.promise.isFulfilled()) {
+      ++it;
+      continue;
+    }
     folly::small_vector<size_t, 1> hits;
     const auto view = viewOf(it->first, rsub);
     for (size_t i = 0; i < rsub.sources.size(); ++i) {

@@ -527,14 +527,22 @@ private:
 
   static bool emptyNamespaceAllowed(const ParticipantInfo& participant);
 
-  folly::coro::Task<folly::Expected<moxygen::PublishOk, moxygen::PublishError>>
-  registerPublishOnRelayExec(
+  // A LocalForwarder PUBLISH's outcome on the relay, for its executor to finish.
+  struct LocalPublish {
+    folly::Expected<moxygen::PublishOk, moxygen::PublishError> result{
+        folly::makeUnexpected(moxygen::PublishError{})
+    };
+    // The splice input the publisher writes to.
+    std::shared_ptr<moxygen::TrackConsumer> consumer;
+    // A forwarder this one displaced from its executor's registry.
+    LocalForwarderRegistry::ParkTicket displaced;
+  };
+  // Joins a live track, or starts one: creates the pending entry and installs its forwarder on
+  // the publisher's executor.
+  folly::coro::Task<LocalPublish> publishOnRelayExec(
       moxygen::PublishRequest pub,
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
-      Participant publisher,
-      ForwarderRef publisherRef,
-      std::shared_ptr<CrossExecFilter> relayChainFilter,
-      SubscriptionRegistry::SpliceRef splice
+      Participant publisher
   );
 
   // LocalForwarder mode's PUBLISH_OK, on the publisher's executor: joins a live track's splice
@@ -547,7 +555,7 @@ private:
   );
 
   // The splice that a local source of ftn joins, and whether joiner's session already feeds it.
-  // Unset when joiner or one of the sources is a peer, or the entry is not ready.
+  // Unset when joiner or one of the sources is a peer. A pending entry takes joiners too.
   struct SpliceTarget {
     SubscriptionRegistry::SpliceView view;
     bool sameSession;
@@ -708,7 +716,7 @@ private:
       Participant upstream;
       moxygen::SubscribeRequest upstreamSubReq;
       std::shared_ptr<moxygen::TrackConsumer> upstreamConsumer;
-      SubscriptionRegistry::UpstreamSubscribePending pending;
+      SubscriptionRegistry::PendingEntry pending;
       moxygen::RequestID clientRequestID;
       bool active{false}; // the track matches activeTracks_
     };
@@ -758,8 +766,7 @@ private:
   std::optional<moxygen::SubscribeError> completeUpstreamSubscription(
       const moxygen::FullTrackName& ftn,
       UpstreamOk& upstreamOk,
-      SubscriptionRegistry::UpstreamSubscribePending& pending,
-      Participant upstream,
+      SubscriptionRegistry::PendingEntry& pending,
       moxygen::RequestID clientRequestID
   );
 
@@ -829,24 +836,33 @@ private:
   folly::coro::Task<std::optional<moxygen::TrackStatusOk>>
   readPublisherForwarderStatus(moxygen::TrackStatus req);
 
-  // Synchronous result of publishWithParticipant: the consumer the publisher writes
-  // to and the PublishOk to return to the publisher.  Returned synchronously so
-  // the reply coro (coPublish) can co_return the PublishOk immediately after
-  // setup without waiting for any downstream peer handshake.
-  struct PublishSetup {
-    std::shared_ptr<moxygen::TrackConsumer> consumer; // Null in LF mode
-    moxygen::PublishOk publishOk;
+  // A PUBLISH that starts its track, between beginPublication() and completePublication().
+  struct Publication {
+    // The splice input the publisher writes to.
+    std::shared_ptr<moxygen::TrackConsumer> consumer;
+    SubscriptionRegistry::PendingEntry pending;
+    bool active;
   };
-  using PublishSetupResult = folly::Expected<PublishSetup, moxygen::PublishError>;
-
-  // Contains all the inline publish() logic, taking the publisher explicitly so it
-  // can be called from either the I/O thread (relayExec_==nullptr) or relayExec_.
-  PublishSetupResult publishWithParticipant(
-      moxygen::PublishRequest pub,
-      std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
+  // Creates the track's pending entry, replacing any other, and its splice on rootExec.
+  folly::Expected<Publication, moxygen::PublishError> beginPublication(
+      const moxygen::PublishRequest& pub,
       const Participant& publisher,
-      ForwarderRef publisherRef
+      std::shared_ptr<moxygen::MoQForwarder> forwarder,
+      const ForwarderRef& publisherRef,
+      folly::Executor* rootExec
   );
+  // Once the forwarder is installed: records the PUBLISH as the first source, then registers the
+  // track with the namespace tree and rankings and offers it to namespace subscribers. Fails if
+  // another publication replaced the entry meanwhile.
+  folly::Expected<moxygen::PublishOk, moxygen::PublishError> completePublication(
+      const moxygen::PublishRequest& pub,
+      std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
+      const Participant& publisher,
+      const ForwarderRef& publisherRef,
+      Publication& publication
+  );
+  // A completed entry's first forward state. Sources that joined while it was pending learn it.
+  void completeForwarding(const moxygen::FullTrackName& ftn, bool forward);
 
   // True when this session must leave the track alone: a subscribe to it is still
   // in flight, or this session already holds it. Consulted only for the fabric

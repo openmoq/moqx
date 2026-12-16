@@ -7,6 +7,7 @@
 // A second PUBLISH for a live track joins its TrackSplice instead of replacing the first.
 
 #include "MoqxRelayTestFixture.h"
+#include <folly/synchronization/Baton.h>
 
 namespace openmoq::moqx::test {
 
@@ -405,6 +406,69 @@ TEST_P(MultiPublishTest, RefusedStandbyLeavesTheTrack) {
   removeSession(p1);
   removeSession(p2);
   driveIfMultiThread();
+}
+
+// LocalForwarder: a PUBLISH that arrives while the first one is still installing its forwarder
+// joins the pending track. It does not replace it.
+TEST_P(MultiPublishTest, PublishDuringTheFirstOnesSetupJoins) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LocalForwarder installs the first forwarder on another thread";
+  }
+  auto& firstAux = makeAuxExec("first-publisher");
+  auto& secondAux = makeAuxExec("second-publisher");
+  auto p1 = createMockSessionOn(firstAux.exec);
+  auto p2 = createMockSessionOn(secondAux.exec);
+  auto h1 = makePublishHandle();
+  EXPECT_CALL(*h1, unsubscribe(_)).Times(0);
+
+  std::atomic<int> ok{0};
+  auto issuePublish = [&](const std::shared_ptr<MockMoQSession>& session,
+                          folly::EventBase* evb,
+                          std::shared_ptr<Publisher::SubscriptionHandle> handle) {
+    std::shared_ptr<TrackConsumer> consumer;
+    evb->runInEventBaseThreadAndWait([&] {
+      withSessionContext(session, [&] {
+        PublishRequest pub;
+        pub.fullTrackName = kTestTrackName;
+        auto res = subscriberInterface()->publish(std::move(pub), std::move(handle));
+        ASSERT_TRUE(res.hasValue());
+        consumer = res->consumer;
+        folly::coro::co_withExecutor(
+            folly::getKeepAliveToken(evb),
+            folly::coro::co_invoke(
+                [reply = std::move(res->reply), &ok]() mutable -> folly::coro::Task<void> {
+                  auto result = co_await std::move(reply);
+                  EXPECT_TRUE(result.hasValue());
+                  ok.fetch_add(result.hasValue() ? 1 : 0);
+                }
+            )
+        ).start();
+      });
+    });
+    return consumer;
+  };
+
+  // Queue both PUBLISHes' relay steps, in order, behind the gate.
+  auto relayGate = parkRelayExec();
+  auto c1 = issuePublish(p1, firstAux.evb, h1);
+  auto c2 = issuePublish(p2, secondAux.evb, makePublishHandle());
+  // Hold the first publisher's thread, where its forwarder install waits.
+  folly::Baton<> installGate;
+  firstAux.evb->runInEventBaseThread([&] { installGate.wait(); });
+  relayGate.release();
+  verifyOnRelayExec([] {});
+  verifyOnRelayExec([] {});
+  installGate.post();
+
+  EXPECT_TRUE(driveUntil([&] { return ok.load() == 2; })) << "a PUBLISH was refused";
+  drainExecs(4);
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(h1.get()));
+
+  firstAux.evb->runInEventBaseThreadAndWait([&] {
+    removeSession(p1);
+    removeSession(p2);
+  });
+  drainExecs(4);
 }
 
 INSTANTIATE_TEST_SUITE_P(
