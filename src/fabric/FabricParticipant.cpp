@@ -1007,8 +1007,10 @@ folly::coro::Task<void> FabricParticipant::runRelaySubscribe(
     handle = tried.value().value();
   }
   if (!currentEgress(ftn, identity.get())) {
-    // Canceled while it was in flight.
-    if (handle) {
+    // Canceled while it was in flight. A PUBLISH that took over holds the same forwarder
+    // subscriber.
+    const auto* track = findTrack(ftn);
+    if (handle && !(track && track->egressFromPublish)) {
       handle->unsubscribe();
     }
     co_return;
@@ -1026,7 +1028,7 @@ folly::coro::Task<void> FabricParticipant::runRelaySubscribe(
   findTrack(ftn)->egress = std::move(handle);
 }
 
-void FabricParticipant::cancelRelaySubscribe(const moxygen::FullTrackName& ftn) {
+void FabricParticipant::cancelRelaySubscribe(const moxygen::FullTrackName& ftn, bool unsubscribe) {
   auto* track = findTrack(ftn);
   if (!track || track->egressFromPublish || !track->egressConsumer) {
     return;
@@ -1034,7 +1036,7 @@ void FabricParticipant::cancelRelaySubscribe(const moxygen::FullTrackName& ftn) 
   auto handle = std::move(track->egress);
   track->clearEgress();
   eraseIfIdle(ftn);
-  if (handle) {
+  if (handle && unsubscribe) {
     handle->unsubscribe();
   }
 }
@@ -1091,26 +1093,29 @@ bool FabricParticipant::routesBy(
   return true;
 }
 
+bool FabricParticipant::announcedBelow(const moxygen::TrackNamespace& ns, size_t size) {
+  const auto& parts = ns.trackNamespace;
+  // Down to the empty namespace, which draft 18 and later allow.
+  while (size-- > 0) {
+    const auto* state = findNamespace(moxygen::TrackNamespace(
+        std::vector<std::string>(parts.begin(), parts.begin() + static_cast<ptrdiff_t>(size))
+    ));
+    if (state && state->announce == NamespaceState::AnnounceState::ForSubscription &&
+        !state->donePending) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void FabricParticipant::routeByLessSpecific(const moxygen::TrackNamespace& withdrawn) {
-  const auto& parts = withdrawn.trackNamespace;
   for (auto& [ftn, track] : tracks_) {
     if (!track.peerSubscribed || !track.egressConsumer || track.egressFromPublish ||
         !ftn.trackNamespace.startsWith(withdrawn) || !routesBy(withdrawn, ftn)) {
       continue;
     }
     // With no namespace left to route the track, its end goes to the peers.
-    track.newPublisher = false;
-    // Down to the empty namespace, which draft 18 and later allow.
-    for (auto size = parts.size(); size-- > 0;) {
-      const auto* state = findNamespace(moxygen::TrackNamespace(
-          std::vector<std::string>(parts.begin(), parts.begin() + static_cast<ptrdiff_t>(size))
-      ));
-      if (state && state->announce == NamespaceState::AnnounceState::ForSubscription &&
-          !state->donePending) {
-        track.newPublisher = true;
-        break;
-      }
-    }
+    track.newPublisher = announcedBelow(withdrawn, withdrawn.size());
   }
 }
 
@@ -1172,10 +1177,19 @@ void FabricParticipant::egressDone(
   if (replaced) {
     return;
   }
-  // The relay routes a new subscribe to the publisher announced since this one. A publisher
-  // that went away without ending the track may come back here or on another node.
-  if (republished || !trackEnded) {
+  // The relay routes a new subscribe to the publisher announced since this one.
+  if (republished) {
     subscribeThroughRelay(ftn);
+    return;
+  }
+  // A publisher that went away without ending the track may come back here or on another
+  // node. Without a namespace to route by, the next announcement or PUBLISH brings it back:
+  // subscribing now only fails again at once.
+  if (!trackEnded) {
+    const auto& ns = ftn.trackNamespace;
+    if (announcedBelow(ns, ns.size() + 1)) {
+      subscribeThroughRelay(ftn);
+    }
     return;
   }
   // The track ended. Subscribing again would ask the publisher to start it over.
@@ -1386,7 +1400,7 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   if (existing && existing->injectAttempt) {
     existing->injectAttempt = 0;
   }
-  cancelRelaySubscribe(ftn);
+  cancelRelaySubscribe(ftn, /*unsubscribe=*/false);
   // A replacement publish takes over before the old one's publishDone, so that done finds
   // another consumer here and leaves the announcement in place.
   auto consumer = std::make_shared<FabricEgressTrack>(weak_from_this(), ftn);

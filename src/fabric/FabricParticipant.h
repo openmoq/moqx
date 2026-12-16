@@ -237,6 +237,8 @@ private:
   void installEgress(const moxygen::FullTrackName& ftn, TrackState& track);
   // Whether the relay routes ftn by ns: no longer namespace covering ftn is advertised.
   bool routesBy(const moxygen::TrackNamespace& ns, const moxygen::FullTrackName& ftn);
+  // Whether a local publisher still advertises a prefix of ns with fewer than size parts.
+  bool announcedBelow(const moxygen::TrackNamespace& ns, size_t size);
   // After withdrawn ends, the relay routes the tracks it routed by a less specific namespace
   // still advertised, or by none. Their egress has a new publisher to subscribe to when it
   // ends only in the first case.
@@ -266,7 +268,10 @@ private:
   void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);
   // Subscribes ftn through the relay when a peer wants it and no local PUBLISH carries it.
   void subscribeThroughRelay(const moxygen::FullTrackName& ftn);
-  void cancelRelaySubscribe(const moxygen::FullTrackName& ftn);
+  // The relay serves a PUBLISH to the participant through the participant's existing
+  // forwarder subscriber for the track, so a PUBLISH that takes over drops the handle
+  // without unsubscribing.
+  void cancelRelaySubscribe(const moxygen::FullTrackName& ftn, bool unsubscribe = true);
   folly::coro::Task<void>
   runRelaySubscribe(moxygen::FullTrackName ftn, std::shared_ptr<FabricEgressTrack> consumer);
 

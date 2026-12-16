@@ -1840,6 +1840,83 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforePublisherResumes) {
   removeSession(session);
 }
 
+// A peer subscribes before the publisher sends PUBLISH_NAMESPACE and PUBLISH.
+// The PUBLISH has to keep forwarding to the peer: a relay subscribe started for
+// the namespace must not displace it or pause the publisher.
+TEST_P(MoQRelayTest, FabricSubscribeBeforeNamespaceAndPublishDeliversObjects) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onSubscribe(kTestTrackName);
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+
+  auto session = createMockSession();
+  ON_CALL(*session, subscribe(_, _)).WillByDefault([](SubscribeRequest sub, auto) {
+    return folly::coro::makeTask<Publisher::SubscribeResult>(acceptNamespaceSubscribe(std::move(sub)
+    ));
+  });
+  auto handle = makePublishHandle();
+  std::atomic<bool> paused{false};
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&](const RequestUpdate& update) {
+    if (update.forward.has_value() && !*update.forward) {
+      paused.store(true);
+    }
+  });
+  doPublishNamespace(session, kTestNamespace);
+  auto consumer = doPublishWithHandle(session, kTestTrackName, handle);
+  turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  EXPECT_FALSE(paused.load());
+
+  ObjectHeader header(1, 0, 0, /*priority=*/6, ObjectStatus::NORMAL);
+  ASSERT_TRUE(
+      consumer->objectStream(header, folly::IOBuf::copyBuffer(std::string("x")), true).hasValue()
+  );
+  EXPECT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->sent.size() == 1u;
+  }));
+  removeSession(session);
+}
+
+// The relay subscribe for a peer is in place when the publisher sends PUBLISH. The
+// PUBLISH takes the track over and keeps forwarding to the peer.
+TEST_P(MoQRelayTest, FabricPublishAfterRelaySubscribeDeliversObjects) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto session = createMockSession();
+  auto probe = expectRelaySubscribe(*session);
+  doPublishNamespace(session, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return probe->subscribed.load(); }));
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+
+  auto handle = makePublishHandle();
+  std::atomic<bool> paused{false};
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([&](const RequestUpdate& update) {
+    if (update.forward.has_value() && !*update.forward) {
+      paused.store(true);
+    }
+  });
+  auto consumer = doPublishWithHandle(session, kTestTrackName, handle);
+  turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  EXPECT_FALSE(paused.load());
+
+  ObjectHeader header(1, 0, 0, /*priority=*/6, ObjectStatus::NORMAL);
+  ASSERT_TRUE(
+      consumer->objectStream(header, folly::IOBuf::copyBuffer(std::string("x")), true).hasValue()
+  );
+  EXPECT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return announcer->sent.size() == 1u;
+  }));
+  removeSession(session);
+}
+
 // A live subgroup used to hide the forward=0 update: removeSubscriber waits for
 // the subgroup to end before onEmpty, and suppresses forwardChanged. The
 // publisher then keeps sending after the last peer subscriber has left.
