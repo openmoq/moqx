@@ -25,3 +25,9 @@ set(YAMLCPP_VERSION "yaml-cpp-0.9.0")
 set(REFLECTCPP_VERSION "v0.27.1")
 set(MOQ_FABRIC_REPOSITORY "quicr/moq-fabric")
 set(MOQ_FABRIC_REV "7f2882eeeaad82ea91ff63e7ae1334de3fee23d3")
+
+# Not fetched via CPM: scripts/build-openssl.sh builds it for the optimized Linux
+# release tarballs; other builds use the system's. The hash is the source
+# tarball's. find_package(OpenSSL) owns the name OPENSSL_VERSION.
+set(MOQX_OPENSSL_VERSION "3.5.10")
+set(MOQX_OPENSSL_SHA256 "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03")

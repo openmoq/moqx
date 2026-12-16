@@ -431,6 +431,14 @@ jobs:
           # GCOV_DUMP: train.sh reads profiles with the matching gcov-dump.
           { echo "CC=gcc-$V"; echo "CXX=g++-$V"; echo "GCOV_DUMP=gcov-dump-$V"; } >> "$GITHUB_ENV"
 
+      # The runner image's OpenSSL 3.0.2 does not scale across IO threads. Optimized
+      # lanes only: the prebuilt moxygen in the plain ones links the system's.
+      - name: Build OpenSSL
+        if: env.OPTIMIZE == 'true'
+        run: |
+          scripts/build-openssl.sh "$RUNNER_TEMP/openssl"
+          echo "OPENSSL_ROOT_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
+
       - name: Configure
         env:
           MOQX_PLATFORM: ${{ matrix.platform }}
@@ -551,6 +559,12 @@ jobs:
             *"$TAG"*) ;;
             *) echo "ERROR: moqx does not report $TAG" >&2; exit 1 ;;
           esac
+          if [ "$OPTIMIZE" = true ]; then
+            WANT="OpenSSL $(cmake -DPIN=MOQX_OPENSSL_VERSION -P cmake/print-pin.cmake)"
+            GOT=$(strings -a /tmp/moqx-smoke/bin/moqx | grep -oE '^OpenSSL [0-9]+\.[0-9]+\.[0-9]+' | sort -u || true)
+            echo "==> linked: $GOT"
+            [ "$GOT" = "$WANT" ] || { echo "ERROR: moqx does not link $WANT alone" >&2; exit 1; }
+          fi
 
       # App tokens last an hour, and an optimized build can take longer.
       - name: Generate upload token

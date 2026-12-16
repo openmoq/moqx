@@ -194,6 +194,15 @@ runs these steps for linux-amd64 and linux-arm64. arm64 builds with gcc-12, sinc
 gcc-11 fails on the stack at `-O3` there; set `CC`, `CXX` and, for `train.sh`,
 `GCOV_DUMP=gcov-dump-12` to match.
 
+Those releases link the OpenSSL pinned in
+[`cmake/dependencies.cmake`](/cmake/dependencies.cmake) instead of the system's. To
+do the same, build it first and keep `OPENSSL_ROOT_DIR` set for every step above:
+
+```bash
+export OPENSSL_ROOT_DIR="$PWD/.scratch/openssl"
+scripts/build-openssl.sh "$OPENSSL_ROOT_DIR"
+```
+
 ## Custom presets
 
 Profiles are CMake presets. Add your own in `CMakeUserPresets.json`
