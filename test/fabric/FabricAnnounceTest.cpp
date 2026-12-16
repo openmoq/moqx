@@ -1120,6 +1120,28 @@ TEST_P(MoQRelayTest, FabricAnnounceBeforeWithdrawKeepsTrack) {
   exec_->drive();
 }
 
+// The withdraw runs while the injected publish waits for its reply. Ending the
+// relay's consumer before the reply would be lost, and the publication would stay.
+TEST_P(MoQRelayTest, FabricWithdrawDuringInjectEndsThePublication) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  peering->onTrack(kTestTrackName, false);
+  sessionExec()->add([&] { peering->onTrack(kTestTrackName, true); });
+  auto published = [&] {
+    bool found = false;
+    verifyOnRelayExec([&] {
+      auto track = relay_->findPublishState(kTestTrackName);
+      found = track.publisher && *track.publisher == announcer->sessionId();
+    });
+    return found;
+  };
+  for (int i = 0; i < 20; ++i) {
+    exec_->drive();
+  }
+  EXPECT_FALSE(published());
+}
+
 // A subscriber can arrive once the peered namespace is published and before the
 // track announce. That subscribe has to pull, and the later track inject must
 // not tear the pull down.
