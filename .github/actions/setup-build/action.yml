@@ -15,6 +15,28 @@ inputs:
 runs:
   using: composite
   steps:
+    # The runner can miss a process that starts while it ends a cancelled job.
+    # Each box has one runner, so a process tagged with another job's ID is left over.
+    - name: Stop processes left by earlier jobs
+      if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        [[ -n "${RUNNER_TRACKING_ID:-}" ]] || exit 0
+        # Repeat until a pass finds nothing: a leftover ctest can start another test.
+        for _ in {1..10}; do
+          found=
+          for environ in /proc/[0-9]*/environ; do
+            tag="$(grep -zs '^RUNNER_TRACKING_ID=.' "$environ" | tr -d '\0')" || true
+            [[ -n "$tag" && "$tag" != "RUNNER_TRACKING_ID=$RUNNER_TRACKING_ID" ]] || continue
+            found=1
+            pid="${environ//[!0-9]/}"
+            echo "Killing $(ps -o pid=,lstart=,comm= -p "$pid" || true)"
+            kill -KILL "$pid" || true
+          done
+          [[ -n "$found" ]] || break
+          sleep 0.2
+        done
+
     # install-system-deps.sh elevates its own package-manager calls, so the same
     # invocation serves both runner families.
     - name: Install system dependencies
