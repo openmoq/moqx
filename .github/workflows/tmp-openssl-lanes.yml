@@ -1,8 +1,9 @@
 name: tmp openssl lanes
 
 # Temporary: delete before merge. Runs version-release's optimized portable lanes
-# with the pinned OpenSSL, plus linux-amd64 with the runner image's OpenSSL as the
-# control, then compares both and v0.4.0-rc2 on the perf VMs. Publishes nothing.
+# with the pinned OpenSSL, plus linux-amd64 with 3.5.5 and with the runner image's
+# 3.0.2, then compares the amd64 builds and v0.4.0-rc2 on the perf VMs. Publishes
+# nothing.
 
 on:
   push:
@@ -18,10 +19,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, openssl: pinned, runner: ubuntu-22.04, march: x86-64-v2 }
-          - { arch: amd64, openssl: system, runner: ubuntu-22.04, march: x86-64-v2 }
-          - { arch: arm64, openssl: pinned, runner: ubuntu-22.04-arm, march: armv8-a, gcc: "12" }
-    name: build (${{ matrix.arch }}, ${{ matrix.openssl }} openssl)
+          - { arch: amd64, openssl: 3.5.10, runner: ubuntu-22.04, march: x86-64-v2 }
+          - { arch: amd64, openssl: 3.5.5, runner: ubuntu-22.04, march: x86-64-v2, sha256: b28c91532a8b65a1f983b4c28b7488174e4a01008e29ce8e69bd789f28bc2a89 }
+          - { arch: amd64, openssl: 3.0.2, runner: ubuntu-22.04, march: x86-64-v2 }
+          - { arch: arm64, openssl: 3.5.10, runner: ubuntu-22.04-arm, march: armv8-a, gcc: "12" }
+    name: build (${{ matrix.arch }}, openssl ${{ matrix.openssl }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
@@ -44,8 +46,12 @@ jobs:
           { echo "CC=gcc-$V"; echo "CXX=g++-$V"; echo "GCOV_DUMP=gcov-dump-$V"; } >> "$GITHUB_ENV"
 
       - name: Build OpenSSL
-        if: matrix.openssl == 'pinned'
+        if: matrix.openssl != '3.0.2'
         run: |
+          if [ -n "${{ matrix.sha256 }}" ]; then
+            sed -i -E -e 's/(MOQX_OPENSSL_VERSION) "[^"]*"/\1 "${{ matrix.openssl }}"/' \
+              -e 's/(MOQX_OPENSSL_SHA256) "[^"]*"/\1 "${{ matrix.sha256 }}"/' cmake/dependencies.cmake
+          fi
           scripts/build-openssl.sh "$RUNNER_TEMP/openssl"
           echo "OPENSSL_ROOT_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
 
@@ -94,10 +100,7 @@ jobs:
           echo "lto_priv symbols: $(nm /tmp/moqx-smoke/bin/moqx | grep -c lto_priv)"
           GOT=$(strings -a /tmp/moqx-smoke/bin/moqx | grep -oE '^OpenSSL [0-9]+\.[0-9]+\.[0-9]+' | sort -u || true)
           echo "==> linked: $GOT"
-          if [ "${{ matrix.openssl }}" = pinned ]; then
-            WANT="OpenSSL $(cmake -DPIN=MOQX_OPENSSL_VERSION -P cmake/print-pin.cmake)"
-            [ "$GOT" = "$WANT" ] || { echo "ERROR: moqx does not link $WANT alone" >&2; exit 1; }
-          fi
+          [ "$GOT" = "OpenSSL ${{ matrix.openssl }}" ] || { echo "ERROR: not OpenSSL ${{ matrix.openssl }} alone" >&2; exit 1; }
 
       - uses: actions/upload-artifact@v6
         with:
@@ -130,9 +133,8 @@ jobs:
           rm -rf _ab/rc2 _ab/tools
           gh release download v0.4.0-rc2 -R openmoq/moqx --pattern moqx-linux-amd64.tar.gz --dir _ab/rc2
           gh release download v0.4.0-rc2 -R openmoq/moxygen --pattern moxygen-linux-amd64.tar.gz --dir _ab/tools
-          mv _ab/moqx-linux-amd64-openssl-system _ab/system
-          mv _ab/moqx-linux-amd64-openssl-pinned _ab/pinned
-          for v in rc2 system pinned; do
+          for v in 3.0.2 3.5.5 3.5.10; do mv "_ab/moqx-linux-amd64-openssl-$v" "_ab/$v"; done
+          for v in rc2 3.0.2 3.5.5 3.5.10; do
             tar xzf "_ab/$v/moqx-linux-amd64.tar.gz" -C "_ab/$v"
             echo "$v: $("_ab/$v/bin/moqx" --version 2>&1 | head -1) / $(strings -a "_ab/$v/bin/moqx" | grep -m1 -oE '^OpenSSL [0-9.]+')"
           done
@@ -148,13 +150,13 @@ jobs:
           chmod 600 ~/.ssh/perf-key
           echo "PERF_SSH_KEY_FILE=$HOME/.ssh/perf-key" >> "$GITHUB_ENV"
 
-      # Same arguments as the nightly. The order rotates between rounds.
+      # Same arguments as the nightly. The order changes between rounds.
       - name: Compare on the perf VMs
         env:
           PERF_RELAY_HOST:  ${{ secrets.PERF_RELAY_HOST }}
           PERF_CLIENT_HOST: ${{ secrets.PERF_CLIENT_HOST }}
         run: |
-          ORDERS=("rc2 system pinned" "pinned rc2 system" "system pinned rc2")
+          ORDERS=("rc2 3.0.2 3.5.5 3.5.10" "3.5.10 3.5.5 3.0.2 rc2" "3.5.5 rc2 3.5.10 3.0.2")
           for r in 1 2 3; do
             for profile in 1mbps 16mbps; do
               read -r rate subs first other < <(jq -r --arg id "$profile" '.profiles[] | select(.id == $id)
