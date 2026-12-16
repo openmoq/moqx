@@ -6,65 +6,86 @@
 
 #include "fabric/FabricChannelTransport.h"
 
-#include <folly/OperationCancelled.h>
 #include <folly/logging/xlog.h>
 #include <moxygen/MoQTypes.h>
 #include <moxygen/MoQVersions.h>
+#include <proxygen/lib/http/codec/webtransport/WebTransportFramer.h>
+#include <proxygen/lib/transport/qmux/QmuxFramer.h>
+#include <quic/codec/QuicInteger.h>
 #include <quic/priority/HTTPPriorityQueue.h>
 
-#include <algorithm>
-#include <limits>
 #include <utility>
 
 namespace openmoq::moqx {
 namespace {
 
 using ErrorCode = proxygen::WebTransport::ErrorCode;
-using FrameType = FabricChannelTransport::FrameType;
 
 // MoQT control messages go ahead of fetched objects on every hop.
 constexpr uint8_t kControlPriority = 1;
 
-constexpr uint64_t kMaxVarint = (uint64_t(1) << 62) - 1;
+using proxygen::detail::kMaxVarint;
 constexpr uint8_t kFlagFromClient = 1;
 constexpr uint8_t kFlagControl = 2;
-// Three varints.
-constexpr size_t kMaxFrameHeader = 24;
+// The most bytes one stream writes to its channel per flush.
+constexpr uint64_t kMaxWrite = 64 * 1024;
+// Both ends parse with QmuxCodec's default record limit.
+constexpr uint64_t kMaxRecord = proxygen::qmux::kDefaultMaxRecordSize;
+// The most bytes a STREAM frame's type, stream id and length take.
+constexpr uint64_t kStreamFrameOverhead = 17;
+
+class Records {
+public:
+  void add(folly::IOBufQueue& frame) {
+    if (record_.chainLength() + frame.chainLength() > kMaxRecord) {
+      close();
+    }
+    record_.append(frame.move());
+  }
+  std::unique_ptr<folly::IOBuf> take() {
+    close();
+    return out_.move();
+  }
+
+private:
+  void close() {
+    if (!record_.empty()) {
+      proxygen::qmux::writeRecord(out_, record_.move());
+    }
+  }
+  folly::IOBufQueue record_{folly::IOBufQueue::cacheChainLength()};
+  folly::IOBufQueue out_{folly::IOBufQueue::cacheChainLength()};
+};
+
+// The bytes a peer can send on one stream ahead of what this end has read.
+constexpr uint64_t kStreamWindow = 4 * 1024 * 1024;
+
+// Connection flow control is off because a reset channel drops the bytes in flight, which
+// would leak connection credit. Send windows start at 0 until the peer's transport parameters
+// arrive.
+constexpr proxygen::detail::WtStreamManager::WtConfig kStreamConfig{
+    .selfMaxStreamsBidi = kMaxVarint,
+    .selfMaxStreamsUni = kMaxVarint,
+    .selfMaxConnData = kMaxVarint,
+    .selfMaxStreamDataBidiLocal = kStreamWindow,
+    .selfMaxStreamDataBidiRemote = kStreamWindow,
+    .selfMaxStreamDataUni = kStreamWindow,
+    .peerMaxStreamsBidi = kMaxVarint,
+    .peerMaxStreamsUni = kMaxVarint,
+    .peerMaxConnData = kMaxVarint,
+    .peerMaxStreamDataBidiLocal = 0,
+    .peerMaxStreamDataBidiRemote = 0,
+    .peerMaxStreamDataUni = 0,
+};
 
 void appendVarint(std::vector<uint8_t>& out, uint64_t value) {
-  XCHECK_LE(value, kMaxVarint);
-  size_t length = 8;
-  uint8_t prefix = 0xc0;
-  if (value < (uint64_t(1) << 6)) {
-    length = 1;
-    prefix = 0x00;
-  } else if (value < (uint64_t(1) << 14)) {
-    length = 2;
-    prefix = 0x40;
-  } else if (value < (uint64_t(1) << 30)) {
-    length = 4;
-    prefix = 0x80;
-  }
-  for (size_t i = 0; i < length; ++i) {
-    out.push_back(static_cast<uint8_t>(value >> (8 * (length - 1 - i))));
-  }
-  out[out.size() - length] |= prefix;
-}
-
-// The number of bytes read, or 0 when more are needed.
-size_t readVarint(const uint8_t* data, size_t size, uint64_t& value) {
-  if (size == 0) {
-    return 0;
-  }
-  const size_t length = size_t(1) << (data[0] >> 6);
-  if (size < length) {
-    return 0;
-  }
-  value = data[0] & 0x3f;
-  for (size_t i = 1; i < length; ++i) {
-    value = (value << 8) | data[i];
-  }
-  return length;
+  auto written = quic::encodeQuicInteger(value, [&out](auto piece) {
+    for (auto shift = 8 * sizeof(piece); shift > 0;) {
+      shift -= 8;
+      out.push_back(static_cast<uint8_t>(piece >> shift));
+    }
+  });
+  XCHECK(written.has_value());
 }
 
 // The stream's MoQT subscriber priority, which moxygen encodes in the urgency and the top five
@@ -75,10 +96,6 @@ uint8_t channelPriority(const quic::PriorityQueue::Priority& priority) {
   }
   const quic::HTTPPriorityQueue::Priority http(priority);
   return static_cast<uint8_t>((http->urgency << 5) | (http->order >> 27));
-}
-
-folly::exception_wrapper streamError(uint32_t code) {
-  return folly::make_exception_wrapper<proxygen::WebTransport::Exception>(code);
 }
 
 std::shared_ptr<std::vector<uint8_t>> copyOut(const folly::IOBuf* data) {
@@ -123,295 +140,34 @@ DecodedChannelPreamble decodeChannelPreamble(const uint8_t* data, size_t size) {
   }
   out.preamble.fromClient = data[1] & kFlagFromClient;
   out.preamble.control = data[1] & kFlagControl;
-  size_t offset = 2;
+  quic::ContiguousReadCursor cursor(data + 2, size - 2);
   for (uint64_t* field : {&out.preamble.scope, &out.preamble.moqtVersion}) {
-    const auto bytes = readVarint(data + offset, size - offset, *field);
-    if (bytes == 0) {
+    auto value = quic::decodeQuicInteger(cursor);
+    if (!value) {
       return out;
     }
-    offset += bytes;
+    *field = value->first;
   }
   if (!out.preamble.control) {
-    const auto bytes = readVarint(data + offset, size - offset, out.preamble.streamId);
-    if (bytes == 0) {
+    auto value = quic::decodeQuicInteger(cursor);
+    if (!value) {
       return out;
     }
-    offset += bytes;
+    out.preamble.streamId = value->first;
   }
-  out.length = offset;
+  out.length = 2 + cursor.getCurrentPosition();
   out.status = Status::Ok;
   return out;
 }
 
-class FabricChannelTransport::Stream : public proxygen::WebTransport::StreamReadHandle,
-                                       public proxygen::WebTransport::StreamWriteHandle {
-public:
-  // A control stream travels in control frames. Any other stream has a channel of its own.
-  Stream(FabricChannelTransport& transport, uint64_t id, bool readable, bool writable, bool control)
-      : StreamReadHandle(id), StreamWriteHandle(id), transport_(transport), control_(control),
-        readDone_(!readable), writeDone_(!writable) {}
-
-  uint64_t id() const { return StreamReadHandle::getID(); }
-  bool control() const { return control_; }
-  bool done() const { return readDone_ && writeDone_; }
-
-  void attachInbound(uint64_t channelId) { inbound_ = channelId; }
-
-  folly::SemiFuture<StreamData> readStreamData() override {
-    XCHECK(!promise_) << "one read at a time";
-    if (!buf_.empty() || fin_) {
-      StreamData data{buf_.move(), fin_};
-      if (fin_) {
-        finishRead();
-      }
-      return folly::makeSemiFuture(std::move(data));
-    }
-    if (readError_) {
-      const auto code = *readError_;
-      finishRead();
-      return folly::makeSemiFuture<StreamData>(streamError(code));
-    }
-    if (cancelled_ || readDone_) {
-      return folly::makeSemiFuture<StreamData>(
-          folly::make_exception_wrapper<folly::OperationCancelled>()
-      );
-    }
-    auto [promise, future] = folly::makePromiseContract<StreamData>();
-    promise_ = std::move(promise);
-    return std::move(future);
-  }
-
-  folly::Expected<folly::Unit, ErrorCode> stopSending(uint32_t error) override {
-    if (readDone_) {
-      return folly::unit;
-    }
-    if (control_) {
-      transport_.sendFrame(id(), FrameType::kStopSending, error, nullptr);
-    } else if (inbound_) {
-      if (auto io = transport_.io_.lock()) {
-        io->stopInboundChannel(*inbound_);
-      }
-    }
-    buf_.move();
-    finishRead();
-    return folly::unit;
-  }
-
-  using StreamWriteHandle::writeStreamData;
-  folly::Expected<FCState, ErrorCode> writeStreamData(
-      std::unique_ptr<folly::IOBuf> data,
-      bool fin,
-      ByteEventCallback* deliveryCallback,
-      bool checkpoint
-  ) override {
-    if (StreamWriteHandle::ex_) {
-      return folly::makeUnexpected(ErrorCode::STOP_SENDING);
-    }
-    if (writeDone_) {
-      return folly::makeUnexpected(ErrorCode::SEND_ERROR);
-    }
-    const size_t length = data ? data->computeChainDataLength() : 0;
-    if (checkpoint && length == 0) {
-      return folly::makeUnexpected(ErrorCode::GENERIC_ERROR);
-    }
-    if (control_) {
-      if ((length > 0 || fin) &&
-          !transport_
-               .sendFrame(id(), fin ? FrameType::kFin : FrameType::kData, length, data.get())) {
-        return folly::makeUnexpected(ErrorCode::SESSION_TERMINATED);
-      }
-    } else if (!writeChannel(data.get(), length, fin)) {
-      return folly::makeUnexpected(ErrorCode::SESSION_TERMINATED);
-    }
-    written_ += length;
-    if (fin) {
-      finishWrite();
-    }
-    if (deliveryCallback) {
-      deliveryCallback->onByteEvent(id(), written_);
-    }
-    return control_ || fin || transport_.writable() ? FCState::UNBLOCKED : FCState::BLOCKED;
-  }
-
-  folly::Expected<folly::Unit, ErrorCode> resetStream(uint32_t error, bool /*reliable*/) override {
-    if (writeDone_) {
-      return folly::unit;
-    }
-    if (control_) {
-      transport_.sendFrame(id(), FrameType::kReset, error, nullptr);
-    } else if (outbound_) {
-      if (auto io = transport_.io_.lock()) {
-        io->closeChannel(*outbound_, true);
-      }
-    }
-    if (!StreamWriteHandle::ex_) {
-      StreamWriteHandle::ex_ = streamError(error);
-    }
-    finishWrite();
-    StreamWriteHandle::cs_.requestCancellation();
-    return folly::unit;
-  }
-
-  folly::Expected<folly::SemiFuture<uint64_t>, ErrorCode> awaitWritable() override {
-    if (writeDone_) {
-      return folly::makeUnexpected(ErrorCode::SEND_ERROR);
-    }
-    // Control frames are small, and a stalled control stream would stall every request.
-    if (control_ || transport_.writable()) {
-      return folly::makeSemiFuture<uint64_t>(std::numeric_limits<uint32_t>::max());
-    }
-    if (writable_) {
-      return folly::makeUnexpected(ErrorCode::GENERIC_ERROR);
-    }
-    auto [promise, future] = folly::makePromiseContract<uint64_t>();
-    writable_ = std::move(promise);
-    return std::move(future);
-  }
-
-  void wake() {
-    if (writable_) {
-      std::exchange(writable_, std::nullopt)->setValue(std::numeric_limits<uint32_t>::max());
-    }
-  }
-
-  void deliver(std::unique_ptr<folly::IOBuf> data) {
-    if (readDone_ || fin_ || readError_) {
-      return;
-    }
-    buf_.append(std::move(data));
-    if (promise_) {
-      std::exchange(promise_, std::nullopt)->setValue(StreamData{buf_.move(), false});
-    }
-  }
-
-  // The stream's inbound data ended: finished cleanly, or reset.
-  void finishInbound(bool reset) {
-    inbound_.reset();
-    if (readDone_) {
-      return;
-    }
-    if (reset) {
-      readError_ = 0;
-    } else {
-      fin_ = true;
-    }
-    if (!promise_) {
-      return;
-    }
-    auto promise = std::exchange(promise_, std::nullopt);
-    if (reset) {
-      finishRead();
-      promise->setException(streamError(0));
-    } else {
-      StreamData data{buf_.move(), true};
-      finishRead();
-      promise->setValue(std::move(data));
-    }
-  }
-
-  // The peer stopped the stream's writes, or its channel was lost.
-  void stopped() {
-    outbound_.reset();
-    if (writeDone_) {
-      return;
-    }
-    StreamWriteHandle::ex_ = streamError(0);
-    finishWrite();
-    StreamWriteHandle::cs_.requestCancellation();
-  }
-
-  // The session is closing. Releases the stream's channels; the handles stay valid until the
-  // transport is destroyed.
-  void abandon(FabricChannelIo* io) {
-    if (io && outbound_ && !writeDone_) {
-      io->closeChannel(*outbound_, true);
-    }
-    if (io && inbound_ && !readDone_) {
-      io->stopInboundChannel(*inbound_);
-    }
-    outbound_.reset();
-    inbound_.reset();
-    cancelled_ = true;
-    readDone_ = true;
-    writeDone_ = true;
-    if (promise_) {
-      std::exchange(promise_, std::nullopt)
-          ->setException(folly::make_exception_wrapper<folly::OperationCancelled>());
-    }
-    cancelWritable();
-  }
-
-private:
-  bool writeChannel(const folly::IOBuf* data, size_t length, bool fin) {
-    auto io = transport_.io_.lock();
-    if (!io) {
-      return false;
-    }
-    if (!outbound_) {
-      // moxygen sets the priority before the stream's first write.
-      outbound_ = io->openChannel(
-          transport_.node_,
-          moq::fabric::DataType::kFetchNewStream,
-          channelPriority(StreamWriteHandle::getPriority())
-      );
-      transport_.outbound_.emplace(*outbound_, id());
-      auto preamble = transport_.preamble();
-      preamble.streamId = id();
-      io->sendChannel(*outbound_, std::make_shared<const std::vector<uint8_t>>(preamble.encode()));
-    }
-    if (length > 0) {
-      io->sendChannel(*outbound_, copyOut(data));
-    }
-    if (fin) {
-      io->closeChannel(*outbound_, false);
-    }
-    return true;
-  }
-
-  void finishRead() {
-    readDone_ = true;
-    if (inbound_) {
-      transport_.inbound_.erase(*inbound_);
-      inbound_.reset();
-    }
-    if (done()) {
-      transport_.retire(*this);
-    }
-  }
-
-  void finishWrite() {
-    writeDone_ = true;
-    if (outbound_) {
-      transport_.outbound_.erase(*outbound_);
-      outbound_.reset();
-    }
-    cancelWritable();
-    if (done()) {
-      transport_.retire(*this);
-    }
-  }
-
-  void cancelWritable() {
-    if (writable_) {
-      std::exchange(writable_, std::nullopt)
-          ->setException(folly::make_exception_wrapper<folly::OperationCancelled>());
-    }
-  }
-
-  FabricChannelTransport& transport_;
-  const bool control_;
-  std::optional<uint64_t> inbound_;
-  std::optional<uint64_t> outbound_;
-  folly::IOBufQueue buf_{folly::IOBufQueue::cacheChainLength()};
-  bool fin_{false};
-  std::optional<uint32_t> readError_;
-  bool cancelled_{false};
-  bool readDone_{false};
-  bool writeDone_{false};
-  std::optional<folly::Promise<StreamData>> promise_;
-  std::optional<folly::Promise<uint64_t>> writable_;
-  uint64_t written_{0};
-};
+FabricChannelStreams::FabricChannelStreams(bool client)
+    : streams(
+          client ? proxygen::detail::WtDir::Client : proxygen::detail::WtDir::Server,
+          kStreamConfig,
+          *this,
+          peerStreams,
+          priorityQueue
+      ) {}
 
 FabricChannelTransport::FabricChannelTransport(
     std::weak_ptr<FabricChannelIo> io,
@@ -421,215 +177,224 @@ FabricChannelTransport::FabricChannelTransport(
     bool client,
     uint64_t moqtVersion
 )
-    : io_(std::move(io)), exec_(exec), node_(node), scope_(scope), client_(client),
-      moqtVersion_(moqtVersion) {}
+    : FabricChannelStreams(client), WtSessionBase(exec, streams), io_(std::move(io)), exec_(exec),
+      node_(node), scope_(scope), client_(client), moqtVersion_(moqtVersion),
+      frames_(streams, *this), codec_(&frames_) {
+  // The peer's send windows stay at 0 until these arrive.
+  if (auto io = io_.lock()) {
+    folly::IOBufQueue frame{folly::IOBufQueue::cacheChainLength()};
+    proxygen::qmux::writeTransportParams(
+        frame,
+        {.initialMaxStreamDataBidiLocal = kStreamWindow,
+         .initialMaxStreamDataBidiRemote = kStreamWindow,
+         .initialMaxStreamDataUni = kStreamWindow}
+    );
+    Records records;
+    records.add(frame);
+    sendControl(*io, records.take());
+  }
+}
+
+void FabricChannelTransport::Frames::onTransportParameters(proxygen::qmux::QxTransportParams params
+) noexcept {
+  static_cast<FabricChannelTransport&>(wtSess_).onPeerParams(params);
+}
+
+void FabricChannelTransport::Frames::onConnectionClose(proxygen::qmux::QxConnectionClose close
+) noexcept {
+  sm_.onCloseSession({.err = close.errorCode, .msg = std::move(close.reasonPhrase)});
+}
 
 FabricChannelTransport::~FabricChannelTransport() {
   if (!closed_) {
     closed_ = true;
     onClose_ = nullptr;
-    closeStreams(true);
+    streams.shutdown({.err = kSessionGone, .msg = "transport destroyed"});
+    closeChannels(true);
   }
 }
 
-uint64_t FabricChannelTransport::nextStreamId(bool uni) {
-  const uint64_t n = uni ? nextUni_++ : nextBidi_++;
-  return (n << 2) | (client_ ? 0 : 1) | (uni ? 2 : 0);
+bool FabricChannelTransport::ownChannel(uint64_t streamId) const {
+  return (streamId & 2) != 0 && controlUni_ != streamId;
 }
 
-bool FabricChannelTransport::isLocal(uint64_t streamId) const {
-  return ((streamId & 1) == 0) == client_;
-}
-
-FabricChannelPreamble FabricChannelTransport::preamble() const {
-  return FabricChannelPreamble{.fromClient = client_, .scope = scope_, .moqtVersion = moqtVersion_};
-}
-
-FabricChannelTransport::Stream*
-FabricChannelTransport::addStream(uint64_t streamId, bool readable, bool writable, bool control) {
-  auto stream = std::make_unique<Stream>(*this, streamId, readable, writable, control);
-  auto* raw = stream.get();
-  streams_.insert_or_assign(streamId, std::move(stream));
-  return raw;
-}
-
-FabricChannelTransport::Stream* FabricChannelTransport::findStream(uint64_t streamId) {
-  auto it = streams_.find(streamId);
-  return it == streams_.end() ? nullptr : it->second.get();
-}
-
-void FabricChannelTransport::retire(Stream& stream) {
-  exec_->add([weak = weak_from_this(), id = stream.id()] {
-    auto self = weak.lock();
-    if (!self || self->closed_) {
-      return;
-    }
-    auto it = self->streams_.find(id);
-    if (it != self->streams_.end() && it->second->done()) {
-      self->streams_.erase(it);
+void FabricChannelTransport::eventsAvailable() noexcept {
+  if (closed_ || flushScheduled_) {
+    return;
+  }
+  flushScheduled_ = true;
+  exec_->add([weak = weak_from_this()] {
+    if (auto self = weak.lock()) {
+      self->flush();
     }
   });
 }
 
-void FabricChannelTransport::closeStreams(bool reset) {
-  auto io = io_.lock();
-  for (auto& [_, stream] : streams_) {
-    stream->abandon(io.get());
-  }
-  inbound_.clear();
-  outbound_.clear();
-  if (io && controlOut_) {
-    io->closeChannel(*controlOut_, reset);
-  }
-  if (io && controlIn_) {
-    io->stopInboundChannel(*controlIn_);
-  }
-  controlOut_.reset();
-  controlIn_.reset();
-  controlBuf_.move();
-  payload_.reset();
-  if (onClose_) {
-    exec_->add([onClose = std::move(onClose_)]() mutable { onClose(); });
-  }
-}
-
-bool FabricChannelTransport::writable() const {
-  auto io = io_.lock();
-  return !io || io->channelsWritable();
-}
-
 void FabricChannelTransport::onWritable() {
-  for (auto& [_, stream] : streams_) {
-    stream->wake();
-  }
+  eventsAvailable();
 }
 
-bool FabricChannelTransport::sendFrame(
-    uint64_t streamId,
-    FrameType type,
-    uint64_t value,
-    const folly::IOBuf* payload
-) {
-  if (closed_) {
-    return false;
-  }
+void FabricChannelTransport::flush() {
+  flushScheduled_ = false;
   auto io = io_.lock();
-  if (!io) {
-    return false;
+  if (closed_ || !io) {
+    return;
   }
-  if (!controlOut_) {
-    controlOut_ =
-        io->openChannel(node_, moq::fabric::DataType::kControlSignaling, kControlPriority);
-    auto control = preamble();
-    control.control = true;
-    io->sendChannel(*controlOut_, std::make_shared<const std::vector<uint8_t>>(control.encode()));
-  }
-  std::vector<uint8_t> header;
-  header.reserve(kMaxFrameHeader);
-  appendVarint(header, streamId);
-  appendVarint(header, folly::to_underlying(type));
-  appendVarint(header, value);
-  auto bytes = copyOut(payload);
-  bytes->insert(bytes->begin(), header.begin(), header.end());
-  io->sendChannel(*controlOut_, std::move(bytes));
-  return true;
-}
-
-FabricChannelTransport::Stream* FabricChannelTransport::frameStream(uint64_t streamId, bool opens) {
-  if (auto* stream = findStream(streamId)) {
-    return stream->control() ? stream : nullptr;
-  }
-  if (isLocal(streamId) || !opens) {
-    return nullptr;
-  }
-  const bool uni = (streamId & 2) != 0;
-  auto& next = uni ? nextPeerUni_ : nextPeerBidi_;
-  if ((streamId >> 2) < next) {
-    return nullptr;
-  }
-  next = (streamId >> 2) + 1;
-  auto handler = handler_.lock();
-  if (!handler) {
-    return nullptr;
-  }
-  auto* stream = addStream(streamId, true, !uni, true);
-  if (uni) {
-    handler->onNewUniStream(stream);
-  } else {
-    handler->onNewBidiStream(BidiStreamHandle{stream, stream});
-  }
-  return stream;
-}
-
-void FabricChannelTransport::onControlData(std::unique_ptr<folly::IOBuf> data) {
-  controlBuf_.append(std::move(data));
-  while (!closed_) {
-    if (payload_) {
-      const auto available = controlBuf_.chainLength();
-      if (payload_->remaining > 0) {
-        if (available == 0) {
-          return;
-        }
-        const auto n = std::min<uint64_t>(payload_->remaining, available);
-        auto chunk = controlBuf_.split(n);
-        payload_->remaining -= n;
-        if (auto* stream = frameStream(payload_->streamId, false)) {
-          stream->deliver(std::move(chunk));
-        }
-        if (payload_->remaining > 0) {
-          return;
-        }
-      }
-      const auto done = *std::exchange(payload_, std::nullopt);
-      if (done.fin) {
-        if (auto* stream = frameStream(done.streamId, false)) {
-          stream->finishInbound(false);
-        }
+  using SM = proxygen::detail::WtStreamManager;
+  Records records;
+  folly::IOBufQueue frame{folly::IOBufQueue::cacheChainLength()};
+  proxygen::detail::WtEventVisitor visitor{
+      .egress = frame,
+      .protocol = proxygen::FrameProtocol::QMUX
+  };
+  for (auto& event : streams.moveEvents()) {
+    if (const auto* reset = std::get_if<SM::ResetStream>(&event);
+        reset && ownChannel(reset->streamId)) {
+      if (auto it = outStreams_.find(reset->streamId); it != outStreams_.end()) {
+        io->closeChannel(it->second, true);
+        outbound_.erase(it->second);
+        outStreams_.erase(it);
       }
       continue;
     }
-    const auto available = controlBuf_.chainLength();
-    if (available == 0) {
-      return;
-    }
-    controlBuf_.gather(std::min(available, kMaxFrameHeader));
-    const auto* head = controlBuf_.front();
-    const auto* bytes = head->data();
-    const auto size = head->length();
-    uint64_t fields[3];
-    size_t offset = 0;
-    for (auto& field : fields) {
-      const auto n = readVarint(bytes + offset, size - offset, field);
-      if (n == 0) {
-        return;
+    if (const auto* stop = std::get_if<SM::StopSending>(&event)) {
+      if (auto it = inStreams_.find(stop->streamId); it != inStreams_.end()) {
+        io->stopInboundChannel(it->second);
+        inbound_.erase(it->second);
+        inStreams_.erase(it);
+        // The peer's close of this channel no longer reaches the stream, so end its ingress
+        // here. Otherwise the stream stays half closed until the session ends.
+        streams.onResetStream({.streamId = stop->streamId, .err = stop->err});
+        continue;
       }
-      offset += n;
     }
-    const auto [streamId, type, value] = fields;
-    if (type > folly::to_underlying(FrameType::kStopSending)) {
-      XLOG(WARNING) << "moq-fabric closed the channel session with node " << node_
-                    << " on an unknown control frame type " << type;
-      fail(kSessionGone);
-      return;
+    // Closing the control channel ends the session at the peer.
+    if (std::holds_alternative<SM::CloseSession>(event) ||
+        std::holds_alternative<SM::DrainSession>(event)) {
+      continue;
     }
-    controlBuf_.trimStart(offset);
-    switch (static_cast<FrameType>(type)) {
-    case FrameType::kData:
-    case FrameType::kFin:
-      // Opens the stream now, so an empty kFin still reaches it.
-      frameStream(streamId, true);
-      payload_ = PendingPayload{streamId, value, type == folly::to_underlying(FrameType::kFin)};
+    std::visit(visitor, event);
+    records.add(frame);
+  }
+  while (auto* stream = streams.nextWritable()) {
+    const auto id = stream->getID();
+    const bool own = ownChannel(id);
+    // onWritable flushes the rest.
+    if (own && !io->channelsWritable()) {
       break;
-    case FrameType::kReset:
-      if (auto* stream = frameStream(streamId, false)) {
-        stream->finishInbound(true);
-      }
-      break;
-    case FrameType::kStopSending:
-      if (auto* stream = frameStream(streamId, false)) {
-        stream->stopped();
-      }
-      break;
+    }
+    const auto priority = channelPriority(stream->getPriority());
+    auto out = streams.dequeue(*stream, own ? kMaxWrite : kMaxRecord - kStreamFrameOverhead);
+    if (own) {
+      sendStream(*io, id, priority, std::move(out.data), out.fin);
+    } else {
+      proxygen::writeWTStream(
+          frame,
+          proxygen::WTStreamCapsule{
+              .streamId = id,
+              .streamData = std::move(out.data),
+              .fin = out.fin
+          },
+          proxygen::FrameProtocol::QMUX
+      );
+      records.add(frame);
+    }
+    if (out.deliveryCallback) {
+      out.deliveryCallback->onByteEvent(id, out.lastByteStreamOffset);
+    }
+  }
+  if (auto control = records.take()) {
+    sendControl(*io, std::move(control));
+  }
+}
+
+void FabricChannelTransport::sendControl(
+    FabricChannelIo& io,
+    std::unique_ptr<folly::IOBuf> records
+) {
+  if (!controlOut_) {
+    controlOut_ = io.openChannel(node_, moq::fabric::DataType::kControlSignaling, kControlPriority);
+    auto control = FabricChannelPreamble{
+        .fromClient = client_,
+        .control = true,
+        .scope = scope_,
+        .moqtVersion = moqtVersion_
+    };
+    io.sendChannel(*controlOut_, std::make_shared<const std::vector<uint8_t>>(control.encode()));
+  }
+  io.sendChannel(*controlOut_, copyOut(records.get()));
+}
+
+void FabricChannelTransport::sendStream(
+    FabricChannelIo& io,
+    uint64_t streamId,
+    uint8_t priority,
+    std::unique_ptr<folly::IOBuf> data,
+    bool fin
+) {
+  auto it = outStreams_.find(streamId);
+  if (it == outStreams_.end()) {
+    // moxygen sets the priority before the stream's first write.
+    const auto handle = io.openChannel(node_, moq::fabric::DataType::kFetchNewStream, priority);
+    it = outStreams_.emplace(streamId, handle).first;
+    outbound_.emplace(handle, streamId);
+    auto preamble = FabricChannelPreamble{
+        .fromClient = client_,
+        .scope = scope_,
+        .moqtVersion = moqtVersion_,
+        .streamId = streamId
+    };
+    io.sendChannel(handle, std::make_shared<const std::vector<uint8_t>>(preamble.encode()));
+  }
+  if (data && !data->empty()) {
+    io.sendChannel(it->second, copyOut(data.get()));
+  }
+  if (fin) {
+    io.closeChannel(it->second, false);
+    outbound_.erase(it->second);
+    outStreams_.erase(it);
+  }
+}
+
+void FabricChannelTransport::onPeerParams(const proxygen::qmux::QxTransportParams& params) {
+  if (peerParams_) {
+    return;
+  }
+  peerParams_ = params;
+  for (const auto id : streams.streamIds()) {
+    grantSend(id);
+  }
+}
+
+void FabricChannelTransport::grantSend(uint64_t streamId) {
+  if (!peerParams_ || !streams.getEgressHandle(streamId)) {
+    return;
+  }
+  const bool local = ((streamId & 1) == 0) == client_;
+  uint64_t window = peerParams_->initialMaxStreamDataUni;
+  if ((streamId & 2) == 0) {
+    // The peer's limits are relative to the peer, so a stream that this end opened is remote to it.
+    window = local ? peerParams_->initialMaxStreamDataBidiRemote
+                   : peerParams_->initialMaxStreamDataBidiLocal;
+  }
+  streams.onMaxData(proxygen::detail::WtStreamManager::MaxStreamData{{window}, streamId});
+}
+
+void FabricChannelTransport::notifyPeerStreams() {
+  auto ids = std::move(peerStreams.peerStreams);
+  for (const auto id : ids) {
+    grantSend(id);
+  }
+  auto handler = handler_.lock();
+  if (!handler) {
+    return;
+  }
+  for (const auto id : ids) {
+    auto stream = streams.getBidiHandle(id);
+    if (stream.writeHandle) {
+      handler->onNewBidiStream(stream);
+    } else if (stream.readHandle) {
+      handler->onNewUniStream(stream.readHandle);
     }
   }
 }
@@ -651,31 +416,38 @@ bool FabricChannelTransport::onInboundChannel(
   // Only a peer's unidirectional stream has a channel of its own. Channels can arrive in any
   // order, so a lower stream id can still be new.
   const auto streamId = preamble.streamId;
-  if ((streamId & 2) == 0 || isLocal(streamId) || streams_.contains(streamId)) {
+  const bool peerStream = ((streamId & 1) == 0) != client_;
+  if ((streamId & 2) == 0 || !peerStream || streams.getIngressHandle(streamId) ||
+      !streams.getOrCreateIngressHandle(streamId)) {
     return false;
   }
-  auto handler = handler_.lock();
-  if (!handler) {
-    return false;
-  }
-  auto* stream = addStream(streamId, true, false, false);
-  stream->attachInbound(channelId);
   inbound_.emplace(channelId, streamId);
-  handler->onNewUniStream(stream);
+  inStreams_.emplace(streamId, channelId);
+  notifyPeerStreams();
   return true;
 }
 
 void FabricChannelTransport::onInboundData(uint64_t channelId, std::unique_ptr<folly::IOBuf> data) {
+  if (closed_) {
+    return;
+  }
   if (controlIn_ == channelId) {
-    onControlData(std::move(data));
+    codec_.onIngress(std::move(data));
+    notifyPeerStreams();
+    if (streams.isClosed()) {
+      // The codec closes the streams on a malformed frame or the peer's CONNECTION_CLOSE.
+      fail(kSessionGone);
+    }
     return;
   }
   auto it = inbound_.find(channelId);
   if (it == inbound_.end()) {
     return;
   }
-  if (auto* stream = findStream(it->second)) {
-    stream->deliver(std::move(data));
+  auto* stream = streams.getIngressHandle(it->second);
+  if (stream && streams.enqueue(*stream, {std::move(data), false}) ==
+                    proxygen::detail::WtStreamManager::Fail) {
+    fail(kSessionGone);
   }
 }
 
@@ -692,8 +464,11 @@ void FabricChannelTransport::onInboundClosed(uint64_t channelId, bool reset) {
   }
   const auto streamId = it->second;
   inbound_.erase(it);
-  if (auto* stream = findStream(streamId)) {
-    stream->finishInbound(reset);
+  inStreams_.erase(streamId);
+  if (reset) {
+    streams.onResetStream({.streamId = streamId});
+  } else if (auto* stream = streams.getIngressHandle(streamId)) {
+    streams.enqueue(*stream, {nullptr, true});
   }
 }
 
@@ -711,8 +486,33 @@ void FabricChannelTransport::onOutboundClosed(uint64_t handle) {
   }
   const auto streamId = it->second;
   outbound_.erase(it);
-  if (auto* stream = findStream(streamId)) {
-    stream->stopped();
+  outStreams_.erase(streamId);
+  streams.onStopSending({.streamId = streamId});
+}
+
+void FabricChannelTransport::closeChannels(bool reset) {
+  if (auto io = io_.lock()) {
+    for (const auto& [handle, _] : outbound_) {
+      io->closeChannel(handle, true);
+    }
+    for (const auto& [channelId, _] : inbound_) {
+      io->stopInboundChannel(channelId);
+    }
+    if (controlOut_) {
+      io->closeChannel(*controlOut_, reset);
+    }
+    if (controlIn_) {
+      io->stopInboundChannel(*controlIn_);
+    }
+  }
+  inbound_.clear();
+  inStreams_.clear();
+  outbound_.clear();
+  outStreams_.clear();
+  controlOut_.reset();
+  controlIn_.reset();
+  if (onClose_) {
+    exec_->add([onClose = std::move(onClose_)]() mutable { onClose(); });
   }
 }
 
@@ -722,119 +522,48 @@ void FabricChannelTransport::fail(uint32_t error) {
   }
   closed_ = true;
   auto handler = handler_.lock();
-  closeStreams(true);
+  streams.shutdown({.err = error, .msg = "moq-fabric channel session ended"});
+  closeChannels(true);
   if (handler) {
     handler->onSessionEnd(error);
   }
 }
 
 folly::Expected<proxygen::WebTransport::StreamWriteHandle*, ErrorCode>
-FabricChannelTransport::createUniStream() {
-  if (closed_) {
-    return folly::makeUnexpected(ErrorCode::SESSION_TERMINATED);
-  }
+FabricChannelTransport::createUniStream() noexcept {
+  auto stream = WtSessionBase::createUniStream();
   // A session that has a unidirectional control stream opens it first, in start().
-  const bool control = nextUni_ == 0 && moxygen::useUniControlStreams(moqtVersion_);
-  return addStream(nextStreamId(true), false, true, control);
+  if (stream && !controlUni_ && moxygen::useUniControlStreams(moqtVersion_)) {
+    controlUni_ = (*stream)->getID();
+  }
+  if (stream) {
+    grantSend((*stream)->getID());
+  }
+  return stream;
 }
 
 folly::Expected<proxygen::WebTransport::BidiStreamHandle, ErrorCode>
-FabricChannelTransport::createBidiStream() {
-  if (closed_) {
-    return folly::makeUnexpected(ErrorCode::SESSION_TERMINATED);
+FabricChannelTransport::createBidiStream() noexcept {
+  auto stream = WtSessionBase::createBidiStream();
+  if (stream) {
+    grantSend(stream->writeHandle->getID());
   }
-  auto* stream = addStream(nextStreamId(false), true, true, true);
-  return BidiStreamHandle{stream, stream};
-}
-
-folly::SemiFuture<folly::Unit> FabricChannelTransport::awaitUniStreamCredit() {
-  return folly::makeSemiFuture();
-}
-
-folly::SemiFuture<folly::Unit> FabricChannelTransport::awaitBidiStreamCredit() {
-  return folly::makeSemiFuture();
-}
-
-folly::Expected<folly::SemiFuture<proxygen::WebTransport::StreamData>, ErrorCode>
-FabricChannelTransport::readStreamData(uint64_t id) {
-  auto* stream = findStream(id);
-  if (!stream) {
-    return folly::makeUnexpected(ErrorCode::INVALID_STREAM_ID);
-  }
-  return stream->readStreamData();
-}
-
-folly::Expected<proxygen::WebTransport::FCState, ErrorCode> FabricChannelTransport::writeStreamData(
-    uint64_t id,
-    std::unique_ptr<folly::IOBuf> data,
-    bool fin,
-    ByteEventCallback* deliveryCallback,
-    bool checkpoint
-) {
-  auto* stream = findStream(id);
-  if (!stream) {
-    return folly::makeUnexpected(ErrorCode::INVALID_STREAM_ID);
-  }
-  return stream->writeStreamData(std::move(data), fin, deliveryCallback, checkpoint);
+  return stream;
 }
 
 folly::Expected<folly::Unit, ErrorCode>
-FabricChannelTransport::resetStream(uint64_t streamId, uint32_t error) {
-  auto* stream = findStream(streamId);
-  if (!stream) {
-    return folly::makeUnexpected(ErrorCode::INVALID_STREAM_ID);
-  }
-  return stream->resetStream(error, false);
-}
-
-folly::Expected<folly::Unit, ErrorCode>
-FabricChannelTransport::setPriority(uint64_t streamId, quic::PriorityQueue::Priority priority) {
-  auto* stream = findStream(streamId);
-  if (!stream) {
-    return folly::makeUnexpected(ErrorCode::INVALID_STREAM_ID);
-  }
-  return stream->setPriority(priority);
-}
-
-folly::Expected<folly::Unit, ErrorCode>
-FabricChannelTransport::setPriorityQueue(std::unique_ptr<quic::PriorityQueue> /*queue*/) noexcept {
-  return folly::unit;
-}
-
-folly::Expected<folly::SemiFuture<uint64_t>, ErrorCode>
-FabricChannelTransport::awaitWritable(uint64_t streamId) {
-  auto* stream = findStream(streamId);
-  if (!stream) {
-    return folly::makeUnexpected(ErrorCode::INVALID_STREAM_ID);
-  }
-  return stream->awaitWritable();
-}
-
-folly::Expected<folly::Unit, ErrorCode>
-FabricChannelTransport::stopSending(uint64_t streamId, uint32_t error) {
-  auto* stream = findStream(streamId);
-  if (!stream) {
-    return folly::makeUnexpected(ErrorCode::INVALID_STREAM_ID);
-  }
-  return stream->stopSending(error);
-}
-
-folly::Expected<folly::Unit, ErrorCode>
-FabricChannelTransport::sendDatagram(std::unique_ptr<folly::IOBuf> /*datagram*/) {
+FabricChannelTransport::sendDatagram(std::unique_ptr<folly::IOBuf> /*datagram*/) noexcept {
   return folly::makeUnexpected(ErrorCode::GENERIC_ERROR);
 }
 
-quic::TransportInfo FabricChannelTransport::getTransportInfo() const {
-  return {};
-}
-
 folly::Expected<folly::Unit, ErrorCode>
-FabricChannelTransport::closeSession(folly::Optional<uint32_t> /*error*/) {
+FabricChannelTransport::closeSession(folly::Optional<uint32_t> error) noexcept {
   if (closed_) {
     return folly::unit;
   }
   closed_ = true;
-  closeStreams(false);
+  streams.shutdown({.err = error.value_or(0), .msg = "closeSession"});
+  closeChannels(false);
   return folly::unit;
 }
 
