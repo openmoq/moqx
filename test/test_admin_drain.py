@@ -101,7 +101,8 @@ def run(h):
         late_quic.run()
         h.expect_exited(late_quic)
         h.expect_nothing_received(late_quic)
-        h.expect_actor_output(late_quic, rf"Goaway uri={QUIC_URI}")
+        # The close can overtake the GOAWAY at a raw QUIC client, so look at the relay's side.
+        h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {QUIC_URI}")
 
     h.case("The other service is unaffected")
     other_pub = client("other-pub", "publisher", "other", OTHER_NAMESPACE)
