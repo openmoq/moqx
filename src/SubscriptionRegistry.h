@@ -215,6 +215,8 @@ public:
   // The first source was told firstForward. The track wants that too unless a subscriber has
   // already set the forward state. Returns the forward state the track wants.
   bool settleForward(const moxygen::FullTrackName& ftn, bool firstForward);
+  // Unless the track has one already.
+  void setGroupOrder(const moxygen::FullTrackName& ftn, moxygen::GroupOrder groupOrder);
   // The forward state the track wants, or fallback if nothing has set it.
   bool wantedForward(const moxygen::FullTrackName& ftn, bool fallback) const;
   // Runs fn(source) on each source, which may change its forward state.
@@ -228,8 +230,14 @@ public:
   // A pulled track that a PUBLISH joined is published from then on: it outlives its subscribers.
   void setPublished(const moxygen::FullTrackName& ftn);
   enum class AddSource { Added, EntryReplaced };
-  // Leaves source as it is unless it is added.
-  AddSource addSource(const moxygen::FullTrackName& ftn, EntryEpoch epoch, Source&& source);
+  // groupOrder becomes the track's if the track does not have one yet. Leaves source as it is
+  // unless it is added.
+  AddSource addSource(
+      const moxygen::FullTrackName& ftn,
+      EntryEpoch epoch,
+      Source&& source,
+      moxygen::GroupOrder groupOrder
+  );
   // Unset unless the entry's splice is `splice`. Leaves the entry in place even when it has no
   // source left; the track's end removes it.
   std::optional<Source> removeSource(
@@ -358,6 +366,7 @@ private:
     SpliceRef splice;
     // Unset until a subscriber or the first source sets it.
     std::optional<bool> forwarding;
+    std::optional<moxygen::GroupOrder> groupOrder;
     folly::coro::SharedPromise<folly::Unit> promise;
     bool isPublish{false};
     // The track matches the relay's active_tracks, decided when the entry is created.

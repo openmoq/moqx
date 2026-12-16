@@ -296,6 +296,15 @@ void SubscriptionRegistry::setForwarding(const moxygen::FullTrackName& ftn, bool
   }
 }
 
+void SubscriptionRegistry::setGroupOrder(
+    const moxygen::FullTrackName& ftn,
+    moxygen::GroupOrder groupOrder
+) {
+  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end() && !it->second.groupOrder) {
+    it->second.groupOrder = groupOrder;
+  }
+}
+
 bool SubscriptionRegistry::wantedForward(const moxygen::FullTrackName& ftn, bool fallback) const {
   auto it = subscriptions_.find(ftn);
   return it != subscriptions_.end() ? it->second.forwarding.value_or(fallback) : fallback;
@@ -321,13 +330,21 @@ bool SubscriptionRegistry::settleForward(const moxygen::FullTrackName& ftn, bool
 SubscriptionRegistry::AddSource SubscriptionRegistry::addSource(
     const moxygen::FullTrackName& ftn,
     EntryEpoch epoch,
-    Source&& source
+    Source&& source,
+    moxygen::GroupOrder groupOrder
 ) {
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end() || it->second.epoch != epoch) {
     return AddSource::EntryReplaced;
   }
-  it->second.sources.push_back(std::move(source));
+  auto& rsub = it->second;
+  // Group order only sets a subscription's default priority, so the track keeps its first.
+  if (!rsub.groupOrder) {
+    rsub.groupOrder = groupOrder;
+  } else if (*rsub.groupOrder != groupOrder) {
+    XLOG(WARN) << "Source of " << ftn << " sends groups in another order than the track's";
+  }
+  rsub.sources.push_back(std::move(source));
   return AddSource::Added;
 }
 

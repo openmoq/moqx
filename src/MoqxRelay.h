@@ -641,7 +641,8 @@ private:
   SubscriptionRegistry::AddSource joinSplice(
       const moxygen::FullTrackName& ftn,
       const SubscriptionRegistry::SpliceView& view,
-      SubscriptionRegistry::Source&& source
+      SubscriptionRegistry::Source&& source,
+      moxygen::GroupOrder groupOrder
   );
   // Drops the relay's SUBSCRIBEs to session from the track. A pending one completes as evicted.
   void dropPullsFrom(
@@ -777,6 +778,7 @@ private:
     moxygen::Extensions extensions;
     std::optional<moxygen::AbsoluteLocation> largest;
     bool requestedForward;
+    moxygen::GroupOrder groupOrder;
     // Set when the subscription is Next Group Start and the track has objects.
     std::optional<PendingWiden> widen;
   };

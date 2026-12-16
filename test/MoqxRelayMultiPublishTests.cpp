@@ -53,19 +53,20 @@ protected:
   }
 
   // publisher answers one SUBSCRIBE, after gate if one is given. It refuses if fail is set.
-  // Otherwise it keeps the consumer and answers OK, with the handle that goes to handle if one
-  // is given.
+  // Otherwise it keeps the consumer and answers OK in groupOrder, with the handle that goes to
+  // handle if one is given.
   void expectUpstreamSubscribe(
       const std::shared_ptr<MockMoQSession>& publisher,
       std::shared_ptr<TrackConsumer>& consumer,
       bool fail = false,
       std::shared_ptr<NiceMock<MockSubscriptionHandle>>* handle = nullptr,
-      folly::coro::Baton* gate = nullptr
+      folly::coro::Baton* gate = nullptr,
+      GroupOrder groupOrder = GroupOrder::OldestFirst
   ) {
     SubscribeOk ok;
     ok.trackAlias = TrackAlias(1);
     ok.expires = std::chrono::milliseconds(0);
-    ok.groupOrder = GroupOrder::OldestFirst;
+    ok.groupOrder = groupOrder;
     auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
     ON_CALL(*upstreamHandle, requestUpdateResult())
         .WillByDefault(Return(folly::makeExpected<RequestError>(RequestOk{})));
@@ -436,6 +437,76 @@ TEST_P(MultiPublishTest, StandbyDoesNotEvictAPublisher) {
   removeSession(p1);
   removeSession(p2);
   removeSession(route);
+  driveIfMultiThread();
+}
+
+// Group order sets only a subscription's default priority, so a source in another order joins.
+TEST_P(MultiPublishTest, PublishInAnotherGroupOrderJoins) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto c1 = doPublish(p1, kTestTrackName);
+  ASSERT_NE(c1, nullptr);
+
+  auto refused = std::make_shared<std::optional<bool>>();
+  withSessionContext(p2, [&] {
+    PublishRequest pub;
+    pub.fullTrackName = kTestTrackName;
+    pub.groupOrder = GroupOrder::NewestFirst;
+    auto res = subscriberInterface()->publish(std::move(pub), createMockSubscriptionHandle());
+    if (res.hasError()) {
+      *refused = true;
+      return;
+    }
+    co_withExecutor(
+        static_cast<folly::DrivableExecutor*>(exec_.get()),
+        folly::coro::co_invoke(
+            [reply = std::move(res->reply), refused]() mutable -> folly::coro::Task<void> {
+              auto result = co_await folly::coro::co_awaitTry(std::move(reply));
+              *refused = result.hasValue() && result->hasError();
+            }
+        )
+    ).start();
+  });
+  ASSERT_TRUE(driveUntil([&] { return refused->has_value(); }));
+  EXPECT_FALSE(refused->value());
+
+  EXPECT_TRUE(c1->publishDone(trackEnded()).hasValue());
+  drain();
+  removeSession(p1);
+  removeSession(p2);
+  driveIfMultiThread();
+}
+
+// A standby whose SUBSCRIBE_OK names another group order joins the track.
+TEST_P(MultiPublishTest, StandbyInAnotherGroupOrderJoins) {
+  auto newest = createMockSession();
+  auto oldest = createMockSession();
+  auto sub = createMockSession();
+  std::shared_ptr<TrackConsumer> upNewest;
+  std::shared_ptr<TrackConsumer> upOldest;
+  std::shared_ptr<NiceMock<MockSubscriptionHandle>> standby;
+  expectUpstreamSubscribe(newest, upNewest, false, &standby, nullptr, GroupOrder::NewestFirst);
+  expectUpstreamSubscribe(oldest, upOldest);
+  EXPECT_CALL(*standby, unsubscribe(_)).Times(0);
+  // The newer route is the one pulled, so the standby goes to the first.
+  doPublishNamespace(newest, kTestNamespace);
+  doPublishNamespace(oldest, kTestNamespace);
+
+  subscribeToTrack(
+      sub,
+      kTestTrackName,
+      subscriberConsumer(createMockSubgroupConsumer()),
+      RequestID(1)
+  );
+  ASSERT_TRUE(driveUntil([&] { return upNewest && upOldest; }));
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(standby.get()));
+
+  EXPECT_TRUE(upOldest->publishDone(trackEnded()).hasValue());
+  drain();
+  removeSession(sub);
+  removeSession(newest);
+  removeSession(oldest);
   driveIfMultiThread();
 }
 

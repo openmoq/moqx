@@ -1084,6 +1084,7 @@ folly::Expected<MoqxRelay::Publication, PublishError> MoqxRelay::beginPublicatio
       [&] { return buildFilterChain(pub.fullTrackName, std::move(forwarder)); },
       active
   );
+  registry_.setGroupOrder(pub.fullTrackName, pub.groupOrder);
   if (cache_) {
     cache_->setTrackState(pub.fullTrackName, pub.largest, pub.extensions);
   }
@@ -2153,11 +2154,12 @@ void MoqxRelay::dropEvictedSource(
 SubscriptionRegistry::AddSource MoqxRelay::joinSplice(
     const FullTrackName& ftn,
     const SubscriptionRegistry::SpliceView& view,
-    SubscriptionRegistry::Source&& source
+    SubscriptionRegistry::Source&& source,
+    GroupOrder groupOrder
 ) {
   XDCHECK(onRelayExec());
   const auto input = source.input;
-  auto added = registry_.addSource(ftn, view.epoch, std::move(source));
+  auto added = registry_.addSource(ftn, view.epoch, std::move(source), groupOrder);
   if (added == SubscriptionRegistry::AddSource::Added) {
     XLOG(DBG1) << "Source joins " << ftn << " as input " << input;
   }
@@ -2231,7 +2233,8 @@ std::optional<folly::Expected<PublishOk, PublishError>> MoqxRelay::joinSpliceAsP
        {std::move(handle), publisher.info->executor},
        input.id,
        /*isPublish=*/true,
-       forward}
+       forward},
+      pub.groupOrder
   );
   if (added == SubscriptionRegistry::AddSource::EntryReplaced) {
     return std::nullopt;
@@ -2432,6 +2435,7 @@ folly::coro::Task<void> MoqxRelay::subscribeStandby(FullTrackName ftn, Participa
   const auto& ok = result.value()->subscribeOk();
   const auto requestID = ok.requestID;
   const auto largest = ok.largest;
+  const auto groupOrder = ok.groupOrder;
   ExecBound<std::shared_ptr<Publisher::SubscriptionHandle>> handle(
       std::move(result.value()),
       route.info->executor
@@ -2443,7 +2447,7 @@ folly::coro::Task<void> MoqxRelay::subscribeStandby(FullTrackName ftn, Participa
   });
   SubscriptionRegistry::Source
       source{route, requestID, std::move(handle), input->id, false, forward};
-  if (subscribed || joinSplice(ftn, *view, std::move(source)) !=
+  if (subscribed || joinSplice(ftn, *view, std::move(source), groupOrder) !=
                         SubscriptionRegistry::AddSource::Added) {
     source.handle.post([](const auto& h) { h->unsubscribe(); });
     removeSpliceInput(view->splice, std::move(*input));
@@ -2978,6 +2982,7 @@ MoqxRelay::subscribeUpstreamAndApplyOk(
       ok.extensions,
       ok.largest,
       forward,
+      ok.groupOrder,
       std::move(widen)
   };
 }
@@ -3004,6 +3009,7 @@ std::optional<SubscribeError> MoqxRelay::completeUpstreamSubscription(
     // A source that joined meanwhile took this one's place, so its OK says nothing about the track.
     upstreamOk.handle.post([](const auto& handle) { handle->unsubscribe(); });
   } else {
+    registry_.setGroupOrder(ftn, upstreamOk.groupOrder);
     // After complete(): the cache does not lower a replaced subscription's Largest.
     if (cache_) {
       cache_->setTrackState(ftn, upstreamOk.largest, upstreamOk.extensions);
