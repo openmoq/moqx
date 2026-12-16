@@ -1380,6 +1380,28 @@ class Harness:
             self._dump_publishers(actor.ns)
             self._dump_relay_log(actor.relay)
 
+    def expect_each_second_once(self, actor):
+        """moqdateserver's seconds reached the subscriber in order, each exactly once."""
+        seconds = [
+            int(line) for line in _data_lines(_lines(actor.out_path)) if line.isdigit()
+        ]
+        breaks = [
+            (prev, cur)
+            for prev, cur in zip(seconds, seconds[1:])
+            if (cur - prev) % 60 != 1
+        ]
+        if len(seconds) < 2:
+            self._fail(f"[{actor.name}] received {len(seconds)} seconds, want a run")
+        elif breaks:
+            prev, cur = breaks[0]
+            self._fail(f"[{actor.name}] second {cur} followed {prev}")
+            print("\n".join(_tail(actor.out_path, 40)), file=sys.stderr)
+            self._dump_relay_log(actor.relay)
+        else:
+            self._pass(
+                f"[{actor.name}] {len(seconds)} seconds in order, each exactly once"
+            )
+
     def expect_nothing_received(self, actor):
         out = _lines(actor.out_path)
         data = _data_lines(out)
