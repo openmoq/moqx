@@ -70,12 +70,12 @@ def run(h):
     sub = client("sub", "subscriber", "default", NAMESPACE, timeout=30)
     sub.start()
     h.wait_access_log("A", SUBSCRIBED)
-    # Without a scheme, so that each client gets the one for its transport.
+    # Raw QUIC clients get an https:// destination as moqt://.
     h.expect_drain(
         "A",
         service="default",
         timeout_ms=TIMEOUT_MS,
-        destination=DESTINATION.removeprefix("moqt://"),
+        destination=DESTINATION.replace("moqt://", "https://"),
     )
     sub.wait()
     h.expect_exited(sub)

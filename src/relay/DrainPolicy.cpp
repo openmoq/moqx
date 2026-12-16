@@ -20,36 +20,22 @@ namespace {
 constexpr std::string_view kMoqtScheme = "moqt://";
 constexpr std::string_view kHttpsScheme = "https://";
 
-// The scheme with its "://", or empty.
-std::string_view schemeOf(std::string_view destination) {
-  const auto end = destination.find("://");
-  if (end == std::string_view::npos || destination.find_first_of("/?#") != end + 1) {
-    return {};
-  }
-  return destination.substr(0, end + 3);
-}
-
 } // namespace
 
 std::string drainDestinationUri(std::string_view destination, bool webTransport) {
-  const auto given = schemeOf(destination);
-  auto scheme = kMoqtScheme;
-  if (webTransport) {
-    scheme = given.empty() ? kHttpsScheme : given;
+  if (!webTransport && destination.starts_with(kHttpsScheme)) {
+    return folly::to<std::string>(kMoqtScheme, destination.substr(kHttpsScheme.size()));
   }
-  return folly::to<std::string>(scheme, destination.substr(given.size()));
+  return std::string(destination);
 }
 
-std::optional<std::string> drainDestinationError(std::string_view destination) {
-  const auto scheme = schemeOf(destination);
-  if (!scheme.empty() && scheme != kMoqtScheme && scheme != kHttpsScheme) {
-    return "must start with moqt:// or https://, or have no scheme";
+std::optional<std::string> drainDestinationError(std::string_view uri) {
+  const auto scheme = uri.starts_with(kHttpsScheme) ? kHttpsScheme : kMoqtScheme;
+  if (!uri.starts_with(scheme)) {
+    return "must start with moqt:// or https://";
   }
-  // The longest URI that a client can get.
-  const auto uri = drainDestinationUri(destination, /*webTransport=*/true);
   if (uri.size() > kMaxNewSessionUriLength) {
-    return "must be at most " + std::to_string(kMaxNewSessionUriLength) +
-           " bytes, including the scheme";
+    return "must be at most " + std::to_string(kMaxNewSessionUriLength) + " bytes";
   }
   // The URL parser accepts tabs and bytes above 0x7f outside the host.
   const bool printable = std::ranges::all_of(uri, [](char c) { return c > 0x20 && c < 0x7f; });
@@ -63,11 +49,11 @@ std::optional<std::string> drainDestinationError(std::string_view destination) {
   if (!printable || !parsed || !parsed->hasHost() || !validEscapes) {
     return "is not a valid URI";
   }
-  if (destination.find('#') != std::string_view::npos) {
+  if (uri.find('#') != std::string_view::npos) {
     return "must not have a fragment";
   }
   // The parser does not report userinfo, so look at the text.
-  const auto rest = destination.substr(scheme.size());
+  const auto rest = uri.substr(scheme.size());
   if (rest.substr(0, rest.find_first_of("/?")).find('@') != std::string_view::npos) {
     return "must not have userinfo";
   }
