@@ -10,6 +10,7 @@
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
 #include <moxygen/MoQSession.h>
+#include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 
 using namespace testing;
 using namespace moxygen;
@@ -473,6 +474,19 @@ TEST_F(NamespaceTreeRouteTest, SameSessionReplacesItsRoute) {
   const auto& routes = tree_.findNode(ns_)->routes();
   ASSERT_EQ(routes.size(), 1u);
   EXPECT_EQ(routes[0].path, (std::vector<uint64_t>{2, 7}));
+}
+
+TEST_F(NamespaceTreeRouteTest, RepeatedPublishNamespaceKeepsItsTracks) {
+  auto publisher = makeParticipant();
+  tree_.setPublisher(ns_, publisher, nullptr, {}, RequestID(0), {kMoQClusterAnonHopId});
+  EXPECT_EQ(
+      tree_.setPublisher(ns_, publisher, nullptr, {}, RequestID(2), {kMoQClusterAnonHopId})
+          .replacedPublisher,
+      std::nullopt
+  );
+  const auto& routes = tree_.findNode(ns_)->routes();
+  ASSERT_EQ(routes.size(), 1u);
+  EXPECT_EQ(routes[0].requestID, RequestID(2));
 }
 
 TEST_F(NamespaceTreeRouteTest, UnpublishRemovesOnlyThatSessionsRoute) {
