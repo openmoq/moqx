@@ -489,6 +489,9 @@ add_library(moqx_core STATIC
   src/relay/Participant.cpp
   src/relay/ServiceDrain.cpp
   src/relay/SessionParticipant.cpp
+  src/relay/GroupWindow.cpp
+  src/relay/SubgroupSplice.cpp
+  src/relay/TrackSplice.cpp
   src/relay/TopNFilter.cpp
   src/relay/TrackStatsFilter.cpp
   src/relay/PropertyRanking.cpp

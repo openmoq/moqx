@@ -153,6 +153,7 @@ moqx_add_gtest(moqx_relay_unit_test
     SubscriberCrossExecFilterTest.cpp
     SubscriptionRegistryTest.cpp
     TopNFilterTest.cpp
+    TrackSpliceTest.cpp
     TracksTreeTest.cpp
     relay/AuthFiltersTest.cpp
     relay/DependentRequestTrackerTest.cpp
