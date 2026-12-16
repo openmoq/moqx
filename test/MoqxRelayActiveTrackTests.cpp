@@ -253,12 +253,16 @@ protected:
               }
           );
         })
-        // The standby SUBSCRIBE once the reconnecting PUBLISH starts the track.
         .WillRepeatedly(refuseSubscribe);
     auto releaseGate = folly::makeGuard([&]() noexcept { gate.post(); });
     // A failed write removes the first subscriber, as when its session goes away.
     auto firstConsumer = createMockConsumer();
     std::atomic<bool> firstRemoved{false};
+    auto firstSg = createMockSubgroupConsumer();
+    ON_CALL(*firstConsumer, beginSubgroup(_, _, _, _))
+        .WillByDefault(Return(folly::makeExpected<MoQPublishError>(
+            std::static_pointer_cast<SubgroupConsumer>(firstSg)
+        )));
     if (firstLeaves) {
       ON_CALL(*firstConsumer, beginSubgroup(_, _, _, _))
           .WillByDefault([](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
@@ -303,18 +307,20 @@ protected:
     gate.post();
     ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
     ASSERT_TRUE(sub.result->hasValue());
-    ASSERT_TRUE(sub.result->value().hasError());
-    EXPECT_EQ(
-        sub.result->value().error().reasonPhrase,
-        firstLeaves ? "all subscribers cancelled during setup"
-                    : "publisher reconnected during subscribe"
-    );
+    if (firstLeaves) {
+      ASSERT_TRUE(sub.result->value().hasError());
+      EXPECT_EQ(sub.result->value().error().reasonPhrase, "all subscribers cancelled during setup");
+    } else {
+      // The PUBLISH joined the pull.
+      EXPECT_TRUE(sub.result->value().hasValue());
+    }
     drainExecs(10);
 
     auto consumer = createMockConsumer();
     auto sg = createMockSubgroupConsumer();
     std::atomic<bool> gotGroup{false};
-    ON_CALL(*consumer, beginSubgroup(0, 0, _, _))
+    // Group 1: the splice drops a subgroup the pull already sent.
+    ON_CALL(*consumer, beginSubgroup(1, 0, _, _))
         .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
           gotGroup.store(true);
           return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
@@ -323,7 +329,7 @@ protected:
     ASSERT_TRUE(driveUntil([&] { return late.ready(); }));
     ASSERT_NE(late.handle(), nullptr);
     newAux.evb->runInEventBaseThreadAndWait([&] {
-      auto group = published->beginSubgroup(0, 0, 0);
+      auto group = published->beginSubgroup(1, 0, 0);
       ASSERT_TRUE(group.hasValue()) << group.error().describe();
       EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
     });
@@ -331,6 +337,7 @@ protected:
 
     oldAux.evb->runInEventBaseThreadAndWait([&] {
       late.handle()->unsubscribe();
+      oldConsumer->publishDone({RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"});
       oldConsumer.reset();
     });
     newAux.evb->runInEventBaseThreadAndWait([&] {
@@ -713,8 +720,8 @@ TEST_P(MoQRelayActiveTrackTest, NewOriginEndsThePulledTrack) {
   driveIfMultiThread();
 }
 
-// A PUBLISH from another session that replaces an active track while it is being pulled leaves
-// nothing of the pull behind: a subscriber on the old publisher's thread gets the PUBLISH.
+// A PUBLISH from another session joins an active track that is still being pulled. A subscriber
+// on the old publisher's thread gets the PUBLISH's objects.
 TEST_P(MoQRelayActiveTrackTest, PublishDuringAPullServesTheNextSubscriber) {
   if (relayMode() != RelayMode::LocalForwarderMT) {
     GTEST_SKIP() << "only LF keeps a forwarder per thread";

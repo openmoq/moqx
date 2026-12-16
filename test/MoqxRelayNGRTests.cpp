@@ -219,6 +219,26 @@ TEST_P(MoQRelayTest, RelayRequestUpdateNGRCascadedUpstream) {
   driveIfMultiThread();
 }
 
+namespace {
+// The NEW_GROUP_REQUEST values that reach handle. The forward state can arrive in PUBLISH_OK or
+// in an update first, depending on the mode, so other updates are not counted.
+struct NewGroupRequests {
+  std::atomic<int> count{0};
+  std::atomic<uint64_t> last{0};
+};
+
+std::shared_ptr<NewGroupRequests> recordNewGroupRequests(MockSubscriptionHandle& handle) {
+  auto seen = std::make_shared<NewGroupRequests>();
+  ON_CALL(handle, requestUpdateCalled(_)).WillByDefault([seen](const RequestUpdate& update) {
+    if (auto ngr = getFirstIntParam(update.params, TrackRequestParamKey::NEW_GROUP_REQUEST)) {
+      seen->last.store(*ngr);
+      seen->count.fetch_add(1);
+    }
+  });
+  return seen;
+}
+} // namespace
+
 // Relay test: downstream subscriber returns PublishOk carrying NEW_GROUP_REQUEST;
 // relay cascades NGR to the publisher handle upstream via REQUEST_UPDATE
 TEST_P(MoQRelayTest, PublishOkNewNGRForwardedUpstream) {
@@ -249,18 +269,7 @@ TEST_P(MoQRelayTest, PublishOkNewNGRForwardedUpstream) {
   doSubscribeNamespace(subscriberSession, kTestNamespace);
 
   auto publishHandle = makePublishHandle();
-  std::atomic<int> updates{0};
-  {
-    testing::InSequence seq;
-    EXPECT_CALL(*publishHandle, requestUpdateCalled(_)) // forward=true update
-        .WillOnce([&](const RequestUpdate&) { ++updates; });
-    EXPECT_CALL(*publishHandle, requestUpdateCalled(_)).WillOnce([&](const RequestUpdate& update) {
-      ++updates;
-      auto ngrValue = getFirstIntParam(update.params, TrackRequestParamKey::NEW_GROUP_REQUEST);
-      ASSERT_TRUE(ngrValue.has_value());
-      EXPECT_EQ(*ngrValue, 8u);
-    });
-  }
+  auto newGroups = recordNewGroupRequests(*publishHandle);
 
   PublishRequest pub;
   pub.fullTrackName = kTestTrackName;
@@ -276,17 +285,9 @@ TEST_P(MoQRelayTest, PublishOkNewNGRForwardedUpstream) {
   });
   exec_->drive();
 
-  // Wait for the async cascade (forward=true + NGR=8) to actually land rather
-  // than driving a fixed number of times, then lock in the assertion before
-  // teardown so the trailing forwardChanged(false) → requestUpdate at
-  // removeSession can't over-saturate the expectation.
-  EXPECT_TRUE(driveUntil([&] { return updates.load() >= 2; }))
-      << "NGR cascade incomplete: " << updates.load() << "/2 requestUpdates";
-
-  // Lock in the assertion before teardown: in LocalForwarderMT the trailing
-  // forwardChanged(false) → requestUpdate at subscriber removal lands
-  // asynchronously and would otherwise over-saturate the expectation.
-  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(publishHandle.get()));
+  EXPECT_TRUE(driveUntil([&] { return newGroups->count.load() > 0; }))
+      << "NEW_GROUP_REQUEST not sent";
+  EXPECT_EQ(newGroups->last.load(), 8u);
 
   removeSession(publisherSession);
   removeSession(subscriberSession);
@@ -335,14 +336,7 @@ TEST_P(MoQRelayTest, PublishOkDuplicateNGRNotForwardedUpstream) {
   doSubscribeNamespace(subscriber2, kTestNamespace);
 
   auto publishHandle = makePublishHandle();
-  std::atomic<int> updates{0};
-  {
-    testing::InSequence seq;
-    EXPECT_CALL(*publishHandle, requestUpdateCalled(_)) // forward=true update
-        .WillOnce([&](const RequestUpdate&) { ++updates; });
-    EXPECT_CALL(*publishHandle, requestUpdateCalled(_)) // NGR update (deduplicated)
-        .WillOnce([&](const RequestUpdate&) { ++updates; });
-  }
+  auto newGroups = recordNewGroupRequests(*publishHandle);
 
   PublishRequest pub;
   pub.fullTrackName = kTestTrackName;
@@ -358,17 +352,10 @@ TEST_P(MoQRelayTest, PublishOkDuplicateNGRNotForwardedUpstream) {
   });
   exec_->drive();
 
-  // Wait for the deduplicated cascade (forward=true + one NGR) to land, then
-  // lock in the assertion before teardown; the trailing forwardChanged(false) →
-  // requestUpdate at subscriber teardown is not asserted here and would
-  // otherwise race in and over-saturate the expectation.
-  EXPECT_TRUE(driveUntil([&] { return updates.load() >= 2; }))
-      << "NGR cascade incomplete: " << updates.load() << "/2 requestUpdates";
-
-  // Lock in the assertion before teardown: in LocalForwarderMT the trailing
-  // forwardChanged(false) → requestUpdate at subscriber removal lands
-  // asynchronously and would otherwise over-saturate the expectation.
-  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(publishHandle.get()));
+  EXPECT_TRUE(driveUntil([&] { return newGroups->count.load() > 0; }))
+      << "NEW_GROUP_REQUEST not sent";
+  drainExecs(4);
+  EXPECT_EQ(newGroups->count.load(), 1) << "a duplicate NEW_GROUP_REQUEST went upstream";
 
   removeSession(publisherSession);
   removeSession(subscriber1);

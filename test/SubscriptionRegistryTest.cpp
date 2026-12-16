@@ -49,6 +49,18 @@ std::optional<SubscriptionRegistry::FirstSource> noRef(const std::shared_ptr<MoQ
   return std::nullopt;
 }
 
+// Owns the handle for the call, since complete() takes it by reference.
+SubscriptionRegistry::PendingEntry::Completion complete(
+    SubscriptionRegistry::PendingEntry& pending,
+    ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
+    RequestID requestID
+) {
+  return pending.complete(handle, requestID);
+}
+
+constexpr auto kLive = SubscriptionRegistry::PendingEntry::Completion::Live;
+constexpr auto kGone = SubscriptionRegistry::PendingEntry::Completion::Gone;
+
 // A PUBLISH's entry, completed as the relay does once the publisher's forwarder is installed.
 SubscriptionRegistry::PublishEntry publishEntry(
     SubscriptionRegistry& registry,
@@ -59,7 +71,7 @@ SubscriptionRegistry::PublishEntry publishEntry(
 ) {
   auto entry =
       registry.createFromPublish(kFtn, {std::move(forwarder), std::move(publisher)}, chain);
-  EXPECT_TRUE(entry.pending.complete({}, requestID));
+  EXPECT_EQ(complete(entry.pending, {}, requestID), kLive);
   return entry;
 }
 
@@ -92,7 +104,7 @@ TEST(SubscriptionRegistryTest, AwaitSubsequentSucceeds) {
       registry.getOrCreateFromSubscribe(kFtn, nullptr, subscribeChain, ownedRef)
   );
 
-  EXPECT_TRUE(first.pending.complete({}, RequestID(0)));
+  EXPECT_EQ(complete(first.pending, {}, RequestID(0)), kLive);
 
   folly::EventBase evb;
   auto sub = folly::coro::blockingWait(std::move(task), &evb);
@@ -114,7 +126,7 @@ TEST(SubscriptionRegistryTest, PendingDestructorRemovesEntry) {
   {
     auto result = registry.getOrCreateFromSubscribe(kFtn, nullptr, subscribeChain, ownedRef);
     ASSERT_TRUE(std::holds_alternative<SubscriptionRegistry::FirstSubscriber>(result));
-    // drops result without calling complete() → destructor calls failAndRemove
+    // drops result without calling complete() → destructor calls fail()
   }
   EXPECT_FALSE(registry.exists(kFtn));
 }
@@ -128,7 +140,7 @@ TEST(SubscriptionRegistryTest, PendingDestructorFailsSubsequentSubscriber) {
       registry.getOrCreateFromSubscribe(kFtn, nullptr, subscribeChain, ownedRef)
   );
 
-  // Move pending out and drop it — destructor fires failAndRemove, sets exception on promise.
+  // Move pending out and drop it — destructor fails it, setting an exception on promise.
   {
     auto drop = std::move(first.pending);
   }
@@ -137,15 +149,15 @@ TEST(SubscriptionRegistryTest, PendingDestructorFailsSubsequentSubscriber) {
   EXPECT_THROW(folly::coro::blockingWait(std::move(task), &evb), std::runtime_error);
 }
 
-TEST(SubscriptionRegistryTest, PendingCompleteReturnsFalseWhenEntryGone) {
+TEST(SubscriptionRegistryTest, PendingCompleteReportsAGoneEntry) {
   SubscriptionRegistry registry;
   auto first = std::get<SubscriptionRegistry::FirstSubscriber>(
       registry.getOrCreateFromSubscribe(kFtn, nullptr, subscribeChain, ownedRef)
   );
 
-  registry.remove(kFtn); // simulate publisher replacing the entry mid-subscribe
+  registry.remove(kFtn); // the entry is removed mid-subscribe
 
-  EXPECT_FALSE(first.pending.complete({}, RequestID(0)));
+  EXPECT_EQ(complete(first.pending, {}, RequestID(0)), kGone);
 }
 
 // Regression: awaitSubsequent must re-find after suspension; erased entry throws.
@@ -171,7 +183,7 @@ TEST(SubscriptionRegistryTest, AwaitSubsequentHandlesErasedEntry) {
       std::move(std::get<folly::coro::Task<SubscriptionRegistry::SubsequentSubscriber>>(token2));
 
   // Upstream subscribe succeeds — fulfills the promise.
-  EXPECT_TRUE(first.pending.complete({}, RequestID(0)));
+  EXPECT_EQ(complete(first.pending, {}, RequestID(0)), kLive);
 
   // Entry is erased before the subsequent coroutine resumes.
   registry.remove(kFtn);
@@ -188,7 +200,7 @@ TEST(SubscriptionRegistryTest, CreateFromPublishEvictsSubscribeEntry) {
       registry.getOrCreateFromSubscribe(kFtn, nullptr, subscribeChain, ownedRef)
   );
   auto originalForwarder = first.forwarder;
-  first.pending.complete({}, RequestID(0));
+  complete(first.pending, {}, RequestID(0));
 
   auto newForwarder = std::make_shared<MoQForwarder>(kFtn, std::nullopt);
   auto entry = publishEntry(
@@ -218,7 +230,7 @@ TEST(SubscriptionRegistryTest, EvictedHandleReleasesOnItsExecutor) {
   folly::ManualExecutor upstreamExec;
   auto handle = std::make_shared<Handle>();
   std::weak_ptr<Handle> released = handle;
-  first.pending.complete({std::move(handle), &upstreamExec}, RequestID(0));
+  complete(first.pending, {std::move(handle), &upstreamExec}, RequestID(0));
 
   auto entry = publishEntry(
       registry,
@@ -308,7 +320,7 @@ TEST(SubscriptionRegistryTest, RemoveSourcesIfErasesAnEntryLeftWithoutSources) {
   EXPECT_EQ(removed[0].ftn, kFtn);
   EXPECT_EQ(removed[0].source.requestID, RequestID(3));
   EXPECT_TRUE(removed[0].isPublish);
-  EXPECT_TRUE(removed[0].erased);
+  EXPECT_TRUE(removed[0].entryErased);
   EXPECT_FALSE(registry.exists(kFtn));
   EXPECT_TRUE(registry.exists(pendingFtn));
 }

@@ -414,11 +414,8 @@ std::shared_ptr<Subscriber::PublishNamespaceHandle> MoQRelayTest::doPublishNames
   });
 }
 
-void MoQRelayTest::awaitPublishReply(
-    folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply
-) {
-  // A session sends the consumer nothing before the reply, which in LocalForwarder mode takes
-  // several executor hops.
+std::shared_ptr<std::atomic<bool>>
+MoQRelayTest::startPublishReply(folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply) {
   auto done = std::make_shared<std::atomic<bool>>(false);
   co_withExecutor(
       static_cast<folly::DrivableExecutor*>(exec_.get()),
@@ -428,6 +425,15 @@ void MoQRelayTest::awaitPublishReply(
         *done = true;
       })
   ).start();
+  return done;
+}
+
+void MoQRelayTest::awaitPublishReply(
+    folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply
+) {
+  // In LocalForwarder mode the reply takes several executor hops, and a session sends nothing to
+  // the consumer before it.
+  auto done = startPublishReply(std::move(reply));
   EXPECT_TRUE(driveUntil([&] { return done->load(); })) << "PUBLISH reply did not complete";
 }
 

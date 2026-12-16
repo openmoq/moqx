@@ -597,92 +597,63 @@ TEST_P(MoQRelayTest, LastSubscriberLeavingWithAnOpenSubgroupPausesThePublisher) 
 }
 
 // ============================================================
-// Publish Replaces Subscribe Tests
+// Publish Takes Over Subscribe Tests
 // ============================================================
 
-// Regression test: When a PUBLISH replaces a subscribe-path subscription, the
-// old forwarder's subscribers must receive publishDone, and the new
-// publish-path subscription must be fully functional (accepting data from the
-// new publisher).
-TEST_P(MoQRelayTest, PublishReplacesSubscribeDrainsOldAndServesNew) {
+// Before draft 22, a PUBLISH from the session that the relay pulls a track from takes over from
+// the relay's SUBSCRIBE. The track's subscriber stays and gets the PUBLISH's objects.
+TEST_P(MoQRelayTest, SameSessionPublishTakesOverItsPull) {
   auto publisherSession = createMockSession();
   auto subscriberSession = createMockSession();
 
   doPublishNamespace(publisherSession, kTestNamespace);
 
-  // Set up upstream subscribe that succeeds
   SubscribeOk upstreamOk;
   upstreamOk.requestID = RequestID(1);
   upstreamOk.trackAlias = TrackAlias(1);
   upstreamOk.expires = std::chrono::milliseconds(0);
   upstreamOk.groupOrder = GroupOrder::OldestFirst;
-
+  auto pull = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+  std::shared_ptr<TrackConsumer> pulled;
   EXPECT_CALL(*publisherSession, subscribe(_, _))
-      .WillOnce([upstreamOk](const auto& /*req*/, auto /*consumer*/) {
-        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+      .WillOnce([pull, &pulled](const auto& /*req*/, auto consumer) {
+        pulled = std::move(consumer);
         return folly::coro::makeTask<Publisher::SubscribeResult>(
-            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(pull)
         );
       });
+  EXPECT_CALL(*pull, unsubscribe(_)).Times(1);
 
-  // Subscribe to the track (creates subscribe-path subscription)
-  auto oldConsumer = createMockConsumer();
-  std::atomic<bool> publishDoneReceived{false};
-  EXPECT_CALL(*oldConsumer, publishDone(_)).WillOnce([&publishDoneReceived](const PublishDone&) {
-    publishDoneReceived.store(true);
-    return folly::makeExpected<MoQPublishError>(folly::unit);
-  });
-  auto handle = subscribeToTrack(
-      subscriberSession,
-      kTestTrackName,
-      oldConsumer,
-      RequestID(1),
-      /*addToState=*/false
-  );
-  ASSERT_NE(handle, nullptr);
-
-  // PUBLISH arrives for the same track — replaces subscribe-path subscription
-  auto publishConsumer = doPublish(publisherSession, kTestTrackName);
-  ASSERT_NE(publishConsumer, nullptr);
-
-  // Old subscriber must have been drained. publishDone crosses executors to the
-  // old subscribe-path consumer, so wait for it rather than asserting after a
-  // fixed drive.
-  EXPECT_TRUE(driveUntil([&] { return publishDoneReceived.load(); }))
-      << "Old subscribe-path subscriber should receive publishDone";
-
-  // New publish-path subscription should be functional: subscribe a new
-  // downstream consumer and verify it receives data from the publisher
-  auto newConsumer = createMockConsumer();
+  auto consumer = createMockConsumer();
   auto sg = createMockSubgroupConsumer();
-  EXPECT_CALL(*newConsumer, beginSubgroup(0, 0, _, _))
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
+  EXPECT_CALL(*consumer, beginSubgroup(0, 0, _, _))
       .WillOnce([&sg](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
         return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
       });
   EXPECT_CALL(*sg, endOfSubgroup()).WillOnce(Return(folly::unit));
+  ASSERT_NE(subscribeToTrack(subscriberSession, kTestTrackName, consumer, RequestID(1)), nullptr);
 
-  subscribeToTrack(subscriberSession, kTestTrackName, newConsumer, RequestID(2));
-
+  auto publishConsumer = doPublish(publisherSession, kTestTrackName);
+  ASSERT_NE(publishConsumer, nullptr);
   auto sgRes = publishConsumer->beginSubgroup(0, 0, 0);
   ASSERT_TRUE(sgRes.hasValue());
   EXPECT_TRUE(sgRes.value()->endOfSubgroup().hasValue());
-  driveIfMultiThread(); // flush relayExec_ so beginSubgroup/endOfSubgroup reach subscribers
+  for (int i = 0; i < 10; ++i) {
+    exec_->drive();
+    driveIfMultiThread();
+  }
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(consumer.get()));
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(pull.get()));
 
   removeSession(publisherSession);
   removeSession(subscriberSession);
-  driveIfMultiThread(); // flush relay cleanup so it drops session refs before mocks are destroyed
+  driveIfMultiThread();
 }
 
-// Regression test: publisher reconnects while a subscribe coroutine is
-// suspended at co_await upstreamSession->subscribe().  The reconnect
-// (doPublishNamespace for publisher 2) erases the subscribe-path subscriptions_
-// entry (upstream == publisherSession1 == nodePtr->sourceSession), then
-// publish() for the same FTN creates a new entry whose promise is already
-// satisfied.  The subscribe parent guard then calls setException() on the
-// already-satisfied promise → folly::PromiseAlreadySatisfied →
-// ScopeGuardImplBase::terminate() → std::terminate (exit code 139).
-//
-// Without the fix: crashes.  With the fix: subscribe returns an error cleanly.
+// Regression test for a crash on the pending entry's promise: a publisher reconnects and
+// publishes the track while the relay's SUBSCRIBE to its old session is suspended upstream,
+// and that SUBSCRIBE then fails. The PUBLISH joins the track, and carries it.
 TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
   auto publisherSession1 = createMockSession();
   auto publisherSession2 = createMockSession();
@@ -696,32 +667,17 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
     relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
   });
 
-  // Configure publisher 1's subscribe() mock to simulate publisher reconnect
-  // inline (the relay calls this during co_await upstreamSession->subscribe()):
-  //   1. Publisher 2 re-announces the namespace — doPublishNamespace erases the
-  //      subscribe-path subscriptions_ entry because its upstream field equals
-  //      publisherSession1 == nodePtr->sourceSession.
-  //   2. Publisher 2 publishes the FTN — publish() emplaces a new subscriptions_
-  //      entry and immediately calls rsub.promise.setValue(folly::unit).
-  //   3. Returns an error, simulating the old session being cancelled.
-  // After the mock returns, the subscribe error path fires the parent guard which
-  // does subscriptions_.find(trackName), finds the new publish-path entry, and
-  // calls it->second.promise.setException() on an already-satisfied promise →
-  // PromiseAlreadySatisfied → terminate().
   std::shared_ptr<TrackConsumer> pub2Consumer;
   EXPECT_CALL(*publisherSession1, subscribe(_, _))
       .WillOnce(
           [this, publisherSession2, &pub2Consumer](SubscribeRequest, std::shared_ptr<TrackConsumer>)
               -> folly::coro::Task<Publisher::SubscribeResult> {
-            // Step 1: publisher 2 takes over the namespace.
             PublishNamespace pn2;
             pn2.trackNamespace = kTestNamespace;
             verifyOnRelayExec([&] {
               relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
             });
 
-            // Step 2: publisher 2 publishes the FTN, creating a new
-            // subscriptions_ entry with the promise already satisfied.
             {
               folly::RequestContextScopeGuard ctx;
               folly::RequestContext::get()->setContextData(
@@ -744,7 +700,7 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
               }
             }
 
-            // Step 3: return error — simulates the old upstream session being cancelled.
+            // The old session is gone.
             co_return folly::makeUnexpected(SubscribeError{
                 RequestID(0),
                 SubscribeErrorCode::INTERNAL_ERROR,
@@ -752,7 +708,7 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
             });
           }
       )
-      // The standby SUBSCRIBE once the reconnecting PUBLISH starts the track.
+      // The standby SUBSCRIBE once the old session no longer feeds the track.
       .WillRepeatedly(refuseSubscribe);
 
   withSessionContext(subscriberSession, [&]() {
@@ -764,9 +720,7 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
         publisherInterface()->subscribe(std::move(sub), createMockConsumer()),
         exec_.get()
     );
-    // With the fix: subscribe returns an error without crashing.
-    // Without the fix: std::terminate is called before this assertion runs.
-    EXPECT_FALSE(result.hasValue()) << "subscribe should have failed (upstream cancelled)";
+    EXPECT_TRUE(result.hasValue()) << "the reconnected publisher carries the track";
   });
 
   if (pub2Consumer) {
@@ -786,12 +740,7 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
   driveIfMultiThread();
 }
 
-// Same reconnect scenario but the upstream subscribe returns OK instead of an
-// error.  Without the fix, the crash moves from the parent guard to the success
-// path: after g.dismiss(), subscriptions_.find() returns the new publish-path
-// entry (promise already satisfied), and rsub.promise.setValue() throws
-// PromiseAlreadySatisfied, which propagates as an unhandled coroutine exception.
-// With the fix: subscribe returns SUBSCRIBE_ERROR "publisher reconnected".
+// The same reconnect, but the old session's SUBSCRIBE succeeds.
 TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
   auto publisherSession1 = createMockSession();
   auto publisherSession2 = createMockSession();
@@ -803,13 +752,15 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
     relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
   });
 
+  std::shared_ptr<TrackConsumer> pub1Consumer;
   std::shared_ptr<TrackConsumer> pub2Consumer;
   EXPECT_CALL(*publisherSession1, subscribe(_, _))
       .WillOnce(
-          [this,
-           publisherSession2,
-           &pub2Consumer](SubscribeRequest subReq, std::shared_ptr<TrackConsumer>)
-              -> folly::coro::Task<Publisher::SubscribeResult> {
+          [this, publisherSession2, &pub1Consumer, &pub2Consumer](
+              SubscribeRequest subReq,
+              std::shared_ptr<TrackConsumer> consumer
+          ) -> folly::coro::Task<Publisher::SubscribeResult> {
+            pub1Consumer = std::move(consumer);
             PublishNamespace pn2;
             pn2.trackNamespace = kTestNamespace;
             verifyOnRelayExec([&] {
@@ -838,9 +789,6 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
               }
             }
 
-            // Return success — the crash moves to rsub.promise.setValue() in the
-            // success path (after g.dismiss()), which finds the new publish-path
-            // entry whose promise is already satisfied.
             SubscribeOk ok;
             ok.requestID = subReq.requestID;
             ok.trackAlias = TrackAlias(subReq.requestID.value);
@@ -861,16 +809,14 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
         publisherInterface()->subscribe(std::move(sub), createMockConsumer()),
         exec_.get()
     );
-    EXPECT_FALSE(result.hasValue()) << "subscribe should fail (publisher reconnected)";
-    if (result.hasError()) {
-      EXPECT_EQ(result.error().reasonPhrase, "publisher reconnected during subscribe");
-    }
+    EXPECT_TRUE(result.hasValue()) << "both sessions feed the track";
   });
 
-  if (pub2Consumer) {
-    pub2Consumer->publishDone(
-        {RequestID(0), PublishDoneStatusCode::SESSION_CLOSED, 0, "test cleanup"}
-    );
+  for (const auto& consumer : {pub1Consumer, pub2Consumer}) {
+    if (consumer) {
+      consumer->publishDone({RequestID(0), PublishDoneStatusCode::SESSION_CLOSED, 0, "test cleanup"}
+      );
+    }
   }
   // Relay state mutations must run on the relay executor; doPublishNamespaceDone
   // touches the namespace tree, which publishDone also cleans up via relayEvb_.
@@ -945,112 +891,6 @@ TEST_P(MoQRelayTest, RelayDestroyedWithACachedTrackStillRegistered) {
   ASSERT_NE(doPublishWithHandle(publisherSession, kTestTrackName, makePublishHandle()), nullptr);
   driveIfMultiThread();
   // No removeSession: TearDown destroys the relay with the track still registered.
-}
-
-// A SUBSCRIBE_OK that arrives after a reconnect replaced its entry leaves the
-// cache's Largest alone, so a FETCH waits for the new publisher's answer.
-TEST_P(MoQRelayTest, ReplacedSubscribeOkLeavesCacheLargest) {
-  resetRelay(config::CacheConfig{.maxCachedTracks = 10});
-  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
-  auto publisherSession1 = createMockSession();
-  auto publisherSession2 = createMockSession();
-  auto subscriberSession = createMockSession();
-  auto fetchSession = createMockSession();
-
-  PublishNamespace pn;
-  pn.trackNamespace = kTestNamespace;
-  verifyOnRelayExec([&] {
-    relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
-  });
-
-  std::shared_ptr<TrackConsumer> pub2Consumer;
-  EXPECT_CALL(*publisherSession1, subscribe(_, _))
-      .WillOnce(
-          [this,
-           publisherSession2,
-           &pub2Consumer](SubscribeRequest subReq, std::shared_ptr<TrackConsumer>)
-              -> folly::coro::Task<Publisher::SubscribeResult> {
-            PublishNamespace pn2;
-            pn2.trackNamespace = kTestNamespace;
-            verifyOnRelayExec([&] {
-              relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
-            });
-            {
-              folly::RequestContextScopeGuard ctx;
-              folly::RequestContext::get()->setContextData(
-                  sessionRequestToken(),
-                  std::make_unique<MoQSession::MoQSessionRequestData>(publisherSession2)
-              );
-              attachParticipant(SessionParticipant::makeParticipant(
-                  publisherSession2,
-                  relay_->getRelayExec(),
-                  peering_.get()
-              ));
-              PublishRequest pub;
-              pub.fullTrackName = kTestTrackName;
-              auto res =
-                  subscriberInterface()->publish(std::move(pub), createMockSubscriptionHandle());
-              EXPECT_TRUE(res.hasValue()) << "publish in mock unexpectedly failed";
-              if (res.hasValue()) {
-                pub2Consumer = res->consumer;
-                co_await std::move(res->reply);
-              }
-            }
-            SubscribeOk ok;
-            ok.requestID = subReq.requestID;
-            ok.trackAlias = TrackAlias(subReq.requestID.value);
-            ok.expires = std::chrono::milliseconds(0);
-            ok.groupOrder = GroupOrder::OldestFirst;
-            ok.largest = AbsoluteLocation{5, 0};
-            co_return std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
-          }
-      )
-      // The standby SUBSCRIBE once the reconnecting PUBLISH starts the track.
-      .WillRepeatedly(refuseSubscribe);
-
-  withSessionContext(subscriberSession, [&]() {
-    SubscribeRequest sub;
-    sub.fullTrackName = kTestTrackName;
-    sub.requestID = RequestID(1);
-    sub.filter = LocationFilter::nextObject();
-    auto result = folly::coro::blockingWait(
-        publisherInterface()->subscribe(std::move(sub), createMockConsumer()),
-        exec_.get()
-    );
-    EXPECT_FALSE(result.hasValue()) << "subscribe should fail (publisher reconnected)";
-  });
-
-  EXPECT_CALL(*publisherSession2, fetch(_, _))
-      .WillOnce([](Fetch, std::shared_ptr<FetchConsumer> consumer) {
-        consumer->endOfFetch();
-        return folly::coro::makeTask<Publisher::FetchResult>(std::make_shared<MockFetchHandle>(
-            FetchOk{RequestID(0), GroupOrder::OldestFirst, 0, AbsoluteLocation{0, 1}, {}}
-        ));
-      });
-  // Ends inside the stale Largest, which would answer it from the cache.
-  Fetch fetch(RequestID(0), kTestTrackName, AbsoluteLocation{0, 0}, AbsoluteLocation{3, 0});
-  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
-  ON_CALL(*fetchConsumer, endOfFetch())
-      .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
-  withSessionContext(fetchSession, [&]() {
-    auto task = publisherInterface()->fetch(std::move(fetch), fetchConsumer);
-    auto res = folly::coro::blockingWait(std::move(task), exec_.get());
-    ASSERT_TRUE(res.hasValue());
-    EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 1}));
-  });
-
-  if (pub2Consumer) {
-    pub2Consumer->publishDone(
-        {RequestID(0), PublishDoneStatusCode::SESSION_CLOSED, 0, "test cleanup"}
-    );
-  }
-  verifyOnRelayExec([&] {
-    verifyOnRelayExec([&] {
-      relay_->doPublishNamespaceDone(kTestNamespace, publisherSession2->sessionId());
-    });
-  });
-  removeSession(fetchSession);
-  driveIfMultiThread();
 }
 
 // Regression: after publishDone the namespace-tree node must be pruned when
@@ -1247,10 +1087,9 @@ SubscribeNamespace topOneSubscription() {
 
 } // namespace
 
-// A replacement is a new track to the rankings: top-N subscribers of the old one are offered it,
-// and the replaced publisher finishing late does not take it out again. A second publisher that
-// joins the track instead is not offered again, and the first one finishing keeps the track.
-TEST_P(MoQRelayTest, AReplacedTrackStaysRankedAndIsOfferedToTopNSubscribers) {
+// A second publisher that joins a ranked track is not offered again, and the first one finishing
+// keeps the track ranked.
+TEST_P(MoQRelayTest, AJoinedTrackIsNotOfferedAgainAndStaysRanked) {
   auto publisherSession = createMockSession();
   auto replacementSession = createMockSession();
   auto otherPublisherSession = createMockSession();

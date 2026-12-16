@@ -311,6 +311,10 @@ protected:
       bool addToState = true
   );
 
+  // Runs reply on exec_ and returns a flag set when it completes. Fails the test if the PUBLISH
+  // is refused.
+  std::shared_ptr<std::atomic<bool>>
+  startPublishReply(folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply);
   // Starts reply on exec_ and drives until it completes.
   void awaitPublishReply(folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply);
 

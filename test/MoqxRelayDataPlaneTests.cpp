@@ -80,7 +80,6 @@ TEST_P(MoQRelayTest, DuplicateSubgroupReplacesActiveConsumers) {
   driveIfMultiThread(); // flush relay cleanup so it drops session refs before mocks are destroyed
 }
 
-// Test: Duplicate beginSubgroup after all subscribers have stop_sending'd.
 // TODO: the TrackSplice turns the restart into a reset and a fresh subgroup, so the
 // forwarder no longer reports CANCELLED back to the publisher, and the tombstone
 // keeps the restart from the subscriber. Decide the restart semantics in
@@ -111,7 +110,8 @@ TEST_P(MoQRelayTest, DuplicateSubgroupAfterStopSending) {
   auto sg = sgRes.value();
   driveIfMultiThread(); // flush so beginSubgroup wires sg.downstream_ before object() enqueues
 
-  // Trigger stop_sending tombstone via CANCELLED error from object()
+  // Trigger stop_sending tombstone via CANCELLED error from object(). Object IDs increase,
+  // because the splice drops a repeated one.
   if (relayEvb_) {
     // MT: enqueue an extra object() after the beginSubgroup lambda
     sg->object(0, nullptr, {}, false);

@@ -381,7 +381,7 @@ TEST_F(NamespaceTreeTest, PublishKeepsNodeAliveAfterNamespaceDone) {
   EXPECT_EQ(tree_.findNode(nsAB), nullptr); // fully pruned
 }
 
-// Test: Replacing a namespace's publisher leaves its ancestors prunable
+// A namespace's publishers leaving one after the other leave its ancestors prunable
 TEST_F(NamespaceTreeTest, SecondPublisherKeepsAncestorsPrunable) {
   auto pub1 = makeParticipant();
   auto pub2 = makeParticipant();

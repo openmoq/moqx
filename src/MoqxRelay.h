@@ -127,7 +127,7 @@ struct MoqxRelayConfig {
   config::CacheConfig cache;
   // Tracks kept unpaused upstream until their publisher ends them.
   std::vector<config::ActiveTrackRule> activeTracks;
-  // PUBLISHes merged into one track. Past it, a new one removes the longest idle.
+  // Sources merged into one track. Past it, a new PUBLISH removes the source idle longest.
   size_t maxPublishersPerTrack{2};
 };
 
@@ -521,7 +521,7 @@ private:
   );
   // LocalForwarder: a pulled track's root forwarder that a PUBLISH joined stays when it empties,
   // as a published track's does.
-  void keepRootOnEmpty(const ForwarderRef& root);
+  void keepRootWhenEmpty(const ForwarderRef& root);
   LocalForwarderRegistry::ParkResult installPublisherForwarder(
       const moxygen::FullTrackName& ftn,
       const std::shared_ptr<moxygen::MoQForwarder>& fwd,
@@ -566,18 +566,18 @@ private:
 
   // The splice that a local source of ftn joins, and whether joiner's session already feeds it.
   // Unset when joiner or one of the sources is a peer. A pending entry takes joiners too.
-  struct SpliceTarget {
+  struct JoinTarget {
     SubscriptionRegistry::SpliceView view;
     bool sameSession;
   };
-  std::optional<SpliceTarget>
-  spliceTarget(const moxygen::FullTrackName& ftn, const ParticipantInfo& joiner);
+  std::optional<JoinTarget>
+  joinTarget(const moxygen::FullTrackName& ftn, const ParticipantInfo& joiner);
   // The splice a PUBLISH for a live published track joins. Unset when the PUBLISH takes the track
   // over instead.
   std::optional<folly::Expected<SubscriptionRegistry::SpliceView, moxygen::PublishError>>
-  spliceToJoin(const moxygen::PublishRequest& pub, const Participant& publisher);
+  publishJoinTarget(const moxygen::PublishRequest& pub, const Participant& publisher);
   // Records the PUBLISH as the source feeding input. Unset if the entry was replaced since view.
-  std::optional<moxygen::PublishOk> joinSpliceAsPublish(
+  std::optional<folly::Expected<moxygen::PublishOk, moxygen::PublishError>> joinSpliceAsPublish(
       const moxygen::PublishRequest& pub,
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
       const Participant& publisher,
@@ -585,7 +585,7 @@ private:
       const TrackSplice::Input& input
   );
   // SingleThread and RelayExec modes, where the splice is on the relay executor.
-  std::optional<moxygen::Subscriber::PublishResult> joinTrackSplice(
+  std::optional<moxygen::Subscriber::PublishResult> joinSpliceInline(
       moxygen::PublishRequest& pub,
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
       const Participant& publisher
@@ -631,17 +631,35 @@ private:
       std::shared_ptr<moxygen::TrackConsumer> root,
       folly::Executor* exec
   );
-  // A source that addInput() removed to make room for input is dropped and unsubscribed.
+  // Drops and unsubscribes the source that addInput() evicted, if any.
   void dropEvictedSource(
       const moxygen::FullTrackName& ftn,
       const SubscriptionRegistry::SpliceView& view,
       const TrackSplice::Input& input
   );
-  // Records source, which feeds an input of view's splice. False if the entry was replaced.
-  bool joinSplice(
+  // Records source, which feeds an input of view's splice, unless the entry was replaced.
+  SubscriptionRegistry::AddSource joinSplice(
       const moxygen::FullTrackName& ftn,
       const SubscriptionRegistry::SpliceView& view,
-      SubscriptionRegistry::Source source
+      SubscriptionRegistry::Source&& source
+  );
+  // Drops the relay's SUBSCRIBEs to session from the track. A pending one completes as evicted.
+  void dropPullsFrom(
+      const moxygen::FullTrackName& ftn,
+      const SubscriptionRegistry::SpliceView& view,
+      moxygen::SessionId session
+  );
+  // Offers a pulled track that a PUBLISH joined to namespace subscribers, and keeps its root
+  // when the root empties.
+  void offerJoinedPull(const moxygen::FullTrackName& ftn);
+  // The rest of a pending entry's setup, once a source is live. firstForward is the forward
+  // state the first source asked for.
+  void settleEntry(const moxygen::FullTrackName& ftn, bool firstForward);
+  // settleEntry() after the first source failed and a source that joined kept the entry.
+  void settleWithoutFirstSource(
+      const moxygen::FullTrackName& ftn,
+      const SubscriptionRegistry::SpliceRef& splice,
+      bool forward
   );
   // Subscribes a track at each local route of its namespace that is not a source yet.
   void subscribeStandbys(const moxygen::FullTrackName& ftn);
@@ -695,7 +713,7 @@ private:
   ) const;
   // Drops sessionId as a source of the subscriptions under ns.
   void dropSubscriptionsFrom(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId);
-  // A removed source's splice input, unless its entry was erased with it.
+  // Removes the source's splice input unless its entry was erased.
   void removeSurvivingInput(const SubscriptionRegistry::RemovedSource& removed);
   // Unsubscribes each matching source. A subscription left without one ends: its subscribers get
   // PUBLISH_DONE and subscribe again.
@@ -758,7 +776,7 @@ private:
     moxygen::RequestID requestID;
     moxygen::Extensions extensions;
     std::optional<moxygen::AbsoluteLocation> largest;
-    bool forward;
+    bool requestedForward;
     // Set when the subscription is Next Group Start and the track has objects.
     std::optional<PendingWiden> widen;
   };
@@ -887,8 +905,11 @@ private:
       const Participant& publisher,
       const ForwarderRef& root
   );
-  // A completed entry's first forward state. Sources that joined while it was pending learn it.
-  void completeForwarding(const moxygen::FullTrackName& ftn, bool forward);
+  // Tells each source with a handle the forward state the track wants, unless it was told already.
+  void syncForward(
+      const moxygen::FullTrackName& ftn,
+      moxygen::MoQForwarder::LargestPromise largest = {}
+  );
 
   // True when this session must leave the track alone: a subscribe to it is still
   // in flight, or this session already holds it. Consulted only for the fabric

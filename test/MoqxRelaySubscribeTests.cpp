@@ -918,7 +918,8 @@ TEST_P(MoQRelayTest, CrossThreadSubsequentSubscriberSeedingRace) {
 // parked mid-setup must not join that thread's registry entry while it is Pending. The
 // entry stays Pending for the whole upstream SUBSCRIBE round trip, and acquireLocalForwarder
 // XCHECKed on Pending instead of handling it, aborting the process. The parked subscribe
-// owns the track, so the fanout drops rather than publishing over it.
+// owns the track, so the fanout drops rather than publishing over it. The PUBLISH joins the
+// track and feeds the parked subscribe.
 TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
   if (relayMode() != RelayMode::LocalForwarderMT) {
     GTEST_SKIP() << "only LF has a per-thread registry that can be mid-setup";
@@ -1020,20 +1021,16 @@ TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
   releaseGate.dismiss();
   upstreamGate.post();
   ASSERT_TRUE(pump([&] { return subscribeDone.load(); })) << "parked subscribe never unwound";
-  // The publish replaced the registry entry the subscribe was still setting up, so the
-  // subscribe loses. Both racers resolving is what matters; neither aborts the process.
-  EXPECT_FALSE(subResult->value().hasValue());
+  ASSERT_TRUE(subResult->value().hasValue());
+  getOrCreateMockState(subSession)->subscribeHandles.push_back(subResult->value().value());
 
-  // The track is left usable: a fresh subscribe attaches to the publish and delivers.
   auto sg = createMockSubgroupConsumer();
   std::atomic<bool> gotSubgroup{false};
-  auto retryConsumer = createMockConsumer();
-  EXPECT_CALL(*retryConsumer, beginSubgroup(0, 0, _, _))
+  EXPECT_CALL(*subConsumer, beginSubgroup(0, 0, _, _))
       .WillOnce([&sg, &gotSubgroup](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
         gotSubgroup.store(true);
         return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
       });
-  ASSERT_NE(subscribeToTrack(subSession, kTestTrackName, retryConsumer, RequestID(1)), nullptr);
   pubEvb->runInEventBaseThreadAndWait([&]() {
     auto sgRes = pubConsumer->beginSubgroup(0, 0, 0);
     EXPECT_TRUE(sgRes.hasValue());
@@ -1041,8 +1038,7 @@ TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
       EXPECT_TRUE(sgRes.value()->endOfSubgroup().hasValue());
     }
   });
-  EXPECT_TRUE(pump([&] { return gotSubgroup.load(); }))
-      << "track unusable after the publish/subscribe race";
+  EXPECT_TRUE(pump([&] { return gotSubgroup.load(); })) << "the PUBLISH does not feed the track";
 
   removeSession(publisherSession);
   removeSession(subSession);
@@ -1287,234 +1283,6 @@ TEST_P(MoQRelayTest, FirstSetupOverPendingClaimOnPublisherThread) {
     removeSession(subSessionOnPubThread);
   });
   removeSession(subSession1);
-  drainExecs(4);
-}
-
-// A wake and the waiter's resumption are separate turns, so other work on that thread runs
-// in between. Two PUBLISHes for one track land in that window: the first releases the
-// waiter, the second takes the slot. The waiter has to end up on the forwarder that holds
-// the track when it resumes, not the one that released it.
-TEST_P(MoQRelayTest, ParkedSubscribeLandsOnTheLiveForwarderAfterARepublish) {
-  // TODO: rewrite for a PUBLISH that installs its forwarder after the relay decides it starts
-  // the track, once a pending root entry lets a SUBSCRIBE in between wait for it.
-  GTEST_SKIP() << "PUBLISH no longer installs while the relay executor is parked";
-
-  auto& pubAux = makeAuxExec("pub-iothread");
-  auto* pubEvb = pubAux.evb;
-  auto firstPublisher = createMockSessionOn(pubAux.exec);
-  auto secondPublisher = createMockSessionOn(pubAux.exec);
-  // Holds the claim the waiter parks on, then loses the slot to the first PUBLISH.
-  auto claimingSub = createMockSessionOn(pubAux.exec);
-  auto parkedSub = createMockSessionOn(pubAux.exec);
-
-  doPublishNamespace(firstPublisher, kTestNamespace);
-
-  auto claimingConsumer = createMockConsumer();
-  auto parkedConsumer = createMockConsumer();
-  auto parkedSubgroup = createMockSubgroupConsumer();
-  std::atomic<bool> parkedGotData{false};
-  EXPECT_CALL(*parkedConsumer, beginSubgroup(0, 0, _, _))
-      .WillOnce([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
-        parkedGotData.store(true);
-        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(
-            parkedSubgroup
-        );
-      });
-
-  // Park relayExec so the first subscribe holds its claim open for the whole race.
-  auto relayGate = parkRelayExec();
-
-  auto claiming =
-      launchSubscribeOn(pubEvb, claimingSub, makeSubscribeRequest(RequestID(0)), claimingConsumer);
-  auto parked =
-      launchSubscribeOn(pubEvb, parkedSub, makeSubscribeRequest(RequestID(1)), parkedConsumer);
-  ASSERT_FALSE(parked.ready()) << "the second subscribe should be parked on the claim";
-
-  auto issuePublish = [&](const std::shared_ptr<MoQSession>& session) {
-    std::shared_ptr<TrackConsumer> consumer;
-    withSessionContext(session, [&]() {
-      PublishRequest pub;
-      pub.fullTrackName = kTestTrackName;
-      auto res = subscriberInterface()->publish(std::move(pub), createMockSubscriptionHandle());
-      EXPECT_TRUE(res.hasValue());
-      if (res.hasValue()) {
-        consumer = res->consumer;
-        co_withExecutor(folly::getKeepAliveToken(pubEvb), std::move(res->reply)).start();
-      }
-    });
-    return consumer;
-  };
-
-  // One turn, so the waiter released by the first PUBLISH cannot resume before the second.
-  std::shared_ptr<TrackConsumer> firstPubConsumer;
-  std::shared_ptr<TrackConsumer> secondPubConsumer;
-  pubEvb->runInEventBaseThreadAndWait([&]() {
-    firstPubConsumer = issuePublish(firstPublisher);
-    secondPubConsumer = issuePublish(secondPublisher);
-    EXPECT_FALSE(parked.ready()) << "the waiter must not resume inside the turn that wakes it";
-  });
-  ASSERT_NE(firstPubConsumer, nullptr);
-  ASSERT_NE(secondPubConsumer, nullptr);
-
-  // The waiter resumes and attaches, but its SUBSCRIBE_OK waits for the publisher to
-  // resume, which goes through the parked relayExec.
-  for (int i = 0; i < 8; ++i) {
-    pubEvb->runInEventBaseThreadAndWait([]() {});
-  }
-
-  // relayExec is still parked, so neither publisher forwarder has drained. Both can still
-  // deliver, and only the live one should reach the parked subscriber.
-  pubEvb->runInEventBaseThreadAndWait([&]() {
-    auto sgRes = secondPubConsumer->beginSubgroup(0, 0, 0);
-    ASSERT_TRUE(sgRes.hasValue());
-    EXPECT_TRUE(sgRes.value()->endOfSubgroup().hasValue());
-  });
-  for (int i = 0; i < 4 && !parkedGotData.load(); ++i) {
-    pubEvb->runInEventBaseThreadAndWait([]() {});
-  }
-  EXPECT_TRUE(parkedGotData.load())
-      << "the parked subscriber is not attached to the forwarder that holds the track";
-
-  relayGate.release();
-  ASSERT_TRUE(driveUntil([&] { return parked.ready(); })) << "the parked subscribe never resumed";
-  auto parkedHandle = parked.handle();
-  ASSERT_NE(parkedHandle, nullptr);
-  getOrCreateMockState(parkedSub)->subscribeHandles.push_back(parkedHandle);
-  EXPECT_TRUE(driveUntil([&] { return claiming.ready(); }))
-      << "the displaced subscribe never unwound";
-
-  pubEvb->runInEventBaseThreadAndWait([&]() {
-    removeSession(firstPublisher);
-    removeSession(secondPublisher);
-    removeSession(claimingSub);
-    removeSession(parkedSub);
-  });
-  drainExecs(4);
-}
-
-// The slot can turn over completely while a waiter is waking. Here the PUBLISH that
-// releases the waiter publishes done in the same turn, and a SUBSCRIBE queued ahead of the
-// waiter claims the empty slot. Finding the entry pending again is another setup to wait
-// out, not a failure.
-TEST_P(MoQRelayTest, ParkedSubscribeWaitsOutASlotReclaimedWhileItWasWaking) {
-  // TODO: rewrite for a PUBLISH that installs its forwarder after the relay decides it starts
-  // the track, once a pending root entry lets a SUBSCRIBE in between wait for it.
-  GTEST_SKIP() << "PUBLISH no longer installs while the relay executor is parked";
-
-  auto& pubAux = makeAuxExec("pub-iothread");
-  auto* pubEvb = pubAux.evb;
-  auto publisherSession = createMockSessionOn(pubAux.exec);
-  // Holds the claim the waiter parks on; its own setup is stranded behind the relay gate.
-  auto claimingSub = createMockSessionOn(pubAux.exec);
-  auto parkedSub = createMockSessionOn(pubAux.exec);
-  auto reclaimingSub = createMockSessionOn(pubAux.exec);
-
-  doPublishNamespace(publisherSession, kTestNamespace);
-
-  SubscribeOk upstreamOk;
-  upstreamOk.requestID = RequestID(1);
-  upstreamOk.trackAlias = TrackAlias(1);
-  upstreamOk.expires = std::chrono::milliseconds(0);
-  upstreamOk.groupOrder = GroupOrder::OldestFirst;
-  std::shared_ptr<TrackConsumer> upstreamConsumer;
-  EXPECT_CALL(*publisherSession, subscribe(_, _))
-      .WillOnce(
-          [&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer
-          ) -> folly::coro::Task<Publisher::SubscribeResult> {
-            upstreamConsumer = std::move(consumer);
-            auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
-            co_return folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle);
-          }
-      );
-
-  auto claimingConsumer = createMockConsumer();
-  auto parkedConsumer = createMockConsumer();
-  auto reclaimingConsumer = createMockConsumer();
-  auto parkedSubgroup = createMockSubgroupConsumer();
-  // Shares the forwarder, so it gets the same objects. Only the parked one is asserted on.
-  auto reclaimingSubgroup = createMockSubgroupConsumer();
-  ON_CALL(*reclaimingConsumer, beginSubgroup(_, _, _, _))
-      .WillByDefault(
-          [reclaimingSubgroup](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
-            return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(
-                reclaimingSubgroup
-            );
-          }
-      );
-  std::atomic<bool> parkedGotData{false};
-  EXPECT_CALL(*parkedConsumer, beginSubgroup(0, 0, _, _))
-      .WillOnce([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
-        parkedGotData.store(true);
-        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(
-            parkedSubgroup
-        );
-      });
-
-  auto relayGate = parkRelayExec();
-
-  auto claiming =
-      launchSubscribeOn(pubEvb, claimingSub, makeSubscribeRequest(RequestID(0)), claimingConsumer);
-  auto parked =
-      launchSubscribeOn(pubEvb, parkedSub, makeSubscribeRequest(RequestID(1)), parkedConsumer);
-  ASSERT_FALSE(parked.ready()) << "the second subscribe should be parked on the claim";
-
-  PendingSubscribe reclaiming;
-  std::shared_ptr<TrackConsumer> pubConsumer;
-  pubEvb->runInEventBaseThreadAndWait([&]() {
-    // Queued ahead of the wake below, so it takes the vacated slot first. Started here
-    // rather than with launchSubscribeOn: the turn that wakes the waiter starts it inline.
-    reclaiming = startSubscribe(
-        pubEvb,
-        reclaimingSub,
-        makeSubscribeRequest(RequestID(2)),
-        reclaimingConsumer
-    );
-    withSessionContext(publisherSession, [&]() {
-      PublishRequest pub;
-      pub.fullTrackName = kTestTrackName;
-      auto res = subscriberInterface()->publish(std::move(pub), createMockSubscriptionHandle());
-      EXPECT_TRUE(res.hasValue());
-      if (res.hasValue()) {
-        pubConsumer = res->consumer;
-        co_withExecutor(folly::getKeepAliveToken(pubEvb), std::move(res->reply)).start();
-      }
-    });
-    ASSERT_NE(pubConsumer, nullptr);
-    pubConsumer->publishDone(
-        PublishDone{RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "publisher gone"}
-    );
-    EXPECT_FALSE(parked.ready()) << "the waiter must not resume inside the turn that wakes it";
-  });
-
-  for (int i = 0; i < 8; ++i) {
-    pubEvb->runInEventBaseThreadAndWait([]() {});
-  }
-  EXPECT_FALSE(parked.ready()) << "the waiter resolved against a slot still being set up";
-
-  relayGate.release();
-  ASSERT_TRUE(driveUntil([&] { return parked.ready() && reclaiming.ready() && claiming.ready(); }))
-      << "parked=" << parked.ready() << " reclaiming=" << reclaiming.ready()
-      << " claiming=" << claiming.ready();
-
-  auto parkedHandle = parked.handle();
-  ASSERT_NE(parkedHandle, nullptr);
-  getOrCreateMockState(parkedSub)->subscribeHandles.push_back(parkedHandle);
-
-  ASSERT_NE(upstreamConsumer, nullptr);
-  pubEvb->runInEventBaseThreadAndWait([&]() {
-    auto sgRes = upstreamConsumer->beginSubgroup(0, 0, 0);
-    ASSERT_TRUE(sgRes.hasValue());
-    EXPECT_TRUE(sgRes.value()->endOfSubgroup().hasValue());
-  });
-  EXPECT_TRUE(driveUntil([&] { return parkedGotData.load(); }))
-      << "the parked subscriber is not attached to the forwarder that holds the track";
-
-  pubEvb->runInEventBaseThreadAndWait([&]() {
-    removeSession(publisherSession);
-    removeSession(claimingSub);
-    removeSession(parkedSub);
-    removeSession(reclaimingSub);
-  });
   drainExecs(4);
 }
 

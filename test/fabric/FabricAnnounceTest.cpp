@@ -1847,10 +1847,15 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforePublisherResumes) {
   peering->onSubscribe(kTestTrackName);
 
   auto session = createMockSession();
-  ON_CALL(*session, subscribe(_, _)).WillByDefault([](SubscribeRequest sub, auto) {
-    return folly::coro::makeTask<Publisher::SubscribeResult>(acceptNamespaceSubscribe(std::move(sub)
-    ));
-  });
+  // Keeps the pull's consumer alive.
+  std::vector<std::shared_ptr<TrackConsumer>> pulled;
+  ON_CALL(*session, subscribe(_, _))
+      .WillByDefault([&pulled](SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) {
+        pulled.push_back(std::move(consumer));
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            acceptNamespaceSubscribe(std::move(sub))
+        );
+      });
   doPublishNamespace(session, kTestNamespace);
   auto handle = makePublishHandle();
   bool resumed = false;

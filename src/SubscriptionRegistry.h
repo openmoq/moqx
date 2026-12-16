@@ -78,8 +78,9 @@ public:
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
     // The source's input on the entry's splice.
     TrackSplice::InputId input{0};
-    // A PUBLISH, as opposed to the relay's SUBSCRIBE.
     bool isPublish{false};
+    // The forward state this source was last told.
+    bool forward{false};
   };
   using Sources = folly::small_vector<Source, 1>;
 
@@ -92,8 +93,7 @@ public:
 
   // The window between creating an entry and its first source going live: a first SUBSCRIBE
   // waiting for SUBSCRIBE_OK, or a first PUBLISH installing its forwarder. complete() closes it
-  // on success. The destructor closes it on failure: it fails the promise and erases the entry.
-  // It does not undo addSubscriber().
+  // on success, and fail() or the destructor on failure. It does not undo addSubscriber().
   class PendingEntry {
   public:
     PendingEntry(SubscriptionRegistry* registry, moxygen::FullTrackName ftn, EntryEpoch epoch)
@@ -110,12 +110,17 @@ public:
 
     // Re-finds by ftn and checks the epoch, so a reconnecting publisher that
     // replaced the entry during the caller's co_await suspension is not mistaken
-    // for it. Gives the first source its handle and fulfills the promise. Returns false if the
-    // entry is gone or replaced.
-    bool complete(
-        ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
+    // for it. Fulfills the promise unless the entry is gone. Takes the handle only when the first
+    // source is still there: a source that joined meanwhile can have evicted it.
+    enum class Completion { Live, Evicted, Gone };
+    Completion complete(
+        ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>>& handle,
         moxygen::RequestID requestID
     );
+
+    // Drops the first source. Returns true if a source that joined meanwhile keeps the entry
+    // live. Otherwise fails the promise and erases the entry.
+    bool fail();
 
     ~PendingEntry();
 
@@ -170,7 +175,7 @@ public:
   struct PublishEntry {
     std::shared_ptr<moxygen::TrackConsumer> consumer;
     std::optional<Evicted> evicted;
-    // complete() adds the PUBLISH as the entry's first source.
+    // complete() gives the first source its handle.
     PendingEntry pending;
   };
 
@@ -200,17 +205,31 @@ public:
     SpliceRef splice;
     EntryEpoch epoch;
     bool isPublish;
-    // The last forward state sent to the sources.
+    // The forward state the track wants, false until a subscriber or the first source sets it.
     bool forwarding;
   };
   // Unset without an entry, or before the entry has a splice.
   std::optional<SpliceView> getSpliceView(const moxygen::FullTrackName& ftn) const;
   void setSplice(const moxygen::FullTrackName& ftn, SpliceRef splice);
   void setForwarding(const moxygen::FullTrackName& ftn, bool forwarding);
+  // The first source was told firstForward. The track wants that too unless a subscriber has
+  // already set the forward state. Returns the forward state the track wants.
+  bool settleForward(const moxygen::FullTrackName& ftn, bool firstForward);
+  // The forward state the track wants, or fallback if nothing has set it.
+  bool wantedForward(const moxygen::FullTrackName& ftn, bool fallback) const;
+  // Runs fn(source) on each source, which may change its forward state.
+  template <typename Fn> void updateSources(const moxygen::FullTrackName& ftn, Fn fn) {
+    if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
+      for (auto& source : it->second.sources) {
+        fn(source);
+      }
+    }
+  }
   // A pulled track that a PUBLISH joined is published from then on: it outlives its subscribers.
   void setPublished(const moxygen::FullTrackName& ftn);
-  // False if the entry is gone or replaced.
-  bool addSource(const moxygen::FullTrackName& ftn, EntryEpoch epoch, Source source);
+  enum class AddSource { Added, EntryReplaced };
+  // Leaves source as it is unless it is added.
+  AddSource addSource(const moxygen::FullTrackName& ftn, EntryEpoch epoch, Source&& source);
   // Unset unless the entry's splice is `splice`. Leaves the entry in place even when it has no
   // source left; the track's end removes it.
   std::optional<Source> removeSource(
@@ -312,7 +331,7 @@ public:
     bool isPublish;
     bool active;
     // The entry had no source left, so it was erased.
-    bool erased;
+    bool entryErased;
   };
   // Removes each source that matches, skipping pending entries. Callers act on the result after
   // the walk, since ending a track can call back into the registry.
@@ -334,11 +353,11 @@ private:
 
     ForwarderRef forwarder;
     EntryEpoch epoch;
-    // Empty until the first SUBSCRIBE_OK, and after the publisher terminates.
+    // Empty after the publisher terminates.
     Sources sources;
-    // Unset on a subscribe-path entry.
     SpliceRef splice;
-    bool forwarding{false};
+    // Unset until a subscriber or the first source sets it.
+    std::optional<bool> forwarding;
     folly::coro::SharedPromise<folly::Unit> promise;
     bool isPublish{false};
     // The track matches the relay's active_tracks, decided when the entry is created.
@@ -352,15 +371,15 @@ private:
   static EntryView viewOf(const moxygen::FullTrackName& ftn, const RelaySubscription& rsub);
 
   // Called by PendingEntry::complete().
-  bool completeSubscription(
+  PendingEntry::Completion completeSubscription(
       const moxygen::FullTrackName& ftn,
       EntryEpoch epoch,
-      ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle,
+      ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>>& handle,
       moxygen::RequestID requestID
   );
 
-  // Called by PendingEntry destructor on failure.
-  void failAndRemove(const moxygen::FullTrackName& ftn, EntryEpoch epoch);
+  // Called by PendingEntry::fail().
+  bool dropFirstSource(const moxygen::FullTrackName& ftn, EntryEpoch epoch);
 
   // Standalone coroutine for the subsequent-subscriber path. Parameters are
   // passed by value so they live in the heap-allocated coroutine frame rather
