@@ -53,6 +53,10 @@ public:
 
   const folly::SocketAddress& localAddress() const { return localAddress_; }
 
+  // False for MoQT directly over QUIC or QMux.
+  bool isWebTransport() const { return isWebTransport_; }
+  void setWebTransport(bool isWebTransport) { isWebTransport_ = isWebTransport; }
+
   // Null for a session that was not accepted by a listener (an upstream connection), and
   // when the access log is off.
   static std::shared_ptr<logging::AccessLogSessionContext>
@@ -92,6 +96,7 @@ private:
   std::string listener_;
   std::shared_ptr<logging::AccessLogSessionContext> accessLogContext_;
   folly::SocketAddress localAddress_;
+  bool isWebTransport_{false};
   std::shared_ptr<MoqxRelay> relay_;
 };
 

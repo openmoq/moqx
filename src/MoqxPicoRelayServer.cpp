@@ -11,6 +11,7 @@
 #include "stats/PicoQuicStatsCollector.h"
 #include <folly/io/async/EventBase.h>
 #include <folly/logging/xlog.h>
+#include <moxygen/openmoq/transport/pico/PicoH3WebTransport.h>
 #include <moxygen/openmoq/transport/pico/PicoTransportConfig.h>
 
 #include <algorithm>
@@ -172,13 +173,16 @@ std::shared_ptr<MoQSession> MoqxPicoRelayServer::createSession(
     uint64_t negotiatedVersion,
     std::shared_ptr<MoQExecutor> executor
 ) {
-  return MoqxRelaySession::make(
+  const bool isWebTransport = dynamic_cast<PicoH3WebTransport*>(wt.get()) != nullptr;
+  auto session = MoqxRelaySession::make(
       listenerMatcher_.name(),
       folly::MaybeManagedPtr<proxygen::WebTransport>(std::move(wt)),
       negotiatedVersion,
       *this,
       std::move(executor)
   );
+  session->setWebTransport(isWebTransport);
+  return session;
 }
 
 } // namespace openmoq::moqx

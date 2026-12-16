@@ -1,1 +1,1 @@
-- [`POST /drain`](/docs/config.md#draining) moves clients off one service or the whole relay without stopping it, optionally to another relay, and `GET /drain` reports progress.
+- [`POST /drain`](/docs/config.md#draining) moves clients off one service or the whole relay without stopping it, optionally to another relay, and `GET /drain` reports progress. A destination without a scheme reaches each client as a URI that its transport can dial: `https://` for WebTransport, `moqt://` for raw QUIC and QMux.

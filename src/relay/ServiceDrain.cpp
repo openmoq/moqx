@@ -79,7 +79,7 @@ ServiceDrain::beginOnThread(std::shared_ptr<DrainPolicy> policy, Clock::time_poi
     }
     goaway(
         *session,
-        destination(*session, local, /*isNew=*/false).value_or(""),
+        newSessionUri(*session, local, /*isNew=*/false).value_or(""),
         timeLeft(deadline)
     );
     if (++sent % kMaxGoawaysPerLoop == 0) {
@@ -138,7 +138,7 @@ std::vector<std::shared_ptr<MoqxRelaySession>> ServiceDrain::sessionsOnThread() 
 }
 
 std::optional<std::string>
-ServiceDrain::destination(MoqxRelaySession& session, const ThreadState& local, bool isNew) const {
+ServiceDrain::newSessionUri(MoqxRelaySession& session, const ThreadState& local, bool isNew) const {
   if (!local.policy) {
     return std::nullopt;
   }
@@ -149,15 +149,16 @@ ServiceDrain::destination(MoqxRelaySession& session, const ThreadState& local, b
   info.peer = session.getPeerAddress();
   info.isRelayPeer = moxygen::MoQClusterExtension::isNegotiated(session);
   info.isNew = isNew;
-  auto uri = local.policy->destinationFor(info);
-  if (uri) {
-    if (auto error = drainDestinationError(*uri)) {
-      XLOG_EVERY_MS(ERR, 1000) << "Drain destination for service '" << service_ << "' " << *error
-                               << ": " << *uri;
-      return std::nullopt;
-    }
+  const auto destination = local.policy->destinationFor(info);
+  if (!destination) {
+    return std::nullopt;
   }
-  return uri;
+  if (auto error = drainDestinationError(*destination)) {
+    XLOG_EVERY_MS(ERR, 1000) << "Drain destination for service '" << service_ << "' " << *error
+                             << ": " << *destination;
+    return std::nullopt;
+  }
+  return drainDestinationUri(*destination, session.isWebTransport());
 }
 
 void ServiceDrain::maybeDrained(ThreadState& local) {
@@ -173,7 +174,7 @@ ServiceDrain::Admission ServiceDrain::admit(const std::shared_ptr<MoqxRelaySessi
     local.sessions.insert(session.get());
     return Admission::Serve;
   }
-  auto uri = destination(*session, local, /*isNew=*/true);
+  auto uri = newSessionUri(*session, local, /*isNew=*/true);
   if (!uri) {
     return Admission::Refuse;
   }
