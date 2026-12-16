@@ -1406,6 +1406,39 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeMovesToALessSpecificNamespaceAfterWithd
   removeSession(broader);
 }
 
+// When the less specific namespace is withdrawn too, no publisher routes the track, so the
+// track's end reaches the peers instead of a subscribe that nothing serves.
+TEST_P(MoQRelayTest, FabricRelaySubscribeEndsTheTrackAfterEveryRouteIsWithdrawn) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publisher = createMockSession();
+  auto broader = createMockSession();
+  auto probe = expectRelaySubscribe(*publisher);
+  EXPECT_CALL(*broader, subscribe(_, _)).Times(0);
+  auto nsHandle = doPublishNamespace(publisher, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return probe->subscribed.load(); }));
+
+  auto broaderHandle = doPublishNamespace(broader, TrackNamespace({kTestNamespace[0]}));
+  driveIfMultiThread();
+  nsHandle->publishNamespaceDone();
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  broaderHandle->publishNamespaceDone();
+  turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  probe->consumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "done"}
+  );
+  EXPECT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return !announcer->endedTracks.empty();
+  }));
+  removeSession(publisher);
+  removeSession(broader);
+}
+
 // A publisher that goes away without ending the track does not end it for peers: the track
 // may come back from a publisher on another node.
 TEST_P(MoQRelayTest, FabricRelaySubscribeLostPublisherDoesNotEndTheTrack) {

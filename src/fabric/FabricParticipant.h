@@ -209,6 +209,7 @@ private:
   using IngressMap = folly::F14NodeMap<StreamKey, IngressStream>;
   // Erases the record and, if it is the newest stream for its subgroup, that index entry.
   IngressMap::iterator eraseIngress(IngressMap::iterator it);
+  void addIngress(StreamKey key, IngressStream stream);
   void openIngressSubgroup(IngressStream& stream);
   // A peer sent the track end for ftn. A routed subscribe gets PUBLISH_DONE once its open
   // subgroups have finished.
@@ -236,8 +237,9 @@ private:
   void installEgress(const moxygen::FullTrackName& ftn, TrackState& track);
   // Whether the relay routes ftn by ns: no longer namespace covering ftn is advertised.
   bool routesBy(const moxygen::TrackNamespace& ns, const moxygen::FullTrackName& ftn);
-  // After withdrawn ends, the relay routes its tracks by a less specific namespace still
-  // advertised. Their egress then has a new publisher to subscribe to when it ends.
+  // After withdrawn ends, the relay routes the tracks it routed by a less specific namespace
+  // still advertised, or by none. Their egress has a new publisher to subscribe to when it
+  // ends only in the first case.
   void routeByLessSpecific(const moxygen::TrackNamespace& withdrawn);
   void egressObject(
       const moxygen::FullTrackName& ftn,
@@ -289,6 +291,9 @@ private:
   folly::F14NodeMap<moxygen::FullTrackName, TrackState, moxygen::FullTrackName::hash> tracks_;
   // By moq-fabric stream id alone: looked up per object, and a stream carries one track.
   IngressMap ingressStreams_;
+  // The records in ingressStreams_ per track. Not in TrackState, which can be erased while
+  // its streams are open.
+  folly::F14FastMap<moxygen::FullTrackName, size_t, moxygen::FullTrackName::hash> ingressCounts_;
   struct SubgroupKey {
     moxygen::FullTrackName ftn;
     uint64_t group{0};

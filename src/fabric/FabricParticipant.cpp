@@ -603,6 +603,7 @@ void FabricParticipant::releaseState() {
   tracks_.clear();
   auto streams = std::move(ingressStreams_);
   ingressStreams_.clear();
+  ingressCounts_.clear();
   subgroupStreams_.clear();
   // An open subgroup consumer holds itself until it is closed, and through the
   // relay's forwarder it holds the relay. Dropping the reference leaks both.
@@ -877,7 +878,19 @@ FabricParticipant::IngressMap::iterator FabricParticipant::eraseIngress(IngressM
   if (newest != subgroupStreams_.end() && newest->second == it->first) {
     subgroupStreams_.erase(newest);
   }
+  if (auto count = ingressCounts_.find(stream.ftn);
+      count != ingressCounts_.end() && --count->second == 0) {
+    ingressCounts_.erase(count);
+  }
   return ingressStreams_.erase(it);
+}
+
+void FabricParticipant::addIngress(StreamKey key, IngressStream stream) {
+  if (auto old = ingressStreams_.find(key); old != ingressStreams_.end()) {
+    eraseIngress(old);
+  }
+  ++ingressCounts_[stream.ftn];
+  ingressStreams_.emplace(key, std::move(stream));
 }
 
 void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
@@ -1082,17 +1095,18 @@ void FabricParticipant::routeByLessSpecific(const moxygen::TrackNamespace& withd
   const auto& parts = withdrawn.trackNamespace;
   for (auto& [ftn, track] : tracks_) {
     if (!track.peerSubscribed || !track.egressConsumer || track.egressFromPublish ||
-        track.newPublisher || !ftn.trackNamespace.startsWith(withdrawn)) {
+        !ftn.trackNamespace.startsWith(withdrawn) || !routesBy(withdrawn, ftn)) {
       continue;
     }
+    // With no namespace left to route the track, its end goes to the peers.
+    track.newPublisher = false;
     for (auto size = parts.size(); size-- > 1;) {
-      moxygen::TrackNamespace ns(
+      const auto* state = findNamespace(moxygen::TrackNamespace(
           std::vector<std::string>(parts.begin(), parts.begin() + static_cast<ptrdiff_t>(size))
-      );
-      const auto* state = findNamespace(ns);
+      ));
       if (state && state->announce == NamespaceState::AnnounceState::ForSubscription &&
           !state->donePending) {
-        track.newPublisher = routesBy(ns, ftn);
+        track.newPublisher = true;
         break;
       }
     }
@@ -1490,7 +1504,7 @@ void FabricParticipant::acceptEvent(
     stream.options.containsLastInGroup = event.options.hasEndOfGroup;
     stream.options.beginsWithFirstObject = event.options.beginsWithFirstObject;
     openIngressSubgroup(stream);
-    ingressStreams_[key] = std::move(stream);
+    addIngress(key, std::move(stream));
     subgroupStreams_.insert_or_assign(std::move(subgroupKey), key);
     return;
   }
@@ -1549,10 +1563,8 @@ void FabricParticipant::finishEndedTrack(const moxygen::FullTrackName& ftn) {
   if (!track || !track->ended) {
     return;
   }
-  for (const auto& [_, stream] : ingressStreams_) {
-    if (stream.ftn == ftn) {
-      return;
-    }
+  if (ingressCounts_.contains(ftn)) {
+    return;
   }
   auto consumer = std::move(track->ingress);
   track->clearIngress();
