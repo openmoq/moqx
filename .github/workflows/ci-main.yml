@@ -438,10 +438,24 @@ jobs:
           IMAGE="ghcr.io/${{ github.repository }}"
           CLIENT_IMAGE="ghcr.io/${{ github.repository_owner }}/moqx-interop-client"
           ARCH="${{ matrix.arch }}"
-          docker push "${IMAGE}:${{ steps.tags.outputs.short }}-${ARCH}"
-          docker push "${IMAGE}:${{ steps.tags.outputs.rolling }}-${ARCH}"
-          docker push "${CLIENT_IMAGE}:${{ steps.tags.outputs.short }}-${ARCH}"
-          docker push "${CLIENT_IMAGE}:${{ steps.tags.outputs.rolling }}-${ARCH}"
+
+          # GHCR pushes fail transiently; a repeat skips the layers already there.
+          push() {
+            for attempt in 1 2 3; do
+              docker push "$1" && return
+              echo "::warning::docker push $1 attempt ${attempt}/3 failed"
+              if [ "$attempt" -lt 3 ]; then
+                sleep $(( attempt * 10 ))
+              fi
+            done
+            echo "::error::docker push $1 failed after 3 attempts"
+            return 1
+          }
+
+          push "${IMAGE}:${{ steps.tags.outputs.short }}-${ARCH}"
+          push "${IMAGE}:${{ steps.tags.outputs.rolling }}-${ARCH}"
+          push "${CLIENT_IMAGE}:${{ steps.tags.outputs.short }}-${ARCH}"
+          push "${CLIENT_IMAGE}:${{ steps.tags.outputs.rolling }}-${ARCH}"
 
       - name: Package
         id: package
