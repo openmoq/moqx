@@ -2,9 +2,8 @@
 """test_admin_drain.py — POST /drain moves clients off one service, then off the whole relay.
 
 Relay A has services "default" and "other" on listeners of the same name.
-  1. "default" drains with a destination that has no scheme: its open subscriber
-     and every new client get a GOAWAY with the new URI, https:// over WebTransport
-     and moqt:// over raw QUIC, and "other" keeps working.
+  1. "default" drains with a destination: its open subscriber and every new
+     client get a GOAWAY with the new URI, and "other" keeps working.
   2. The whole relay drains without a destination: new clients on "other" are
      refused without a GOAWAY.
   3. SIGTERM after that exits at once.
@@ -25,9 +24,7 @@ TRACK = "date"
 # An accepted subscription. One that is still being set up does not keep its
 # sessions open during a drain.
 SUBSCRIBED = r" SUBSCRIBE \S+ \S+ \S+ rx .* ok "
-DESTINATION = "relay-b.test:4433/live"
-WEBTRANSPORT_URI = r"https://relay-b\.test:4433/live$"
-QUIC_URI = r"moqt://relay-b\.test:4433/live$"
+DESTINATION = "moqt://relay-b.test:4433"
 # Far above what the test takes, so the deadline plays no part in it.
 TIMEOUT_MS = 60000
 # A client that leaves by itself does so at once, so a long window costs nothing.
@@ -73,16 +70,21 @@ def run(h):
     sub = client("sub", "subscriber", "default", NAMESPACE, timeout=30)
     sub.start()
     h.wait_access_log("A", SUBSCRIBED)
+    # Without a scheme, so that each client gets the one for its transport.
     h.expect_drain(
-        "A", service="default", timeout_ms=TIMEOUT_MS, destination=DESTINATION
+        "A",
+        service="default",
+        timeout_ms=TIMEOUT_MS,
+        destination=DESTINATION.removeprefix("moqt://"),
     )
     sub.wait()
     h.expect_exited(sub)
-    h.expect_actor_output(sub, rf"Goaway uri={WEBTRANSPORT_URI}")
-    h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {WEBTRANSPORT_URI}")
+    uri = r"https://relay-b\.test:4433$"
+    h.expect_actor_output(sub, rf"Goaway uri={uri}")
+    h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {uri}")
     # Idle as soon as the subscriber leaves.
     if h.goaway_reaches_idle:
-        h.wait_actor_output(pub, rf"Processing goaway uri={WEBTRANSPORT_URI}")
+        h.wait_actor_output(pub, rf"Processing goaway uri={uri}")
     h.wait_drain("A", "default", state="drained", sessions=0, forced=0)
     pub.stop()
 
@@ -92,7 +94,7 @@ def run(h):
     h.expect_exited(late)
     h.expect_nothing_received(late)
     if h.goaway_reaches_idle:
-        h.expect_actor_output(late, rf"Goaway uri={WEBTRANSPORT_URI}")
+        h.expect_actor_output(late, rf"Goaway uri={uri}")
     # picoquic leaks a raw QUIC session that the relay closes.
     if h.quic_stack != "picoquic":
         late_quic = client(
@@ -102,7 +104,7 @@ def run(h):
         h.expect_exited(late_quic)
         h.expect_nothing_received(late_quic)
         # The close can overtake the GOAWAY at a raw QUIC client, so look at the relay's side.
-        h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {QUIC_URI}")
+        h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {DESTINATION}$")
 
     h.case("The other service is unaffected")
     other_pub = client("other-pub", "publisher", "other", OTHER_NAMESPACE)
