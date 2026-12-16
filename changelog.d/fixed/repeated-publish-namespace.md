@@ -1,0 +1,1 @@
+- A publisher that sent PUBLISH_NAMESPACE again for a namespace it already published lost every subscription that the relay had made to it under that namespace. Those subscriptions now stay.
