@@ -102,6 +102,78 @@ TEST(FabricChannelPreamble, RejectsUnknownVersionAndFlags) {
   );
 }
 
+// Records what one transport asks of its channels.
+class RecordingChannelIo : public FabricChannelIo {
+public:
+  uint64_t
+  openChannel(uint64_t /*node*/, moq::fabric::DataType /*type*/, uint8_t /*priority*/) override {
+    return ++nextHandle_;
+  }
+  void
+  sendChannel(uint64_t /*handle*/, std::shared_ptr<const std::vector<uint8_t>> /*bytes*/) override {
+  }
+  void closeChannel(uint64_t /*handle*/, bool /*reset*/) override {}
+  void stopInboundChannel(uint64_t channelId) override { stopped.push_back(channelId); }
+  bool channelsWritable() override { return true; }
+
+  std::vector<uint64_t> stopped;
+
+private:
+  uint64_t nextHandle_{0};
+};
+
+class UniStreamCatcher : public proxygen::WebTransportHandler {
+public:
+  void onNewUniStream(proxygen::WebTransport::StreamReadHandle* readHandle) noexcept override {
+    uni.push_back(readHandle);
+  }
+  void onNewBidiStream(proxygen::WebTransport::BidiStreamHandle /*bidiHandle*/) noexcept override {}
+  void onDatagrams(std::vector<std::unique_ptr<folly::IOBuf>> /*datagrams*/) noexcept override {}
+  void onSessionEnd(folly::Optional<uint32_t> /*error*/) noexcept override {}
+  void onSessionDrain() noexcept override {}
+
+  std::vector<proxygen::WebTransport::StreamReadHandle*> uni;
+};
+
+// A FETCH response the requester stops is released at once. The peer's close of the stopped
+// channel never reaches the stream, so waiting for it would keep the stream until the session
+// ends.
+TEST(FabricChannelTransport, StoppedResponseStreamIsReleased) {
+  constexpr uint64_t kScope = 7;
+  constexpr uint64_t kChannel = 41;
+  // The server's first unidirectional stream.
+  constexpr uint64_t kStream = 3;
+  folly::EventBase evb;
+  auto drain = [&evb] {
+    for (int i = 0; i < 10; ++i) {
+      evb.loopOnce(EVLOOP_NONBLOCK);
+    }
+  };
+  auto io = std::make_shared<RecordingChannelIo>();
+  auto handler = std::make_shared<UniStreamCatcher>();
+  auto transport =
+      std::make_shared<FabricChannelTransport>(io, &evb, 2, kScope, true, moxygen::kVersionDraft16);
+  transport->setHandler(handler);
+  const FabricChannelPreamble preamble{
+      .scope = kScope,
+      .moqtVersion = moxygen::kVersionDraft16,
+      .streamId = kStream
+  };
+  ASSERT_TRUE(transport->onInboundChannel(kChannel, preamble));
+  drain();
+  ASSERT_EQ(handler->uni.size(), 1);
+
+  handler->uni.front()->stopSending(0);
+  drain();
+  EXPECT_EQ(io->stopped, std::vector<uint64_t>{kChannel});
+  auto read = transport->readStreamData(kStream);
+  ASSERT_TRUE(read.hasError());
+  EXPECT_EQ(read.error(), proxygen::WebTransport::ErrorCode::INVALID_STREAM_ID);
+
+  transport->closeSession(folly::none);
+  drain();
+}
+
 // Node channels between nodes on one EventBase. Each callback is queued, as moq-fabric's are.
 class LoopbackFabric {
 public:
