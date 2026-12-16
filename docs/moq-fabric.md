@@ -200,8 +200,11 @@ When the publisher ends a track a peer subscribed to under a
 `PUBLISH_NAMESPACE`, moqx does not subscribe to it again: that would start the
 track over. moq-fabric has no message for a track's end, so moqx sends a stream
 in group 2^62-1 holding one `END_OF_TRACK` object. A node that receives it sends
-`PUBLISH_DONE` to its subscribers once the track's open subgroups end. moqx
-does not send a publisher's objects in that group to peers. The stream can
+`PUBLISH_DONE` to its subscribers once the track's open subgroups end. Only a
+`PUBLISH_DONE` with `TRACK_ENDED` ends the track this way. When the publisher
+goes away without one, moqx subscribes again, so peers can get the track from
+a publisher that moved to another node. moqx does not send a publisher's
+objects in that group to peers. The stream can
 arrive before a subgroup that has not started yet, and that subgroup is then
 lost.
 

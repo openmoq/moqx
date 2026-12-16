@@ -1281,6 +1281,37 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeEndsTheTrackForPeers) {
   removeSession(publisher);
 }
 
+// A publisher that goes away without ending the track does not end it for peers: the track
+// may come back from a publisher on another node.
+TEST_P(MoQRelayTest, FabricRelaySubscribeLostPublisherDoesNotEndTheTrack) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto first = createMockSession();
+  auto second = createMockSession();
+  auto firstProbe = expectRelaySubscribe(*first);
+  auto secondProbe = expectRelaySubscribe(*second);
+  auto firstNs = doPublishNamespace(first, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return firstProbe->subscribed.load(); }));
+
+  firstNs->publishNamespaceDone();
+  driveIfMultiThread();
+  firstProbe->consumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "upstream disconnect"}
+  );
+  int turns = 0;
+  driveUntil([&] { return ++turns > (relayEvb_ ? 8 : 2); });
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_TRUE(announcer->endedTracks.empty());
+  }
+  doPublishNamespace(second, kTestNamespace);
+  EXPECT_TRUE(driveUntil([&] { return secondProbe->subscribed.load(); }));
+  removeSession(first);
+  removeSession(second);
+}
+
 // A subgroup sent through the relay keeps the header flags its publisher wrote. Only its
 // first object can begin the subgroup.
 TEST_P(MoQRelayTest, FabricRelaySubscribeKeepsSubgroupHeaderFlags) {

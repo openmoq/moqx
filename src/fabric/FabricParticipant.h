@@ -240,8 +240,14 @@ private:
       uint64_t subgroup,
       bool reset
   );
-  void
-  egressDone(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer, bool replaced);
+  // trackEnded: PUBLISH_DONE said TRACK_ENDED. Any other end, such as a lost publisher, is not
+  // sent to peers as a track end.
+  void egressDone(
+      const moxygen::FullTrackName& ftn,
+      const FabricEgressTrack* consumer,
+      bool replaced,
+      bool trackEnded
+  );
   // The local PUBLISH of ftn ended. A replacement publish keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn);
   void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);

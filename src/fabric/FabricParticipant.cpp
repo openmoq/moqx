@@ -360,7 +360,12 @@ public:
   folly::Expected<folly::Unit, moxygen::MoQPublishError> publishDone(moxygen::PublishDone done
   ) override {
     if (auto owner = owner_.lock()) {
-      owner->egressDone(ftn_, this, done.reasonPhrase == kPublisherReplacedReason);
+      owner->egressDone(
+          ftn_,
+          this,
+          done.reasonPhrase == kPublisherReplacedReason,
+          done.statusCode == moxygen::PublishDoneStatusCode::TRACK_ENDED
+      );
     }
     return folly::unit;
   }
@@ -1080,7 +1085,8 @@ void FabricParticipant::egressEnd(
 void FabricParticipant::egressDone(
     const moxygen::FullTrackName& ftn,
     const FabricEgressTrack* consumer,
-    bool replaced
+    bool replaced,
+    bool trackEnded
 ) {
   auto* track = currentEgress(ftn, consumer);
   if (!track) {
@@ -1101,8 +1107,9 @@ void FabricParticipant::egressDone(
   if (replaced) {
     return;
   }
-  // The relay routes a new subscribe to the publisher announced since this one.
-  if (republished) {
+  // The relay routes a new subscribe to the publisher announced since this one. A publisher
+  // that went away without ending the track may come back here or on another node.
+  if (republished || !trackEnded) {
     subscribeThroughRelay(ftn);
     return;
   }
