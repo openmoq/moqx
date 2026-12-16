@@ -25,7 +25,7 @@ namespace openmoq::moqx {
 // downstream consumer. Each subgroup is spliced by a SubgroupSplice, and
 // datagrams and single-object streams are deduplicated by ID.
 //
-// Confined to one executor.
+// Confined to one executor. Shared because each source's consumers keep the splice alive.
 class TrackSplice : public std::enable_shared_from_this<TrackSplice>,
                     private SubgroupSplice::Owner {
 public:
@@ -33,10 +33,10 @@ public:
 
   struct Options {
     std::chrono::milliseconds holdTimeout{500};
-    // Duplicates are caught within the newest this many groups. Older ones
-    // from a lagging source can go downstream again.
+    // Duplicates are dropped within the newest this many groups. A lagging source can repeat
+    // older groups downstream.
     size_t dedupGroups{16};
-    // Past this many held bytes, the subgroup holding the most reopens.
+    // The subgroup that holds the most bytes reopens once the total exceeds this.
     size_t maxHeldBytes{1 << 20};
     size_t maxInputs{4};
   };
@@ -44,6 +44,8 @@ public:
   struct Input {
     InputId id;
     std::shared_ptr<moxygen::TrackConsumer> consumer;
+    // The source addInput() removed to make room.
+    std::optional<InputId> evicted;
   };
 
   static std::shared_ptr<TrackSplice> create(
@@ -53,18 +55,21 @@ public:
       Options options
   );
 
-  // Fails once maxInputs sources are live, or after the track has ended.
-  std::optional<Input> addInput();
+  // Fails after the track has ended. With maxInputs sources live, it removes the source that has
+  // been idle longest, or fails if evict is false.
+  std::optional<Input> addInput(bool evict = true);
 
-  // Resets the source's open subgroup streams and refuses its later calls. The
-  // caller ends the track if no source is left.
+  // Resets the source's open subgroup streams and fails its later calls. After the last source
+  // goes, the latest publishDone goes downstream. If no source sent one, the caller ends the track.
   void removeInput(InputId input);
 
-  // Sources that have neither sent publishDone nor been removed.
+  // removeInput(), but the source's open subgroups continue to their end.
+  void retireInput(InputId input);
+
+  // Sources that have not sent publishDone, been removed or been retired.
   size_t liveInputs() const { return liveInputs_.size(); }
 
-  // Runs on each source's publishDone. The last live source's publishDone also
-  // goes downstream.
+  // Runs on each source's publishDone.
   void setInputDoneCallback(folly::Function<void(InputId, const moxygen::PublishDone&)> cb) {
     onInputDone_ = std::move(cb);
   }
@@ -90,13 +95,20 @@ private:
       moxygen::TrackConsumer::BeginSubgroupOptions options
   );
   folly::Expected<folly::Unit, moxygen::MoQPublishError> forwardObject(
+      InputId input,
       const moxygen::ObjectHeader& header,
       moxygen::Payload payload,
       bool lastInGroup,
       bool datagram
   );
   void onPublishDone(InputId input, moxygen::PublishDone pubDone);
-  bool isLiveInput(InputId input) const;
+  struct LiveInput;
+  LiveInput* findLive(InputId input);
+  bool isLiveInput(InputId input) { return findLive(input) != nullptr; }
+  void noteObject(InputId input);
+  // False if the source was not live.
+  bool dropLiveInput(InputId input);
+  void sendPublishDoneIfLast();
 
   folly::Expected<std::shared_ptr<moxygen::SubgroupConsumer>, moxygen::MoQPublishError>
   openDownstream(
@@ -114,12 +126,20 @@ private:
   moxygen::MoQExecutor& timerExec_;
   Options options_;
   InputId nextInputId_{0};
-  folly::small_vector<InputId, 4> liveInputs_;
+  struct LiveInput {
+    InputId id;
+    // objectSeq_ at the source's last object. The lowest has been idle longest.
+    uint64_t lastObjectSeq;
+  };
+  folly::small_vector<LiveInput, 4> liveInputs_;
+  uint64_t objectSeq_{0};
   bool publishDoneSent_{false};
+  // The latest source's publishDone, sent downstream once no source is left.
+  std::optional<moxygen::PublishDone> latestPublishDone_;
   folly::Function<void(InputId, const moxygen::PublishDone&)> onInputDone_;
   GroupWindow groups_;
   size_t totalHeldBytes_{0};
-  // Subgroups with held events, so the budget looks only at these.
+  // Subgroups that hold events. enforceHeldBudget() scans only these.
   folly::F14FastSet<SubgroupSplice*> heldSubgroups_;
 };
 

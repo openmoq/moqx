@@ -108,14 +108,12 @@ public:
 
   bool hasOpenInputStream(InputId input);
   void resetInputStream(InputId input);
-  // Frees held bytes by reopening on the lowest held object, or else by closing the held input
-  // streams.
+  // Reopens on the lowest held object, or else closes the input streams that hold events.
   void freeHeldBytes();
 
   void checkpoint(InputStreamRef ref);
   folly::Expected<folly::SemiFuture<uint64_t>, moxygen::MoQPublishError> awaitReadyToConsume();
 
-  // Source subgroup consumers that point here. The subgroup is not removed while any is left.
   void attach() { ++consumers_; }
   void detach();
 
@@ -132,7 +130,7 @@ public:
 private:
   class CallGuard;
 
-  // A reset clears the held events, so it is never held itself.
+  // A reset is not held. It clears the held events.
   using Event = std::variant<ObjectEvent, BeginObjectEvent, PayloadEvent, StatusEvent, EndEvent>;
 
   // An object sent part way. offset counts the bytes received on an input
@@ -143,7 +141,8 @@ private:
     uint64_t offset;
   };
 
-  // One input stream's held events and their size. The first event is always an object start.
+  // One input stream's held events and their size. The first starts an object or carries a
+  // status.
   class HeldQueue {
   public:
     // Each change returns the bytes it added or freed.
@@ -182,7 +181,7 @@ private:
     SubgroupSplice& subgroup_;
   };
 
-  // Ended refuses every later call with error. Reset reopens for the next stream.
+  // In Ended, every later call fails. In Reset, the next input stream reopens the subgroup.
   enum class State { Open, Reset, Ended };
   enum class Disposition { Duplicate, Continue, Forward, Hold };
   enum class Processing { Processed, Held };
@@ -227,12 +226,12 @@ private:
 
   State state_{State::Open};
   std::shared_ptr<moxygen::SubgroupConsumer> downstream_;
-  // Set only when the subgroup failed. A clean end builds its error on demand.
+  // Set only when the subgroup failed.
   std::optional<moxygen::MoQPublishError> error_;
   // The last object completed downstream.
   std::optional<uint64_t> lastForwarded_;
   std::optional<PartialObject> downstreamPartial_;
-  // The input stream that sent the last bytes forwarded.
+  // The input stream that sent the last bytes forwarded, or that a reopen follows.
   std::optional<InputStreamRef> followedStream_;
 
   folly::small_vector<InputStream, 2> inputStreams_;
@@ -240,8 +239,9 @@ private:
   uint32_t heldInputStreams_{0};
   size_t heldBytes_{0};
 
+  // Source subgroup consumers that point here. The subgroup is not removed while any remain.
   uint32_t consumers_{0};
-  // Calls running on this subgroup. A reset that arrives during one waits for it to return.
+  // Calls running on this subgroup. A reset that arrives during a call runs after it returns.
   uint32_t callDepth_{0};
   folly::small_vector<std::pair<InputStreamRef, moxygen::ResetStreamErrorCode>, 1> deferredResets_;
   HoldTimer holdTimer_{*this};

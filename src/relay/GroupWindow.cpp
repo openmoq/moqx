@@ -14,8 +14,9 @@ namespace openmoq::moqx {
 
 namespace {
 
-// Past these, the oldest object ID is forgotten, or a new subgroup is refused.
+// The oldest object ID is forgotten past this.
 constexpr size_t kMaxForwardedObjectsPerGroup = 4096;
+// A new subgroup is refused past this.
 constexpr size_t kMaxSubgroupsPerGroup = 1024;
 
 } // namespace

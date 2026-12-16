@@ -309,7 +309,7 @@ TEST_F(TrackSpliceTest, WholeObjectFinishesAPartialOne) {
   EXPECT_EQ(log(), (Log{"0.0 begin", "0.0 beginObject 0 6 abc", "0.0 payload def"}));
 }
 
-// Checked whether the second copy begins in pieces or arrives whole.
+// Covers a second copy that begins in pieces and one that arrives whole.
 TEST_F(TrackSpliceTest, LengthMismatchIsMalformed) {
   auto third = *splice_->addInput();
   auto primaryStream = beginStream(primary_);
@@ -324,13 +324,14 @@ TEST_F(TrackSpliceTest, LengthMismatchIsMalformed) {
   EXPECT_EQ(whole.error().code, MoQPublishError::MALFORMED_TRACK);
 }
 
-TEST_F(TrackSpliceTest, SubgroupResetsOnlyWhenEverySourceHas) {
+TEST_F(TrackSpliceTest, SubgroupResetsAfterEverySourceStream) {
   auto primaryStream = beginStream(primary_);
   auto backupStream = beginStream(backup_);
   sendObject(primaryStream, 0);
   primaryStream->reset(ResetStreamErrorCode::SESSION_CLOSED);
   EXPECT_EQ(log().back(), "0.0 object 0 o0");
-  // Ending before the last object forwarded leaves no stream to continue it.
+  // The backup ends before the last object forwarded, so the splice does not have a stream to
+  // continue it.
   EXPECT_TRUE(backupStream->endOfSubgroup().hasValue());
   EXPECT_EQ(log().back(), "0.0 reset");
 }
@@ -395,7 +396,7 @@ TEST_F(TrackSpliceTest, DownstreamRefusalReachesEverySource) {
   EXPECT_EQ(second.error().code, MoQPublishError::CANCELLED);
 }
 
-TEST_F(TrackSpliceTest, HeldBytesOverTheBudgetReopen) {
+TEST_F(TrackSpliceTest, HeldBytesOverTheBudgetReopenTheSubgroup) {
   makeSplice(TrackSplice::Options{.maxHeldBytes = 1000});
   auto primaryStream = beginStream(primary_);
   sendObject(primaryStream, 0);
@@ -406,12 +407,73 @@ TEST_F(TrackSpliceTest, HeldBytesOverTheBudgetReopen) {
   EXPECT_EQ(log()[3], "0.0 begin");
 }
 
-TEST_F(TrackSpliceTest, SourcesPastTheLimitAreRefused) {
+TEST_F(TrackSpliceTest, SourcePastTheLimitEvictsTheLongestIdle) {
   makeSplice(TrackSplice::Options{.maxInputs = 2});
-  EXPECT_FALSE(splice_->addInput());
+  auto backupStream = beginStream(backup_);
+  sendObject(backupStream, 0);
+  ObjectHeader header{1, 0, 0};
+  EXPECT_TRUE(primary_.consumer->datagram(header, buf("x"), false).hasValue());
+  // The primary's datagram is newer, so the backup and its open stream are evicted.
+  auto third = splice_->addInput();
+  ASSERT_TRUE(third);
+  EXPECT_EQ(third->evicted, backup_.id);
+  EXPECT_EQ(splice_->liveInputs(), 2);
+  EXPECT_TRUE(backupStream->object(1, buf("o1"), noExtensions(), false).hasError());
+  EXPECT_EQ(log(), (Log{"0.0 begin", "0.0 object 0 o0", "datagram 1.0 x", "0.0 reset"}));
+}
+
+TEST_F(TrackSpliceTest, NewSourceIsNotEvictedBeforeAnOlderSilentOne) {
+  makeSplice(TrackSplice::Options{.maxInputs = 2});
+  auto primaryStream = beginStream(primary_);
+  sendObject(primaryStream, 0);
+  sendObject(primaryStream, 1);
+  // The backup has been silent longest, so it is evicted first.
+  auto third = splice_->addInput();
+  ASSERT_TRUE(third);
+  EXPECT_EQ(third->evicted, backup_.id);
+  // The new input's last-object mark starts at the current count.
+  sendObject(primaryStream, 2);
+  auto fourth = splice_->addInput();
+  ASSERT_TRUE(fourth);
+  EXPECT_EQ(fourth->evicted, third->id);
+}
+
+TEST_F(TrackSpliceTest, SilentNewInputIsEvictedFirst) {
+  makeSplice(TrackSplice::Options{.maxInputs = 2});
+  splice_->removeInput(backup_.id);
+  auto primaryStream = beginStream(primary_);
+  sendObject(primaryStream, 0);
+  auto quiet = splice_->addInput();
+  ASSERT_TRUE(quiet);
+  auto third = splice_->addInput();
+  ASSERT_TRUE(third);
+  EXPECT_EQ(third->evicted, quiet->id);
+}
+
+TEST_F(TrackSpliceTest, FullSpliceRefusesInputWithoutEvict) {
+  makeSplice(TrackSplice::Options{.maxInputs = 2});
+  EXPECT_FALSE(splice_->addInput(/*evict=*/false));
+  EXPECT_EQ(splice_->liveInputs(), 2);
+}
+
+TEST_F(TrackSpliceTest, EvictionIsNotNeededUnderTheLimit) {
+  auto third = splice_->addInput();
+  ASSERT_TRUE(third);
+  EXPECT_FALSE(third->evicted);
+  EXPECT_EQ(splice_->liveInputs(), 3);
+}
+
+TEST_F(TrackSpliceTest, RetiredSourceFinishesItsOpenSubgroup) {
+  auto primaryStream = beginStream(primary_);
+  sendObject(primaryStream, 0);
+  splice_->retireInput(primary_.id);
+  EXPECT_EQ(splice_->liveInputs(), 1);
+  sendObject(primaryStream, 1, /*fin=*/true);
+  EXPECT_TRUE(primary_.consumer->beginSubgroup(1, 0, kDefaultPriority).hasError());
+  EXPECT_TRUE(primary_.consumer->datagram(ObjectHeader{1, 0, 0}, buf("x"), false).hasError());
   PublishDone pubDone;
-  EXPECT_TRUE(backup_.consumer->publishDone(pubDone).hasValue());
-  EXPECT_TRUE(splice_->addInput());
+  EXPECT_TRUE(primary_.consumer->publishDone(pubDone).hasValue());
+  EXPECT_EQ(log(), (Log{"0.0 begin", "0.0 object 0 o0", "0.0 object 1 o1 fin"}));
 }
 
 TEST_F(TrackSpliceTest, DatagramsDeduplicate) {
@@ -435,6 +497,20 @@ TEST_F(TrackSpliceTest, PublishDoneWaitsForTheLastSource) {
   EXPECT_EQ(done, (std::vector<TrackSplice::InputId>{primary_.id, backup_.id}));
 }
 
+TEST_F(TrackSpliceTest, RemovingTheLastSourceAfterAnotherEndedEndsTheTrack) {
+  PublishDone pubDone;
+  EXPECT_TRUE(primary_.consumer->publishDone(pubDone).hasValue());
+  EXPECT_TRUE(log().empty());
+  splice_->removeInput(backup_.id);
+  EXPECT_EQ(log(), (Log{"publishDone"}));
+}
+
+TEST_F(TrackSpliceTest, RemovingEverySourceLeavesTheEndToTheCaller) {
+  splice_->removeInput(primary_.id);
+  splice_->retireInput(backup_.id);
+  EXPECT_TRUE(log().empty());
+}
+
 TEST_F(TrackSpliceTest, RemovedSourceNoLongerHoldsTheSubgroup) {
   auto primaryStream = beginStream(primary_);
   sendObject(primaryStream, 0);
@@ -447,8 +523,8 @@ TEST_F(TrackSpliceTest, RemovedSourceNoLongerHoldsTheSubgroup) {
   );
 }
 
-// Behind the window, a late subgroup still opens. It has no record to dedup
-// against, so a replay of a pruned subgroup also goes downstream.
+// Behind the window, a late subgroup still opens. The splice does not keep a record of it, so
+// a replay of a pruned subgroup also goes downstream.
 TEST_F(TrackSpliceTest, OldGroupsStillOpen) {
   makeSplice(TrackSplice::Options{.dedupGroups = 2});
   auto group1 = beginStream(primary_, 1);
@@ -509,7 +585,7 @@ TEST_F(TrackSpliceTest, EndedSourcesAreRefused) {
   EXPECT_TRUE(backup_.consumer->beginSubgroup(0, 0, kDefaultPriority).hasError());
 }
 
-TEST_F(TrackSpliceTest, NoSourceJoinsAfterTheTrackEnds) {
+TEST_F(TrackSpliceTest, AddInputFailsAfterTheTrackEnds) {
   PublishDone pubDone;
   EXPECT_TRUE(primary_.consumer->publishDone(pubDone).hasValue());
   EXPECT_TRUE(backup_.consumer->publishDone(pubDone).hasValue());

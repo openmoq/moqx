@@ -34,8 +34,13 @@ class TrackSplice::InputSubgroup : public SubgroupConsumer {
 public:
   using Ref = SubgroupSplice::InputStreamRef;
 
-  InputSubgroup(std::shared_ptr<TrackSplice> splice, SubgroupSplice& subgroup, Ref stream)
-      : splice_(std::move(splice)), subgroup_(subgroup), stream_(stream) {
+  InputSubgroup(
+      std::shared_ptr<TrackSplice> splice,
+      InputId input,
+      SubgroupSplice& subgroup,
+      Ref stream
+  )
+      : splice_(std::move(splice)), input_(input), subgroup_(subgroup), stream_(stream) {
     subgroup_.attach();
   }
 
@@ -49,6 +54,7 @@ public:
 
   folly::Expected<folly::Unit, MoQPublishError>
   object(uint64_t objectID, Payload payload, Extensions extensions, bool finSubgroup) override {
+    splice_->noteObject(input_);
     return subgroup_.onEvent(
         stream_,
         SubgroupSplice::ObjectEvent{
@@ -63,6 +69,7 @@ public:
   folly::Expected<folly::Unit, MoQPublishError>
   beginObject(uint64_t objectID, uint64_t length, Payload initialPayload, Extensions extensions)
       override {
+    splice_->noteObject(input_);
     auto initialLength = payloadLength(initialPayload);
     tracker_.beginObjectBytes(length, initialLength);
     return subgroup_.onEvent(
@@ -117,15 +124,43 @@ public:
 private:
   // Keeps the splice, and so the subgroup, alive while the source holds this consumer.
   std::shared_ptr<TrackSplice> splice_;
+  InputId input_;
   SubgroupSplice& subgroup_;
   Ref stream_;
   ObjectPayloadByteTracker tracker_;
 };
 
-class TrackSplice::InputConsumer : public TrackConsumerFilter {
+// Each method is decided here, so that a removed source does not reach the shared downstream.
+class TrackSplice::InputConsumer : public TrackConsumer {
 public:
   InputConsumer(std::shared_ptr<TrackSplice> splice, InputId input)
-      : TrackConsumerFilter(splice->downstream_), splice_(std::move(splice)), input_(input) {}
+      : splice_(std::move(splice)), input_(input) {}
+
+  // The root forwarder gives each subscriber its own alias.
+  folly::Expected<folly::Unit, MoQPublishError> setTrackAlias(TrackAlias) override {
+    return folly::unit;
+  }
+
+  folly::Expected<folly::SemiFuture<folly::Unit>, MoQPublishError> awaitStreamCredit() override {
+    return splice_->downstream_->awaitStreamCredit();
+  }
+
+  folly::Expected<std::shared_ptr<FetchConsumer>, MoQPublishError> beginFill(RequestID requestID
+  ) override {
+    if (!splice_->isLiveInput(input_)) {
+      return folly::makeUnexpected(cancelled("source ended"));
+    }
+    return splice_->downstream_->beginFill(requestID);
+  }
+
+  // A source's GOAWAY concerns its own session.
+  void goaway(Goaway) override {}
+
+  void setDeliveryCallback(std::shared_ptr<DeliveryCallback> callback) override {
+    if (splice_->isLiveInput(input_)) {
+      splice_->downstream_->setDeliveryCallback(std::move(callback));
+    }
+  }
 
   folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError> beginSubgroup(
       uint64_t groupID,
@@ -144,7 +179,13 @@ public:
     if (!splice_->isLiveInput(input_)) {
       return folly::makeUnexpected(cancelled("source ended"));
     }
-    return splice_->forwardObject(header, std::move(payload), lastInGroup, /*datagram=*/false);
+    return splice_->forwardObject(
+        input_,
+        header,
+        std::move(payload),
+        lastInGroup,
+        /*datagram=*/false
+    );
   }
 
   folly::Expected<folly::Unit, MoQPublishError>
@@ -152,7 +193,13 @@ public:
     if (!splice_->isLiveInput(input_)) {
       return folly::makeUnexpected(cancelled("source ended"));
     }
-    return splice_->forwardObject(header, std::move(payload), lastInGroup, /*datagram=*/true);
+    return splice_->forwardObject(
+        input_,
+        header,
+        std::move(payload),
+        lastInGroup,
+        /*datagram=*/true
+    );
   }
 
   folly::Expected<folly::Unit, MoQPublishError> publishDone(PublishDone pubDone) override {
@@ -188,29 +235,77 @@ TrackSplice::TrackSplice(
     Options options
 )
     : track_(std::move(track)), downstream_(std::move(downstream)), timerExec_(timerExec),
-      options_(options), groups_(track_, options.dedupGroups) {}
-
-std::optional<TrackSplice::Input> TrackSplice::addInput() {
-  if (publishDoneSent_ || liveInputs_.size() >= options_.maxInputs) {
-    return std::nullopt;
-  }
-  auto input = nextInputId_++;
-  liveInputs_.push_back(input);
-  XLOG(DBG1) << "TrackSplice " << track_ << ": input " << input << " added, " << liveInputs_.size()
-             << " live";
-  return Input{input, std::make_shared<InputConsumer>(shared_from_this(), input)};
+      options_(options), groups_(track_, options.dedupGroups) {
+  XCHECK_GE(options_.maxInputs, 1u) << "TrackSplice " << track_ << ": maxInputs must be at least 1";
 }
 
-bool TrackSplice::isLiveInput(InputId input) const {
-  return std::find(liveInputs_.begin(), liveInputs_.end(), input) != liveInputs_.end();
+std::optional<TrackSplice::Input> TrackSplice::addInput(bool evict) {
+  if (publishDoneSent_) {
+    return std::nullopt;
+  }
+  std::optional<InputId> evicted;
+  if (liveInputs_.size() >= options_.maxInputs) {
+    if (!evict) {
+      return std::nullopt;
+    }
+    // On a tie, evict the newer input.
+    evicted =
+        std::min_element(liveInputs_.begin(), liveInputs_.end(), [](const auto& a, const auto& b) {
+          return a.lastObjectSeq < b.lastObjectSeq ||
+                 (a.lastObjectSeq == b.lastObjectSeq && a.id > b.id);
+        })->id;
+    removeInput(*evicted);
+  }
+  auto input = nextInputId_++;
+  liveInputs_.push_back({input, objectSeq_});
+  XLOG(DBG1) << "TrackSplice " << track_ << ": input " << input << " added, " << liveInputs_.size()
+             << " live";
+  return Input{input, std::make_shared<InputConsumer>(shared_from_this(), input), evicted};
+}
+
+TrackSplice::LiveInput* TrackSplice::findLive(InputId input) {
+  auto it = std::find_if(liveInputs_.begin(), liveInputs_.end(), [&](const auto& live) {
+    return live.id == input;
+  });
+  return it != liveInputs_.end() ? &*it : nullptr;
+}
+
+bool TrackSplice::dropLiveInput(InputId input) {
+  auto* live = findLive(input);
+  if (!live) {
+    return false;
+  }
+  liveInputs_.erase(liveInputs_.begin() + (live - liveInputs_.data()));
+  return true;
+}
+
+void TrackSplice::noteObject(InputId input) {
+  ++objectSeq_;
+  if (auto* live = findLive(input)) {
+    live->lastObjectSeq = objectSeq_;
+  }
+}
+
+void TrackSplice::retireInput(InputId input) {
+  dropLiveInput(input);
+  XLOG(DBG1) << "TrackSplice " << track_ << ": input " << input << " retired, "
+             << liveInputs_.size() << " live";
+  sendPublishDoneIfLast();
+}
+
+void TrackSplice::sendPublishDoneIfLast() {
+  if (liveInputs_.empty() && latestPublishDone_ && !publishDoneSent_) {
+    publishDoneSent_ = true;
+    (void)downstream_->publishDone(std::move(*latestPublishDone_));
+  }
 }
 
 void TrackSplice::removeInput(InputId input) {
-  liveInputs_.erase(std::remove(liveInputs_.begin(), liveInputs_.end(), input), liveInputs_.end());
+  dropLiveInput(input);
   XLOG(DBG1) << "TrackSplice " << track_ << ": input " << input << " removed, "
              << liveInputs_.size() << " live";
-  // Collected first, because closing a stream calls downstream, which may add groups.
-  // An open stream has a live consumer, which keeps its subgroup from being removed meanwhile.
+  // Collected first, because resetting a stream calls downstream, which may add groups. An open
+  // stream has a live consumer, which keeps its subgroup from being removed meanwhile.
   std::vector<SubgroupSplice*> open;
   groups_.forEachSubgroup([&](SubgroupSplice& subgroup) {
     if (subgroup.hasOpenInputStream(input)) {
@@ -220,6 +315,7 @@ void TrackSplice::removeInput(InputId input) {
   for (auto* subgroup : open) {
     subgroup->resetInputStream(input);
   }
+  sendPublishDoneIfLast();
 }
 
 folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError> TrackSplice::beginSubgroup(
@@ -235,7 +331,7 @@ folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError> TrackSplice:
     if (ref.hasError()) {
       return folly::makeUnexpected(ref.error());
     }
-    return std::make_shared<InputSubgroup>(shared_from_this(), it->second, ref.value());
+    return std::make_shared<InputSubgroup>(shared_from_this(), input, it->second, ref.value());
   }
   if (!groups_.makeRoomForSubgroup(group)) {
     return folly::makeUnexpected(cancelled("too many subgroups in the group"));
@@ -258,15 +354,17 @@ folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError> TrackSplice:
   if (ref.hasError()) {
     return folly::makeUnexpected(ref.error());
   }
-  return std::make_shared<InputSubgroup>(shared_from_this(), subgroup, ref.value());
+  return std::make_shared<InputSubgroup>(shared_from_this(), input, subgroup, ref.value());
 }
 
 folly::Expected<folly::Unit, MoQPublishError> TrackSplice::forwardObject(
+    InputId input,
     const ObjectHeader& header,
     Payload payload,
     bool lastInGroup,
     bool datagram
 ) {
+  noteObject(input);
   if (!groups_.recordObject(header.group, header.id)) {
     return folly::unit;
   }
@@ -277,19 +375,16 @@ folly::Expected<folly::Unit, MoQPublishError> TrackSplice::forwardObject(
 }
 
 void TrackSplice::onPublishDone(InputId input, PublishDone pubDone) {
-  if (!isLiveInput(input)) {
+  if (!dropLiveInput(input)) {
     return;
   }
-  liveInputs_.erase(std::remove(liveInputs_.begin(), liveInputs_.end(), input), liveInputs_.end());
   XLOG(DBG1) << "TrackSplice " << track_ << ": input " << input << " sent publishDone, "
              << liveInputs_.size() << " live";
   if (onInputDone_) {
     onInputDone_(input, pubDone);
   }
-  if (liveInputs_.empty() && !publishDoneSent_) {
-    publishDoneSent_ = true;
-    (void)downstream_->publishDone(std::move(pubDone));
-  }
+  latestPublishDone_ = std::move(pubDone);
+  sendPublishDoneIfLast();
 }
 
 folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError> TrackSplice::openDownstream(

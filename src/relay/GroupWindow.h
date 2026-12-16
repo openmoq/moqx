@@ -17,9 +17,9 @@
 namespace openmoq::moqx {
 
 // A track's groups, sorted by ID, with the subgroups and single objects seen in
-// each. The newest groups form the dedup window: ended subgroups and object IDs
-// there are remembered, so a lagging source cannot replay them. A group outside
-// the window keeps only subgroups that are open or still in use.
+// each. The newest groups form the dedup window, which remembers ended subgroups
+// and object IDs so that a lagging source cannot replay them. A group outside the
+// window keeps only the subgroups that are open or in use.
 class GroupWindow {
 public:
   struct Group {
@@ -39,9 +39,11 @@ public:
   };
 
   GroupWindow(const moxygen::FullTrackName& track, size_t windowSize)
-      : track_(track), windowSize_(windowSize) {}
+      : track_(track), windowSize_(windowSize) {
+    XCHECK_GE(windowSize_, 1u);
+  }
 
-  // A new group joins the window unless it is older than every group there.
+  // A new group goes outside a full window if it is older than every group in it.
   Group& findOrAdd(uint64_t group);
   // False if the object was already seen in the window.
   bool recordObject(uint64_t group, uint64_t objectId);

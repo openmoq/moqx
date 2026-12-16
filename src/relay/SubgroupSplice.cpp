@@ -39,8 +39,7 @@ MoQPublishError cancelled(const char* msg) {
 
 } // namespace
 
-// Marks the subgroup busy for the length of a call, so that a reset arriving
-// from downstream during the call runs only after it returns.
+// Defers a reset that arrives during a call until the call returns.
 class SubgroupSplice::CallGuard {
 public:
   explicit CallGuard(SubgroupSplice& subgroup) : subgroup_(subgroup) { ++subgroup_.callDepth_; }
@@ -108,12 +107,11 @@ SubgroupSplice::addInputStream(InputId input) {
     ref = InputStreamRef{refOf(*stream).index, stream->generation + 1};
     *stream = InputStream{.input = input, .generation = ref.generation};
   } else {
-    // Another input joins this subgroup.
     inputStreams_.push_back(InputStream{.input = input});
   }
   ++openInputStreams_;
-  // Every earlier stream of this subgroup ended early, so this one carries it on.
-  if (state_ == State::Reset && !reopen(ref.index, "a late stream after every stream ended")) {
+  // In Reset, this stream reopens the subgroup.
+  if (state_ == State::Reset && !reopen(ref.index, "a late stream")) {
     return folly::makeUnexpected(endedError());
   }
   return ref;
@@ -138,7 +136,7 @@ SubgroupSplice::onEvent(InputStreamRef ref, E&& event) {
     return folly::makeUnexpected(cancelled("stream no longer read"));
   }
   CallGuard guard(*this);
-  // A stream with held events queues the rest behind them, so its order holds.
+  // Queue behind held events to keep the stream's order.
   if (!stream.held.empty()) {
     if constexpr (kIsReset) {
       clearHeld(stream);
@@ -180,7 +178,7 @@ SubgroupSplice::onEvent<SubgroupSplice::ResetEvent>(InputStreamRef, ResetEvent&&
 
 bool SubgroupSplice::hasOpenInputStream(InputId input) {
   auto* stream = findInputStream(input);
-  return stream && stream->open;
+  return state_ == State::Open && stream && stream->open;
 }
 
 void SubgroupSplice::resetInputStream(InputId input) {
@@ -192,8 +190,8 @@ void SubgroupSplice::resetInputStream(InputId input) {
 void SubgroupSplice::freeHeldBytes() {
   const auto before = heldBytes_;
   XLOG(DBG1) << "SubgroupSplice " << *this << ": over the held-byte budget, holding " << before;
+  CallGuard guard(*this);
   if (!draining_) {
-    CallGuard guard(*this);
     reopenOnLowestHeld("the held-byte budget");
     drainHeld();
   }
@@ -254,7 +252,7 @@ SubgroupSplice::inputObjectDisposition(const InputStream& stream, uint64_t objec
   if (objectId <= *lastForwarded_) {
     return Disposition::Duplicate;
   }
-  // A stream whose previous object is the last one forwarded shows nothing lies between.
+  // If the stream's previous object is the last one forwarded, the IDs between do not exist.
   if (objectId == *lastForwarded_ + 1 || stream.lastObjectId == lastForwarded_) {
     return Disposition::Forward;
   }
@@ -375,7 +373,6 @@ SubgroupSplice::Result SubgroupSplice::processEvent(InputStream& stream, EndEven
   return inputStreamEnded(stream);
 }
 
-// The input stream was reset.
 SubgroupSplice::Result SubgroupSplice::processEvent(InputStream& stream, ResetEvent& reset) {
   closeInputStream(stream, reset.code);
   return Processing::Processed;
@@ -433,8 +430,7 @@ SubgroupSplice::Result SubgroupSplice::processObjectBytes(
 }
 
 SubgroupSplice::Result SubgroupSplice::inputStreamEnded(InputStream& stream) {
-  // The stream ended right after the last object forwarded, so the subgroup ends there. That
-  // includes an empty stream when nothing has been forwarded.
+  // The stream ended right after the last object forwarded, so the subgroup ends there.
   if (!downstreamPartial_ && stream.lastObjectId == lastForwarded_) {
     stream.open = false;
     --openInputStreams_;
@@ -514,7 +510,10 @@ void SubgroupSplice::drainHeld() {
         Event event = popHeld(stream);
         auto outcome = std::visit([&](auto& held) { return processEvent(stream, held); }, event);
         if (outcome.hasValue() && *outcome == Processing::Held) {
-          pushHeld(stream, std::move(event), /*front=*/true);
+          // processEvent can have closed the stream, which clears what it held.
+          if (stream.open) {
+            pushHeld(stream, std::move(event), /*front=*/true);
+          }
           break;
         }
         madeProgress = true;
