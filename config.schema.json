@@ -2449,7 +2449,7 @@
                     ]
                 },
                 "max_publishers_per_track": {
-                    "description": "Most PUBLISHes merged into one track; past it, a new PUBLISH removes the one that has been idle longest (default 2, minimum 1)",
+                    "description": "The maximum number of publishers merged into one track; past it, a new PUBLISH removes the one idle longest (default 2, minimum 1)",
                     "anyOf": [
                         {
                             "type": "integer"

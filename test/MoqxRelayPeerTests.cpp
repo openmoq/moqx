@@ -377,9 +377,7 @@ TEST_P(MoQRelayTest, BridgeHandleDestructorCleansUpNamespaces) {
   removeSession(upstreamSession);
 }
 
-// Verify that when a new publisher takes over a namespace before the old
-// bridge handle is destroyed, the stale handle's destructor does NOT evict
-// the new publisher's entry (doPublishNamespaceDone guards on sourceSession).
+// A bridge handle's destructor removes only its own session's route, not a second publisher's.
 TEST_P(MoQRelayTest, BridgeHandleDestructorDoesNotEvictNewPublisher) {
   auto session1 = createMockSession();
   auto session2 = createMockSession();
@@ -394,7 +392,6 @@ TEST_P(MoQRelayTest, BridgeHandleDestructorDoesNotEvictNewPublisher) {
   bridgeHandle1->namespaceMsg(kTestNamespace);
   verifyOnRelayExec([&] { EXPECT_EQ(relay_->findNamespacePublishers(kTestNamespace).size(), 1u); });
 
-  // session2 takes over NS (conflict path evicts session1, sets sourceSession=session2).
   auto bridgeHandle2 = makeNamespaceBridgeHandle(
       relay_,
       participantOf(session2),
@@ -402,15 +399,17 @@ TEST_P(MoQRelayTest, BridgeHandleDestructorDoesNotEvictNewPublisher) {
       relay_->getRelayExec()
   );
   bridgeHandle2->namespaceMsg(kTestNamespace);
-  verifyOnRelayExec([&] { EXPECT_EQ(relay_->findNamespacePublishers(kTestNamespace).size(), 1u); });
+  verifyOnRelayExec([&] { EXPECT_EQ(relay_->findNamespacePublishers(kTestNamespace).size(), 2u); });
 
   // Now session1's handle is destroyed (ungraceful close detected late).
   // It must NOT evict session2's entry.
   bridgeHandle1.reset();
 
   verifyOnRelayExec([&] {
-    EXPECT_EQ(relay_->findNamespacePublishers(kTestNamespace).size(), 1u)
-        << "Stale bridge handle destructor evicted the new publisher's entry";
+    EXPECT_EQ(
+        relay_->findNamespacePublishers(kTestNamespace),
+        std::vector<SessionId>{session2->sessionId()}
+    ) << "Stale bridge handle destructor evicted the new publisher's entry";
   });
 
   bridgeHandle2.reset();

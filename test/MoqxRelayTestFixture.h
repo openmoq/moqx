@@ -186,7 +186,7 @@ protected:
 
   template <typename Func> void verifyOnRelayExec(Func&& func) {
     if (relayEvb_) {
-      relayEvb_->runInEventBaseThreadAndWait(std::forward<Func>(func));
+      relayEvb_->runImmediatelyOrRunInEventBaseThreadAndWait(std::forward<Func>(func));
     } else {
       func();
     }

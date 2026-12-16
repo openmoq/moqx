@@ -86,10 +86,9 @@ TEST_P(MoQRelayTest, RouteCostAccumulatesAndReplaySkipsPeersOnThePath) {
   driveIfMultiThread();
 }
 
-// A second cluster advertisement of a namespace coexists with the first and leaves
-// the subscriptions it serves running. A second advertisement from a session without MoQ
-// Cluster replaces the first and ends them.
-TEST_P(MoQRelayTest, ClusterRoutesCoexistButPlainRoutesReplace) {
+// A second advertisement of a namespace coexists with the first and leaves the subscriptions it
+// serves running, with or without MoQ Cluster.
+TEST_P(MoQRelayTest, SecondRoutesCoexist) {
   resetRelay(config::CacheConfig{.maxCachedTracks = 0}, "", 900);
   auto tracks = [&](const TrackNamespace& ns) {
     size_t matched = 0;
@@ -131,7 +130,7 @@ TEST_P(MoQRelayTest, ClusterRoutesCoexistButPlainRoutesReplace) {
   auto plain2 = createMockSession();
   doPublishNamespace(plain2, plainNs);
   driveIfMultiThread();
-  EXPECT_EQ(tracks(plainNs), 0u);
+  EXPECT_EQ(tracks(plainNs), 1u);
   EXPECT_EQ(tracks(kTestNamespace), 1u);
 
   for (const auto& session : {first, second, plain1, plain2}) {

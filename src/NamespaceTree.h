@@ -198,9 +198,8 @@ public:
     std::optional<moxygen::SessionId> replacedPublisher;
   };
 
-  // A local route (not fromPeering) displaces the node's other local route, and a session's
-  // route displaces its own earlier one. A repeated NAMESPACE updates it in place. Other routes
-  // coexist.
+  // A session's route displaces its own earlier one. A repeated NAMESPACE updates it in place.
+  // Routes from different sessions coexist.
   SetPublisherResult setPublisher(
       const moxygen::TrackNamespace& ns,
       Participant publisher,

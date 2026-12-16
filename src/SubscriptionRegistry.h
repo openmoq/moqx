@@ -197,6 +197,7 @@ public:
     SpliceRef splice;
     EntryEpoch epoch;
     bool isPublish;
+    bool isReady;
     // The last forward state sent to the sources.
     bool forwarding;
   };
@@ -302,6 +303,7 @@ public:
   struct RemovedSource {
     moxygen::FullTrackName ftn;
     ForwarderRef forwarder;
+    SpliceRef splice;
     Source source;
     bool isPublish;
     bool active;

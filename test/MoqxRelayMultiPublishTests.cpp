@@ -49,6 +49,33 @@ protected:
       driveIfMultiThread();
     }
   }
+
+  // publisher answers one SUBSCRIBE with OK, or with an error if fail is set, and keeps its
+  // consumer.
+  void expectUpstreamSubscribe(
+      const std::shared_ptr<MockMoQSession>& publisher,
+      std::shared_ptr<TrackConsumer>& consumer,
+      bool fail = false
+  ) {
+    EXPECT_CALL(*publisher, subscribe(_, _))
+        .WillOnce(
+            [&consumer, fail](SubscribeRequest req, std::shared_ptr<TrackConsumer> c)
+                -> folly::coro::Task<Publisher::SubscribeResult> {
+              if (fail) {
+                co_return folly::makeUnexpected(
+                    SubscribeError{req.requestID, SubscribeErrorCode::INTERNAL_ERROR, "refused"}
+                );
+              }
+              consumer = std::move(c);
+              SubscribeOk ok;
+              ok.requestID = req.requestID;
+              ok.trackAlias = TrackAlias(1);
+              ok.expires = std::chrono::milliseconds(0);
+              ok.groupOrder = GroupOrder::OldestFirst;
+              co_return std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
+            }
+        );
+  }
 };
 
 TEST_P(MultiPublishTest, SecondPublishJoinsAndEachObjectArrivesOnce) {
@@ -242,6 +269,141 @@ TEST_P(MultiPublishTest, SameSessionPublishesTwiceOnlyFromDraft22) {
 
   removeSession(old);
   removeSession(current);
+  driveIfMultiThread();
+}
+
+// A pulled track is subscribed at every local route of its namespace, and each object reaches
+// the subscriber once.
+TEST_P(MultiPublishTest, PulledTrackSubscribesEveryRoute) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto sub = createMockSession();
+  std::shared_ptr<TrackConsumer> up1;
+  std::shared_ptr<TrackConsumer> up2;
+  expectUpstreamSubscribe(p1, up1);
+  expectUpstreamSubscribe(p2, up2);
+  doPublishNamespace(p1, kTestNamespace);
+  doPublishNamespace(p2, kTestNamespace);
+
+  auto sg = createMockSubgroupConsumer();
+  EXPECT_CALL(*sg, object(0, _, _, _)).Times(1);
+  auto consumer = subscriberConsumer(sg);
+  subscribeToTrack(sub, kTestTrackName, consumer, RequestID(1));
+  ASSERT_TRUE(driveUntil([&] { return up1 && up2; }));
+
+  auto sg1 = up1->beginSubgroup(0, 0, 0);
+  auto sg2 = up2->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(sg1.hasValue() && sg2.hasValue());
+  driveIfMultiThread();
+  for (const auto& upstreamSg : {sg1.value(), sg2.value()}) {
+    EXPECT_TRUE(upstreamSg->object(0, nullptr, {}, false).hasValue());
+    driveIfMultiThread();
+  }
+  EXPECT_TRUE(sg1.value()->endOfSubgroup().hasValue());
+  (void)sg2.value()->endOfSubgroup();
+  drain();
+
+  removeSession(sub);
+  removeSession(p1);
+  removeSession(p2);
+  driveIfMultiThread();
+}
+
+// A standby SUBSCRIBE takes a free input only. A full track keeps its publishers.
+TEST_P(MultiPublishTest, StandbyDoesNotEvictAPublisher) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto route = createMockSession();
+  auto sub = createMockSession();
+  auto h1 = makePublishHandle();
+  auto h2 = makePublishHandle();
+  EXPECT_CALL(*h1, unsubscribe(_)).Times(0);
+  EXPECT_CALL(*h2, unsubscribe(_)).Times(0);
+  EXPECT_CALL(*route, subscribe(_, _)).Times(0);
+
+  auto consumer = subscriberConsumer(createMockSubgroupConsumer());
+  auto c1 = doPublishWithHandle(p1, kTestTrackName, h1);
+  subscribeToTrack(sub, kTestTrackName, consumer, RequestID(1));
+  auto c2 = doPublishWithHandle(p2, kTestTrackName, h2);
+  doPublishNamespace(route, kTestNamespace);
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(h1.get()));
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(h2.get()));
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(route.get()));
+
+  removeSession(sub);
+  removeSession(p1);
+  removeSession(p2);
+  removeSession(route);
+  driveIfMultiThread();
+}
+
+// A namespace publisher that announces again keeps feeding the track.
+TEST_P(MultiPublishTest, ReannouncedRouteStaysASource) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto sub = createMockSession();
+  std::shared_ptr<TrackConsumer> up1;
+  std::shared_ptr<TrackConsumer> up2;
+  expectUpstreamSubscribe(p1, up1);
+  expectUpstreamSubscribe(p2, up2);
+  doPublishNamespace(p1, kTestNamespace);
+  doPublishNamespace(p2, kTestNamespace);
+
+  auto consumer = subscriberConsumer(createMockSubgroupConsumer());
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
+  subscribeToTrack(sub, kTestTrackName, consumer, RequestID(1));
+  ASSERT_TRUE(driveUntil([&] { return up1 && up2; }));
+  drain();
+
+  EXPECT_CALL(*p1, subscribe(_, _)).Times(0);
+  doPublishNamespace(p1, kTestNamespace);
+  EXPECT_TRUE(up2->publishDone(trackEnded()).hasValue());
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(consumer.get()));
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(p1.get()));
+
+  EXPECT_CALL(*consumer, publishDone(_)).Times(1);
+  EXPECT_TRUE(up1->publishDone(trackEnded()).hasValue());
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(consumer.get()));
+
+  removeSession(sub);
+  removeSession(p1);
+  removeSession(p2);
+  driveIfMultiThread();
+}
+
+// A route that refuses the SUBSCRIBE is left out, and the track carries on from the first one.
+TEST_P(MultiPublishTest, RefusedStandbyLeavesTheTrack) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto sub = createMockSession();
+  std::shared_ptr<TrackConsumer> up1;
+  std::shared_ptr<TrackConsumer> up2;
+  expectUpstreamSubscribe(p1, up1);
+  doPublishNamespace(p1, kTestNamespace);
+
+  auto consumer = subscriberConsumer(createMockSubgroupConsumer());
+  EXPECT_CALL(*consumer, beginSubgroup(0, 0, _, _)).Times(1);
+  EXPECT_CALL(*consumer, publishDone(_)).Times(1);
+  subscribeToTrack(sub, kTestTrackName, consumer, RequestID(1));
+  ASSERT_TRUE(driveUntil([&] { return up1 != nullptr; }));
+
+  expectUpstreamSubscribe(p2, up2, /*fail=*/true);
+  doPublishNamespace(p2, kTestNamespace);
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(p2.get()));
+
+  sendGroup(up1, 0);
+  // The refused standby's input is gone, so the first route's end ends the track.
+  EXPECT_TRUE(up1->publishDone(trackEnded()).hasValue());
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(consumer.get()));
+
+  removeSession(sub);
+  removeSession(p1);
+  removeSession(p2);
   driveIfMultiThread();
 }
 

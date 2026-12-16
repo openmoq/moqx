@@ -187,7 +187,7 @@ NamespaceTree::SetPublisherResult NamespaceTree::setPublisher(
 
   const auto session = publisher.info->sessionId;
   auto existing = std::find_if(node->routes_.begin(), node->routes_.end(), [&](const auto& r) {
-    return r.participant.info->sessionId == session || (!fromPeering && !r.fromPeering);
+    return r.participant.info->sessionId == session;
   });
   // A NAMESPACE (the only advertisement without a callback) repeated by its session.
   if (existing != node->routes_.end() && existing->participant.info->sessionId == session &&
@@ -200,8 +200,7 @@ NamespaceTree::SetPublisherResult NamespaceTree::setPublisher(
   NodeMutationGuard guard(*this, *node, ns);
   if (existing != node->routes_.end()) {
     // A session that advertises the namespace again from the same origin keeps its tracks.
-    if (existing->participant.info->sessionId != session ||
-        !sameOrigin(existing->path, relayHopPath)) {
+    if (!sameOrigin(existing->path, relayHopPath)) {
       result.replacedPublisher = existing->participant.info->sessionId;
     }
     if (existing->callback) {

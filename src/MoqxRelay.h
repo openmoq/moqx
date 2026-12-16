@@ -551,7 +551,7 @@ private:
   std::optional<folly::Expected<SubscriptionRegistry::SpliceView, moxygen::PublishError>>
   spliceToJoin(const moxygen::PublishRequest& pub, const Participant& publisher);
   // Records the PUBLISH as the source feeding input. Unset if the entry was replaced since view.
-  std::optional<moxygen::PublishOk> addSpliceSource(
+  std::optional<moxygen::PublishOk> joinSpliceAsPublish(
       const moxygen::PublishRequest& pub,
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
       const Participant& publisher,
@@ -564,10 +564,9 @@ private:
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle>& handle,
       const Participant& publisher
   );
-  // An input on another executor's splice, for a LocalForwarder PUBLISH.
+  // An input of a splice, for a LocalForwarder PUBLISH to write from its own executor.
   struct LocalJoin {
     std::shared_ptr<moxygen::TrackConsumer> consumer;
-    folly::Executor* exec;
     moxygen::PublishOk ok;
   };
   folly::coro::Task<std::optional<folly::Expected<LocalJoin, moxygen::PublishError>>>
@@ -592,24 +591,35 @@ private:
       std::shared_ptr<moxygen::MoQForwarder> forwarder
   );
 
-  // Puts a TrackSplice in front of a track's root. Runs on exec, the root's executor.
+  // Puts a TrackSplice in front of a track's root, confined to exec, the root's executor. Each
+  // source's publishDone drops it from the entry.
   std::shared_ptr<TrackSplice> makeSplice(
       const moxygen::FullTrackName& ftn,
       std::shared_ptr<moxygen::TrackConsumer> root,
       folly::Executor* exec
   );
-  // makeSplice() for a subscribe-path root, returning the consumer for its one source.
-  std::shared_ptr<moxygen::TrackConsumer> spliceFirstSource(
+  // makeSplice() for the entry's root, from the relay executor. Returns the first source's
+  // consumer.
+  std::shared_ptr<moxygen::TrackConsumer> spliceRoot(
       const moxygen::FullTrackName& ftn,
       std::shared_ptr<moxygen::TrackConsumer> root,
       folly::Executor* exec
   );
-  // makeSplice() for a published track: each source's publishDone drops it from the entry.
-  std::shared_ptr<TrackSplice> makePublishSplice(
+  // A source that addInput() removed to make room for input is dropped and unsubscribed.
+  void dropEvictedSource(
       const moxygen::FullTrackName& ftn,
-      std::shared_ptr<moxygen::TrackConsumer> root,
-      folly::Executor* exec
+      const SubscriptionRegistry::SpliceView& view,
+      const TrackSplice::Input& input
   );
+  // Records source, which feeds an input of view's splice. False if the entry was replaced.
+  bool joinSplice(
+      const moxygen::FullTrackName& ftn,
+      const SubscriptionRegistry::SpliceView& view,
+      SubscriptionRegistry::Source source
+  );
+  // Subscribes a pulled track at each local route of its namespace that is not a source yet.
+  void subscribeStandbys(const moxygen::FullTrackName& ftn);
+  folly::coro::Task<void> subscribeStandby(moxygen::FullTrackName ftn, Participant route);
 
   // Get or create the PropertyRanking for propertyType on node, the tracksTree_
   // node at ns. A new ranking registers the tracks already published under ns.
@@ -659,6 +669,8 @@ private:
   ) const;
   // Drops sessionId as a source of the subscriptions under ns.
   void dropSubscriptionsFrom(const moxygen::TrackNamespace& ns, moxygen::SessionId sessionId);
+  // A removed source's splice input, unless its entry was erased with it.
+  void removeSurvivingInput(const SubscriptionRegistry::RemovedSource& removed);
   // Unsubscribes each matching source. A subscription left without one ends: its subscribers get
   // PUBLISH_DONE and subscribe again.
   void endSubscriptions(
@@ -720,6 +732,7 @@ private:
     moxygen::RequestID requestID;
     moxygen::Extensions extensions;
     std::optional<moxygen::AbsoluteLocation> largest;
+    bool forward;
     // Set when the subscription is Next Group Start and the track has objects.
     std::optional<PendingWiden> widen;
   };

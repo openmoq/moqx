@@ -255,7 +255,13 @@ SubscriptionRegistry::getSpliceView(const moxygen::FullTrackName& ftn) const {
     return std::nullopt;
   }
   const auto& rsub = it->second;
-  return SpliceView{rsub.splice, rsub.epoch, rsub.isPublish, rsub.forwarding};
+  return SpliceView{
+      rsub.splice,
+      rsub.epoch,
+      rsub.isPublish,
+      rsub.promise.isFulfilled(),
+      rsub.forwarding
+  };
 }
 
 void SubscriptionRegistry::setSplice(const moxygen::FullTrackName& ftn, SpliceRef splice) {
@@ -385,6 +391,7 @@ std::vector<SubscriptionRegistry::RemovedSource> SubscriptionRegistry::removeSou
       removed.push_back(RemovedSource{
           it->first,
           rsub.forwarder,
+          rsub.splice,
           std::move(*source),
           rsub.isPublish,
           rsub.active,

@@ -616,27 +616,14 @@ TEST_P(MoQRelayActiveTrackTest, ForwardingSubscriberLeavesAPulledTrackRunning) {
   driveIfMultiThread();
 }
 
-// A publisher that reconnects before its old session closes takes over a pulled track that no one
-// is subscribed to: the next SUBSCRIBE goes to the new session and gets its objects.
-TEST_P(MoQRelayActiveTrackTest, ReconnectedPublisherServesTheNextSubscriber) {
+// A publisher that reconnects before its old session closes joins a pulled track as another
+// source. The track keeps going for its subscribers when the old session's upstream ends.
+TEST_P(MoQRelayActiveTrackTest, ReconnectedPublisherJoinsThePulledTrack) {
   auto oldPublisher = createMockSession();
   doPublishNamespace(oldPublisher, kTestNamespace);
   Upstream oldUpstream;
   expectOneUpstreamSubscribe(oldPublisher, oldUpstream);
-  auto first = createMockSession();
-  ASSERT_NE(subscribe(first, kTestTrackName, RequestID(0), true, createMockConsumer()), nullptr);
-  removeSession(first);
-  drive();
-  ASSERT_EQ(oldUpstream.unsubscribes.load(), 0);
-
-  auto newPublisher = createMockSession();
-  doPublishNamespace(newPublisher, kTestNamespace);
-  drive();
-  EXPECT_EQ(oldUpstream.unsubscribes.load(), 1);
-
-  Upstream newUpstream;
-  expectOneUpstreamSubscribe(newPublisher, newUpstream);
-  auto second = createMockSession();
+  auto viewer = createMockSession();
   auto consumer = createMockConsumer();
   auto sg = createMockSubgroupConsumer();
   std::atomic<bool> gotGroup{false};
@@ -645,50 +632,26 @@ TEST_P(MoQRelayActiveTrackTest, ReconnectedPublisherServesTheNextSubscriber) {
         gotGroup.store(true);
         return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
       });
-  ASSERT_NE(subscribe(second, kTestTrackName, RequestID(0), true, consumer), nullptr);
-  ASSERT_NE(newUpstream.consumer, nullptr);
-
-  auto group = newUpstream.consumer->beginSubgroup(0, 0, 0);
-  ASSERT_TRUE(group.hasValue()) << group.error().describe();
-  EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
-  EXPECT_TRUE(driveUntil([&] { return gotGroup.load(); }));
-
-  newUpstream.consumer->publishDone(
-      {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}
-  );
-  drive();
-  removeSession(second);
-  removeSession(newPublisher);
-  removeSession(oldPublisher);
-  driveIfMultiThread();
-}
-
-// Replacing the publisher ends a pulled track for the subscribers it still has.
-TEST_P(MoQRelayActiveTrackTest, ReconnectedPublisherEndsThePulledTrackForItsSubscribers) {
-  auto oldPublisher = createMockSession();
-  doPublishNamespace(oldPublisher, kTestNamespace);
-  Upstream oldUpstream;
-  expectOneUpstreamSubscribe(oldPublisher, oldUpstream);
-  auto viewer = createMockSession();
-  auto consumer = createMockConsumer();
-  std::atomic<int> dones{0};
-  ON_CALL(*consumer, publishDone(_)).WillByDefault([&dones](const PublishDone&) {
-    dones.fetch_add(1);
-    return folly::makeExpected<MoQPublishError>(folly::unit);
-  });
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
   ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(0), true, consumer), nullptr);
   drive();
 
   auto newPublisher = createMockSession();
-  doPublishNamespace(newPublisher, kTestNamespace);
-  drive();
-  EXPECT_EQ(oldUpstream.unsubscribes.load(), 1);
-  EXPECT_EQ(dones.load(), 1);
-
   Upstream newUpstream;
   expectOneUpstreamSubscribe(newPublisher, newUpstream);
-  ASSERT_NE(subscribe(viewer, kTestTrackName, RequestID(2), true, createMockConsumer()), nullptr);
-  ASSERT_NE(newUpstream.consumer, nullptr);
+  doPublishNamespace(newPublisher, kTestNamespace);
+  EXPECT_TRUE(driveUntil([&] { return newUpstream.consumer != nullptr; }));
+  EXPECT_EQ(oldUpstream.unsubscribes.load(), 0);
+
+  oldUpstream.consumer->publishDone(
+      {RequestID(1), PublishDoneStatusCode::SESSION_CLOSED, 0, "old session closed"}
+  );
+  drive();
+  auto group = newUpstream.consumer->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(group.hasValue()) << group.error().describe();
+  EXPECT_TRUE(group.value()->endOfSubgroup().hasValue());
+  EXPECT_TRUE(driveUntil([&] { return gotGroup.load(); }));
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(consumer.get()));
 
   newUpstream.consumer->publishDone(
       {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "publisher ended the track"}

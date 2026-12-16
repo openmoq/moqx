@@ -358,11 +358,13 @@ services:
 
 Clients that PUBLISH the same track feed it together: subscribers get each
 object once, from whichever publisher sends it first, and the track continues
-while any publisher remains. The publishers must send the same objects under
-the same IDs. `max_publishers_per_track` (default 2, minimum 1) limits how many
-the relay merges; past it, a new PUBLISH removes the publisher that has been
-idle longest. A PUBLISH from a cluster peer or over fabric still replaces the
-track.
+while any publisher remains. Likewise, when several clients PUBLISH_NAMESPACE
+the same namespace, the relay subscribes to each of their tracks at every one
+of them. The publishers must send the same objects under the same IDs, in the
+same group order. `max_publishers_per_track` (default 2, minimum 1) limits how
+many the relay merges; past it, a new PUBLISH removes the source that has been
+idle longest, and a further namespace publisher is not subscribed. Cluster
+peers and fabric are not merged: a PUBLISH from either replaces the track.
 
 ### Scope ID
 

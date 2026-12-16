@@ -382,7 +382,7 @@ TEST_F(NamespaceTreeTest, PublishKeepsNodeAliveAfterNamespaceDone) {
 }
 
 // Test: Replacing a namespace's publisher leaves its ancestors prunable
-TEST_F(NamespaceTreeTest, ReplacedPublisherKeepsAncestorsPrunable) {
+TEST_F(NamespaceTreeTest, SecondPublisherKeepsAncestorsPrunable) {
   auto pub1 = makeParticipant();
   auto pub2 = makeParticipant();
 
@@ -391,6 +391,7 @@ TEST_F(NamespaceTreeTest, ReplacedPublisherKeepsAncestorsPrunable) {
   publish(nsAB, pub1);
   publish(nsAB, pub2);
   unpublish(nsAB, pub2);
+  unpublish(nsAB, pub1);
 
   EXPECT_EQ(tree_.findNode(nsAB), nullptr);
   EXPECT_EQ(tree_.findNode(nsA), nullptr);
@@ -448,7 +449,7 @@ TEST_F(NamespaceTreeRouteTest, SelectsByAnonCostLengthThenNewest) {
   );
 }
 
-TEST_F(NamespaceTreeRouteTest, PlainRouteReplacesOnlyThePlainRoute) {
+TEST_F(NamespaceTreeRouteTest, PlainRoutesCoexist) {
   auto cluster = makeParticipant();
   auto plain1 = makeParticipant();
   auto plain2 = makeParticipant();
@@ -459,12 +460,13 @@ TEST_F(NamespaceTreeRouteTest, PlainRouteReplacesOnlyThePlainRoute) {
   );
   EXPECT_EQ(
       tree_.setPublisher(ns_, plain2, nullptr, {}, RequestID(0)).replacedPublisher,
-      idOf(plain1)
+      std::nullopt
   );
   const auto& routes = tree_.findNode(ns_)->routes();
-  ASSERT_EQ(routes.size(), 2u);
+  ASSERT_EQ(routes.size(), 3u);
   EXPECT_EQ(idOf(routes[0].participant), idOf(cluster));
-  EXPECT_EQ(idOf(routes[1].participant), idOf(plain2));
+  EXPECT_EQ(idOf(routes[1].participant), idOf(plain1));
+  EXPECT_EQ(idOf(routes[2].participant), idOf(plain2));
 }
 
 TEST_F(NamespaceTreeRouteTest, SameSessionReplacesItsRoute) {

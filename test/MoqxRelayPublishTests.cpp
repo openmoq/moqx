@@ -694,7 +694,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
   // upstream session and call publisherSession1->subscribe().
   PublishNamespace pn;
   pn.trackNamespace = kTestNamespace;
-  relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
+  verifyOnRelayExec([&] {
+    relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
+  });
 
   // Configure publisher 1's subscribe() mock to simulate publisher reconnect
   // inline (the relay calls this during co_await upstreamSession->subscribe()):
@@ -716,7 +718,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
             // Step 1: publisher 2 takes over the namespace.
             PublishNamespace pn2;
             pn2.trackNamespace = kTestNamespace;
-            relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
+            verifyOnRelayExec([&] {
+              relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
+            });
 
             // Step 2: publisher 2 publishes the FTN, creating a new
             // subscriptions_ entry with the promise already satisfied.
@@ -773,7 +777,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeParentGuardCrash) {
   // Relay state mutations must run on the relay executor; doPublishNamespaceDone
   // touches the namespace tree, which publishDone also cleans up via relayEvb_.
   verifyOnRelayExec([&] {
-    relay_->doPublishNamespaceDone(kTestNamespace, publisherSession2->sessionId());
+    verifyOnRelayExec([&] {
+      relay_->doPublishNamespaceDone(kTestNamespace, publisherSession2->sessionId());
+    });
   });
   // The publisher forwarder reaches the relay through relayExec_, so it drops its session
   // refs a hop after the calls above.
@@ -793,7 +799,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
 
   PublishNamespace pn;
   pn.trackNamespace = kTestNamespace;
-  relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
+  verifyOnRelayExec([&] {
+    relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
+  });
 
   std::shared_ptr<TrackConsumer> pub2Consumer;
   EXPECT_CALL(*publisherSession1, subscribe(_, _))
@@ -804,7 +812,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
               -> folly::coro::Task<Publisher::SubscribeResult> {
             PublishNamespace pn2;
             pn2.trackNamespace = kTestNamespace;
-            relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
+            verifyOnRelayExec([&] {
+              relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
+            });
 
             {
               folly::RequestContextScopeGuard ctx;
@@ -863,7 +873,9 @@ TEST_P(MoQRelayTest, PublishReconnectDuringSubscribeSuccessPathCrash) {
   // Relay state mutations must run on the relay executor; doPublishNamespaceDone
   // touches the namespace tree, which publishDone also cleans up via relayEvb_.
   verifyOnRelayExec([&] {
-    relay_->doPublishNamespaceDone(kTestNamespace, publisherSession2->sessionId());
+    verifyOnRelayExec([&] {
+      relay_->doPublishNamespaceDone(kTestNamespace, publisherSession2->sessionId());
+    });
   });
 }
 
@@ -945,7 +957,9 @@ TEST_P(MoQRelayTest, ReplacedSubscribeOkLeavesCacheLargest) {
 
   PublishNamespace pn;
   pn.trackNamespace = kTestNamespace;
-  relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
+  verifyOnRelayExec([&] {
+    relay_->doPublishNamespace(pn, participantOf(publisherSession1), nullptr);
+  });
 
   std::shared_ptr<TrackConsumer> pub2Consumer;
   EXPECT_CALL(*publisherSession1, subscribe(_, _))
@@ -956,7 +970,9 @@ TEST_P(MoQRelayTest, ReplacedSubscribeOkLeavesCacheLargest) {
               -> folly::coro::Task<Publisher::SubscribeResult> {
             PublishNamespace pn2;
             pn2.trackNamespace = kTestNamespace;
-            relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
+            verifyOnRelayExec([&] {
+              relay_->doPublishNamespace(pn2, participantOf(publisherSession2), nullptr);
+            });
             {
               folly::RequestContextScopeGuard ctx;
               folly::RequestContext::get()->setContextData(
@@ -1025,7 +1041,9 @@ TEST_P(MoQRelayTest, ReplacedSubscribeOkLeavesCacheLargest) {
     );
   }
   verifyOnRelayExec([&] {
-    relay_->doPublishNamespaceDone(kTestNamespace, publisherSession2->sessionId());
+    verifyOnRelayExec([&] {
+      relay_->doPublishNamespaceDone(kTestNamespace, publisherSession2->sessionId());
+    });
   });
   removeSession(fetchSession);
   driveIfMultiThread();
