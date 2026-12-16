@@ -1239,22 +1239,27 @@ TEST_P(MoQRelayTest, RequestUpdateFillOnARelayPublishFetchesUpstream) {
 }
 
 namespace {
-// Holds each forward=1 REQUEST_UPDATE until the test answers it, and answers the rest at once.
+// Holds each forward=1 or filter REQUEST_UPDATE until the test answers it, and answers the
+// rest at once.
 class HeldResumeHandle : public Publisher::SubscriptionHandle {
 public:
-  HeldResumeHandle() : SubscriptionHandle(makeOk()) {}
+  explicit HeldResumeHandle(std::optional<AbsoluteLocation> largest = std::nullopt)
+      : SubscriptionHandle(makeOk(largest)) {}
 
   void unsubscribe(ResetStreamErrorCode) override {}
 
   folly::coro::Task<folly::Expected<RequestOk, RequestError>> requestUpdate(RequestUpdate update
   ) override {
-    if (!update.forward.value_or(false)) {
+    if (!update.forward.value_or(false) && !update.filter) {
       co_return emptyOk();
     }
     auto [promise, future] = folly::makePromiseContract<folly::Expected<RequestOk, RequestError>>();
     {
       std::lock_guard<std::mutex> lock(mutex_);
       held_.push_back(std::move(promise));
+      if (update.filter) {
+        filters_.push_back(*update.filter);
+      }
     }
     co_return co_await std::move(future);
   }
@@ -1262,6 +1267,11 @@ public:
   size_t held() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return held_.size();
+  }
+
+  std::vector<LocationFilter> filters() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return filters_;
   }
 
   // Answers the oldest held resume with `largest` as its Largest Object.
@@ -1287,12 +1297,13 @@ public:
   }
 
 private:
-  static SubscribeOk makeOk() {
+  static SubscribeOk makeOk(std::optional<AbsoluteLocation> largest) {
     SubscribeOk ok;
     ok.requestID = RequestID(0);
     ok.trackAlias = TrackAlias(0);
     ok.expires = std::chrono::milliseconds(0);
     ok.groupOrder = GroupOrder::OldestFirst;
+    ok.largest = largest;
     return ok;
   }
 
@@ -1316,6 +1327,7 @@ private:
 
   mutable std::mutex mutex_;
   std::deque<folly::Promise<folly::Expected<RequestOk, RequestError>>> held_;
+  std::vector<LocationFilter> filters_;
 };
 
 std::optional<AbsoluteLocation> okLargest(const RequestOk& ok) {
@@ -2010,6 +2022,270 @@ TEST_P(MoqxRelayResumeTest, ResumeDuringPublishSetupDoesNotWaitForPublishOk) {
 INSTANTIATE_TEST_SUITE_P(
     AllModes,
     MoqxRelayResumeTest,
+    ::testing::Values(RelayMode::SingleThread, RelayMode::MultiThread, RelayMode::LocalForwarderMT),
+    [](const ::testing::TestParamInfo<RelayMode>& info) -> std::string {
+      switch (info.param) {
+      case RelayMode::SingleThread:
+        return "SingleThread";
+      case RelayMode::MultiThread:
+        return "MultiThread";
+      case RelayMode::LocalForwarderMT:
+        return "LocalForwarderMT";
+      }
+      return "Unknown";
+    }
+);
+
+// A namespace whose track the relay pulls with an upstream SUBSCRIBE. Upstream's SUBSCRIBE_OK
+// reports {7,3} and its handle holds each filter update until the test answers it.
+class MoqxRelayNextGroupStartTest : public MoQRelayTest {
+protected:
+  void SetUp() override {
+    MoQRelayTest::SetUp();
+    resetRelay(config::CacheConfig{.maxCachedTracks = 10});
+    relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+    publisherSession_ = createMockSession();
+    doPublishNamespace(publisherSession_, kTestNamespace);
+    // At most: a test that skips does not subscribe.
+    EXPECT_CALL(*publisherSession_, subscribe(_, _))
+        .Times(AtMost(1))
+        .WillOnce([this](const SubscribeRequest& req, std::shared_ptr<TrackConsumer> consumer) {
+          upstreamFilter_ = req.filter;
+          upstreamConsumer_ = std::move(consumer);
+          return folly::coro::makeTask<Publisher::SubscribeResult>(
+              folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(upstream_)
+          );
+        });
+  }
+
+  void TearDown() override {
+    upstream_->failAll();
+    upstreamConsumer_.reset();
+    MoQRelayTest::TearDown();
+  }
+
+  static SubscribeRequest nextGroupStart(RequestID requestID) {
+    auto sub = makeSubscribeRequest(requestID);
+    sub.filter = LocationFilter::relativeStart(0);
+    return sub;
+  }
+
+  void publishGroup(uint64_t group) {
+    auto subgroup = upstreamConsumer_->beginSubgroup(group, 0, 0);
+    ASSERT_TRUE(subgroup.hasValue());
+    EXPECT_TRUE(subgroup.value()->endOfSubgroup().hasValue());
+  }
+
+  void cleanup(const std::vector<std::shared_ptr<SubscriptionHandle>>& handles) {
+    for (const auto& handle : handles) {
+      handle->unsubscribe();
+    }
+    removeSession(publisherSession_);
+    driveIfMultiThread();
+  }
+
+  std::shared_ptr<HeldResumeHandle> upstream_ =
+      std::make_shared<HeldResumeHandle>(AbsoluteLocation{7, 3});
+  std::shared_ptr<MockMoQSession> publisherSession_;
+  std::optional<LocationFilter> upstreamFilter_;
+  std::shared_ptr<TrackConsumer> upstreamConsumer_;
+};
+
+// The relay subscribes upstream with Next Group Start, so the rest of group 7 cannot reach the
+// subscriber ahead of SUBSCRIBE_OK. It then widens upstream to start after the OK's Largest,
+// and the subscriber still starts at group 8.
+TEST_P(MoqxRelayNextGroupStartTest, SubscribesUpstreamWithNextGroupStartThenWidens) {
+  auto subSession = createMockSession();
+  auto consumer = createMockConsumer();
+  EXPECT_CALL(*consumer, beginSubgroup(7, _, _, _)).Times(0);
+  auto subgroup = createMockSubgroupConsumer();
+  std::atomic<bool> gotGroup8{false};
+  EXPECT_CALL(*consumer, beginSubgroup(8, _, _, _))
+      .WillOnce([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotGroup8.store(true);
+        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(subgroup);
+      });
+  auto pending = startSubscribe(sessionExec(), subSession, nextGroupStart(RequestID(1)), consumer);
+  ASSERT_TRUE(driveUntil([&] { return pending.ready(); }));
+  auto handle = pending.handle();
+  ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->subscribeOk().largest, (AbsoluteLocation{7, 3}));
+  EXPECT_EQ(upstreamFilter_, LocationFilter::relativeStart(0));
+
+  ASSERT_TRUE(driveUntil([&] { return upstream_->held() == 1; }));
+  EXPECT_EQ(
+      upstream_->filters(),
+      std::vector<LocationFilter>{LocationFilter::absoluteStart({7, 4})}
+  );
+  publishGroup(7);
+  publishGroup(8);
+  EXPECT_TRUE(driveUntil([&] { return gotGroup8.load(); }));
+
+  upstream_->replyLargest({7, 5});
+  cleanup({handle});
+  removeSession(subSession);
+}
+
+// A subscriber that arrives during the widen waits for its OK, and reports its Largest.
+TEST_P(MoqxRelayNextGroupStartTest, LaterSubscriberWaitsForWiden) {
+  auto subSession = createMockSession();
+  auto first =
+      startSubscribe(sessionExec(), subSession, nextGroupStart(RequestID(1)), createMockConsumer());
+  ASSERT_TRUE(driveUntil([&] { return first.ready() && upstream_->held() == 1; }));
+
+  auto laterSession = createMockSession();
+  auto later = startSubscribe(
+      sessionExec(),
+      laterSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+  EXPECT_FALSE(driveUntil([&] { return later.ready(); }, 20))
+      << "SUBSCRIBE_OK did not wait for the widen";
+
+  upstream_->replyLargest({7, 5});
+  ASSERT_TRUE(driveUntil([&] { return later.ready(); }));
+  ASSERT_NE(later.handle(), nullptr);
+  EXPECT_EQ(later.handle()->subscribeOk().largest, (AbsoluteLocation{7, 5}));
+
+  cleanup({first.handle(), later.handle()});
+  removeSession(subSession);
+  removeSession(laterSession);
+}
+
+// With both subscribers on their own thread, the later one attaches to that thread's local
+// forwarder and still waits for the widen.
+TEST_P(MoqxRelayNextGroupStartTest, CrossThreadLaterSubscriberWaitsForWiden) {
+  if (relayMode() == RelayMode::SingleThread) {
+    GTEST_SKIP() << "SingleThread runs every session on one thread";
+  }
+  auto& subAux = makeAuxExec("ngs-sub");
+  auto subSession = createMockSessionOn(subAux.exec);
+  auto first =
+      launchSubscribeOn(subAux.evb, subSession, nextGroupStart(RequestID(1)), createMockConsumer());
+  ASSERT_TRUE(driveUntil([&] { return first.ready() && upstream_->held() == 1; }));
+  ASSERT_NE(first.handle(), nullptr);
+
+  auto laterSession = createMockSessionOn(subAux.exec);
+  auto later = launchSubscribeOn(
+      subAux.evb,
+      laterSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+  EXPECT_FALSE(driveUntil([&] { return later.ready(); }, 20))
+      << "SUBSCRIBE_OK did not wait for the widen";
+
+  upstream_->replyLargest({7, 5});
+  ASSERT_TRUE(driveUntil([&] { return later.ready(); }));
+  ASSERT_NE(later.handle(), nullptr);
+  EXPECT_EQ(later.handle()->subscribeOk().largest, (AbsoluteLocation{7, 5}));
+
+  getOrCreateMockState(subSession)->subscribeHandles.push_back(first.handle());
+  getOrCreateMockState(laterSession)->subscribeHandles.push_back(later.handle());
+  removeSession(publisherSession_);
+  // The handles unsubscribe from a forwarder that the subscribers' thread owns.
+  subAux.evb->runInEventBaseThreadAndWait([&] {
+    removeSession(subSession);
+    removeSession(laterSession);
+  });
+  driveIfMultiThread();
+  subAux.evb->runInEventBaseThreadAndWait([] {});
+}
+
+// A refused widen releases the waiting subscriber with the SUBSCRIBE_OK's Largest. The
+// publisher ends its subscription with PUBLISH_DONE.
+TEST_P(MoqxRelayNextGroupStartTest, RefusedWidenReleasesWaiters) {
+  auto subSession = createMockSession();
+  auto first =
+      startSubscribe(sessionExec(), subSession, nextGroupStart(RequestID(1)), createMockConsumer());
+  ASSERT_TRUE(driveUntil([&] { return first.ready() && upstream_->held() == 1; }));
+  auto laterSession = createMockSession();
+  auto later = startSubscribe(
+      sessionExec(),
+      laterSession,
+      makeSubscribeRequest(RequestID(1)),
+      createMockConsumer()
+  );
+
+  upstream_->replyError();
+  ASSERT_TRUE(driveUntil([&] { return later.ready(); }));
+  ASSERT_NE(later.handle(), nullptr);
+  EXPECT_EQ(later.handle()->subscribeOk().largest, (AbsoluteLocation{7, 3}));
+
+  cleanup({first.handle(), later.handle()});
+  removeSession(subSession);
+  removeSession(laterSession);
+}
+
+// The relay did not receive {7,4} and {7,5}: they were published while the widen was in
+// flight. A FETCH over them goes upstream rather than ending at the cached {7,6}.
+TEST_P(MoqxRelayNextGroupStartTest, FetchOverWidenGapGoesUpstream) {
+  auto subSession = createMockSession();
+  auto first =
+      startSubscribe(sessionExec(), subSession, nextGroupStart(RequestID(1)), createMockConsumer());
+  ASSERT_TRUE(driveUntil([&] { return first.ready() && upstream_->held() == 1; }));
+  upstream_->replyLargest({7, 5});
+  auto subgroup = upstreamConsumer_->beginSubgroup(7, 0, 0);
+  ASSERT_TRUE(subgroup.hasValue());
+  ASSERT_TRUE(subgroup.value()->object(6, folly::IOBuf::copyBuffer("x")).hasValue());
+  ASSERT_TRUE(subgroup.value()->endOfSubgroup().hasValue());
+  driveIfMultiThread();
+
+  auto upstreamStart = std::make_shared<std::optional<AbsoluteLocation>>();
+  auto fetched = std::make_shared<std::atomic<bool>>(false);
+  EXPECT_CALL(*publisherSession_, fetch(_, _))
+      .WillOnce([upstreamStart, fetched](Fetch f, std::shared_ptr<FetchConsumer> consumer) {
+        if (auto* standalone = fetchType(f).first) {
+          *upstreamStart = standalone->start;
+        }
+        fetched->store(true);
+        consumer->endOfFetch();
+        return folly::coro::makeTask<Publisher::FetchResult>(std::make_shared<MockFetchHandle>(
+            FetchOk{RequestID(0), GroupOrder::OldestFirst, 0, AbsoluteLocation{7, 6}, {}}
+        ));
+      });
+  auto fetchSession = createMockSession();
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  ON_CALL(*fetchConsumer, object(_, _, _, _, _, _, _))
+      .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  ON_CALL(*fetchConsumer, endOfFetch())
+      .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  Fetch fetch(RequestID(0), kTestTrackName, AbsoluteLocation{7, 4}, AbsoluteLocation{7, 7});
+  withSessionContext(fetchSession, [&]() {
+    auto res = folly::coro::blockingWait(
+        publisherInterface()->fetch(std::move(fetch), fetchConsumer),
+        exec_.get()
+    );
+    ASSERT_TRUE(res.hasValue()) << res.error().reasonPhrase;
+  });
+  ASSERT_TRUE(driveUntil([&] { return fetched->load(); }))
+      << "the FETCH over the widen gap did not go upstream";
+  EXPECT_EQ(*upstreamStart, (AbsoluteLocation{7, 4}));
+
+  cleanup({first.handle()});
+  removeSession(subSession);
+  removeSession(fetchSession);
+}
+
+// Without a Largest in upstream's SUBSCRIBE_OK, Next Group Start needs no widen.
+TEST_P(MoqxRelayNextGroupStartTest, NoLargestSkipsWiden) {
+  upstream_ = std::make_shared<HeldResumeHandle>();
+  auto subSession = createMockSession();
+  auto first =
+      startSubscribe(sessionExec(), subSession, nextGroupStart(RequestID(1)), createMockConsumer());
+  ASSERT_TRUE(driveUntil([&] { return first.ready(); }));
+  ASSERT_NE(first.handle(), nullptr);
+  driveIfMultiThread();
+  EXPECT_EQ(upstream_->held(), 0);
+
+  cleanup({first.handle()});
+  removeSession(subSession);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllModes,
+    MoqxRelayNextGroupStartTest,
     ::testing::Values(RelayMode::SingleThread, RelayMode::MultiThread, RelayMode::LocalForwarderMT),
     [](const ::testing::TestParamInfo<RelayMode>& info) -> std::string {
       switch (info.param) {
