@@ -499,7 +499,8 @@ TEST_P(FabricChannelSessionsTest, ResponseWaitsForTheChannelBudget) {
   auto fetch = run(fetchFromServer(countingConsumer(objects, ended)));
   ASSERT_TRUE(fetch.hasValue()) << fetch.error().reasonPhrase;
   drain();
-  EXPECT_EQ(objects, 1);
+  // The serving node holds the objects until the budget drains.
+  EXPECT_EQ(objects, 0);
   EXPECT_FALSE(ended);
 
   server_->writable = true;
