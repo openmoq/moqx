@@ -78,6 +78,8 @@ public:
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
     // The source's input on the entry's splice.
     TrackSplice::InputId input{0};
+    // A PUBLISH, as opposed to the relay's SUBSCRIBE.
+    bool isPublish{false};
   };
   using Sources = folly::small_vector<Source, 1>;
 
@@ -205,6 +207,8 @@ public:
   std::optional<SpliceView> getSpliceView(const moxygen::FullTrackName& ftn) const;
   void setSplice(const moxygen::FullTrackName& ftn, SpliceRef splice);
   void setForwarding(const moxygen::FullTrackName& ftn, bool forwarding);
+  // A pulled track that a PUBLISH joined is published from then on: it outlives its subscribers.
+  void setPublished(const moxygen::FullTrackName& ftn);
   // False if the entry is gone or replaced.
   bool addSource(const moxygen::FullTrackName& ftn, EntryEpoch epoch, Source source);
   // Unset unless the entry's splice is `splice`. Leaves the entry in place even when it has no

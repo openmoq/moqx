@@ -155,7 +155,10 @@ SubscriptionRegistry::PublishEntry SubscriptionRegistry::createFromPublish(
       std::forward_as_tuple(std::move(first.forwarder), epoch)
   );
   auto& rsub = emplaceIt->second;
-  rsub.sources.push_back(Source{std::move(first.participant)});
+  rsub.sources.push_back(Source{
+      .participant = std::move(first.participant),
+      .isPublish = true,
+  });
   rsub.isPublish = true;
   rsub.active = active;
 
@@ -258,6 +261,12 @@ SubscriptionRegistry::getSpliceView(const moxygen::FullTrackName& ftn) const {
 void SubscriptionRegistry::setSplice(const moxygen::FullTrackName& ftn, SpliceRef splice) {
   if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
     it->second.splice = std::move(splice);
+  }
+}
+
+void SubscriptionRegistry::setPublished(const moxygen::FullTrackName& ftn) {
+  if (auto it = subscriptions_.find(ftn); it != subscriptions_.end()) {
+    it->second.isPublish = true;
   }
 }
 

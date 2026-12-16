@@ -838,20 +838,46 @@ LocalForwarderRegistry::ParkResult MoqxRelay::installPublisherForwarder(
     bool active
 ) {
   auto& localReg = localRegistry();
-  auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
-  auto crossExec =
-      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter), fwd);
-  bool removeOnEmpty = kind == InstallKind::FromSubscribe && !active;
-  auto callback =
-      std::make_shared<LocalForwarderCallback>(&localReg, ftn, std::move(crossExec), removeOnEmpty);
-  // Subscribers on this thread attach to fwd directly, so their fills come through here.
-  callback->setFillHandler(makeFillHandler());
-  fwd->setCallback(std::move(callback));
-
+  setForwarderCallback(ftn, fwd, /*removeOnEmpty=*/kind == InstallKind::FromSubscribe && !active);
   if (kind == InstallKind::FromPublish) {
     return localReg.replaceAndPark(ftn, fwd);
   }
   return {localReg.replace(ftn, fwd), LocalForwarderRegistry::ParkTicket{}};
+}
+
+void MoqxRelay::setForwarderCallback(
+    const FullTrackName& ftn,
+    const std::shared_ptr<MoQForwarder>& fwd,
+    bool removeOnEmpty
+) {
+  auto relayAdapter = std::make_shared<WeakRelayForwarderCallback>(weak_from_this());
+  auto crossExec =
+      std::make_shared<CrossExecForwarderCallback>(relayExec_, std::move(relayAdapter), fwd);
+  auto callback = std::make_shared<LocalForwarderCallback>(
+      &localRegistry(),
+      ftn,
+      std::move(crossExec),
+      removeOnEmpty
+  );
+  // Subscribers on this thread attach to fwd directly, so their fills come through here.
+  callback->setFillHandler(makeFillHandler());
+  fwd->setCallback(std::move(callback));
+}
+
+void MoqxRelay::keepRootOnEmpty(const ForwarderRef& root) {
+  if (mode() != Mode::LocalForwarder) {
+    return;
+  }
+  root.post([relay = weak_from_this(), ftn = root.track().ftn](MoQForwarder& forwarder) {
+    auto strong = relay.lock();
+    if (!strong) {
+      return;
+    }
+    auto fwd = strong->localRegistry().getIfReady(ftn);
+    if (fwd.get() == &forwarder) {
+      strong->setForwarderCallback(ftn, fwd, /*removeOnEmpty=*/false);
+    }
+  });
 }
 
 // Called from LocalPublishFilter::publish() on publisherExec. Creates the publisher's
@@ -1099,7 +1125,6 @@ folly::Expected<PublishOk, PublishError> MoqxRelay::completePublication(
     Publication& publication
 ) {
   XDCHECK(onRelayExec());
-  const auto publisherId = publisher.info->sessionId;
   if (!publication.pending.complete({std::move(handle), publisher.info->executor}, pub.requestID)) {
     XLOG(ERR) << "Publication replaced during its setup: " << pub.fullTrackName;
     return folly::makeUnexpected(
@@ -1111,26 +1136,7 @@ folly::Expected<PublishOk, PublishError> MoqxRelay::completePublication(
     chainForwarder = publisherRef.getIfOwned();
   }
   const bool active = publication.active;
-  auto topNFilter = registry_.getTopNView(pub.fullTrackName)->topNFilter;
-
-  namespaceTree_.addPublish(pub.fullTrackName, publisher);
-  // Register the track with every top-N ranking covering it.
-  tracksTree_.forEachRankingOnPath(
-      pub.fullTrackName.trackNamespace,
-      [&](uint64_t propertyType, const std::shared_ptr<PropertyRanking>& ranking) {
-        auto initialPropertyValue = pub.extensions.getIntExtension(propertyType);
-        ranking->registerTrack(pub.fullTrackName, initialPropertyValue, publisherId);
-        topNFilter->registerObserver(
-            propertyType,
-            PropertyObserver{
-                .onValueChanged = [ranking, ftn = pub.fullTrackName](uint64_t value
-                                  ) { ranking->updateSortValue(ftn, value); },
-                .onTrackEnded = [ranking, ftn = pub.fullTrackName]() { ranking->removeTrack(ftn); },
-                .onActivity = [ranking]() { ranking->sweepIdle(); }
-            }
-        );
-      }
-  );
+  registerPublication(pub.fullTrackName, publisher, pub.extensions);
 
   switch (mode()) {
   case Mode::SingleThread:
@@ -1145,23 +1151,9 @@ folly::Expected<PublishOk, PublishError> MoqxRelay::completePublication(
     break;
   }
 
-  uint64_t nForwardingSubscribers = 0;
-  bool hasTrackFilterSub = false;
-  for (auto& [subscriber, info] :
-       tracksTree_.subscribersCovering(pub.fullTrackName.trackNamespace)) {
-    if (info.trackFilter) {
-      // PropertyRanking selects these through onTrackSelected.
-      hasTrackFilterSub = true;
-      continue;
-    }
-    if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID)) {
-      nForwardingSubscribers += info.forward ? 1 : 0;
-      if (!addSubscriberAndPublish(subscriber, publisherRef, info.forward, /*pinned=*/true)) {
-        XLOG(ERR) << "addSubscriberAndPublish failed for " << pub.fullTrackName;
-        continue;
-      }
-    }
-  }
+  const auto offered = offerPublication(pub.fullTrackName, publisher, publisherRef);
+  const auto nForwardingSubscribers = offered.forwardingSubscribers;
+  const bool hasTrackFilterSub = offered.trackFilterSubscribers;
 
   // Forward if a direct subscriber is forwarding, or for any TRACK_FILTER subscriber
   // (PropertyRanking needs objects to evaluate property values for ranking).
@@ -1191,6 +1183,56 @@ folly::Expected<PublishOk, PublishError> MoqxRelay::completePublication(
       pub.groupOrder,
       LocationFilter::range(kLocationMin, {kLocationMax.group, 0})
   };
+}
+
+void MoqxRelay::registerPublication(
+    const FullTrackName& ftn,
+    const Participant& publisher,
+    const Extensions& extensions
+) {
+  namespaceTree_.addPublish(ftn, publisher);
+  auto topNFilter = registry_.getTopNView(ftn)->topNFilter;
+  // Register the track with every top-N ranking covering it.
+  tracksTree_.forEachRankingOnPath(
+      ftn.trackNamespace,
+      [&](uint64_t propertyType, const std::shared_ptr<PropertyRanking>& ranking) {
+        auto initialPropertyValue = extensions.getIntExtension(propertyType);
+        ranking->registerTrack(ftn, initialPropertyValue, publisher.info->sessionId);
+        topNFilter->registerObserver(
+            propertyType,
+            PropertyObserver{
+                .onValueChanged = [ranking,
+                                   ftn](uint64_t value) { ranking->updateSortValue(ftn, value); },
+                .onTrackEnded = [ranking, ftn]() { ranking->removeTrack(ftn); },
+                .onActivity = [ranking]() { ranking->sweepIdle(); }
+            }
+        );
+      }
+  );
+}
+
+MoqxRelay::Offered MoqxRelay::offerPublication(
+    const FullTrackName& ftn,
+    const Participant& publisher,
+    const ForwarderRef& root
+) {
+  const auto publisherId = publisher.info->sessionId;
+  Offered offered;
+  for (auto& [subscriber, info] : tracksTree_.subscribersCovering(ftn.trackNamespace)) {
+    if (info.trackFilter) {
+      // PropertyRanking selects these through onTrackSelected.
+      offered.trackFilterSubscribers = true;
+      continue;
+    }
+    if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID)) {
+      offered.forwardingSubscribers += info.forward ? 1 : 0;
+      if (!addSubscriberAndPublish(subscriber, root, info.forward, /*pinned=*/true)) {
+        XLOG(ERR) << "addSubscriberAndPublish failed for " << ftn;
+        continue;
+      }
+    }
+  }
+  return offered;
 }
 
 void MoqxRelay::completeForwarding(const FullTrackName& ftn, bool forward) {
@@ -2105,12 +2147,22 @@ MoqxRelay::spliceTarget(const FullTrackName& ftn, const ParticipantInfo& joiner)
 std::optional<folly::Expected<SubscriptionRegistry::SpliceView, PublishError>>
 MoqxRelay::spliceToJoin(const PublishRequest& pub, const Participant& publisher) {
   auto target = spliceTarget(pub.fullTrackName, *publisher.info);
-  // TODO: a PUBLISH joins a pulled track once its forwarder can outlive its subscribers.
-  if (!target || !target->view.isPublish) {
+  // TODO: a PUBLISH over a pending pull replaces it. Joining needs the offer to namespace
+  // subscribers to wait for the pull's forwarder.
+  if (!target ||
+      (!target->view.isPublish && !registry_.getUpstreamView(pub.fullTrackName)->isReady)) {
     return std::nullopt;
   }
-  // Draft 22 lets one session publish a track more than once.
+  // Draft 22 lets one session publish a track more than once, and feed a track both ways.
   if (target->sameSession && getDraftMajorVersion(publisher.info->version) < 22) {
+    bool published = false;
+    registry_.forEachSource(pub.fullTrackName, [&](const SubscriptionRegistry::Source& source) {
+      published = published || (source.isPublish &&
+                                source.participant.info->sessionId == publisher.info->sessionId);
+    });
+    if (!published) {
+      return std::nullopt; // the PUBLISH replaces the relay's SUBSCRIBE to the same session
+    }
     return folly::makeUnexpected(PublishError{
         pub.requestID,
         PublishErrorCode::DUPLICATE_SUBSCRIPTION,
@@ -2131,9 +2183,17 @@ std::optional<PublishOk> MoqxRelay::joinSpliceAsPublish(
   if (!joinSplice(
           ftn,
           view,
-          {publisher, pub.requestID, {std::move(handle), publisher.info->executor}, input.id}
+          {publisher, pub.requestID, {std::move(handle), publisher.info->executor}, input.id, true}
       )) {
     return std::nullopt;
+  }
+  if (!view.isPublish) {
+    // The pulled track is published from now on, as if this PUBLISH had started it.
+    registry_.setPublished(ftn);
+    auto root = registry_.getForwarderRef(ftn);
+    keepRootOnEmpty(root);
+    registerPublication(ftn, publisher, pub.extensions);
+    offerPublication(ftn, publisher, root);
   }
   if (cache_ && pub.largest) {
     cache_->updateLargest(ftn, *pub.largest);

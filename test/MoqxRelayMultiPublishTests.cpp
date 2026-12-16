@@ -53,27 +53,36 @@ protected:
 
   // publisher answers one SUBSCRIBE with OK, or with an error if fail is set, and keeps its
   // consumer.
+  // The handle the relay gets back, if handle is set.
   void expectUpstreamSubscribe(
       const std::shared_ptr<MockMoQSession>& publisher,
       std::shared_ptr<TrackConsumer>& consumer,
-      bool fail = false
+      bool fail = false,
+      std::shared_ptr<NiceMock<MockSubscriptionHandle>>* handle = nullptr
   ) {
+    SubscribeOk ok;
+    ok.trackAlias = TrackAlias(1);
+    ok.expires = std::chrono::milliseconds(0);
+    ok.groupOrder = GroupOrder::OldestFirst;
+    auto upstreamHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+    ON_CALL(*upstreamHandle, requestUpdateResult())
+        .WillByDefault(Return(folly::makeExpected<RequestError>(RequestOk{})));
+    if (handle) {
+      *handle = upstreamHandle;
+    }
     EXPECT_CALL(*publisher, subscribe(_, _))
         .WillOnce(
-            [&consumer, fail](SubscribeRequest req, std::shared_ptr<TrackConsumer> c)
-                -> folly::coro::Task<Publisher::SubscribeResult> {
+            [&consumer, fail, upstreamHandle](
+                SubscribeRequest req,
+                std::shared_ptr<TrackConsumer> c
+            ) -> folly::coro::Task<Publisher::SubscribeResult> {
               if (fail) {
                 co_return folly::makeUnexpected(
                     SubscribeError{req.requestID, SubscribeErrorCode::INTERNAL_ERROR, "refused"}
                 );
               }
               consumer = std::move(c);
-              SubscribeOk ok;
-              ok.requestID = req.requestID;
-              ok.trackAlias = TrackAlias(1);
-              ok.expires = std::chrono::milliseconds(0);
-              ok.groupOrder = GroupOrder::OldestFirst;
-              co_return std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
+              co_return upstreamHandle;
             }
         );
   }
@@ -469,6 +478,86 @@ TEST_P(MultiPublishTest, PublishDuringTheFirstOnesSetupJoins) {
     removeSession(p2);
   });
   drainExecs(4);
+}
+
+// A PUBLISH joins a track the relay pulls, and the pull stays a source.
+TEST_P(MultiPublishTest, PublishJoinsAPulledTrack) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto sub = createMockSession();
+  std::shared_ptr<TrackConsumer> up1;
+  std::shared_ptr<NiceMock<MockSubscriptionHandle>> pull;
+  expectUpstreamSubscribe(p1, up1, /*fail=*/false, &pull);
+  doPublishNamespace(p1, kTestNamespace);
+
+  auto consumer = subscriberConsumer(createMockSubgroupConsumer());
+  EXPECT_CALL(*consumer, beginSubgroup(1, 0, _, _)).Times(1);
+  EXPECT_CALL(*consumer, publishDone(_)).Times(0);
+  subscribeToTrack(sub, kTestTrackName, consumer, RequestID(1));
+  ASSERT_TRUE(driveUntil([&] { return up1 != nullptr; }));
+  EXPECT_CALL(*pull, unsubscribe(_)).Times(0);
+
+  auto c2 = doPublish(p2, kTestTrackName);
+  ASSERT_NE(c2, nullptr);
+  drain();
+  // The pull ends, and the PUBLISH carries the track on.
+  EXPECT_TRUE(up1->publishDone(trackEnded()).hasValue());
+  drain();
+  sendGroup(c2, 1);
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(consumer.get()));
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(pull.get()));
+
+  removeSession(sub);
+  removeSession(p1);
+  removeSession(p2);
+  driveIfMultiThread();
+}
+
+// Once a PUBLISH joins it, a pulled track outlives its subscribers: its sources pause, and the
+// next subscriber gets the track.
+TEST_P(MultiPublishTest, PulledTrackThatAPublishJoinedOutlivesItsSubscribers) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto first = createMockSession();
+  auto second = createMockSession();
+  std::shared_ptr<TrackConsumer> up1;
+  std::shared_ptr<NiceMock<MockSubscriptionHandle>> pull;
+  expectUpstreamSubscribe(p1, up1, /*fail=*/false, &pull);
+  doPublishNamespace(p1, kTestNamespace);
+  auto firstHandle = subscribeToTrack(
+      first,
+      kTestTrackName,
+      subscriberConsumer(createMockSubgroupConsumer()),
+      RequestID(1),
+      /*addToState=*/false
+  );
+  ASSERT_TRUE(driveUntil([&] { return up1 != nullptr; }));
+  auto c2 = doPublish(p2, kTestTrackName);
+  ASSERT_NE(c2, nullptr);
+  drain();
+
+  EXPECT_CALL(*pull, unsubscribe(_)).Times(0);
+  firstHandle->unsubscribe();
+  drain();
+
+  auto consumer = subscriberConsumer(createMockSubgroupConsumer());
+  EXPECT_CALL(*consumer, beginSubgroup(2, 0, _, _)).Times(1);
+  subscribeToTrack(second, kTestTrackName, consumer, RequestID(2));
+  drain();
+  sendGroup(c2, 2);
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(consumer.get()));
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(pull.get()));
+
+  EXPECT_TRUE(c2->publishDone(trackEnded()).hasValue());
+  EXPECT_TRUE(up1->publishDone(trackEnded()).hasValue());
+  drain();
+  removeSession(first);
+  removeSession(second);
+  removeSession(p1);
+  removeSession(p2);
+  driveIfMultiThread();
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -512,6 +512,16 @@ private:
   enum class InstallKind { FromPublish, FromSubscribe };
   // `active`: the track matches activeTracks_, so a FromSubscribe forwarder outlives its
   // subscribers.
+  // LocalForwarder: the chain that reports fwd's events to the relay. A forwarder with
+  // removeOnEmpty leaves this thread's registry when its last subscriber does.
+  void setForwarderCallback(
+      const moxygen::FullTrackName& ftn,
+      const std::shared_ptr<moxygen::MoQForwarder>& fwd,
+      bool removeOnEmpty
+  );
+  // LocalForwarder: a pulled track's root forwarder that a PUBLISH joined stays when it empties,
+  // as a published track's does.
+  void keepRootOnEmpty(const ForwarderRef& root);
   LocalForwarderRegistry::ParkResult installPublisherForwarder(
       const moxygen::FullTrackName& ftn,
       const std::shared_ptr<moxygen::MoQForwarder>& fwd,
@@ -860,6 +870,22 @@ private:
       const Participant& publisher,
       const ForwarderRef& publisherRef,
       Publication& publication
+  );
+  // Records ftn as published by publisher in the namespace tree and the top-N rankings.
+  void registerPublication(
+      const moxygen::FullTrackName& ftn,
+      const Participant& publisher,
+      const moxygen::Extensions& extensions
+  );
+  struct Offered {
+    uint64_t forwardingSubscribers{0};
+    bool trackFilterSubscribers{false};
+  };
+  // PUBLISHes ftn, fed by root, to each namespace subscriber other than publisher.
+  Offered offerPublication(
+      const moxygen::FullTrackName& ftn,
+      const Participant& publisher,
+      const ForwarderRef& root
   );
   // A completed entry's first forward state. Sources that joined while it was pending learn it.
   void completeForwarding(const moxygen::FullTrackName& ftn, bool forward);
