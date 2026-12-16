@@ -546,13 +546,17 @@ std::shared_ptr<Publisher::SubscribeNamespaceHandle> MoQRelayTest::doSubscribeNa
 }
 
 void MoQRelayTest::setupPublishSucceeds(std::shared_ptr<MockMoQSession> session) {
+  // A session gives each PUBLISH it sends a request ID. The relay is the server, so its request
+  // IDs are odd.
   ON_CALL(*session, publish(_, _))
       .WillByDefault(Invoke(
-          [this, key = session.get()](
+          [this, key = session.get(), next = std::make_shared<uint64_t>(1)](
               PublishRequest pub,
               std::shared_ptr<Publisher::SubscriptionHandle> handle
           ) -> Subscriber::PublishResult {
             peerHandles_[key] = std::move(handle);
+            pub.requestID = RequestID(*next);
+            *next += 2;
             PublishOk ok{
                 pub.requestID,
                 /*forward=*/pub.forward,
@@ -562,7 +566,9 @@ void MoQRelayTest::setupPublishSucceeds(std::shared_ptr<MockMoQSession> session)
             };
             return Subscriber::PublishConsumerAndReplyTask{
                 createMockConsumer(),
-                folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok))
+                folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok)),
+                /*consumerReady=*/false,
+                pub.requestID
             };
           }
       ));

@@ -1857,13 +1857,29 @@ TEST_P(MoQRelayTest, FabricSubscribeBeforePublisherResumes) {
         );
       });
   doPublishNamespace(session, kTestNamespace);
+  // The PUBLISH joins the fabric's pull, so its PUBLISH_OK can already carry forward=1.
   auto handle = makePublishHandle();
-  bool resumed = false;
-  EXPECT_CALL(*handle, requestUpdateCalled(_)).WillOnce([&](const RequestUpdate& update) {
-    resumed = update.forward.has_value() && *update.forward;
+  auto resumed = std::make_shared<bool>(false);
+  ON_CALL(*handle, requestUpdateCalled(_)).WillByDefault([resumed](const RequestUpdate& update) {
+    *resumed = update.forward.value_or(*resumed);
   });
-  doPublishWithHandle(session, kTestTrackName, handle);
-  ASSERT_TRUE(driveUntil([&] { return resumed; }));
+  withSessionContext(session, [&] {
+    PublishRequest pub;
+    pub.fullTrackName = kTestTrackName;
+    auto res = subscriberInterface()->publish(std::move(pub), handle);
+    ASSERT_TRUE(res.hasValue());
+    getOrCreateMockState(session)->publishConsumers.push_back(res->consumer);
+    co_withExecutor(
+        static_cast<folly::DrivableExecutor*>(exec_.get()),
+        folly::coro::co_invoke(
+            [reply = std::move(res->reply), resumed]() mutable -> folly::coro::Task<void> {
+              auto ok = co_await std::move(reply);
+              *resumed = *resumed || (ok.hasValue() && ok->forward);
+            }
+        )
+    ).start();
+  });
+  ASSERT_TRUE(driveUntil([&] { return *resumed; }));
   removeSession(session);
 }
 

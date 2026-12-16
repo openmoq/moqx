@@ -475,8 +475,7 @@ TEST_P(MoQRelayTest, ResumeReportsUpstreamLargest) {
   driveIfMultiThread();
 }
 
-// Joining fetch referencing a PUBLISH: onPublishOk must store the PUBLISH_OK
-// request id so the fetch matches the fanned-out subscription and resolves.
+// A joining fetch that names a PUBLISH's request ID matches the fanned-out subscription.
 TEST_P(MoQRelayTest, JoiningFetchAgainstPublish) {
   auto publisherSession = createMockSession();
   auto subscriber = createMockSession();
@@ -498,7 +497,9 @@ TEST_P(MoQRelayTest, JoiningFetchAgainstPublish) {
                   GroupOrder::OldestFirst,
                   LocationFilter::nextObject()
               };
-            }()
+            }(),
+            /*consumerReady=*/false,
+            RequestID(7)
         });
       });
 

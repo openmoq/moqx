@@ -23,8 +23,14 @@ inline void removeChannelSubscriber(
     moxygen::SessionId channelId,
     std::optional<moxygen::PublishDone> pubDone = std::nullopt
 ) {
-  if (publisher.findSubscriber(channelId)) {
-    publisher.removeSubscriber(channelId, std::move(pubDone), "removeChannelSubscriber");
+  // A channel subscriber's request ID is 0.
+  if (publisher.findSubscriber(channelId, moxygen::RequestID(0))) {
+    publisher.removeSubscriber(
+        channelId,
+        moxygen::RequestID(0),
+        std::move(pubDone),
+        "removeChannelSubscriber"
+    );
   }
 }
 

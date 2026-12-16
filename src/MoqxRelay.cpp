@@ -1302,13 +1302,18 @@ folly::coro::Task<void> awaitPublishReply(
   }
   XLOG(DBG1) << "Received PublishOk for " << forwarder->fullTrackName()
              << " subscriber=" << subscriber.get();
-  subscriber->onPublishOk(result.value().value());
+  const auto& ok = result.value().value();
+  // A PUBLISH sent across executors learns its request ID here.
+  if (subscriber->requestID == kAutoRequestID) {
+    forwarder->setRequestID(subscriber, ok.requestID);
+  }
+  subscriber->onPublishOk(ok);
 }
 
 } // namespace
 
-// Sync setup: addSubscriber → set pinned → publish to subscriber → set trackConsumer.
-// Returns nullopt and cleans up on any synchronous failure.
+// Sync setup: add a subscriber → publish to subscriber → give the subscriber the PUBLISH's
+// request ID and consumer. Returns nullopt and cleans up on any synchronous failure.
 std::optional<MoqxRelay::PreparedPublish> MoqxRelay::startPublish(
     moxygen::Subscriber& publishTo,
     const Participant& subscriber,
@@ -1316,9 +1321,11 @@ std::optional<MoqxRelay::PreparedPublish> MoqxRelay::startPublish(
     bool forward,
     bool pinned
 ) {
-  auto fwdSubscriber = forwarder->addSubscriber(subscriber.info->sessionId, forward);
-  if (!fwdSubscriber) {
-    XLOG(ERR) << "startPublish: addSubscriber null for " << forwarder->fullTrackName();
+  // Added before publish(): a subscriber that moves off the track inside publish() must not
+  // leave the forwarder empty. Its request ID follows once the session assigns one.
+  auto fwdSubscriber = forwarder->makeSubscriber(subscriber.info->sessionId, forward);
+  if (!fwdSubscriber || !forwarder->addSubscriber(fwdSubscriber, kAutoRequestID, nullptr)) {
+    XLOG(ERR) << "startPublish: addSubscriber failed for " << forwarder->fullTrackName();
     return std::nullopt;
   }
   fwdSubscriber->pinned = pinned;
@@ -1341,6 +1348,10 @@ std::optional<MoqxRelay::PreparedPublish> MoqxRelay::startPublish(
       std::move(pub->consumer),
       stats::TrackDirection::Egress
   );
+  // A PUBLISH sent across executors learns its request ID from PUBLISH_OK instead.
+  if (pub->requestID != kAutoRequestID) {
+    forwarder->setRequestID(fwdSubscriber, pub->requestID);
+  }
   return PreparedPublish{std::move(fwdSubscriber), std::move(pub->reply)};
 }
 
@@ -1375,6 +1386,9 @@ bool MoqxRelay::addSubscriberAndPublish(
   }
   auto forwarder = publisherRef.getIfOwned();
   XCHECK(forwarder) << "addSubscriberAndPublish: remote ref outside LocalForwarder mode";
+  if (forwarder->hasSubscriber(subscriber.info->sessionId)) {
+    return true; // the session gets the track once
+  }
   auto p = startPublish(*subscriber.subscriber, subscriber, forwarder, forward, pinned);
   if (!p) {
     return false;
@@ -1673,6 +1687,9 @@ folly::coro::Task<void> MoqxRelay::addSubscriberAndPublishViaLocalForwarder(
   // Fast path: local forwarder already exists on this thread.
   if (auto* localReg = tlForwarders_.get()) {
     if (auto localFwd = localReg->getIfReady(ftn)) {
+      if (localFwd->hasSubscriber(subscriber.info->sessionId)) {
+        co_return; // the session gets the track once
+      }
       auto p = startPublish(onExecutor.subscriber(), subscriber, localFwd, forward, pinned);
       if (p) {
         co_await awaitPublishReply(localFwd, std::move(p->subscriber), std::move(p->reply));
@@ -1692,6 +1709,9 @@ folly::coro::Task<void> MoqxRelay::addSubscriberAndPublishViaLocalForwarder(
   auto [localFwd, isNew, localReg] = acquireLocalForwarder(ftn, publisher->initial);
   if (!localFwd) {
     // Setup for this track is in flight on this thread; drop the fanout.
+    co_return;
+  }
+  if (!isNew && localFwd->hasSubscriber(subscriber.info->sessionId)) {
     co_return;
   }
 
@@ -2223,11 +2243,12 @@ std::optional<folly::Expected<PublishOk, PublishError>> MoqxRelay::joinSpliceAsP
   if (!wasPublished) {
     // The pulled track is published from now on, as if this PUBLISH had started it.
     registry_.setPublished(ftn);
-    registerPublication(ftn, publisher, pub.extensions);
-    // A pending pull's forwarder is not in place yet. Settling the entry offers it.
+    // Offered first, so that a subscriber that the registration moves off the pull finds its
+    // offer in place. A pending pull is offered when it settles.
     if (registry_.getUpstreamView(ftn)->isReady) {
       offerJoinedPull(ftn);
     }
+    registerPublication(ftn, publisher, pub.extensions);
   }
   if (cache_ && pub.largest) {
     cache_->updateLargest(ftn, *pub.largest);
@@ -4273,16 +4294,18 @@ void MoqxRelay::onTrackEvicted(const FullTrackName& ftn, const Participant& subs
     if (!fwd) {
       return;
     }
-    auto sub = fwd->findSubscriber(sessionId);
-    if (!sub || sub->isPinned()) {
-      XLOG(DBG4) << "onTrackEvicted: pinned/missing subscriber, skipping";
-      return;
+    for (auto requestID : fwd->sessionRequestIDs(sessionId)) {
+      auto sub = fwd->findSubscriber(sessionId, requestID);
+      if (!sub || sub->isPinned()) {
+        continue;
+      }
+      fwd->removeSubscriber(
+          sessionId,
+          requestID,
+          PublishDone{requestID, PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "evicted"},
+          "onTrackEvicted"
+      );
     }
-    fwd->removeSubscriber(
-        sessionId,
-        PublishDone{RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "evicted"},
-        "onTrackEvicted"
-    );
   };
 
   if (mode() == Mode::LocalForwarder) {

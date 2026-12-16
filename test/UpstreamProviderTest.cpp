@@ -199,9 +199,9 @@ protected:
     );
   }
 
-  SubscribeRequest makeSubscribeRequest() {
+  SubscribeRequest makeSubscribeRequest(FullTrackName track = kTestTrack) {
     return SubscribeRequest::make(
-        kTestTrack,
+        std::move(track),
         kDefaultPriority,
         GroupOrder::OldestFirst,
         /*forward=*/true,
@@ -432,7 +432,11 @@ TEST_F(UpstreamProviderTest, ConcurrentSubscribesWhileConnecting) {
       [&]() -> folly::coro::Task<void> {
         auto [r1, r2] = co_await folly::coro::collectAll(
             provider_->subscribe(makeSubscribeRequest(), makeReceiver()),
-            provider_->subscribe(makeSubscribeRequest(), makeReceiver())
+            // Before draft 22, a session subscribes to a track once.
+            provider_->subscribe(
+                makeSubscribeRequest(FullTrackName{kTestTrack.trackNamespace, "other"}),
+                makeReceiver()
+            )
         );
         EXPECT_TRUE(r1.hasValue());
         EXPECT_TRUE(r2.hasValue());

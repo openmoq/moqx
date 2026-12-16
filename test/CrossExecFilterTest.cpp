@@ -758,7 +758,7 @@ TEST(CrossExecFilterForwarderTest, ChannelSubscriberRemovedWithQueuedBeginSubgro
   auto sub = fwd->beginSubgroup(1, 0, 128, {});
   ASSERT_TRUE(sub.hasValue());
 
-  fwd->removeSubscriber(channelId, std::nullopt, "test");
+  fwd->removeSubscriber(channelId, RequestID(0), std::nullopt, "test");
 
   exec.drain();
 }
