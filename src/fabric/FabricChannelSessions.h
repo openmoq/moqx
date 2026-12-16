@@ -100,14 +100,15 @@ private:
   using Sessions = folly::F14NodeMap<Key, Entry, Key::Hash>;
 
   Sessions::iterator openClient(const Key& key);
-  // The transport that takes an inbound channel, opening a server session for a new
-  // client's control channel. Null when nothing takes it.
+  // The transport that takes an inbound channel, opening a server session for a client's
+  // control channel and failing the session it replaces. Null when nothing takes it.
   std::shared_ptr<FabricChannelTransport>
   route(uint64_t node, uint64_t channelId, const FabricChannelPreamble& preamble);
   std::shared_ptr<FabricChannelTransport> acceptServer(const Key& key, uint64_t moqtVersion);
   void watchClose(const Key& key, const std::shared_ptr<FabricChannelTransport>& transport);
   void forget(const Key& key, const FabricChannelTransport* transport);
   void stopInbound(uint64_t channelId);
+  void closeWhere(folly::FunctionRef<bool(const Key&)> match);
 
   std::weak_ptr<FabricChannelIo> io_;
   std::shared_ptr<moxygen::MoQExecutor> exec_;
