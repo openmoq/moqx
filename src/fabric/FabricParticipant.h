@@ -156,7 +156,10 @@ private:
     // The consumer of the current egress. A replaced egress's callbacks name another one.
     // Compared, never dereferenced.
     const FabricEgressTrack* egressConsumer{nullptr};
-    // A publisher announced a namespace covering the track while our SUBSCRIBE through the
+    // The egress that PUBLISH_DONE ended last, while no newer one is installed. Only its open
+    // subgroups still finish. Compared, never dereferenced.
+    const FabricEgressTrack* drainingConsumer{nullptr};
+    // The relay now routes the track to a publisher announced while our SUBSCRIBE through the
     // relay was open. When that SUBSCRIBE ends, a new one reaches the new publisher.
     bool newPublisher{false};
     // A peer ended the routed subscribe's track. Its PUBLISH_DONE waits for the open subgroups.
@@ -228,6 +231,11 @@ private:
   TrackState* currentEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
   // Whether consumer's objects and subgroup ends go to the peers.
   bool forwardsEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
+  // A new egress for ftn: resets the subgroups an earlier one left open, so it starts new
+  // streams, and ends any draining.
+  void installEgress(const moxygen::FullTrackName& ftn, TrackState& track);
+  // Whether the relay routes ftn by ns: no longer namespace covering ftn is advertised.
+  bool routesBy(const moxygen::TrackNamespace& ns, const moxygen::FullTrackName& ftn);
   void egressObject(
       const moxygen::FullTrackName& ftn,
       const FabricEgressTrack* consumer,

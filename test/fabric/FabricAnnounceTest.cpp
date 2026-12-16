@@ -397,9 +397,76 @@ TEST_P(MoQRelayTest, FabricReplacementResetsOpenSubgroups) {
 
   std::lock_guard<std::mutex> lock(announcer->mu);
   ASSERT_EQ(announcer->sent.size(), 2u);
-  ASSERT_EQ(announcer->resetTracks.size(), 1u);
-  EXPECT_EQ(announcer->resetTracks[0].first, kTestTrackName);
-  EXPECT_EQ(announcer->resetTracks[0].second, 1u);
+  ASSERT_EQ(announcer->resetTracks.size(), 2u);
+  EXPECT_EQ(announcer->resetTracks[1].first, kTestTrackName);
+  EXPECT_EQ(announcer->resetTracks[1].second, 1u);
+}
+
+// A publish after the last one ended with a subgroup open resets it, so the new publisher's
+// first object starts a new stream instead of continuing the old one.
+TEST_P(MoQRelayTest, FabricPublishAfterEndedPublishResetsOpenSubgroups) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publish = [&](RequestID id) {
+    PublishRequest pub;
+    pub.fullTrackName = kTestTrackName;
+    pub.requestID = id;
+    return peering->publish(pub, createMockSubscriptionHandle());
+  };
+  auto first = publish(RequestID(1));
+  ASSERT_TRUE(first.hasValue());
+  auto open = first->consumer->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(open.hasValue());
+  EXPECT_TRUE(open.value()->object(1, folly::IOBuf::copyBuffer("x")).hasValue());
+  first->consumer->publishDone(
+      PublishDone{RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"}
+  );
+
+  auto second = publish(RequestID(2));
+  ASSERT_TRUE(second.hasValue());
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  ASSERT_EQ(announcer->resetTracks.size(), 2u);
+  EXPECT_EQ(announcer->resetTracks[1].first, kTestTrackName);
+  EXPECT_EQ(announcer->resetTracks[1].second, 1u);
+}
+
+// After a replacement ends, only its open subgroups finish. The replaced publication's late
+// subgroup end would close the replacement's subgroup with the same ids.
+TEST_P(MoQRelayTest, FabricReplacedPublishCannotEndTheReplacementsSubgroup) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publish = [&](RequestID id) {
+    PublishRequest pub;
+    pub.fullTrackName = kTestTrackName;
+    pub.requestID = id;
+    return peering->publish(pub, createMockSubscriptionHandle());
+  };
+  auto first = publish(RequestID(1));
+  ASSERT_TRUE(first.hasValue());
+  peering->onSubscribe(kTestTrackName);
+  auto stale = first->consumer->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(stale.hasValue());
+  EXPECT_TRUE(stale.value()->object(1, folly::IOBuf::copyBuffer("x")).hasValue());
+
+  auto second = publish(RequestID(2));
+  ASSERT_TRUE(second.hasValue());
+  auto open = second->consumer->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(open.hasValue());
+  EXPECT_TRUE(open.value()->object(2, folly::IOBuf::copyBuffer("y")).hasValue());
+  second->consumer->publishDone(
+      PublishDone{RequestID(2), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"}
+  );
+
+  EXPECT_TRUE(stale.value()->endOfSubgroup().hasValue());
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_TRUE(announcer->endedResets.empty());
+  }
+  EXPECT_TRUE(open.value()->endOfSubgroup().hasValue());
+  std::lock_guard<std::mutex> lock(announcer->mu);
+  EXPECT_EQ(announcer->endedResets, std::vector<bool>{false});
 }
 
 // An object too large for moq-fabric resets its subgroup, whole or in fragments, rather than
@@ -1279,6 +1346,33 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeEndsTheTrackForPeers) {
     EXPECT_EQ(announcer->endedTracks, std::vector<FullTrackName>{kTestTrackName});
   }
   removeSession(publisher);
+}
+
+// A namespace less specific than the publisher's does not replace it: the relay still routes
+// the track to the same publisher, so its track end still reaches the peers.
+TEST_P(MoQRelayTest, FabricRelaySubscribeIgnoresALessSpecificNamespace) {
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+  auto publisher = createMockSession();
+  auto broader = createMockSession();
+  auto probe = expectRelaySubscribe(*publisher);
+  EXPECT_CALL(*broader, subscribe(_, _)).Times(0);
+  doPublishNamespace(publisher, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return probe->subscribed.load(); }));
+
+  doPublishNamespace(broader, TrackNamespace({kTestNamespace[0]}));
+  driveIfMultiThread();
+  probe->consumer->publishDone(
+      PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "done"}
+  );
+  EXPECT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return !announcer->endedTracks.empty();
+  }));
+  removeSession(publisher);
+  removeSession(broader);
 }
 
 // A publisher that goes away without ending the track does not end it for peers: the track
