@@ -1556,6 +1556,9 @@ TEST_P(MoqxRelayResumeTest, PublisherReplyWinsOverEarlierObject) {
 // REQUEST_UPDATE_OK, so its SUBSCRIBE_OK reports the publisher's Largest Object, not the
 // object. The subscriber is on its own thread, so LocalForwarder sets up its local forwarder.
 TEST_P(MoqxRelayResumeTest, SubscribeOkTakesPublisherReplyOverEarlierObject) {
+  if (relayMode() == RelayMode::SingleThread) {
+    GTEST_SKIP() << "SingleThread runs every session on one thread";
+  }
   auto& subAux = makeAuxExec("resume-sub");
   auto subSession = createMockSessionOn(subAux.exec);
   auto consumer = createMockConsumer();
@@ -1754,6 +1757,9 @@ TEST_P(MoqxRelayResumeTest, JoiningFetchDuringResumeEndsAtPublisherLargest) {
 // waits on a resume ends at the publisher's Largest. The first subscriber leaves LocalForwarder
 // a ready local forwarder on that thread, which the FETCH waits on.
 TEST_P(MoqxRelayResumeTest, CrossThreadJoiningFetchDuringResumeEndsAtPublisherLargest) {
+  if (relayMode() == RelayMode::SingleThread) {
+    GTEST_SKIP() << "SingleThread runs every session on one thread";
+  }
   auto& subAux = makeAuxExec("resume-sub");
   auto firstSession = createMockSessionOn(subAux.exec);
   auto firstPending = launchSubscribeOn(
@@ -1897,6 +1903,9 @@ TEST_P(MoqxRelayResumeTest, JoiningFetchBeforeSubscribeResumesEndsAtPublisherLar
 // With the subscriber on its own thread, LocalForwarder resumes through the channel to the
 // publisher's forwarder, and the OK still waits for the publisher.
 TEST_P(MoqxRelayResumeTest, CrossThreadResumeWaitsForPublisherReply) {
+  if (relayMode() == RelayMode::SingleThread) {
+    GTEST_SKIP() << "SingleThread runs every session on one thread";
+  }
   auto& subAux = makeAuxExec("resume-sub");
   auto subSession = createMockSessionOn(subAux.exec);
   auto pending = launchSubscribeOn(

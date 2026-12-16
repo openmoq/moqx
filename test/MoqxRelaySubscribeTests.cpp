@@ -770,6 +770,9 @@ TEST_P(MoQRelayTest, UpstreamSubscribeThrowDoesNotStrandGate) {
 // Cross-thread sibling of SubsequentSubscriberWaitsForUpstreamLargestSeeding: sub2 on its own
 // OS thread is gated by the registry awaitSubsequent future (not the per-thread readiness gate).
 TEST_P(MoQRelayTest, CrossThreadSubsequentSubscriberSeedingRace) {
+  if (relayMode() == RelayMode::SingleThread) {
+    GTEST_SKIP() << "SingleThread runs every session on one thread";
+  }
   auto publisherSession = createMockSession(); // upstream/publisher on exec_
   auto subSession1 = createMockSession();      // first subscriber on exec_
 
