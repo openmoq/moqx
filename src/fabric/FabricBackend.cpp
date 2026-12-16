@@ -925,9 +925,8 @@ void FabricCore::endTrack(Scope scope, const moxygen::FullTrackName& ftn) {
         hash = *hash,
         priority = marker.priority,
         ttl = config_.objectTtlMs,
-        bytes = std::make_shared<const std::vector<uint8_t>>(std::move(*encoded))](
-           moq::fabric::PeerManager& manager
-       ) {
+        bytes = std::make_shared<const std::vector<uint8_t>>(std::move(*encoded)
+        )](moq::fabric::PeerManager& manager) {
     manager.SendData(
         scope,
         hash,
