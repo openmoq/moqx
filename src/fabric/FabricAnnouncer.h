@@ -52,6 +52,9 @@ public:
   ) {}
   // Resets every open subgroup of the track, so the next object starts a new stream.
   virtual void resetSubgroups(Scope /*scope*/, const moxygen::FullTrackName& /*ftn*/) {}
+  // The local publisher ended a track that peers subscribed to without an announce. Sent as
+  // a stream in kFabricTrackEndGroup, after the track's objects.
+  virtual void endTrack(Scope /*scope*/, const moxygen::FullTrackName& /*ftn*/) {}
 
   // Local subscribers want a track a peer announced.
   virtual void subscribeTrack(Scope /*scope*/, const moxygen::FullTrackName& /*ftn*/) {}

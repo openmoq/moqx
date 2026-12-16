@@ -194,6 +194,20 @@ closes, moq-fabric resets the streams it was delivering, and moqx resets their
 subgroups. Objects that arrived from a peer are not sent back out. The payload
 cap is 1MiB.
 
+A subgroup header carries the end-of-group and first-object flags its
+publisher wrote, so a subscriber on another node knows which objects to expect.
+When the publisher ends a track a peer subscribed to under a
+`PUBLISH_NAMESPACE`, moqx does not subscribe to it again: that would start the
+track over. moq-fabric has no message for a track's end, so moqx sends a stream
+in group 2^62-1 holding one `END_OF_TRACK` object. A node that receives it sends
+`PUBLISH_DONE` to its subscribers once the track's open subgroups end. Only a
+`PUBLISH_DONE` with `TRACK_ENDED` ends the track this way. When the publisher
+goes away without one, moqx subscribes again, so peers can get the track from
+a publisher that moved to another node. moqx does not send a publisher's
+objects in that group to peers. The stream can
+arrive before a subgroup that has not started yet, and that subgroup is then
+lost.
+
 ## FETCH and TRACK_STATUS
 
 A standalone `FETCH` or a `TRACK_STATUS` for a track a peer announced goes to
