@@ -42,37 +42,61 @@ void launchUpdate(folly::Executor* exec, folly::coro::Task<void> task) {
   folly::coro::co_withExecutor(folly::getKeepAliveToken(exec), std::move(task)).start();
 }
 
-using LargestCallback =
-    folly::Function<void(moxygen::AbsoluteLocation, moxygen::MoQForwarder::LargestPromise)>;
+using LargestCallback = folly::Function<
+    void(moxygen::AbsoluteLocation, std::vector<moxygen::MoQForwarder::LargestPromise>)>;
+
+std::optional<moxygen::AbsoluteLocation> largestObjectParam(const moxygen::RequestOk& ok) {
+  for (const auto& param : ok.requestSpecificParams) {
+    if (param.key == folly::to_underlying(moxygen::TrackRequestParamKey::LARGEST_OBJECT) &&
+        param.largestObject) {
+      return param.largestObject;
+    }
+  }
+  return std::nullopt;
+}
 
 // Free coroutines, not inline lambdas — captures would dangle past suspension.
 // onLargest receives the Largest Object in the REQUEST_UPDATE_OK and completes largest.
+folly::coro::Task<void> doRequestUpdate(
+    std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
+    moxygen::RequestUpdate update,
+    std::vector<moxygen::MoQForwarder::LargestPromise> largest,
+    LargestCallback onLargest
+) {
+  update.requestID = moxygen::RequestID(0);
+  update.existingRequestID = handle->subscribeOk().requestID;
+  auto res = co_await handle->requestUpdate(std::move(update));
+  if (res.hasError()) {
+    // A refused update ends the subscription with PUBLISH_DONE.
+    XLOG(ERR) << "requestUpdate failed: " << res.error().reasonPhrase;
+    co_return;
+  }
+  auto value = largestObjectParam(*res);
+  if (value && onLargest) {
+    onLargest(*value, std::move(largest));
+  } else {
+    for (auto& promise : largest) {
+      promise.complete(value);
+    }
+  }
+}
+
 folly::coro::Task<void> doSubscribeUpdate(
     std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
     bool forward,
     moxygen::MoQForwarder::LargestPromise largest = {},
     LargestCallback onLargest = nullptr
 ) {
-  auto res = co_await handle->requestUpdate(moxygen::RequestUpdate{
-      .requestID = moxygen::RequestID(0),
-      .existingRequestID = handle->subscribeOk().requestID,
-      .forward = forward
-  });
-  if (res.hasError()) {
-    XLOG(ERR) << "requestUpdate failed: " << res.error().reasonPhrase;
-    co_return;
-  }
-  for (const auto& param : res->requestSpecificParams) {
-    if (param.key == folly::to_underlying(moxygen::TrackRequestParamKey::LARGEST_OBJECT) &&
-        param.largestObject) {
-      if (onLargest) {
-        onLargest(*param.largestObject, std::move(largest));
-      } else {
-        largest.complete(param.largestObject);
-      }
-      break;
-    }
-  }
+  moxygen::RequestUpdate update;
+  update.forward = forward;
+  std::vector<moxygen::MoQForwarder::LargestPromise> promises;
+  promises.push_back(std::move(largest));
+  return doRequestUpdate(
+      std::move(handle),
+      std::move(update),
+      std::move(promises),
+      std::move(onLargest)
+  );
 }
 
 folly::coro::Task<void> doNewGroupRequestUpdate(
@@ -142,6 +166,10 @@ std::optional<moxygen::SubscribeError> checkRangeNotInPast(
   return std::nullopt;
 }
 
+bool isNextGroupStart(const moxygen::LocationFilter& filter) {
+  return filter.relativeStartGroupsBack() == 0;
+}
+
 // Derives the upstream SubscribeRequest from a downstream one: fetch from latest at
 // upstream priority/default group order, session-assigned requestID, caller's forward.
 moxygen::SubscribeRequest makeUpstreamSubReq(
@@ -157,7 +185,11 @@ moxygen::SubscribeRequest makeUpstreamSubReq(
   base.params.eraseAllParamsOfType(moxygen::TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT);
   base.priority = kDefaultUpstreamPriority;
   base.groupOrder.reset();
-  base.filter = moxygen::LocationFilter::nextObject();
+  // Next Group Start goes upstream as is, so the rest of the current group cannot arrive ahead
+  // of SUBSCRIBE_OK. The relay widens it afterward.
+  if (!isNextGroupStart(base.filter)) {
+    base.filter = moxygen::LocationFilter::nextObject();
+  }
   // Downstream fills come from the cache and an upstream FETCH.
   base.fill.reset();
   base.forward = forward;
@@ -2350,6 +2382,7 @@ MoqxRelay::subscribeUpstreamAndApplyOk(
     RequestID clientRequestID
 ) {
   auto params = upstreamSubReq.params; // copy before upstreamSubReq is moved
+  const bool nextGroupStart = isNextGroupStart(upstreamSubReq.filter);
   auto subRes = co_await upstream.subscribe(std::move(upstreamSubReq), std::move(upstreamConsumer));
   if (subRes.hasError()) {
     co_return folly::makeUnexpected(SubscribeError{
@@ -2362,13 +2395,22 @@ MoqxRelay::subscribeUpstreamAndApplyOk(
   const auto& ok = subRes.value()->subscribeOk();
   InitialTrackState{ok.largest, ok.extensions}.applyTo(*publisherFwd);
   publisherFwd->tryProcessNewGroupRequest(params, /*fire=*/false);
+  // Without a Largest, Next Group Start already starts where Next Object would.
+  std::optional<PendingWiden> widen;
+  if (auto start = nextGroupStart && ok.largest ? ok.largest->next() : std::nullopt) {
+    widen.emplace(PendingWiden{.handle = {subRes.value(), upstreamExec}});
+    // Not Next Object: drafts below 22 cannot carry it in REQUEST_UPDATE.
+    widen->update.filter = LocationFilter::absoluteStart(*start);
+    widen->largest.push_back(publisherFwd->addPendingLargest());
+  }
   // Moving the handle shared_ptr keeps the pointee (and `ok`) alive, so reading ok.*
   // in the same initializer is well-defined.
   co_return UpstreamOk{
       {std::move(subRes.value()), upstreamExec},
       ok.requestID,
       ok.extensions,
-      ok.largest
+      ok.largest,
+      std::move(widen)
   };
 }
 
@@ -2399,6 +2441,10 @@ std::optional<SubscribeError> MoqxRelay::completeUpstreamSubscription(
   // After complete(): the cache does not lower a replaced subscription's Largest.
   if (cache_) {
     cache_->setTrackState(ftn, upstreamOk.largest, upstreamOk.extensions);
+  }
+  if (upstreamOk.widen) {
+    upstreamOk.widen->onLargest =
+        cacheUpstreamLargestCallback(ftn, registry_.getUpstreamView(ftn)->forwarder.id());
   }
   return std::nullopt;
 }
@@ -2618,6 +2664,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
     attach.error = folly::makeUnexpected(std::move(*err));
     co_return attach;
   }
+  attach.widen = std::move(upstreamOk.widen);
   if (setup.active) {
     logActiveTrack(ftn);
   }
@@ -2846,6 +2893,10 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     // upstream sub remain, so a later subscribe takes the SubsequentSubscriber path.
     // An active track keeps its relay chain, so the cache keeps filling.
     const bool dropRelayChain = attach.ownsRelayChain && (!attach.active || attach.error);
+    // The upstream subscription outlives this subscriber, so later ones need the widen.
+    if (attach.widen) {
+      std::move(*attach.widen).launch();
+    }
     teardownLocalForwarderOnFailure(
         attach.publisherRef,
         localReg->channelId(),
@@ -2877,6 +2928,10 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
   }
 
   claim.setInitialState(attach.initial);
+  if (attach.widen && !attach.directPublisherSub) {
+    // Same-thread subscribers attach to localFwd, so they wait here.
+    attach.widen->largest.push_back(localFwd->addPendingLargest());
+  }
   if (attach.directPublisherSub) {
     // localFwd has no source, so this does not send PUBLISH_DONE, and markReady() is a no-op.
     sub->unsubscribe();
@@ -2887,6 +2942,9 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
   // Also on the subscriber, so a post-SUBSCRIBE_OK joining fetch resolves.
   if (attach.joiningLargest) {
     sub->updateLargest(*attach.joiningLargest);
+  }
+  if (attach.widen) {
+    std::move(*attach.widen).launch();
   }
   if (auto* fwd = sub->forwarder) {
     fwd->tryProcessNewGroupRequest(subReq.params);
@@ -3017,6 +3075,9 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
             clientRequestID
         )) {
       co_return folly::makeUnexpected(std::move(*err));
+    }
+    if (ok.widen) {
+      std::move(*ok.widen).launch();
     }
     if (active) {
       logActiveTrack(ftn);
@@ -3453,19 +3514,29 @@ void MoqxRelay::newGroupRequestedImpl(
   });
 }
 
+void MoqxRelay::PendingWiden::launch() && {
+  handle.launch([update = std::move(update),
+                 largest = std::move(largest),
+                 onLargest = std::move(onLargest)](const auto& h) mutable {
+    return doRequestUpdate(h, std::move(update), std::move(largest), std::move(onLargest));
+  });
+}
+
 LargestCallback
 MoqxRelay::cacheUpstreamLargestCallback(const FullTrackName& ftn, ForwarderId source) {
   // The resume's LargestPromise completes after the cache update, so anything that waits on
   // the resume, such as a joining FETCH, finds the cache up to date.
   return [relay = weak_from_this(), relayExec = relayExec_, ftn, source = std::move(source)](
              AbsoluteLocation value,
-             MoQForwarder::LargestPromise largest
+             std::vector<MoQForwarder::LargestPromise> largest
          ) mutable {
     runOnExec(relayExec, [relay, ftn, source, value, largest = std::move(largest)]() mutable {
       if (auto strong = relay.lock()) {
         strong->cacheUpstreamLargest(ftn, source, value);
       }
-      largest.complete(value);
+      for (auto& promise : largest) {
+        promise.complete(value);
+      }
     });
   };
 }

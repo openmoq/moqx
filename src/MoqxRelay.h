@@ -430,7 +430,8 @@ private:
 
   // Posts the Largest from a resume's REQUEST_UPDATE_OK to the cache on relayExec_, and
   // completes the resume's LargestPromise there once the cache has it.
-  folly::Function<void(moxygen::AbsoluteLocation, moxygen::MoQForwarder::LargestPromise)>
+  folly::Function<
+      void(moxygen::AbsoluteLocation, std::vector<moxygen::MoQForwarder::LargestPromise>)>
   cacheUpstreamLargestCallback(const moxygen::FullTrackName& ftn, ForwarderId source);
   void cacheUpstreamLargest(
       const moxygen::FullTrackName& ftn,
@@ -621,11 +622,28 @@ private:
       std::optional<RouteExclusion> exclusion
   );
 
+  // Widens Next Group Start upstream to start after the SUBSCRIBE_OK's Largest. Launch it only
+  // after the first subscriber's start is resolved. Later subscribers wait on `largest`.
+  // TODO: an OK without LARGEST_OBJECT (an older moqx upstream) releases them at the
+  // SUBSCRIBE_OK's Largest, missing the objects published during the widen.
+  struct PendingWiden {
+    ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
+    moxygen::RequestUpdate update;
+    std::vector<moxygen::MoQForwarder::LargestPromise> largest;
+    folly::Function<
+        void(moxygen::AbsoluteLocation, std::vector<moxygen::MoQForwarder::LargestPromise>)>
+        onLargest;
+
+    void launch() &&;
+  };
+
   struct UpstreamOk {
     ExecBound<std::shared_ptr<moxygen::Publisher::SubscriptionHandle>> handle;
     moxygen::RequestID requestID;
     moxygen::Extensions extensions;
     std::optional<moxygen::AbsoluteLocation> largest;
+    // Set when the subscription is Next Group Start and the track has objects.
+    std::optional<PendingWiden> widen;
   };
 
   folly::coro::Task<folly::Expected<UpstreamOk, moxygen::SubscribeError>>
@@ -662,6 +680,7 @@ private:
     std::optional<moxygen::AbsoluteLocation> joiningLargest;
     // Set when the subscriber shares publisherExec and joined the publisher forwarder.
     std::shared_ptr<moxygen::MoQForwarder::Subscriber> directPublisherSub;
+    std::optional<PendingWiden> widen;
     std::optional<SubscribeResult> error; // set => bail
   };
 
