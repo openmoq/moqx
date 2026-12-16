@@ -24,6 +24,7 @@
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 #include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
+#include <folly/container/F14Set.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
 #include <folly/coro/Error.h>
@@ -399,10 +400,33 @@ MoqxRelayContext::beginDrain(std::vector<ServiceEntry*> services, DrainRequest r
   }
 }
 
+void MoqxRelayContext::setConnectionRefusal(std::string listener, std::function<void()> refuse) {
+  connectionRefusals_.emplace_back(std::move(listener), std::move(refuse));
+}
+
+void MoqxRelayContext::refuseConnections() {
+  folly::F14FastSet<std::string> redirecting;
+  for (const auto* entry : entries()) {
+    if (drainOf(*entry).redirects()) {
+      redirecting.insert(entry->config.listeners.begin(), entry->config.listeners.end());
+    }
+  }
+  std::erase_if(connectionRefusals_, [&](const auto& refusal) {
+    const auto& [listener, refuse] = refusal;
+    if (redirecting.contains(listener)) {
+      return false;
+    }
+    XLOG(INFO) << "Refusing new connections on listener '" << listener << "'";
+    refuse();
+    return true;
+  });
+}
+
 folly::coro::Task<std::optional<std::vector<MoqxRelayContext::DrainStatus>>>
 MoqxRelayContext::drain(std::string serviceName, DrainRequest request) {
   auto selected = entries();
-  if (serviceName.empty()) {
+  const bool wholeRelay = serviceName.empty();
+  if (wholeRelay) {
     relayDrain_ = request;
   } else {
     std::erase_if(selected, [&](const auto* entry) { return entry->name != serviceName; });
@@ -412,6 +436,9 @@ MoqxRelayContext::drain(std::string serviceName, DrainRequest request) {
   }
   auto begun = beginDrain(selected, std::move(request));
   co_await std::move(begun);
+  if (wholeRelay) {
+    refuseConnections();
+  }
   auto read = statusOf(std::move(selected), stopping_.getToken());
   co_return co_await std::move(read);
 }
@@ -421,6 +448,7 @@ folly::coro::Task<void> MoqxRelayContext::drainForShutdown(DrainRequest request)
   auto all = entries();
   auto begun = beginDrain(all, std::move(request));
   co_await std::move(begun);
+  refuseConnections();
   std::vector<folly::SemiFuture<folly::Unit>> drained;
   drained.reserve(all.size());
   for (auto* entry : all) {

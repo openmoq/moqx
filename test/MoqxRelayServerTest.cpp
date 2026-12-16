@@ -14,6 +14,7 @@
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
 #include <moxygen/util/QuicConnector.h>
+#include <quic/QuicException.h>
 #include <quic/client/QuicClientTransport.h>
 #include <quic/state/StateData.h>
 
@@ -160,6 +161,22 @@ TEST_F(MoqxRelayServerTest, WebTransportReachesServiceOnAnyPath) {
   auto session = wtClient_->moqSession_;
   ASSERT_NE(session, nullptr);
   EXPECT_FALSE(session->isClosed());
+}
+
+TEST_F(MoqxRelayServerTest, RefusesNewConnectionsAndKeepsOpenOnes) {
+  connect("h3", true);
+  ASSERT_NE(client_, nullptr);
+  auto existing = client_;
+
+  server_->refuseNewConnections();
+  try {
+    connect("h3", true);
+    ADD_FAILURE() << "connected while the server refuses new connections";
+  } catch (const quic::QuicTransportException& ex) {
+    // mvfst's name for CONNECTION_REFUSED.
+    EXPECT_EQ(ex.errorCode(), quic::TransportErrorCode::SERVER_BUSY);
+  }
+  EXPECT_TRUE(existing->good());
 }
 
 TEST_F(MoqxRelayServerTest, H3TxnTimeoutEndsIdleWebTransportSession) {

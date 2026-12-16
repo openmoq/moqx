@@ -27,6 +27,20 @@ struct RelayServer {
   std::shared_ptr<tls::ReloadableCertManager> certificateManager;
 };
 
+// Lets a drain of the whole relay refuse connections on the server's listener.
+template <typename Server>
+void wireConnectionRefusal(
+    MoqxRelayContext& context,
+    const std::string& listener,
+    const std::shared_ptr<Server>& server
+) {
+  context.setConnectionRefusal(listener, [weak = std::weak_ptr<Server>(server)] {
+    if (auto server = weak.lock()) {
+      server->refuseNewConnections();
+    }
+  });
+}
+
 // Creates the appropriate relay server for the given listener config and wires
 // stats. Both stack paths accept the same ioExecutor for a uniform call site.
 // Optionally wires an mlog factory for per-session logging.
@@ -40,8 +54,8 @@ inline RelayServer makeRelayServer(
     std::shared_ptr<logging::QLogCapture> qlogCapture = nullptr
 ) {
   if (listenerCfg.quicStack == config::QuicStack::Picoquic) {
-    auto server =
-        std::make_shared<MoqxPicoRelayServer>(listenerCfg, std::move(context), ioExecutor);
+    auto server = std::make_shared<MoqxPicoRelayServer>(listenerCfg, context, ioExecutor);
+    wireConnectionRefusal(*context, listenerCfg.name, server);
     server->setStatsRegistry(std::move(statsRegistry));
     if (mlogFactory) {
       server->setMLoggerFactory(std::move(mlogFactory));
@@ -55,7 +69,8 @@ inline RelayServer makeRelayServer(
     auto manager = server->getCertificateManager();
     return {std::move(server), std::move(manager)};
   }
-  auto server = std::make_shared<MoqxRelayServer>(listenerCfg, std::move(context), ioExecutor);
+  auto server = std::make_shared<MoqxRelayServer>(listenerCfg, context, ioExecutor);
+  wireConnectionRefusal(*context, listenerCfg.name, server);
   server->setStatsRegistry(std::move(statsRegistry));
   if (mlogFactory) {
     server->setMLoggerFactory(std::move(mlogFactory));

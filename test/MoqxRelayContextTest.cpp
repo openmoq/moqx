@@ -1091,6 +1091,46 @@ TEST_F(MoqxRelayContextDrainTest, ShutdownWaitsForAnEarlierDrain) {
   finish(std::move(done));
 }
 
+TEST_F(MoqxRelayContextDrainTest, WholeRelayDrainRefusesConnections) {
+  int refusals = 0;
+  ctx_.setConnectionRefusal(std::string(kListener), [&] { ++refusals; });
+
+  ASSERT_TRUE(drain("a").has_value());
+  EXPECT_EQ(refusals, 0);
+  ASSERT_TRUE(drain("").has_value());
+  EXPECT_EQ(refusals, 1);
+  finish(drainForShutdown());
+  EXPECT_EQ(refusals, 1);
+}
+
+TEST_F(MoqxRelayContextDrainTest, ShutdownDrainRefusesConnectionsBeforeSessionsEnd) {
+  int refusals = 0;
+  ctx_.setConnectionRefusal(std::string(kListener), [&] { ++refusals; });
+  auto a = open("a.example.com");
+
+  auto done = drainForShutdown();
+  EXPECT_EQ(refusals, 1);
+  EXPECT_FALSE(done.isReady());
+  end(a);
+  finish(std::move(done));
+}
+
+// A client must connect to learn where to go.
+TEST_F(MoqxRelayContextDrainTest, ListenerWithARedirectingServiceKeepsAccepting) {
+  auto added = folly::coro::blockingWait(
+      ctx_.addServicesAsync({{"c", makeService("c.example.com", {"other"})}})
+  );
+  ASSERT_THAT(added.applied, ElementsAre("c"));
+  std::vector<std::string> refused;
+  for (const std::string listener : {std::string(kListener), std::string("other")}) {
+    ctx_.setConnectionRefusal(listener, [&refused, listener] { refused.push_back(listener); });
+  }
+
+  ASSERT_TRUE(drain("a", drainRequest("moqt://relay-b:4433")).has_value());
+  ASSERT_TRUE(drain("").has_value());
+  EXPECT_THAT(refused, ElementsAre("other"));
+}
+
 // Teardown may free the context once stop() returns, so a drain that resumes later ends.
 TEST_F(MoqxRelayContextDrainTest, StopEndsADrainThatIsStillStarting) {
   folly::Baton<> release;
