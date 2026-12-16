@@ -8,10 +8,8 @@
 
 #include "MoqxRelay.h"
 #include "MoqxRelaySession.h"
-#include "relay/RelayExecUtil.h"
 #include "relay/SessionParticipant.h"
 
-#include <folly/String.h>
 #include <folly/coro/Invoke.h>
 #include <folly/io/IOBuf.h>
 #include <folly/logging/xlog.h>
@@ -157,13 +155,8 @@ FabricChannelSessions::Sessions::iterator FabricChannelSessions::openClient(cons
 std::shared_ptr<FabricChannelTransport>
 FabricChannelSessions::acceptServer(const Key& key, uint64_t moqtVersion) {
   if (!moxygen::isSupportedVersion(moqtVersion)) {
-    std::vector<uint64_t> drafts;
-    for (const auto version : moxygen::kSupportedVersions) {
-      drafts.push_back(moxygen::getDraftMajorVersion(version));
-    }
     XLOG(WARNING) << "moq-fabric refused a channel session from node " << key.node
-                  << " in unsupported MoQT draft " << moxygen::getDraftMajorVersion(moqtVersion)
-                  << "; this node supports drafts " << folly::join(", ", drafts);
+                  << " in unsupported MoQT draft " << moxygen::getDraftMajorVersion(moqtVersion);
     return nullptr;
   }
   auto relay = relayFor_ ? relayFor_(key.scope) : nullptr;
@@ -191,19 +184,7 @@ FabricChannelSessions::acceptServer(const Key& key, uint64_t moqtVersion) {
   transport->setHandler(session);
   closeOnControlStreamFailure(*session);
   sessions_.insert_or_assign(key, Entry{transport, session, nullptr});
-  // The relay drops the session's subscriptions and publishes when it ends.
-  transport->setOnClose([weak = weak_from_this(),
-                         key,
-                         raw = transport.get(),
-                         weakRelay = std::weak_ptr<MoqxRelay>(relay),
-                         sessionId = session->sessionId()] {
-    if (auto relay = weakRelay.lock()) {
-      runOnExec(relay->getRelayExec(), [relay, sessionId] { relay->onSessionEnd(sessionId); });
-    }
-    if (auto self = weak.lock()) {
-      self->forget(key, raw);
-    }
-  });
+  watchClose(key, transport);
   XLOG(DBG1) << "moq-fabric accepted a channel session from node " << key.node << " scope "
              << key.scope << " in MoQT draft " << moxygen::getDraftMajorVersion(moqtVersion);
   session->start();
@@ -258,10 +239,17 @@ std::shared_ptr<FabricChannelTransport> FabricChannelSessions::route(
   auto it = sessions_.find(key);
   if (it != sessions_.end() && !it->second.transport->closed()) {
     auto transport = it->second.transport;
-    if (preamble.moqtVersion != transport->moqtVersion()) {
-      return nullptr;
+    if (!preamble.fromClient || !preamble.control) {
+      if (preamble.moqtVersion != transport->moqtVersion()) {
+        return nullptr;
+      }
+      return transport->onInboundChannel(channelId, preamble) ? transport : nullptr;
     }
-    return transport->onInboundChannel(channelId, preamble) ? transport : nullptr;
+    // A client opens its control channel only when its session starts, so the old session
+    // is gone, such as when the node restarted before this one saw the loss.
+    XLOG(DBG1) << "moq-fabric replaced the channel session from node " << node << " scope "
+               << key.scope;
+    transport->fail(proxygen::WebTransport::kSessionGone);
   }
   // Only a client's control channel opens a session.
   if (!preamble.fromClient || !preamble.control) {
@@ -364,22 +352,20 @@ void FabricChannelSessions::onChannelsWritable() {
 }
 
 void FabricChannelSessions::closeScope(uint64_t scope) {
-  std::vector<std::shared_ptr<moxygen::MoQSession>> sessions;
-  for (const auto& [key, entry] : sessions_) {
-    if (key.scope == scope) {
-      sessions.push_back(entry.session);
-    }
-  }
-  for (const auto& session : sessions) {
-    session->close(moxygen::SessionCloseErrorCode::NO_ERROR);
-  }
+  closeWhere([scope](const Key& key) { return key.scope == scope; });
 }
 
 void FabricChannelSessions::closeAll() {
+  closeWhere([](const Key&) { return true; });
+}
+
+void FabricChannelSessions::closeWhere(folly::FunctionRef<bool(const Key&)> match) {
+  // Copied: closing a session can erase it.
   std::vector<std::shared_ptr<moxygen::MoQSession>> sessions;
-  sessions.reserve(sessions_.size());
-  for (const auto& [_, entry] : sessions_) {
-    sessions.push_back(entry.session);
+  for (const auto& [key, entry] : sessions_) {
+    if (match(key)) {
+      sessions.push_back(entry.session);
+    }
   }
   for (const auto& session : sessions) {
     session->close(moxygen::SessionCloseErrorCode::NO_ERROR);
