@@ -1,1 +1,0 @@
-- With [`use_local_forwarders`](/docs/config.md#threading) on, a track's first subscriber with a Next Group Start filter lost the rest of the first group when the publisher sent objects before its SUBSCRIBE_OK. Its start and SUBSCRIBE_OK now use the Largest from the publisher's SUBSCRIBE_OK.

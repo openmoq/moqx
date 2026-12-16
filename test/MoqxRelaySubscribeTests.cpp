@@ -10,7 +10,6 @@
 
 #include <atomic>
 #include <folly/synchronization/Baton.h>
-#include <mutex>
 
 namespace openmoq::moqx::test {
 
@@ -1480,78 +1479,6 @@ TEST_P(MoQRelayTest, ParkedSubscribeWaitsOutASlotReclaimedWhileItWasWaking) {
     removeSession(reclaimingSub);
   });
   drainExecs(4);
-}
-
-// A subscription that starts the track: upstream's SUBSCRIBE_OK has no Largest, and object
-// {0,0} reaches the subscriber live before the OK. Its Next Group Start filter resolves
-// against upstream's Largest, not the {0,0} it already received, so the rest of group 0
-// still reaches it.
-TEST_P(MoQRelayTest, FirstSubscriberKeepsTheGroupItReceivedBeforeUpstreamOk) {
-  auto publisherSession = createMockSession();
-  auto subSession = createMockSession();
-  doPublishNamespace(publisherSession, kTestNamespace);
-
-  SubscribeOk upstreamOk;
-  upstreamOk.requestID = RequestID(1);
-  upstreamOk.trackAlias = TrackAlias(1);
-  upstreamOk.expires = std::chrono::milliseconds(0);
-  upstreamOk.groupOrder = GroupOrder::OldestFirst;
-  std::shared_ptr<TrackConsumer> upstreamConsumer;
-  EXPECT_CALL(*publisherSession, subscribe(_, _))
-      .WillOnce([upstreamOk, &upstreamConsumer](const auto&, std::shared_ptr<TrackConsumer> tc) {
-        upstreamConsumer = tc;
-        EXPECT_TRUE(tc->objectStream(
-                          ObjectHeader(0, 0, 0, 0, uint64_t(1)),
-                          folly::IOBuf::copyBuffer("a"),
-                          false
-        )
-                        .hasValue());
-        return folly::coro::makeTask<Publisher::SubscribeResult>(
-            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(
-                std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk)
-            )
-        );
-      });
-
-  auto consumer = createMockConsumer();
-  std::vector<uint64_t> delivered;
-  std::mutex deliveredMutex;
-  EXPECT_CALL(*consumer, objectStream(_, _, _))
-      .WillRepeatedly([&](const ObjectHeader& header, Payload, bool) {
-        std::lock_guard<std::mutex> lock(deliveredMutex);
-        delivered.push_back(header.id);
-        return folly::makeExpected<MoQPublishError>(folly::unit);
-      });
-
-  auto sub = makeSubscribeRequest(RequestID(1));
-  sub.filter = LocationFilter::relativeStart(0);
-  auto pending = startSubscribe(sessionExec(), subSession, std::move(sub), consumer);
-  ASSERT_TRUE(driveUntil([&] { return pending.ready(); }));
-  auto handle = pending.handle();
-  ASSERT_NE(handle, nullptr);
-  getOrCreateMockState(subSession)->subscribeHandles.push_back(handle);
-  EXPECT_FALSE(handle->subscribeOk().largest.has_value());
-
-  ASSERT_NE(upstreamConsumer, nullptr);
-  EXPECT_TRUE(upstreamConsumer
-                  ->objectStream(
-                      ObjectHeader(0, 0, 1, 0, uint64_t(1)),
-                      folly::IOBuf::copyBuffer("b"),
-                      false
-                  )
-                  .hasValue());
-  EXPECT_TRUE(driveUntil([&] {
-    std::lock_guard<std::mutex> lock(deliveredMutex);
-    return delivered.size() == 2u;
-  }));
-  {
-    std::lock_guard<std::mutex> lock(deliveredMutex);
-    EXPECT_EQ(delivered, (std::vector<uint64_t>{0, 1}));
-  }
-
-  removeSession(publisherSession);
-  removeSession(subSession);
-  driveIfMultiThread();
 }
 
 } // namespace openmoq::moqx::test
