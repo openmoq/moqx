@@ -553,18 +553,18 @@ UpstreamConfig resolveUpstream(const ParsedUpstreamConfig& upstream) {
 // reject them at config load when auth is enabled.
 constexpr size_t kMinHmacSecretBytes = 16;
 
-// MOQT carries token_type as a QUIC variable-length integer (RFC 9000 Section
-// 16), whose maximum encodable value is 2^62 - 1. This bound is a property of
-// the wire encoding, not a moqx policy, so it is stable across MOQT drafts: a
-// value at or above 2^62 simply cannot be serialized as a varint.
-constexpr uint64_t kQuicVarintExclusiveUpperBound = uint64_t{1} << 62;
-
 void validateAuth(
     const std::string& serviceName,
     const ParsedAuthConfig& auth,
     std::vector<std::string>& errors,
     std::vector<std::string>& warnings
 ) {
+  if (auth.token_type.value()) {
+    warnings.push_back(
+        "Service '" + serviceName +
+        "': auth.token_type is deprecated and ignored; tokens use the C4M CAT type 1"
+    );
+  }
   if (auth.enabled.value()) {
     const auto& keys = auth.hmac_keys.value();
     const auto& esKeys = auth.es256_keys.value();
@@ -603,10 +603,6 @@ void validateAuth(
           errors.push_back(prefix + ".public_key_file must be non-empty");
         }
       }
-    }
-    // Type 0 remains an explicit private override; the C4M default is 1.
-    if (auth.token_type.value().value_or(1) >= kQuicVarintExclusiveUpperBound) {
-      errors.push_back("Service '" + serviceName + "': auth.token_type must fit in a QUIC varint");
     }
     for (const auto& [field, values] :
          {std::pair{"audiences", &auth.audiences.value()},
@@ -753,7 +749,6 @@ AuthConfig resolveAuth(const std::optional<ParsedAuthConfig>& parsed) {
     return out;
   }
   out.enabled = parsed->enabled.value();
-  out.tokenType = parsed->token_type.value().value_or(1);
   out.requireSetupToken = parsed->require_setup_token.value().value_or(true);
   out.allowRequestTokenOverride = parsed->allow_request_token_override.value().value_or(true);
   out.strictClaims = parsed->strict_claims.value().value_or(false);

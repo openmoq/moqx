@@ -91,7 +91,6 @@ ParsedAuthConfig::HmacKey makeAuthKey(std::string id = "key-1", std::string secr
 ParsedAuthConfig makeAuthConfig(std::vector<ParsedAuthConfig::HmacKey> keys = {makeAuthKey()}) {
   ParsedAuthConfig auth;
   auth.enabled = true;
-  auth.token_type = std::optional<uint64_t>{77};
   auth.hmac_keys = std::optional<std::vector<ParsedAuthConfig::HmacKey>>{std::move(keys)};
   auth.require_setup_token = std::optional<bool>{false};
   auth.allow_request_token_override = std::optional<bool>{false};
@@ -726,30 +725,36 @@ TEST(ResolveConfig, AuthRejectsEmptyKeyIDAndSecret) {
   EXPECT_THAT(result.error(), HasSubstr(".secret must be non-empty"));
 }
 
-TEST(ResolveConfig, AuthRejectsTokenTypeOutsideQuicVarint) {
+TEST(ResolveConfig, AuthIgnoresTokenTypeWithWarning) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.services.value().clear();
   auto auth = makeAuthConfig();
-  auth.token_type = std::optional<uint64_t>{uint64_t{1} << 62};
+  auth.token_type = std::optional<uint64_t>{77};
   cfg.services.value().emplace("svc", makeAuthService(std::move(auth)));
 
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("auth.token_type must fit in a QUIC varint"));
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_EQ(result.value().config.services.at("svc").auth.tokenType, 1u);
+  EXPECT_THAT(
+      result.value().warnings,
+      Contains(HasSubstr("auth.token_type is deprecated and ignored"))
+  );
 }
 
-TEST(ResolveConfig, AuthAccumulatesMissingKeysAndInvalidTokenType) {
+TEST(ResolveConfig, AuthWarnsOnTokenTypeWhenDisabled) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.services.value().clear();
   ParsedAuthConfig auth;
-  auth.enabled = true;
-  auth.token_type = std::optional<uint64_t>{uint64_t{1} << 62};
+  auth.enabled = false;
+  auth.token_type = std::optional<uint64_t>{1};
   cfg.services.value().emplace("svc", makeAuthService(std::move(auth)));
 
   auto result = resolveConfig(cfg);
-  ASSERT_TRUE(result.hasError());
-  EXPECT_THAT(result.error(), HasSubstr("auth.hmac_keys or auth.es256_keys is required"));
-  EXPECT_THAT(result.error(), HasSubstr("auth.token_type must fit in a QUIC varint"));
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_THAT(
+      result.value().warnings,
+      Contains(HasSubstr("auth.token_type is deprecated and ignored"))
+  );
 }
 
 TEST(ResolveConfig, AuthDisabledResolvesCleanly) {
@@ -778,7 +783,7 @@ TEST(ResolveConfig, AuthValidConfigRoundTripsAllFields) {
   ASSERT_TRUE(result.hasValue());
   const auto& auth = result.value().config.services.at("svc").auth;
   EXPECT_TRUE(auth.enabled);
-  EXPECT_EQ(auth.tokenType, 77u);
+  EXPECT_EQ(auth.tokenType, 1u);
   EXPECT_FALSE(auth.requireSetupToken);
   EXPECT_FALSE(auth.allowRequestTokenOverride);
   EXPECT_TRUE(auth.strictClaims);

@@ -389,6 +389,30 @@ TEST_P(MoQRelayActiveTrackTest, PublishIsNotPausedWhenItsSubscribersPauseOrLeave
   driveIfMultiThread();
 }
 
+// The first forwarding subscriber of an active track PUBLISHed with FORWARD=0 resumes the
+// publisher, so its SUBSCRIBE_OK reports the Largest from the publisher's reply.
+TEST_P(MoQRelayActiveTrackTest, Forward0PublishFirstResumeReportsReply) {
+  auto publisher = createMockSession();
+  auto handle = makePublishHandle();
+  EXPECT_FALSE(publishOkForward(publisher, kTestTrackName, handle, /*forward=*/false));
+
+  RequestOk reply;
+  reply.requestSpecificParams.emplace_back(
+      folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT),
+      AbsoluteLocation{9, 0}
+  );
+  ON_CALL(*handle, requestUpdateResult())
+      .WillByDefault(Return(folly::makeExpected<RequestError>(reply)));
+  auto forwarding = createMockSession();
+  auto subHandle = subscribe(forwarding, kTestTrackName, RequestID(0), true, createMockConsumer());
+  ASSERT_NE(subHandle, nullptr);
+  EXPECT_EQ(subHandle->subscribeOk().largest, (AbsoluteLocation{9, 0}));
+
+  removeSession(forwarding);
+  removeSession(publisher);
+  driveIfMultiThread();
+}
+
 // A paused subscriber does not start an active track PUBLISHed with FORWARD=0; a forwarding one
 // does, and the track keeps flowing once both leave.
 TEST_P(MoQRelayActiveTrackTest, Forward0PublishWaitsForAForwardingSubscriber) {
@@ -550,7 +574,8 @@ TEST_P(MoQRelayActiveTrackTest, PausedSubscribePullsUnpausedAndTheTrackOutlivesI
 }
 
 // The forwarding subscriber that pulled the track leaves without pausing or ending it upstream,
-// and a later subscriber joins the same upstream subscription.
+// and a later subscriber joins the same upstream subscription. The upstream never paused, so
+// that subscriber's SUBSCRIBE_OK does not wait for or report the resume's reply.
 TEST_P(MoQRelayActiveTrackTest, ForwardingSubscriberLeavesAPulledTrackRunning) {
   auto publisher = createMockSession();
   doPublishNamespace(publisher, kTestNamespace);
@@ -566,8 +591,18 @@ TEST_P(MoQRelayActiveTrackTest, ForwardingSubscriberLeavesAPulledTrackRunning) {
   EXPECT_EQ(upstream.unsubscribes.load(), 0);
   EXPECT_EQ(upstream.updates.pauses.load(), 0);
 
+  RequestOk probe;
+  probe.requestSpecificParams.emplace_back(
+      folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT),
+      AbsoluteLocation{9, 0}
+  );
+  ON_CALL(*upstream.handle, requestUpdateResult())
+      .WillByDefault(Return(folly::makeExpected<RequestError>(probe)));
   auto second = createMockSession();
-  ASSERT_NE(subscribe(second, kTestTrackName, RequestID(0), true, createMockConsumer()), nullptr);
+  auto handle = subscribe(second, kTestTrackName, RequestID(0), true, createMockConsumer());
+  ASSERT_NE(handle, nullptr);
+  // Nothing has been published, so there is no Largest to report.
+  EXPECT_EQ(handle->subscribeOk().largest, std::nullopt);
   removeSession(second);
   drive();
   EXPECT_EQ(upstream.unsubscribes.load(), 0);

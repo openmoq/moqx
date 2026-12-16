@@ -200,6 +200,8 @@ inline constexpr std::array<std::string_view, kResetStreamErrorCodeCount>
   X(uint64_t, quicPacketsSent)                                                                     \
   X(uint64_t, quicPacketsDropped)                                                                  \
   X(uint64_t, quicPacketLoss)                                                                      \
+  X(uint64_t, quicPacketLossByTimeout)                                                             \
+  X(uint64_t, quicPacketLossByReorder)                                                             \
   X(uint64_t, quicPacketRetransmissions)                                                           \
   X(uint64_t, quicConnectionsCreated)                                                              \
   X(uint64_t, quicConnectionsClosed)                                                               \

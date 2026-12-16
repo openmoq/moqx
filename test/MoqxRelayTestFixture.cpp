@@ -122,6 +122,10 @@ void MoQRelayTest::resetRelay(
 }
 
 MoQRelayTest::AuxExec& MoQRelayTest::makeAuxExec(const std::string& threadName) {
+  // SingleThread has no relay thread, so the relay would run on the aux thread too.
+  if (relayMode() == RelayMode::SingleThread) {
+    ADD_FAILURE() << "SingleThread runs every session on one thread; skip this test there";
+  }
   auto aux = std::make_unique<AuxExec>();
   aux->thread = std::make_unique<folly::ScopedEventBaseThread>(threadName);
   aux->evb = aux->thread->getEventBase();

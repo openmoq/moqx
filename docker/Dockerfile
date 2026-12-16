@@ -52,6 +52,11 @@ ARG MOQX_VERSION_STRING=""
 
 # PREBUILT=OFF so a prefix that failed to arrive is an error here rather than a
 # silent second download that ignores the stage above.
+#
+# The default preset is RelWithDebInfo (-O2 -g) on purpose, so gdb can decode a
+# crash in a running image down to source lines. The portable tarballs build
+# Release (-O3). An optimized release image ships that tarball through
+# relay-portable and skips this stage.
 COPY CMakeLists.txt CMakePresets.json ./
 COPY src/ src/
 RUN --mount=type=cache,target=/root/.cache/moqx \
