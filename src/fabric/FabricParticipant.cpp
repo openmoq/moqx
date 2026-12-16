@@ -1078,6 +1078,27 @@ bool FabricParticipant::routesBy(
   return true;
 }
 
+void FabricParticipant::routeByLessSpecific(const moxygen::TrackNamespace& withdrawn) {
+  const auto& parts = withdrawn.trackNamespace;
+  for (auto& [ftn, track] : tracks_) {
+    if (!track.peerSubscribed || !track.egressConsumer || track.egressFromPublish ||
+        track.newPublisher || !ftn.trackNamespace.startsWith(withdrawn)) {
+      continue;
+    }
+    for (auto size = parts.size(); size-- > 1;) {
+      moxygen::TrackNamespace ns(
+          std::vector<std::string>(parts.begin(), parts.begin() + static_cast<ptrdiff_t>(size))
+      );
+      const auto* state = findNamespace(ns);
+      if (state && state->announce == NamespaceState::AnnounceState::ForSubscription &&
+          !state->donePending) {
+        track.newPublisher = routesBy(ns, ftn);
+        break;
+      }
+    }
+  }
+}
+
 void FabricParticipant::egressObject(
     const moxygen::FullTrackName& ftn,
     const FabricEgressTrack* consumer,
@@ -1222,6 +1243,7 @@ void FabricParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trackNam
     }
     // Relay subscribes stay until PUBLISH_DONE, as a session's do.
     owner->withdrawAnnouncedNamespace(ns);
+    owner->routeByLessSpecific(ns);
   });
 }
 

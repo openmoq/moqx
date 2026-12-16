@@ -236,6 +236,9 @@ private:
   void installEgress(const moxygen::FullTrackName& ftn, TrackState& track);
   // Whether the relay routes ftn by ns: no longer namespace covering ftn is advertised.
   bool routesBy(const moxygen::TrackNamespace& ns, const moxygen::FullTrackName& ftn);
+  // After withdrawn ends, the relay routes its tracks by a less specific namespace still
+  // advertised. Their egress then has a new publisher to subscribe to when it ends.
+  void routeByLessSpecific(const moxygen::TrackNamespace& withdrawn);
   void egressObject(
       const moxygen::FullTrackName& ftn,
       const FabricEgressTrack* consumer,
