@@ -30,6 +30,7 @@
 #   --no-relay-thread      Disable relay exec thread (use_relay_thread: false)
 #   --local-forwarders     Enable per-subscriber-thread local forwarders
 #                          (use_local_forwarders: true; requires relay thread)
+#   --no-batch-writes      Turn off mvfst batch_writes_across_connections (on by default)
 #   --io-threads N         Number of relay IO threads (default: 1)
 #   --threads N            Number of perf client threads (default: 2)
 #   -l, --relay-log SPEC   folly XLOG config passed as --logging=SPEC to relay
@@ -55,6 +56,10 @@
 #                          locally.  The binary is expected at
 #                          /tmp/moqperf_test_client on the remote host.
 #                          HOST may include a user prefix (user@host).
+#                          A comma-separated list runs one client per host, each
+#                          with subscriber-max/N subscribers, ramp/N and --threads
+#                          threads; their logs merge into client.log
+#                          (scripts/perf/merge-client-logs.py).
 #   --udp-socket-buffer-bytes N
 #                          UDP socket send/recv buffer size in bytes for the
 #                          relay listener (defaults to net.core.wmem_max).
@@ -80,6 +85,7 @@ KEY=""
 DRAFT=""
 USE_RELAY_THREAD="true"
 USE_LOCAL_FORWARDERS="false"
+BATCH_WRITES="true"
 IO_THREADS=1
 CLIENT_THREADS=2
 RELAY_LOG_SPEC=""
@@ -115,6 +121,7 @@ while [[ $# -gt 0 ]]; do
     --draft)            DRAFT="$2";             shift 2 ;;
     --no-relay-thread)  USE_RELAY_THREAD="false"; shift ;;
     --local-forwarders) USE_LOCAL_FORWARDERS="true"; shift ;;
+    --no-batch-writes)  BATCH_WRITES="false";       shift ;;
     --io-threads)       IO_THREADS="$2";          shift 2 ;;
     --threads)          CLIENT_THREADS="$2";      shift 2 ;;
     -l|--relay-log)     RELAY_LOG_SPEC="$2";      shift 2 ;;
@@ -274,6 +281,15 @@ for port in "$RELAY_PORT" "$RELAY_ADMIN_PORT"; do
   fi
 done
 
+# Several clients: the first host stands in for "the remote client" everywhere
+# else; the launch below fans out to all of them.
+IFS=',' read -r -a REMOTE_CLIENT_HOSTS <<< "$REMOTE_CLIENT_HOST"
+REMOTE_CLIENT_HOST="${REMOTE_CLIENT_HOSTS[0]:-}"
+if (( ${#REMOTE_CLIENT_HOSTS[@]} > 1 && SUBSCRIBER_MAX % (${#REMOTE_CLIENT_HOSTS[@]} * CLIENT_THREADS) != 0 )); then
+  echo "ERROR: --subscriber-max $SUBSCRIBER_MAX must be a multiple of clients x --threads ($(( ${#REMOTE_CLIENT_HOSTS[@]} * CLIENT_THREADS )))" >&2
+  exit 1
+fi
+
 # ── URL scheme ────────────────────────────────────────────────────────────────
 if [[ -n "$REMOTE_CLIENT_HOST" ]]; then
   LOCAL_IP="$(hostname -I | awk '{print $1}')"
@@ -342,6 +358,7 @@ trap cleanup EXIT
   echo "io_threads:       $IO_THREADS"
   echo "use_relay_thread: $USE_RELAY_THREAD"
   echo "local_forwarders: $USE_LOCAL_FORWARDERS"
+  echo "batch_writes:     $BATCH_WRITES"
   echo "subscriber_max:   $SUBSCRIBER_MAX"
   echo "ramp:             $RAMP"
   echo "duration:         $DURATION"
@@ -364,7 +381,7 @@ echo "Starting relay (quic_stack=$QUIC_STACK, use_relay_thread=$USE_RELAY_THREAD
 # set MOQX_USE_SUDO=1 / pass --sudo here): it execs the relay, so under sudo $!
 # would be the sudo PID and perf -p would profile sudo, not moqx.
 RELAY_RUN_ARGS=(
-  --no-cache --ignore-path-mtu --batch-writes
+  --no-cache --ignore-path-mtu
   --bin        "$BINARY"
   --bind       "0.0.0.0"   # all IPv4 interfaces: the clients use IPv4 and may run on another box
   --port       "$RELAY_PORT"
@@ -374,6 +391,7 @@ RELAY_RUN_ARGS=(
   --udp-buffer "$UDP_SOCKET_BUFFER_BYTES"
   --quic-stack "$QUIC_STACK"
 )
+[[ "$BATCH_WRITES" == true ]] && RELAY_RUN_ARGS+=(--batch-writes) || RELAY_RUN_ARGS+=(--no-batch-writes)
 [[ -n "$CC" ]] && RELAY_RUN_ARGS+=(--cc "$CC")
 if [[ "$QUIC_STACK" == "picoquic" ]]; then
   RELAY_RUN_ARGS+=(--cert "$CERT" --key "$KEY")
@@ -492,9 +510,44 @@ if [[ -n "$REMOTE_CLIENT_HOST" ]]; then
   if [[ -n "$JEMALLOC" ]]; then
     REMOTE_JEMALLOC_SETUP='jl=""; for c in /usr/lib/x86_64-linux-gnu/libjemalloc.so.2 /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 /lib64/libjemalloc.so.2 /usr/lib64/libjemalloc.so.2 /usr/lib/libjemalloc.so.2 /usr/local/lib/libjemalloc.so.2; do [ -f "$c" ] && jl="$c" && break; done; [ -z "$jl" ] && jl=$(ldconfig -p 2>/dev/null | awk "/libjemalloc/{print \$NF; exit}"); if [ -n "$jl" ]; then export LD_PRELOAD="$jl"; echo "client LD_PRELOAD=$jl" >&2; else echo "WARNING: jemalloc requested but not found on remote; using system allocator" >&2; fi; '
   fi
-  ssh "$REMOTE_CLIENT_HOST" \
-    "ulimit -n 65536 2>/dev/null || true; ${REMOTE_JEMALLOC_SETUP}/tmp/moqperf_test_client ${CLIENT_ARGS[*]@Q}" \
-    2>&1 | tee "$CLIENT_LOG"
+  if (( ${#REMOTE_CLIENT_HOSTS[@]} == 1 )); then
+    ssh "$REMOTE_CLIENT_HOST" \
+      "ulimit -n 65536 2>/dev/null || true; ${REMOTE_JEMALLOC_SETUP}/tmp/moqperf_test_client ${CLIENT_ARGS[*]@Q}" \
+      2>&1 | tee "$CLIENT_LOG"
+  else
+    n=${#REMOTE_CLIENT_HOSTS[@]}
+    share_args=()
+    for a in "${CLIENT_ARGS[@]}"; do
+      case "$a" in
+        --subscriber_max=*)  share_args+=("--subscriber_max=$(( SUBSCRIBER_MAX / n ))") ;;
+        --subscriber_ramp=*) r=$(( RAMP / n )); share_args+=("--subscriber_ramp=$(( r > 0 ? r : 1 ))") ;;
+        *) share_args+=("$a") ;;
+      esac
+    done
+    echo "Fanning out to $n clients, $(( SUBSCRIBER_MAX / n )) subscribers each: ${REMOTE_CLIENT_HOSTS[*]}"
+    client_logs=() client_pids=()
+    for h in "${REMOTE_CLIENT_HOSTS[@]:1}"; do
+      rsync -az -e ssh "$MOQPERF_CLIENT" "${h}:/tmp/moqperf_test_client"
+    done
+    ci=0
+    for h in "${REMOTE_CLIENT_HOSTS[@]}"; do
+      ci=$(( ci + 1 ))
+      lg="$LOG_DIR/client-${ci}-${h//[^A-Za-z0-9._-]/_}.log"
+      client_logs+=("$lg")
+      ssh "$h" \
+        "ulimit -n 65536 2>/dev/null || true; ${REMOTE_JEMALLOC_SETUP}/tmp/moqperf_test_client ${share_args[*]@Q}" \
+        > "$lg" 2>&1 &
+      client_pids+=($!)
+    done
+    # Show the first client live; the merged log is what the analysis reads.
+    tail -n +1 --pid="${client_pids[0]}" -f "${client_logs[0]}" &
+    tail_pid=$!
+    wait "${client_pids[@]}" || true
+    wait "$tail_pid" 2>/dev/null || true
+    python3 "$REPO/scripts/perf/merge-client-logs.py" "$CLIENT_LOG" "${client_logs[@]}"
+    echo "--- merged ${n} clients:"
+    grep -E '^  (Clients merged|Total|Throughput|Result)' "$CLIENT_LOG"
+  fi
 else
   ulimit -n 65536 2>/dev/null || true
   echo "Running perf client: subscriber_max=$SUBSCRIBER_MAX ramp=$RAMP duration=${DURATION}s delivery_timeout=${DELIVERY_TIMEOUT}ms threads=$CLIENT_THREADS"

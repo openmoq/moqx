@@ -37,7 +37,8 @@ Relay tuning (templated into the config; CLI > .env > default):
       --relay-thread / --no-relay-thread   dedicated relay exec thread (default: on)
       --ignore-path-mtu     send full-size pkts, skip PMTU discovery (default: off)
       --bpf-steering        mvfst CID reuseport steering, Linux+mvfst (default: off)
-      --batch-writes        mvfst: send many connections' GSO batches per sendmmsg,
+      --batch-writes / --no-batch-writes
+                            mvfst: send many connections' GSO batches per sendmmsg,
                             Linux only (default: off)
 
 Listener (templated into the config; CLI > .env > default):
@@ -136,6 +137,7 @@ while (($#)); do
     --ignore-path-mtu) CLI_IGNORE_PMTU=true; shift ;;
     --bpf-steering)    CLI_BPF=true;         shift ;;
     --batch-writes)    CLI_BATCH_WRITES=true; shift ;;
+    --no-batch-writes) CLI_BATCH_WRITES=false; shift ;;
     --quic-stack)    CLI_STACK="$2"; shift 2 ;;
     --moqt-versions) CLI_MOQT_VERSIONS="$2"; shift 2 ;;
     --bind)          CLI_BIND="$2"; shift 2 ;;
