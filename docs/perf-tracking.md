@@ -48,6 +48,7 @@ Supported `workflow_dispatch` inputs (schedule runs use the defaults below):
 | `pr` | _(blank)_ | PR number to also post the report to; blank = report stays in the step summary only |
 | `release` | _(blank)_ | Release tag whose `moqx-linux-amd64.tar.gz` is measured instead of a build of the selected branch; see [Release runs](#release-runs) |
 | `publish` | `false` | Add the results to the dashboard. Only on `main`, where the Pages environment deploys |
+| `runs` | _(blank)_ | Runs of each case to average, 1 to 9. Blank is 3 for a `release`, else 1; see [Averaged runs](#averaged-runs) |
 
 The nightly run and default manual dispatch test each profile against both
 stacks sequentially on the same VM pair. They are not a matrix because the
@@ -199,6 +200,20 @@ hand:
 gh workflow run perf-test.yml --ref main -f release=v0.4.0-rc1 -f publish=true
 ```
 
+### Averaged runs
+
+Two runs of the same build can differ by about 5% in relay CPU, so a single run
+can make a release look slower than it is. With `runs` above 1, the workflow
+measures every case once per round and [`perf-average.py`](/scripts/perf/perf-average.py)
+writes the mean of each numeric result, latency percentiles and maxima included.
+`samples` in the result file keeps the values of each run; the step summary lists
+them, and the dashboard shows their number and range when you hover over the point.
+
+A case that fails in any round gets no result, as when a single run fails.
+Each run's own JSON is in the `perf-results` artifact as `run-*.run<N>.json`.
+Three runs of all cases take about 40 minutes instead of 13, and hold the perf
+VMs for that time.
+
 ### Preserving Published History
 
 The nightly publisher requires the published manifest and every retained run
@@ -314,6 +329,7 @@ The workflow stages a Pages artifact (`perf-out/`) and deploys it with
 |------|---------|
 | [`scripts/perf/perf-test-ci.sh`](/scripts/perf/perf-test-ci.sh) | CI orchestration (deploy, run, collect) |
 | [`scripts/perf/perf-results-to-json.sh`](/scripts/perf/perf-results-to-json.sh) | Parse client output → JSON |
+| [`scripts/perf/perf-average.py`](/scripts/perf/perf-average.py) | Average repeated runs of one case |
 | [`scripts/perf/perf-compare.py`](/scripts/perf/perf-compare.py) | Regression detection + markdown |
 | [`scripts/perf/perf-test.sh`](/scripts/perf/perf-test.sh) | Underlying test runner |
 | [`scripts/perf/perf-metrics.sh`](/scripts/perf/perf-metrics.sh) | Prometheus metrics poller |
