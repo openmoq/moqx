@@ -156,15 +156,25 @@ private:
     // The consumer of the current egress. A replaced egress's callbacks name another one.
     // Compared, never dereferenced.
     const FabricEgressTrack* egressConsumer{nullptr};
+    // The egress that PUBLISH_DONE ended last, while no newer one is installed. Only its open
+    // subgroups still finish. Compared, never dereferenced.
+    const FabricEgressTrack* drainingConsumer{nullptr};
+    // The relay now routes the track to a publisher announced while our SUBSCRIBE through the
+    // relay was open. When that SUBSCRIBE ends, a new one reaches the new publisher.
+    bool newPublisher{false};
+    // A peer ended the routed subscribe's track. Its PUBLISH_DONE waits for the open subgroups.
+    bool ended{false};
 
     void clearIngress() {
       ingress = nullptr;
       injectedPublish = false;
+      ended = false;
     }
     void clearEgress() {
       egress = nullptr;
       egressFromPublish = false;
       egressConsumer = nullptr;
+      newPublisher = false;
     }
     bool idle() const {
       return peerSources == 0 && injectAttempt == 0 && !ingress && !pulled && !peerSubscribed &&
@@ -199,7 +209,12 @@ private:
   using IngressMap = folly::F14NodeMap<StreamKey, IngressStream>;
   // Erases the record and, if it is the newest stream for its subgroup, that index entry.
   IngressMap::iterator eraseIngress(IngressMap::iterator it);
+  void addIngress(StreamKey key, IngressStream stream);
   void openIngressSubgroup(IngressStream& stream);
+  // A peer sent the track end for ftn. A routed subscribe gets PUBLISH_DONE once its open
+  // subgroups have finished.
+  void onPeerTrackEnd(const moxygen::FullTrackName& ftn);
+  void finishEndedTrack(const moxygen::FullTrackName& ftn);
   std::shared_ptr<moxygen::TrackConsumer> ingressConsumer(const moxygen::FullTrackName& ftn) const;
   // forward=0 for ftn: resets its open subgroups and keeps their headers, since
   // moq-fabric keeps sending them.
@@ -215,6 +230,19 @@ private:
   void withdrawAnnouncedNamespace(const moxygen::TrackNamespace& ns);
   // Callbacks from an egress consumer. Each acts only while consumer is the track's current one.
   TrackState* currentEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
+  // Whether consumer's objects and subgroup ends go to the peers.
+  bool forwardsEgress(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer);
+  // A new egress for ftn: resets the subgroups an earlier one left open, so it starts new
+  // streams, and ends any draining.
+  void installEgress(const moxygen::FullTrackName& ftn, TrackState& track);
+  // Whether the relay routes ftn by ns: no longer namespace covering ftn is advertised.
+  bool routesBy(const moxygen::TrackNamespace& ns, const moxygen::FullTrackName& ftn);
+  // Whether a local publisher still advertises a prefix of ns with fewer than size parts.
+  bool announcedBelow(const moxygen::TrackNamespace& ns, size_t size);
+  // After withdrawn ends, the relay routes the tracks it routed by a less specific namespace
+  // still advertised, or by none. Their egress has a new publisher to subscribe to when it
+  // ends only in the first case.
+  void routeByLessSpecific(const moxygen::TrackNamespace& withdrawn);
   void egressObject(
       const moxygen::FullTrackName& ftn,
       const FabricEgressTrack* consumer,
@@ -227,14 +255,23 @@ private:
       uint64_t subgroup,
       bool reset
   );
-  void
-  egressDone(const moxygen::FullTrackName& ftn, const FabricEgressTrack* consumer, bool replaced);
+  // trackEnded: PUBLISH_DONE said TRACK_ENDED. Any other end, such as a lost publisher, is not
+  // sent to peers as a track end.
+  void egressDone(
+      const moxygen::FullTrackName& ftn,
+      const FabricEgressTrack* consumer,
+      bool replaced,
+      bool trackEnded
+  );
   // The local PUBLISH of ftn ended. A replacement publish keeps the announcement.
   void onLocalTrackDone(const moxygen::FullTrackName& ftn);
   void setEgressForward(const moxygen::FullTrackName& ftn, bool forward);
   // Subscribes ftn through the relay when a peer wants it and no local PUBLISH carries it.
   void subscribeThroughRelay(const moxygen::FullTrackName& ftn);
-  void cancelRelaySubscribe(const moxygen::FullTrackName& ftn);
+  // The relay serves a PUBLISH to the participant through the participant's existing
+  // forwarder subscriber for the track, so a PUBLISH that takes over drops the handle
+  // without unsubscribing.
+  void cancelRelaySubscribe(const moxygen::FullTrackName& ftn, bool unsubscribe = true);
   folly::coro::Task<void>
   runRelaySubscribe(moxygen::FullTrackName ftn, std::shared_ptr<FabricEgressTrack> consumer);
 
@@ -259,6 +296,9 @@ private:
   folly::F14NodeMap<moxygen::FullTrackName, TrackState, moxygen::FullTrackName::hash> tracks_;
   // By moq-fabric stream id alone: looked up per object, and a stream carries one track.
   IngressMap ingressStreams_;
+  // The records in ingressStreams_ per track. Not in TrackState, which can be erased while
+  // its streams are open.
+  folly::F14FastMap<moxygen::FullTrackName, size_t, moxygen::FullTrackName::hash> ingressCounts_;
   struct SubgroupKey {
     moxygen::FullTrackName ftn;
     uint64_t group{0};

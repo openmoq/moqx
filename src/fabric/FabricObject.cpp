@@ -109,16 +109,20 @@ moxygen::Payload borrowPayload(const FabricObject& object) {
   return folly::IOBuf::wrapBuffer(object.payload.data(), object.payload.size());
 }
 
-moxygen::StreamType subgroupStreamType(uint64_t version, const moxygen::ObjectHeader& header) {
+moxygen::StreamType subgroupStreamType(
+    uint64_t version,
+    const moxygen::ObjectHeader& header,
+    const moxygen::SubgroupOptions& options
+) {
   const auto format =
       header.subgroup == 0 ? moxygen::SubgroupIDFormat::Zero : moxygen::SubgroupIDFormat::Present;
   return moxygen::getSubgroupStreamType(
       version,
       format,
       true,
-      false,
+      options.hasEndOfGroup,
       header.priority.has_value(),
-      false
+      options.beginsWithFirstObject
   );
 }
 
@@ -160,12 +164,10 @@ std::optional<std::vector<uint8_t>> FabricSubgroupWriter::encode(const FabricObj
     moxygen::SubgroupOptions options;
     options.hasExtensions = true;
     options.subgroupIDFormat = moxygen::SubgroupIDFormat::Present;
-    options.hasEndOfGroup = false;
-    // A stream can start mid-subgroup, and the writer does not know where the
-    // original publisher began it.
-    options.beginsWithFirstObject = false;
+    options.hasEndOfGroup = object.subgroupEndsGroup;
+    options.beginsWithFirstObject = object.beginsWithFirstObject;
     options.priorityPresent = header.priority.has_value();
-    streamType_ = subgroupStreamType(version_, header);
+    streamType_ = subgroupStreamType(version_, header, options);
     if (!writer_.writeSubgroupHeader(queue, moxygen::TrackAlias(alias_), header, options)) {
       return std::nullopt;
     }

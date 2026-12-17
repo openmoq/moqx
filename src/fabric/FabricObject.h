@@ -34,9 +34,19 @@ inline uint64_t moqtTrackAlias(uint64_t fabricHash, uint64_t version) {
   return fabricHash & moxygen::kEightByteLimit;
 }
 
+// The group of a stream that carries only an END_OF_TRACK status. The fabric has no message
+// from a publisher to its subscribers, so a node sends this when a track it subscribed through
+// its relay ends, and each subscribing node ends its subscribers' tracks with PUBLISH_DONE.
+// Peering reserves the group: a publisher's object in it is not carried.
+inline constexpr uint64_t kFabricTrackEndGroup = moxygen::kEightByteLimit;
+
 struct FabricObject {
   bool datagram{false};
   bool lastInGroup{false};
+  // The subgroup header flags, read from the object that starts a stream. A stream that
+  // starts mid-subgroup must not claim beginsWithFirstObject.
+  bool subgroupEndsGroup{false};
+  bool beginsWithFirstObject{false};
   uint8_t status{0};
   uint8_t priority{0};
   uint64_t group{0};

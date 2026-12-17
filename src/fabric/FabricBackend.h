@@ -92,6 +92,7 @@ public:
       bool reset
   ) override;
   void resetSubgroups(Scope scope, const moxygen::FullTrackName& ftn) override;
+  void endTrack(Scope scope, const moxygen::FullTrackName& ftn) override;
   void subscribeTrack(Scope scope, const moxygen::FullTrackName& ftn) override;
   void unsubscribeTrack(Scope scope, const moxygen::FullTrackName& ftn) override;
   // Sent on this node's channel session to the track's origin node. Runs on the worker.

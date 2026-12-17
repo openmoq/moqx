@@ -154,9 +154,11 @@ public:
       std::shared_ptr<FabricEgressTrack> track,
       uint64_t group,
       uint64_t subgroup,
-      uint8_t priority
+      uint8_t priority,
+      const moxygen::TrackConsumer::BeginSubgroupOptions& options
   )
-      : track_(std::move(track)), group_(group), subgroup_(subgroup), priority_(priority) {}
+      : track_(std::move(track)), group_(group), subgroup_(subgroup), priority_(priority),
+        endsGroup_(options.containsLastInGroup), firstObject_(options.beginsWithFirstObject) {}
 
   folly::Expected<folly::Unit, moxygen::MoQPublishError> object(
       uint64_t objectID,
@@ -287,6 +289,9 @@ private:
   uint64_t group_{0};
   uint64_t subgroup_{0};
   uint8_t priority_{0};
+  bool endsGroup_{false};
+  // Until the first object is sent. A stream that starts at a later object begins mid-subgroup.
+  bool firstObject_{false};
   bool closed_{false};
   Pending pending_;
 };
@@ -322,13 +327,14 @@ public:
       uint64_t groupID,
       uint64_t subgroupID,
       moxygen::Priority priority,
-      BeginSubgroupOptions = {}
+      BeginSubgroupOptions options = {}
   ) override {
     return std::make_shared<FabricEgressSubgroup>(
         shared_from_this(),
         groupID,
         subgroupID,
-        static_cast<uint8_t>(priority)
+        static_cast<uint8_t>(priority),
+        options
     );
   }
 
@@ -354,7 +360,12 @@ public:
   folly::Expected<folly::Unit, moxygen::MoQPublishError> publishDone(moxygen::PublishDone done
   ) override {
     if (auto owner = owner_.lock()) {
-      owner->egressDone(ftn_, this, done.reasonPhrase == kPublisherReplacedReason);
+      owner->egressDone(
+          ftn_,
+          this,
+          done.reasonPhrase == kPublisherReplacedReason,
+          done.statusCode == moxygen::PublishDoneStatusCode::TRACK_ENDED
+      );
     }
     return folly::unit;
   }
@@ -378,6 +389,9 @@ private:
     FabricObject object;
     object.datagram = datagramObject;
     object.lastInGroup = lastInGroup;
+    // A subgroup of one object, with the flags MoQSession writes for it.
+    object.subgroupEndsGroup = !datagramObject && lastInGroup;
+    object.beginsWithFirstObject = !datagramObject;
     object.status = static_cast<uint8_t>(header.status);
     object.priority = header.priority.value_or(moxygen::kDefaultPriority);
     object.group = header.group;
@@ -409,6 +423,8 @@ void FabricEgressSubgroup::send(
   FabricObject object;
   object.datagram = false;
   object.lastInGroup = lastInGroup;
+  object.subgroupEndsGroup = endsGroup_;
+  object.beginsWithFirstObject = std::exchange(firstObject_, false);
   object.status = status;
   object.priority = priority_;
   object.group = group_;
@@ -587,6 +603,7 @@ void FabricParticipant::releaseState() {
   tracks_.clear();
   auto streams = std::move(ingressStreams_);
   ingressStreams_.clear();
+  ingressCounts_.clear();
   subgroupStreams_.clear();
   // An open subgroup consumer holds itself until it is closed, and through the
   // relay's forwarder it holds the relay. Dropping the reference leaks both.
@@ -861,7 +878,19 @@ FabricParticipant::IngressMap::iterator FabricParticipant::eraseIngress(IngressM
   if (newest != subgroupStreams_.end() && newest->second == it->first) {
     subgroupStreams_.erase(newest);
   }
+  if (auto count = ingressCounts_.find(stream.ftn);
+      count != ingressCounts_.end() && --count->second == 0) {
+    ingressCounts_.erase(count);
+  }
   return ingressStreams_.erase(it);
+}
+
+void FabricParticipant::addIngress(StreamKey key, IngressStream stream) {
+  if (auto old = ingressStreams_.find(key); old != ingressStreams_.end()) {
+    eraseIngress(old);
+  }
+  ++ingressCounts_[stream.ftn];
+  ingressStreams_.emplace(key, std::move(stream));
 }
 
 void FabricParticipant::closePeerIngressStreams(const moxygen::FullTrackName& ftn) {
@@ -946,6 +975,7 @@ void FabricParticipant::subscribeThroughRelay(const moxygen::FullTrackName& ftn)
     return;
   }
   auto consumer = std::make_shared<FabricEgressTrack>(weak_from_this(), ftn);
+  installEgress(ftn, *track);
   track->egressFromPublish = false;
   track->egressConsumer = consumer.get();
   XLOG(DBG1) << "moq-fabric subscribe local publisher ftn=" << safeName(ftn);
@@ -977,8 +1007,10 @@ folly::coro::Task<void> FabricParticipant::runRelaySubscribe(
     handle = tried.value().value();
   }
   if (!currentEgress(ftn, identity.get())) {
-    // Canceled while it was in flight.
-    if (handle) {
+    // Canceled while it was in flight. A PUBLISH that took over holds the same forwarder
+    // subscriber.
+    const auto* track = findTrack(ftn);
+    if (handle && !(track && track->egressFromPublish)) {
       handle->unsubscribe();
     }
     co_return;
@@ -996,7 +1028,7 @@ folly::coro::Task<void> FabricParticipant::runRelaySubscribe(
   findTrack(ftn)->egress = std::move(handle);
 }
 
-void FabricParticipant::cancelRelaySubscribe(const moxygen::FullTrackName& ftn) {
+void FabricParticipant::cancelRelaySubscribe(const moxygen::FullTrackName& ftn, bool unsubscribe) {
   auto* track = findTrack(ftn);
   if (!track || track->egressFromPublish || !track->egressConsumer) {
     return;
@@ -1004,7 +1036,7 @@ void FabricParticipant::cancelRelaySubscribe(const moxygen::FullTrackName& ftn) 
   auto handle = std::move(track->egress);
   track->clearEgress();
   eraseIfIdle(ftn);
-  if (handle) {
+  if (handle && unsubscribe) {
     handle->unsubscribe();
   }
 }
@@ -1017,14 +1049,82 @@ FabricParticipant::TrackState* FabricParticipant::currentEgress(
   return track && track->egressConsumer == consumer ? track : nullptr;
 }
 
+bool FabricParticipant::forwardsEgress(
+    const moxygen::FullTrackName& ftn,
+    const FabricEgressTrack* consumer
+) {
+  const auto* track = findTrack(ftn);
+  if (!track) {
+    return false;
+  }
+  if (track->egressConsumer == consumer) {
+    // A subscribe through the relay carries objects only while a peer wants them.
+    return track->egressFromPublish || track->peerSubscribed;
+  }
+  // The subgroups still open when PUBLISH_DONE ended the last egress finish. An older egress's
+  // could close a newer one's subgroup of the same group and subgroup id.
+  return !track->egressConsumer && consumer == track->drainingConsumer && track->peerSubscribed;
+}
+
+void FabricParticipant::installEgress(const moxygen::FullTrackName& ftn, TrackState& track) {
+  track.drainingConsumer = nullptr;
+  // Not only after a known predecessor: eraseIfIdle can drop the record while a stream it
+  // left open remains.
+  if (auto announcer = this->announcer()) {
+    announcer->resetSubgroups(scope_, ftn);
+  }
+}
+
+bool FabricParticipant::routesBy(
+    const moxygen::TrackNamespace& ns,
+    const moxygen::FullTrackName& ftn
+) {
+  const auto& parts = ftn.trackNamespace.trackNamespace;
+  for (auto size = ns.size() + 1; size <= parts.size(); ++size) {
+    const auto* state = findNamespace(
+        moxygen::TrackNamespace({parts.begin(), parts.begin() + static_cast<ptrdiff_t>(size)})
+    );
+    // A namespace whose done is pending is being replaced or withdrawn.
+    if (state && state->announce == NamespaceState::AnnounceState::ForSubscription &&
+        !state->donePending) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool FabricParticipant::announcedBelow(const moxygen::TrackNamespace& ns, size_t size) {
+  const auto& parts = ns.trackNamespace;
+  // Down to the empty namespace, which draft 18 and later allow.
+  while (size-- > 0) {
+    const auto* state = findNamespace(moxygen::TrackNamespace(
+        std::vector<std::string>(parts.begin(), parts.begin() + static_cast<ptrdiff_t>(size))
+    ));
+    if (state && state->announce == NamespaceState::AnnounceState::ForSubscription &&
+        !state->donePending) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void FabricParticipant::routeByLessSpecific(const moxygen::TrackNamespace& withdrawn) {
+  for (auto& [ftn, track] : tracks_) {
+    if (!track.peerSubscribed || !track.egressConsumer || track.egressFromPublish ||
+        !ftn.trackNamespace.startsWith(withdrawn) || !routesBy(withdrawn, ftn)) {
+      continue;
+    }
+    // With no namespace left to route the track, its end goes to the peers.
+    track.newPublisher = announcedBelow(withdrawn, withdrawn.size());
+  }
+}
+
 void FabricParticipant::egressObject(
     const moxygen::FullTrackName& ftn,
     const FabricEgressTrack* consumer,
     FabricObject object
 ) {
-  auto* track = currentEgress(ftn, consumer);
-  // A subscribe through the relay carries objects only while a peer wants them.
-  if (!track || (!track->egressFromPublish && !track->peerSubscribed)) {
+  if (!forwardsEgress(ftn, consumer)) {
     return;
   }
   if (object.payload.size() > kMaxFabricPayload) {
@@ -1043,8 +1143,7 @@ void FabricParticipant::egressEnd(
     uint64_t subgroup,
     bool reset
 ) {
-  auto* track = currentEgress(ftn, consumer);
-  if (!track || (!track->egressFromPublish && !track->peerSubscribed)) {
+  if (!forwardsEgress(ftn, consumer)) {
     return;
   }
   if (auto announcer = this->announcer()) {
@@ -1055,24 +1154,49 @@ void FabricParticipant::egressEnd(
 void FabricParticipant::egressDone(
     const moxygen::FullTrackName& ftn,
     const FabricEgressTrack* consumer,
-    bool replaced
+    bool replaced,
+    bool trackEnded
 ) {
   auto* track = currentEgress(ftn, consumer);
   if (!track) {
     return;
   }
+  track->drainingConsumer = consumer;
   // Gap in SingleThread mode: a replaced local PUBLISH can end here before its replacement
   // arrives, so peers see the track withdrawn and announced again.
   if (track->egressFromPublish) {
     onLocalTrackDone(ftn);
     return;
   }
+  const bool republished = track->newPublisher;
+  const bool peerSubscribed = track->peerSubscribed;
   // The local publisher ended the subscription, so there is nothing to unsubscribe.
   track->clearEgress();
   eraseIfIdle(ftn);
   // The replacing PUBLISH travels the fabric instead.
-  if (!replaced) {
+  if (replaced) {
+    return;
+  }
+  // The relay routes a new subscribe to the publisher announced since this one.
+  if (republished) {
     subscribeThroughRelay(ftn);
+    return;
+  }
+  // A publisher that went away without ending the track may come back here or on another
+  // node. Without a namespace to route by, the next announcement or PUBLISH brings it back:
+  // subscribing now only fails again at once.
+  if (!trackEnded) {
+    const auto& ns = ftn.trackNamespace;
+    if (announcedBelow(ns, ns.size() + 1)) {
+      subscribeThroughRelay(ftn);
+    }
+    return;
+  }
+  // The track ended. Subscribing again would ask the publisher to start it over.
+  if (peerSubscribed) {
+    if (auto announcer = this->announcer()) {
+      announcer->endTrack(scope_, ftn);
+    }
   }
 }
 
@@ -1118,8 +1242,11 @@ void FabricParticipant::namespaceMsg(const moxygen::TrackNamespace& trackNamespa
   }
   announceNamespace(trackNamespaceSuffix, NamespaceState::AnnounceState::ForSubscription);
   std::vector<moxygen::FullTrackName> wanted;
-  for (const auto& [ftn, track] : tracks_) {
+  for (auto& [ftn, track] : tracks_) {
     if (track.peerSubscribed && ftn.trackNamespace.startsWith(trackNamespaceSuffix)) {
+      if (track.egressConsumer && !track.egressFromPublish && routesBy(trackNamespaceSuffix, ftn)) {
+        track.newPublisher = true;
+      }
       wanted.push_back(ftn);
     }
   }
@@ -1145,6 +1272,7 @@ void FabricParticipant::namespaceDoneMsg(const moxygen::TrackNamespace& trackNam
     }
     // Relay subscribes stay until PUBLISH_DONE, as a session's do.
     owner->withdrawAnnouncedNamespace(ns);
+    owner->routeByLessSpecific(ns);
   });
 }
 
@@ -1198,6 +1326,7 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> FabricParticipant::subscr
     }
     track.ingress = callback;
     track.injectedPublish = false;
+    track.ended = false;
     if (sub.forward) {
       // reopenIngress opens remembered subgroups only on a pulled track.
       pull(sub.fullTrackName);
@@ -1271,17 +1400,13 @@ moxygen::Subscriber::PublishResult FabricParticipant::publish(
   if (existing && existing->injectAttempt) {
     existing->injectAttempt = 0;
   }
-  // The new egress must not continue a stream that the old egress left open.
-  if (existing && existing->egressConsumer) {
-    if (auto announcer = this->announcer()) {
-      announcer->resetSubgroups(scope_, ftn);
-    }
-  }
-  cancelRelaySubscribe(ftn);
+  cancelRelaySubscribe(ftn, /*unsubscribe=*/false);
   // A replacement publish takes over before the old one's publishDone, so that done finds
   // another consumer here and leaves the announcement in place.
   auto consumer = std::make_shared<FabricEgressTrack>(weak_from_this(), ftn);
   auto& track = tracks_[ftn];
+  // The new egress must not continue a stream that the old egress left open.
+  installEgress(ftn, track);
   track.egress = std::move(handle);
   track.egressFromPublish = true;
   track.egressConsumer = consumer.get();
@@ -1367,6 +1492,11 @@ void FabricParticipant::acceptEvent(
   if (event.kind == FabricStreamReader::Event::Kind::Subgroup) {
     // A new header on a stream id still open replaces that subgroup.
     finishIngress(ftn, streamId, true);
+    // Not a subgroup of the track. The rest of the stream finds no record and is dropped.
+    if (event.object.group == kFabricTrackEndGroup) {
+      onPeerTrackEnd(ftn);
+      return;
+    }
     // This header supersedes an older stream for the same subgroup. That stream's subgroup is
     // reset before the new one begins, and its later data is ignored.
     SubgroupKey subgroupKey{ftn, event.object.group, event.object.subgroup};
@@ -1389,7 +1519,7 @@ void FabricParticipant::acceptEvent(
     stream.options.containsLastInGroup = event.options.hasEndOfGroup;
     stream.options.beginsWithFirstObject = event.options.beginsWithFirstObject;
     openIngressSubgroup(stream);
-    ingressStreams_[key] = std::move(stream);
+    addIngress(key, std::move(stream));
     subgroupStreams_.insert_or_assign(std::move(subgroupKey), key);
     return;
   }
@@ -1428,6 +1558,41 @@ void FabricParticipant::acceptEvent(
     if (auto it = ingressStreams_.find(key); it != ingressStreams_.end()) {
       eraseIngress(it);
     }
+    finishEndedTrack(ftn);
+  }
+}
+
+void FabricParticipant::onPeerTrackEnd(const moxygen::FullTrackName& ftn) {
+  auto* track = findTrack(ftn);
+  // An injected publish ends when its peers withdraw the track.
+  if (!track || !track->ingress || track->injectedPublish) {
+    return;
+  }
+  XLOG(DBG1) << "moq-fabric track ended ftn=" << safeName(ftn);
+  track->ended = true;
+  finishEndedTrack(ftn);
+}
+
+void FabricParticipant::finishEndedTrack(const moxygen::FullTrackName& ftn) {
+  auto* track = findTrack(ftn);
+  if (!track || !track->ended) {
+    return;
+  }
+  if (ingressCounts_.contains(ftn)) {
+    return;
+  }
+  auto consumer = std::move(track->ingress);
+  track->clearIngress();
+  // The subscriber's subscription ends here, so the relay does not unsubscribe it.
+  unpull(ftn);
+  eraseIfIdle(ftn);
+  if (consumer) {
+    consumer->publishDone(moxygen::PublishDone{
+        moxygen::RequestID(0),
+        moxygen::PublishDoneStatusCode::TRACK_ENDED,
+        0,
+        "moq-fabric track ended"
+    });
   }
 }
 
@@ -1477,14 +1642,14 @@ void FabricParticipant::finishIngress(
   }
   auto subgroup = std::move(it->second.consumer);
   eraseIngress(it);
-  if (!subgroup) {
-    return;
+  if (subgroup) {
+    if (reset) {
+      subgroup->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+    } else if (subgroup->endOfSubgroup().hasError()) {
+      XLOG(DBG1) << "moq-fabric subgroup end failed ftn=" << safeName(ftn);
+    }
   }
-  if (reset) {
-    subgroup->reset(moxygen::ResetStreamErrorCode::CANCELLED);
-  } else if (subgroup->endOfSubgroup().hasError()) {
-    XLOG(DBG1) << "moq-fabric subgroup end failed ftn=" << safeName(ftn);
-  }
+  finishEndedTrack(ftn);
 }
 
 } // namespace openmoq::moqx
