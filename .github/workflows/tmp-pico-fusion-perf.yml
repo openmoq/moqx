@@ -1,0 +1,123 @@
+name: tmp pico fusion perf
+
+# Temporary, never merged. Compares relay CPU on the perf VMs for one moqx binary
+# with picotls's fusion engine on and off, plus v0.4.0-rc3. The binaries come from
+# the "tmp pico fusion" workflow of openmoq/moxygen#720. Publishes nothing.
+# Starts when .github/pico-fusion-run names the moxygen run to take them from.
+
+on:
+  push:
+    branches: [tmp/pico-fusion-perf]
+    paths: ['.github/pico-fusion-run']
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: [self-hosted, relay]
+    timeout-minutes: 300
+    concurrency:
+      group: perf-test
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the moxygen run
+        id: run
+        run: echo "id=$(tr -cd 0-9 < .github/pico-fusion-run)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@v3
+        id: moxygen
+        with:
+          client-id: ${{ vars.OMOQ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OMOQ_APP_PRIV_KEY }}
+          owner: openmoq
+          repositories: moxygen
+          permission-actions: read
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: moqx-pico-fusion
+          path: _ab
+          repository: openmoq/moxygen
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ steps.moxygen.outputs.token }}
+
+      - name: Unpack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf _ab/rc3 _ab/tools _ab/on _ab/off
+          mkdir -p _ab/rc3 _ab/tools _ab/on _ab/off
+          gh release download v0.4.0-rc3 -R openmoq/moqx --pattern moqx-linux-amd64.tar.gz --dir _ab/rc3
+          gh release download v0.4.0-rc3 -R openmoq/moxygen --pattern moxygen-linux-amd64.tar.gz --dir _ab/tools
+          tar xzf _ab/rc3/moqx-linux-amd64.tar.gz -C _ab/rc3
+          tar xzf _ab/tools/moxygen-linux-amd64.tar.gz -C _ab/tools
+          for v in on off; do tar xzf "_ab/moqx-fusion-$v.tar.gz" -C "_ab/$v"; done
+          [ "$(cmp -l _ab/on/bin/moqx _ab/off/bin/moqx | wc -l)" = 1 ]
+          for v in on off rc3; do
+            echo "$v: $("_ab/$v/bin/moqx" --version 2>&1 | head -1) / $(strings -a "_ab/$v/bin/moqx" | grep -m1 -oE '^OpenSSL [0-9.]+')"
+          done
+          ls -l _ab/tools/bin/moqtest_server _ab/tools/bin/moqperf_test_client
+
+      - name: Configure SSH for perf VMs
+        env:
+          PERF_SSH_KEY: ${{ secrets.PERF_SSH_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$PERF_SSH_KEY" > ~/.ssh/perf-key
+          chmod 600 ~/.ssh/perf-key
+          echo "PERF_SSH_KEY_FILE=$HOME/.ssh/perf-key" >> "$GITHUB_ENV"
+
+      # Same arguments as the nightly. Each order is used once.
+      - name: Compare on the perf VMs
+        env:
+          PERF_RELAY_HOST:  ${{ secrets.PERF_RELAY_HOST }}
+          PERF_CLIENT_HOST: ${{ secrets.PERF_CLIENT_HOST }}
+        run: |
+          ORDERS=("on off rc3" "off rc3 on" "rc3 on off" "off on rc3" "on rc3 off" "rc3 off on")
+          for r in 1 2 3 4 5 6; do
+            for profile in 1mbps 16mbps; do
+              read -r rate subs first other < <(jq -r --arg id "$profile" '.profiles[] | select(.id == $id)
+                | [.mbps_per_subscriber, .subscribers_at_300pct_cpu, .first_object_size, .other_object_size] | @tsv' scripts/perf/profiles.json)
+              for v in ${ORDERS[r-1]}; do
+                echo "::group::round $r $profile $v"
+                OUT="_ab/run-$profile-$v-$r"
+                bash scripts/perf/perf-test-ci.sh \
+                  --binary "$PWD/_ab/$v/bin/moqx" --moqbin "$PWD/_ab/tools/bin" \
+                  --duration 120 --subscriber-max "$subs" --delivery-timeout 5000 --ramp 150 \
+                  --io-threads 4 --client-threads 8 --cooldown 10 \
+                  --client-args "--first_object_size=$first --other_object_size=$other --objects_per_group 60" \
+                  --quic-stack picoquic --profile "$profile" --target-cpu-pct 300 \
+                  --profile-rate-mbps "$rate" --first-object-size "$first" --other-object-size "$other" \
+                  --output "$OUT.json" \
+                  || echo "::warning::round $r $profile $v failed"
+                echo "engine: $(grep -m1 -oE 'uses fusion|CPU cannot run fusion' "$OUT.relay.log" || echo 'not logged')"
+                echo "::endgroup::"
+              done
+            done
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '| profile | build | run | relay CPU % | Mbps | Mbps per core | avg ms | p50 | p99 | p99.9 | RSS MB | resets | delivery % |'
+            echo '|---|---|---|---|---|---|---|---|---|---|---|---|---|'
+            for f in _ab/run-*.json; do
+              [ -e "$f" ] || continue
+              IFS=- read -r _ profile v r <<< "$(basename "$f" .json)"
+              jq -r --arg k "$profile | $v | $r" '.results | "| \($k) | \(.relay_cpu_pct) | \(.throughput_mbps) | \(.throughput_per_core_mbps) | \(.avg_latency_ms) | \(.latency_p50_ms) | \(.latency_p99_ms) | \(.latency_p999_ms) | \(.relay_rss_mb) | \(.total_resets) | \(.delivery_success_pct) |"' "$f"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: pico-fusion-compare-results
+          path: |
+            _ab/run-*.json
+            _ab/run-*.log
+            _ab/run-*.txt
+          retention-days: 14
