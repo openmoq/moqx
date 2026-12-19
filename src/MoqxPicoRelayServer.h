@@ -51,6 +51,10 @@ public:
   // Satisfies MoQServerBase pure virtual; delegates to start().
   void start(const folly::SocketAddress& addr) override;
 
+  // Closes new connections with CONNECTION_REFUSED from now on. Established ones keep running.
+  // Call from main, between start() and stop().
+  void refuseNewConnections() { rejectNewConnections(true); }
+
   void onNewSession(std::shared_ptr<moxygen::MoQSession> clientSession) override;
 
   void terminateClientSession(std::shared_ptr<moxygen::MoQSession> session) override;

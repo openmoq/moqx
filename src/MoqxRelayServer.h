@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 
 #include "MoqxRelayContext.h"
@@ -57,6 +58,10 @@ public:
   // Satisfies MoQServerBase pure virtual; delegates to start().
   void start(const folly::SocketAddress& addr) override;
 
+  // Closes new connections with CONNECTION_REFUSED from now on. Established ones keep running. Any
+  // thread.
+  void refuseNewConnections() { refuseNewConnections_.store(true, std::memory_order_relaxed); }
+
   void onNewSession(std::shared_ptr<moxygen::MoQSession> clientSession) override;
 
   void terminateClientSession(std::shared_ptr<moxygen::MoQSession> session) override;
@@ -90,6 +95,7 @@ private:
   MoqxRelayContext::ListenerMatcher listenerMatcher_;
   folly::IOThreadPoolExecutor* ioExecutor_;
   bool stopped_{false};
+  std::atomic<bool> refuseNewConnections_{false};
   std::string qlogDir_;
   float qlogSampleRate_{0.0f};
   std::shared_ptr<logging::QLogCapture> qlogCapture_;

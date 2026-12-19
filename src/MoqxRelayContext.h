@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string_view>
 
@@ -195,6 +196,11 @@ public:
   // Every service, sorted by name.
   folly::coro::Task<std::vector<DrainStatus>> drainStatus() const;
 
+  // Lets a listener refuse new connections before SETUP when the whole relay drains. refuse runs
+  // once, on main, and not while a service on the listener redirects new sessions. Call on main,
+  // before the listener accepts sessions.
+  void setConnectionRefusal(std::string listener, std::function<void()> refuse);
+
   enum class PurgeError { ServiceRequired, UnknownService };
 
   // Force-evicts one service's tracks matching ftn or ns, or all of them when
@@ -276,8 +282,8 @@ public:
   };
 
   // Adds services to a running context. Each service is either applied or dropped; failures are
-  // reported in `errors`. Fails for every service once the whole relay is draining. Call from the
-  // main EventBase only, one call at a time.
+  // reported in `errors`. Fails for every service if the whole relay is draining, or starts to
+  // before they are added. Call from the main EventBase only, one call at a time.
   folly::coro::Task<AddResult>
   addServicesAsync(folly::F14FastMap<std::string, config::ServiceConfig> newServices);
 
@@ -331,6 +337,10 @@ private:
   // Starts draining the services together and waits until each has sent its GOAWAYs.
   folly::coro::Task<void> beginDrain(std::vector<ServiceEntry*> services, DrainRequest request);
 
+  // Refuses new connections on every listener whose services all refuse new sessions. On main, once
+  // every service drains.
+  void refuseConnections();
+
   // Builds one service view and swaps it in on each target thread. Targets are the I/O
   // EventBases; do not include the constructing thread's.
   folly::coro::Task<void>
@@ -350,7 +360,9 @@ private:
   // Every access takes the lock: main writes under wlock(), everyone else reads under rlock().
   folly::Synchronized<ServiceTable> services_;
   // Set once the whole relay drains. On main only.
-  std::optional<DrainRequest> relayDrain_;
+  bool relayDraining_{false};
+  // Listeners that can refuse connections and still accept them. On main only.
+  std::vector<std::pair<std::string, std::function<void()>>> connectionRefusals_;
   // Cancelled by stop(). Teardown can free the context and the I/O threads while a drain waits.
   folly::CancellationSource stopping_;
   std::string relayID_;

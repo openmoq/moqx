@@ -194,6 +194,9 @@ void MoqxRelayServer::start() {
   if (certificateManager_) {
     certificateManager_->serveOn(evbs); // before the first handshake
   }
+  rejectNewConnections([this](const auto& /*client*/) {
+    return refuseNewConnections_.load(std::memory_order_relaxed);
+  });
   MoQServer::start(listenerCfg_.address, std::move(evbs));
 }
 

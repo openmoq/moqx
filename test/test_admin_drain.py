@@ -4,8 +4,8 @@
 Relay A has services "default" and "other" on listeners of the same name.
   1. "default" drains with a destination: its open subscriber and every new
      client get a GOAWAY with the new URI, and "other" keeps working.
-  2. The whole relay drains without a destination: new clients on "other" are
-     refused without a GOAWAY.
+  2. The whole relay drains without a destination: new connections to "other"
+     are refused, and "default" keeps redirecting its clients.
   3. SIGTERM after that exits at once.
 
 Relay B drains with two clients that do not respond, so its deadline closes them
@@ -25,6 +25,9 @@ TRACK = "date"
 # sessions open during a drain.
 SUBSCRIBED = r" SUBSCRIBE \S+ \S+ \S+ rx .* ok "
 DESTINATION = "moqt://relay-b.test:4433"
+# What a client prints when its QUIC connection is refused. Only the WebTransport
+# client names the error: "Server busy" is mvfst's text for CONNECTION_REFUSED.
+CONNECTION_REFUSED = r"Server busy|QuicTransportException: Client closed by peer"
 # Far above what the test takes, so the deadline plays no part in it.
 TIMEOUT_MS = 60000
 # A client that leaves by itself does so at once, so a long window costs nothing.
@@ -112,21 +115,29 @@ def run(h):
     h.expect_no_actor_output(other_pub, "goaway")
     h.wait_drain("A", "other", state="accepting")
 
-    h.case("The whole relay drains, and refuses new clients without a GOAWAY")
+    h.case("The whole relay drains, and refuses new connections")
     h.expect_drain("A", timeout_ms=TIMEOUT_MS)
     h.wait_drain("A", "other", state="drained", sessions=0, forced=0)
     if h.goaway_reaches_idle:
         h.wait_actor_output(other_pub, r"Processing goaway uri=$")
     other_pub.stop()
-    # Raw QUIC is left out on picoquic, which leaks a session refused at SETUP.
-    for flags in [""] if h.quic_stack == "picoquic" else ["", "--quic_transport"]:
+    for flags in ["", "--quic_transport"]:
         refused = client(
             f"refused{flags}", "subscriber", "other", OTHER_NAMESPACE, flags=flags
         )
         refused.run()
         h.expect_exited(refused)
         h.expect_nothing_received(refused)
-        h.expect_no_actor_output(refused, "Goaway")
+        h.expect_actor_output(refused, CONNECTION_REFUSED)
+
+    h.case("A service with a destination keeps redirecting new clients")
+    redirected = client("redirected", "subscriber", "default", NAMESPACE)
+    redirected.run()
+    h.expect_exited(redirected)
+    h.expect_nothing_received(redirected)
+    h.expect_no_actor_output(redirected, CONNECTION_REFUSED)
+    if h.goaway_reaches_idle:
+        h.expect_actor_output(redirected, rf"Goaway uri={uri}")
 
     h.case("SIGTERM after the drain exits at once")
     h.relay_stop("A", within=5)
