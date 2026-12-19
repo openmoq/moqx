@@ -463,6 +463,8 @@ private:
       std::shared_ptr<moxygen::Publisher> upstream
   );
 
+  // When upstream has nothing from fetchStart on, lowers emptyFrom to it and
+  // returns a null handle, even for the last range.
   folly::coro::Task<moxygen::Publisher::FetchResult> fetchUpstream(
       std::shared_ptr<MoqxCache::FetchHandle> fetchHandle,
       const moxygen::AbsoluteLocation& fetchStart,
@@ -471,7 +473,8 @@ private:
       moxygen::Fetch fetch,
       std::shared_ptr<CacheTrack> track,
       std::shared_ptr<moxygen::FetchConsumer> consumer,
-      std::shared_ptr<moxygen::Publisher> upstream
+      std::shared_ptr<moxygen::Publisher> upstream,
+      std::optional<moxygen::AbsoluteLocation>& emptyFrom
   );
 
   folly::coro::Task<folly::Expected<folly::Unit, moxygen::FetchError>>
