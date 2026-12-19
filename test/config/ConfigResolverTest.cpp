@@ -2957,6 +2957,94 @@ TEST(ResolveConfig, FabricRejectsDisabledClusterBlock) {
   EXPECT_THAT(result.error(), HasSubstr("cluster and fabric are both set"));
 }
 
+TEST(ResolveConfig, MoshGeneratesANodeIdAndTurnsClusterOff) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.mosh = ParsedMoshConfig{};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  ASSERT_TRUE(result.value().config.mosh);
+  EXPECT_NE(result.value().config.mosh->nodeId, 0u);
+  EXPECT_FALSE(result.value().config.cluster);
+}
+
+// MoQT varints carry every 64-bit value.
+TEST(ResolveConfig, MoshKeepsAConfiguredNodeId) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedMoshConfig mosh;
+  mosh.node_id = std::numeric_limits<uint64_t>::max();
+  cfg.mosh = mosh;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.mosh->nodeId, std::numeric_limits<uint64_t>::max());
+}
+
+TEST(ResolveConfig, MoshRejectsNodeIdZero) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedMoshConfig mosh;
+  mosh.node_id = uint64_t(0);
+  cfg.mosh = mosh;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("mosh.node_id must not be 0"));
+}
+
+ParsedMoshPeerConfig makeMoshPeer(std::string url, std::optional<uint64_t> cost = std::nullopt) {
+  ParsedMoshPeerConfig peer;
+  peer.url = std::move(url);
+  ParsedUpstreamTlsConfig tls;
+  tls.insecure = true;
+  peer.tls = std::move(tls);
+  peer.cost = cost;
+  return peer;
+}
+
+TEST(ResolveConfig, MoshResolvesItsPeers) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedMoshConfig mosh;
+  mosh.peers = std::vector<ParsedMoshPeerConfig>{
+      makeMoshPeer("moqt://b.example.com:4433/relay"),
+      makeMoshPeer("moqt://c.example.com:4433/relay", 5),
+  };
+  cfg.mosh = mosh;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& peers = result.value().config.mosh->peers;
+  ASSERT_EQ(peers.size(), 2u);
+  EXPECT_EQ(peers[0].url, "moqt://b.example.com:4433/relay");
+  EXPECT_EQ(peers[0].relayCost, 1u);
+  EXPECT_TRUE(peers[0].tls.insecure);
+  EXPECT_EQ(peers[0].idleTimeout, std::chrono::milliseconds(5000));
+  EXPECT_EQ(peers[1].relayCost, 5u);
+}
+
+TEST(ResolveConfig, MoshRejectsPeerCostZero) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedMoshConfig mosh;
+  mosh.peers = std::vector<ParsedMoshPeerConfig>{makeMoshPeer("moqt://b.example.com/r", 0)};
+  cfg.mosh = mosh;
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("mosh.peers[0].cost must be at least 1"));
+}
+
+TEST(ResolveConfig, MoshRejectsServiceUpstream) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.mosh = ParsedMoshConfig{};
+  setServiceUpstream(cfg, makeUpstreamConfig());
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("mosh cannot be combined with service upstreams"));
+}
+
+TEST(ResolveConfig, MoshRejectsClusterBlock) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.mosh = ParsedMoshConfig{};
+  cfg.cluster = ParsedClusterConfig{};
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("cluster and mosh are both set"));
+}
+
 TEST(ResolveConfig, ClusterBlockSelectsCluster) {
   auto cfg = makeMinimalInsecureConfig();
   cfg.cluster = ParsedClusterConfig{};

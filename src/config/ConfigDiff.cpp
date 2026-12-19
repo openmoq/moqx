@@ -44,7 +44,7 @@ void diffGlobals(
   const Config& candidateConfig = candidate.config;
   // A new Config field fails to compile here: decide whether reload can apply it, then compare
   // it below. Services are diffed separately.
-  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric, drain] =
+  const auto& [listeners, services, admin, relayID, threads, useRelayThread, useLocalForwarders, mvfstBpfSteering, logging, cluster, fabric, mosh, drain] =
       currentResolved.config;
   (void)services;
 
@@ -85,6 +85,13 @@ void diffGlobals(
     candidateFabric->nodeId = fabric->nodeId;
   }
   compareGlobal(ignored, "fabric", fabric, candidateFabric);
+
+  auto candidateMosh = candidateConfig.mosh;
+  if (candidateMosh && mosh && currentResolved.moshNodeIdGenerated &&
+      candidate.moshNodeIdGenerated) {
+    candidateMosh->nodeId = mosh->nodeId;
+  }
+  compareGlobal(ignored, "mosh", mosh, candidateMosh);
 }
 
 std::vector<std::string>
@@ -239,12 +246,17 @@ void planNewServices(
     for (const auto& other : sortedServiceNames(plan.effective.services)) {
       const auto& otherSvc = plan.effective.services.at(other);
       // A running service keeps its scope across reloads, so check against it, not the file.
-      if (plan.effective.fabric && svc.scopeId && svc.scopeId == otherSvc.scopeId) {
+      // MOSH reads an absent scope_id as Scope 0.
+      const bool fabricClash =
+          plan.effective.fabric && svc.scopeId && svc.scopeId == otherSvc.scopeId;
+      const bool moshClash =
+          plan.effective.mosh && svc.scopeId.value_or(0) == otherSvc.scopeId.value_or(0);
+      if (fabricClash || moshClash) {
         conflicted = true;
         plan.ignored.push_back(
             {path + ".scope_id",
-             "scope_id " + std::to_string(*svc.scopeId) + " is used by service '" + other +
-                 "'; restart required"}
+             "scope_id " + std::to_string(svc.scopeId.value_or(0)) + " is used by service '" +
+                 other + "'; restart required"}
         );
         continue;
       }

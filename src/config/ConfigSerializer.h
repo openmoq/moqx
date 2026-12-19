@@ -428,7 +428,12 @@ inline void serializeFabric(ConfigSink& s, const FabricConfig& cfg) {
   s.boolField("debug", cfg.debug);
 }
 
-inline void serializeUpstream(ConfigSink& s, const UpstreamConfig& u, std::string_view key) {
+inline void serializeUpstream(
+    ConfigSink& s,
+    const UpstreamConfig& u,
+    std::string_view key,
+    std::string_view costKey = "relay_cost"
+) {
   s.beginObject(key);
   s.stringField("url", u.url);
   s.beginObject("tls");
@@ -441,7 +446,7 @@ inline void serializeUpstream(ConfigSink& s, const UpstreamConfig& u, std::strin
   s.endObject();
   s.intField("connect_timeout_ms", u.connectTimeout.count());
   s.intField("idle_timeout_ms", u.idleTimeout.count());
-  s.uintField("relay_cost", u.relayCost);
+  s.uintField(costKey, u.relayCost);
   s.endObject();
 }
 
@@ -468,6 +473,18 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
     s.endObject();
   } else {
     s.nullField("fabric");
+  }
+  if (cfg.mosh) {
+    s.beginObject("mosh");
+    s.uintField("node_id", cfg.mosh->nodeId);
+    s.beginArray("peers");
+    for (const auto& peer : cfg.mosh->peers) {
+      serializeUpstream(s, peer, "", "cost");
+    }
+    s.endArray();
+    s.endObject();
+  } else {
+    s.nullField("mosh");
   }
 
   if (cfg.admin) {

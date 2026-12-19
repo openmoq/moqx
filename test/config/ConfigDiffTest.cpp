@@ -399,6 +399,36 @@ TEST(PlanReload, NewServiceInAnUnusedScopeIsAdded) {
   EXPECT_THAT(plan.addedServices, ElementsAre("new"));
 }
 
+Config moshConfig(std::vector<std::pair<std::string, ServiceConfig>> services) {
+  auto config = makeConfig({"public"}, std::move(services));
+  config.cluster.reset();
+  config.mosh = MoshConfig{.nodeId = 7};
+  return config;
+}
+
+// Startup gives each MOSH service its own Scope, and an absent scope_id is Scope 0.
+TEST(PlanReload, NewServiceInARunningMoshScopeIsIgnored) {
+  auto current = moshConfig({{"svc", makeService({"public"}, "a.test")}});
+  auto candidate = current;
+  candidate.services.emplace("new", makeService({"public"}, "b.test"));
+
+  auto plan = planReload(makeCandidate(std::move(current)), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(paths(plan), ElementsAre("services.new.scope_id"));
+  EXPECT_THAT(plan.addedServices, IsEmpty());
+}
+
+TEST(PlanReload, NewServiceInAnUnusedMoshScopeIsAdded) {
+  auto current = moshConfig({{"svc", makeService({"public"}, "a.test")}});
+  auto candidate = current;
+  candidate.services.emplace("new", scopedService("b.test", 2));
+
+  auto plan = planReload(makeCandidate(std::move(current)), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(plan.ignored, IsEmpty());
+  EXPECT_THAT(plan.addedServices, ElementsAre("new"));
+}
+
 TEST(PlanReload, NewUpstreamServiceIsIgnoredWhileFabricRuns) {
   auto current = fabricConfig({{"svc", scopedService("a.test", 1)}});
   auto withUpstream = makeService({"public"}, "b.test");

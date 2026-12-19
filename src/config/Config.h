@@ -224,6 +224,13 @@ struct UpstreamConfig {
   bool operator==(const UpstreamConfig&) const = default;
 };
 
+struct MoshConfig {
+  uint64_t nodeId{0}; // nonzero
+  // Each peer's relayCost is its link's cost, at least 1.
+  std::vector<UpstreamConfig> peers;
+  bool operator==(const MoshConfig&) const = default;
+};
+
 struct AuthConfig {
   struct HmacKey {
     std::string id;
@@ -330,7 +337,7 @@ struct ServiceConfig {
   AccessLogServiceConfig accessLog;
   std::vector<ActiveTrackRule> activeTracks;
   uint32_t maxPublishersPerTrack{2};
-  std::optional<uint64_t> scopeId; // unset: the service does not peer over fabric
+  std::optional<uint64_t> scopeId; // unset: does not peer over fabric, and uses scope 0 over MOSH
   bool operator==(const ServiceConfig&) const = default;
 };
 
@@ -420,6 +427,7 @@ struct Config {
   std::optional<LoggingConfig> logging;
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
   std::optional<FabricConfig> fabric;   // set when the fabric block selects moq-fabric
+  std::optional<MoshConfig> mosh;       // set when the mosh block selects MOSH
   DrainConfig drain;
 };
 

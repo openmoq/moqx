@@ -81,7 +81,7 @@ services:
     # active_tracks:              # Optional: tracks kept unpaused upstream until their publisher ends them
     #   - namespace_match: {prefix: ["contrib"]}
     # max_publishers_per_track: 2 # Optional: publishers merged into one track; past it a new PUBLISH removes the longest idle
-    # scope_id: 1                 # Optional: the service's moq-fabric scope, unique per service; without it the service does not peer
+    # scope_id: 1                 # Optional: the service's moq-fabric or MOSH scope, unique per service; without it the service does not peer over fabric, and uses scope 0 over MOSH
     # upstream:                   # Optional: enable relay chaining for this service
     #   url: "moqt://origin.example.com:4433/moq-relay"
     #   tls:
@@ -168,8 +168,8 @@ logging:                    # Logging configuration (optional)
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 
-# Define cluster or fabric, not both. The one you define is the one the relay uses;
-# with neither, MoQ Cluster is on.
+# Define at most one of cluster, fabric and mosh. The one you define is the one the relay
+# uses; with none, MoQ Cluster is on.
 
 # cluster:                    # MoQ Cluster on draft 18+ relay links (optional)
 #   enabled: true             # false: no loop detection; see docs/config.md#cluster (default: true)
@@ -191,6 +191,15 @@ logging:                    # Logging configuration (optional)
 #   check_interval_ms: 5000   # Redial interval for a lost peer, 2000 to 10000 (default: 5000)
 #   init_queue_size: 5000     # Not read by the current moq-fabric library (default: 5000)
 #   debug: false              # Log extra subscriber-node-set detail (default: false)
+
+# mosh:                       # MOSH relay mesh instead of MoQ Cluster; see docs/config.md#mosh
+#   node_id: 1                # This relay's Node ID, unique in the mesh (random if absent; never 0)
+#   peers:                    # Dialed at startup; one link carries every service's scope
+#     - url: "moqt://relay-b.example.com:4433/moq-relay"
+#       tls:
+#         insecure: false     # or ca_cert: /etc/moqx/ca.pem
+#       idle_timeout_ms: 5000 # optional (default: 5000)
+#       cost: 1               # The link's cost, at least 1 (default: 1)
 
 # listener_defaults:          # Default settings inherited by all listeners
 #   quic:                     # QUIC transport tunables (optional; uses sensible defaults)

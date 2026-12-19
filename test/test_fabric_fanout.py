@@ -54,4 +54,4 @@ def run(h):
     pub.stop()
 
 
-main(run, base_port_key="fabric_fanout", peering="fabric")
+main(run, base_port_key="fabric_fanout")

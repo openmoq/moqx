@@ -19,6 +19,7 @@ struct ResolvedConfig {
   // True when the value was generated rather than set in the file.
   bool relayIdGenerated{false};
   bool hopIdGenerated{false};
+  bool moshNodeIdGenerated{false};
 };
 
 } // namespace openmoq::moqx::config

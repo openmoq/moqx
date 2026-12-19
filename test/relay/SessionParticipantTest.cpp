@@ -11,6 +11,7 @@
 #include "MoqxRelay.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/MoqClusterRouteCodec.h"
+#include "relay/PlainRouteCodec.h"
 #include "relay/PublisherCrossExecFilter.h"
 
 #include <folly/coro/BlockingWait.h>
@@ -222,6 +223,106 @@ TEST_F(SessionParticipantTest, RequestUpdateOnASubscriptionCarriesTheParticipant
     (void)folly::coro::blockingWait(handle->requestUpdate(RequestUpdate{}));
   });
   EXPECT_EQ(seen, session->sessionId());
+  destroyOnSessionThread(session);
+}
+
+// Records the track subscriptions that the session reports, and their releases.
+class WatchingBackend : public PeeringBackend {
+public:
+  struct Watch {
+    SessionId session;
+    TrackNamespace prefix;
+    bool forward;
+    bool operator==(const Watch&) const = default;
+  };
+
+  void start(folly::EventBase*) override {}
+  void stop() override {}
+  ParticipantRouting routingFor(const ParticipantInfo& info) const override {
+    return plainRouting(info.routing);
+  }
+  folly::coro::Task<void> visitPeers(PeerVisitor&) const override { co_return; }
+  folly::Function<void()>
+  watchTracks(Participant from, TrackNamespace prefix, bool forward, std::shared_ptr<Publisher::TracksPublishHandle>)
+      const override {
+    watches.push_back({from.info->sessionId, std::move(prefix), forward});
+    return [this] { ++releases; };
+  }
+
+  mutable std::vector<Watch> watches;
+  mutable int releases{0};
+};
+
+class CountingTracksHandle : public Publisher::SubscribeTracksHandle {
+public:
+  CountingTracksHandle() : SubscribeTracksHandle(SubscribeTracksOk{}) {}
+  void unsubscribeTracks(ResetStreamErrorCode) override { ++unsubscribes; }
+  folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate update) override {
+    co_return RequestOk{update.requestID};
+  }
+  int unsubscribes{0};
+};
+
+TEST_F(SessionParticipantTest, TellsThePeeringBackendAboutAcceptedTrackSubscriptions) {
+  auto session = makeSession();
+  WatchingBackend backend;
+  auto relayPublisher = std::make_shared<NiceMock<MockPublisher>>();
+  auto participant = std::make_shared<SessionParticipant>(
+      relayPublisher,
+      std::make_shared<NiceMock<MockSubscriber>>(),
+      &relayExec_,
+      &backend
+  );
+  auto inner = std::make_shared<CountingTracksHandle>();
+  EXPECT_CALL(*relayPublisher, subscribeTracks(_, _))
+      .WillOnce([&](SubscribeTracks, auto) {
+        return folly::coro::makeTask<Publisher::SubscribeTracksResult>(inner);
+      })
+      .WillOnce([&](SubscribeTracks subTracks, auto) {
+        return folly::coro::makeTask<Publisher::SubscribeTracksResult>(
+            folly::makeUnexpected(SubscribeTracksError{
+                subTracks.requestID,
+                SubscribeTracksErrorCode::INTERNAL_ERROR,
+                "refused"
+            })
+        );
+      });
+  onSessionThread([&] {
+    session->setPublishHandler(participant);
+    std::shared_ptr<Publisher::SubscribeTracksHandle> handle;
+    {
+      folly::RequestContextScopeGuard guard;
+      handle = folly::coro::blockingWait(participant->subscribeTracks(
+                                             SubscribeTracks{
+                                                 .requestID = RequestID(1),
+                                                 .trackNamespacePrefix = TrackNamespace{{"live"}},
+                                                 .forward = false
+                                             },
+                                             nullptr
+                                         ))
+                   .value();
+    }
+    {
+      folly::RequestContextScopeGuard guard;
+      auto refused = folly::coro::blockingWait(participant->subscribeTracks(
+          SubscribeTracks{
+              .requestID = RequestID(2),
+              .trackNamespacePrefix = TrackNamespace{{"other"}}
+          },
+          nullptr
+      ));
+      EXPECT_TRUE(refused.hasError());
+    }
+    handle->unsubscribeTracks(ResetStreamErrorCode::CANCELLED);
+    EXPECT_EQ(backend.releases, 1);
+    handle.reset();
+  });
+  const std::vector<WatchingBackend::Watch> accepted{
+      {session->sessionId(), TrackNamespace{{"live"}}, false}
+  };
+  EXPECT_EQ(backend.watches, accepted);
+  EXPECT_EQ(inner->unsubscribes, 1);
+  EXPECT_EQ(backend.releases, 1);
   destroyOnSessionThread(session);
 }
 

@@ -41,6 +41,111 @@ private:
   folly::Executor* exec_;
 };
 
+// The relay passes a request's parameters on to the next publisher. That session treats an
+// extension parameter that it did not negotiate as a PROTOCOL_VIOLATION.
+void dropUnnegotiatedParams(
+    moxygen::TrackRequestParameters& params,
+    const moxygen::MoQSession& session
+) {
+  const auto major = moxygen::getDraftMajorVersion(session.getNegotiatedVersion());
+  const auto& negotiated = session.getMessageParameterExtensions();
+  std::vector<uint64_t> unknown;
+  for (const auto& param : params) {
+    if (!moxygen::Parameters::isKnownParamKey(param.key, major) &&
+        !negotiated.contains(param.key)) {
+      unknown.push_back(param.key);
+    }
+  }
+  for (auto key : unknown) {
+    params.eraseAllParamsOfType(key);
+  }
+}
+
+// Runs the peering backend's release when the session's track request ends, whether by
+// cancellation or by the session dropping the handle.
+class WatchedTracksHandle : public moxygen::Publisher::SubscribeTracksHandle {
+public:
+  WatchedTracksHandle(
+      std::shared_ptr<moxygen::Publisher::SubscribeTracksHandle> inner,
+      folly::Function<void()> release
+  )
+      : SubscribeTracksHandle(inner->subscribeTracksOk()), inner_(std::move(inner)),
+        release_(std::move(release)) {}
+  ~WatchedTracksHandle() override { end(); }
+
+  void unsubscribeTracks(moxygen::ResetStreamErrorCode code) override {
+    inner_->unsubscribeTracks(code);
+    end();
+  }
+  folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
+    return inner_->requestUpdate(std::move(update));
+  }
+
+private:
+  void end() {
+    if (auto release = std::exchange(release_, nullptr)) {
+      release();
+    }
+  }
+
+  std::shared_ptr<moxygen::Publisher::SubscribeTracksHandle> inner_;
+  folly::Function<void()> release_;
+};
+
+class WatchedNamespaceHandle : public moxygen::Publisher::SubscribeNamespaceHandle {
+public:
+  WatchedNamespaceHandle(
+      std::shared_ptr<moxygen::Publisher::SubscribeNamespaceHandle> inner,
+      folly::Function<void()> release
+  )
+      : SubscribeNamespaceHandle(inner->subscribeNamespaceOk()), inner_(std::move(inner)),
+        release_(std::move(release)) {}
+  ~WatchedNamespaceHandle() override { end(); }
+
+  void unsubscribeNamespace(moxygen::ResetStreamErrorCode code) override {
+    inner_->unsubscribeNamespace(code);
+    end();
+  }
+  folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
+    return inner_->requestUpdate(std::move(update));
+  }
+
+private:
+  void end() {
+    if (auto release = std::exchange(release_, nullptr)) {
+      release();
+    }
+  }
+
+  std::shared_ptr<moxygen::Publisher::SubscribeNamespaceHandle> inner_;
+  folly::Function<void()> release_;
+};
+
+// Tells the peering backend about a track request once the relay accepts it. A free function,
+// because the request can outlive the SessionParticipant that started it.
+template <typename Watched, typename Result>
+folly::coro::Task<Result> watchTracks(
+    folly::coro::Task<Result> request,
+    const PeeringBackend* peering,
+    Participant participant,
+    moxygen::TrackNamespace prefix,
+    bool forward,
+    std::shared_ptr<moxygen::Publisher::TracksPublishHandle> handle
+) {
+  auto result = co_await std::move(request);
+  if (result.hasValue()) {
+    if (auto release = peering->watchTracks(
+            std::move(participant),
+            std::move(prefix),
+            forward,
+            std::move(handle)
+        )) {
+      result = std::make_shared<Watched>(std::move(result.value()), std::move(release));
+    }
+  }
+  co_return result;
+}
+
 // The task owns its WeakSession, so it does not need the proxy that started it.
 template <typename Result, typename Error, typename Fn>
 folly::coro::Task<Result> withSession(WeakSession weak, Error closed, Fn call) {
@@ -67,6 +172,7 @@ public:
         session_,
         std::move(closed),
         [req = std::move(req)](moxygen::MoQSession& session) mutable {
+          dropUnnegotiatedParams(req.params, session);
           return session.trackStatus(std::move(req));
         }
     );
@@ -86,8 +192,11 @@ public:
     auto send = withSession<SubscribeResult>(
         session_,
         std::move(closed),
-        [sub = std::move(sub), consumer = std::move(consumer)](moxygen::MoQSession& session
-        ) mutable { return session.subscribe(std::move(sub), std::move(consumer)); }
+        [sub = std::move(sub),
+         consumer = std::move(consumer)](moxygen::MoQSession& session) mutable {
+          dropUnnegotiatedParams(sub.params, session);
+          return session.subscribe(std::move(sub), std::move(consumer));
+        }
     );
     if (!depTracker_) {
       return send;
@@ -105,8 +214,11 @@ public:
     return withSession<FetchResult>(
         session_,
         std::move(closed),
-        [fetch = std::move(fetch), consumer = std::move(consumer)](moxygen::MoQSession& session
-        ) mutable { return session.fetch(std::move(fetch), std::move(consumer)); }
+        [fetch = std::move(fetch),
+         consumer = std::move(consumer)](moxygen::MoQSession& session) mutable {
+          dropUnnegotiatedParams(fetch.params, session);
+          return session.fetch(std::move(fetch), std::move(consumer));
+        }
     );
   }
 
@@ -296,6 +408,14 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> SessionParticipant::subsc
   attachToRequest();
   // A copy: a SUBSCRIBE parked on a rendezvous can outlive this adapter.
   auto participant = *participant_;
+  if (peering_ && peering_->servesSessionTrack(sub.fullTrackName)) {
+    co_return co_await peering_->subscribeSessionTrack(
+        getSession(),
+        std::move(participant),
+        std::move(sub),
+        std::move(consumer)
+    );
+  }
   auto result = co_await publisher_->subscribe(std::move(sub), std::move(consumer));
   if (result.hasValue()) {
     result =
@@ -316,7 +436,21 @@ SessionParticipant::subscribeNamespace(
     std::shared_ptr<NamespacePublishHandle> handle
 ) {
   attachToRequest();
-  return publisher_->subscribeNamespace(std::move(subNs), std::move(handle));
+  const bool wantsPublishes = subNs.options == moxygen::SubscribeNamespaceOptions::BOTH ||
+                              subNs.options == moxygen::SubscribeNamespaceOptions::PUBLISH;
+  if (!peering_ || !wantsPublishes) {
+    return publisher_->subscribeNamespace(std::move(subNs), std::move(handle));
+  }
+  auto prefix = subNs.trackNamespacePrefix;
+  const bool forward = subNs.forward;
+  return watchTracks<WatchedNamespaceHandle>(
+      publisher_->subscribeNamespace(std::move(subNs), std::move(handle)),
+      peering_,
+      *participant_,
+      std::move(prefix),
+      forward,
+      nullptr
+  );
 }
 
 folly::coro::Task<moxygen::Publisher::SubscribeTracksResult> SessionParticipant::subscribeTracks(
@@ -324,7 +458,19 @@ folly::coro::Task<moxygen::Publisher::SubscribeTracksResult> SessionParticipant:
     std::shared_ptr<TracksPublishHandle> tracksPublishHandle
 ) {
   attachToRequest();
-  return publisher_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
+  if (!peering_) {
+    return publisher_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
+  }
+  auto prefix = subTracks.trackNamespacePrefix;
+  const bool forward = subTracks.forward;
+  return watchTracks<WatchedTracksHandle>(
+      publisher_->subscribeTracks(std::move(subTracks), tracksPublishHandle),
+      peering_,
+      *participant_,
+      std::move(prefix),
+      forward,
+      std::move(tracksPublishHandle)
+  );
 }
 
 folly::coro::Task<moxygen::Subscriber::PublishNamespaceResult> SessionParticipant::publishNamespace(

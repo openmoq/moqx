@@ -523,17 +523,23 @@ bool validatePath(
 
 // --- Upstream validation and resolution ---
 
-void validateUpstream(const ParsedUpstreamConfig& upstream, std::vector<std::string>& errors) {
+// Dialed is ParsedUpstreamConfig or ParsedMoshPeerConfig. label names it in errors.
+template <typename Dialed>
+void validateUpstream(
+    const Dialed& upstream,
+    const std::string& label,
+    std::vector<std::string>& errors
+) {
   if (upstream.url.value().empty()) {
-    errors.push_back("upstream.url must be non-empty");
+    errors.push_back(label + ".url must be non-empty");
   }
   const auto& tls = upstream.tls.value();
   if (tls.insecure.value() && tls.ca_cert.value().has_value()) {
-    errors.push_back("upstream.tls: insecure=true and ca_cert are mutually exclusive");
+    errors.push_back(label + ".tls: insecure=true and ca_cert are mutually exclusive");
   }
 }
 
-UpstreamConfig resolveUpstream(const ParsedUpstreamConfig& upstream) {
+template <typename Dialed> UpstreamConfig resolveUpstream(const Dialed& upstream, uint64_t cost) {
   const auto& tls = upstream.tls.value();
   return UpstreamConfig{
       .url = upstream.url.value(),
@@ -545,8 +551,12 @@ UpstreamConfig resolveUpstream(const ParsedUpstreamConfig& upstream) {
       .connectTimeout =
           std::chrono::milliseconds(upstream.connect_timeout_ms.value().value_or(5000)),
       .idleTimeout = std::chrono::milliseconds(upstream.idle_timeout_ms.value().value_or(5000)),
-      .relayCost = upstream.relay_cost.value().value_or(1),
+      .relayCost = cost,
   };
+}
+
+UpstreamConfig resolveUpstream(const ParsedUpstreamConfig& upstream) {
+  return resolveUpstream(upstream, upstream.relay_cost.value().value_or(1));
 }
 
 // Minimum HMAC-SHA256 shared-secret length. Short secrets undermine the MAC, so
@@ -958,14 +968,14 @@ void validateService(
 
   // Validate per-service upstream if present.
   if (svc.upstream.value().has_value()) {
-    validateUpstream(*svc.upstream.value(), errors);
+    validateUpstream(*svc.upstream.value(), "upstream", errors);
   }
   if (const auto& upstreams = svc.upstreams.value()) {
     if (svc.upstream.value().has_value()) {
       errors.push_back("Service '" + name + "': upstream and upstreams are mutually exclusive");
     }
     for (const auto& upstream : *upstreams) {
-      validateUpstream(upstream, errors);
+      validateUpstream(upstream, "upstream", errors);
     }
   }
   validateServiceAuth(name, svc, config, mergedAuths, errors, warnings);
@@ -1879,11 +1889,60 @@ void validateFabric(
   }
 }
 
+void validateMosh(const ParsedConfig& config, std::vector<std::string>& errors) {
+  const auto& mosh = config.mosh.value();
+  if (!mosh) {
+    return;
+  }
+  if (config.cluster.value()) {
+    errors.push_back("cluster and mosh are both set; remove one of the two blocks");
+  }
+  if (config.fabric.value()) {
+    errors.push_back("fabric and mosh are both set; remove one of the two blocks");
+  }
+  if (mosh->node_id.value() == uint64_t(0)) {
+    errors.push_back("mosh.node_id must not be 0");
+  }
+  const auto& peers = mosh->peers.value();
+  for (size_t i = 0; peers && i < peers->size(); ++i) {
+    const auto& peer = (*peers)[i];
+    const auto label = "mosh.peers[" + std::to_string(i) + "]";
+    validateUpstream(peer, label, errors);
+    if (peer.cost.value() == uint64_t(0)) {
+      errors.push_back(label + ".cost must be at least 1");
+    }
+  }
+  std::vector<std::string> upstreamServices;
+  for (const auto& [name, svc] : config.services.value()) {
+    if (svc.upstream.value() || (svc.upstreams.value() && !svc.upstreams.value()->empty())) {
+      upstreamServices.push_back(name);
+    }
+  }
+  if (!upstreamServices.empty()) {
+    errors.push_back(
+        "mosh cannot be combined with service upstreams; move the upstreams of " +
+        folly::join(", ", upstreamServices) + " to mosh.peers"
+    );
+  }
+  std::map<uint64_t, std::string> scopeOwners;
+  for (const auto& [name, svc] : config.services.value()) {
+    const uint64_t scope = svc.scope_id.value().value_or(0);
+    auto [owner, inserted] = scopeOwners.emplace(scope, name);
+    if (!inserted) {
+      errors.push_back(
+          "services " + owner->second + " and " + name + " both use scope " +
+          std::to_string(scope) + "; give each service its own scope_id when mosh is set"
+      );
+    }
+  }
+}
+
 void validatePeeringSelection(
     const ParsedConfig& config,
     std::vector<std::string>& errors,
     std::vector<std::string>& warnings
 ) {
+  validateMosh(config, errors);
   if (!config.fabric.value()) {
     return;
   }
@@ -2258,8 +2317,19 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
 
   std::optional<FabricConfig> fabric;
   std::optional<ClusterConfig> cluster;
+  std::optional<MoshConfig> mosh;
   bool hopIdGenerated = false;
-  if (const auto& parsedFabric = config.fabric.value()) {
+  bool moshNodeIdGenerated = false;
+  if (const auto& parsedMosh = config.mosh.value()) {
+    // MoQ Cluster stays off, although an absent cluster block normally enables it.
+    const auto& configuredNodeId = parsedMosh->node_id.value();
+    moshNodeIdGenerated = !configuredNodeId.has_value();
+    mosh = MoshConfig{.nodeId = configuredNodeId.value_or(generateHopID())};
+    for (const auto& peer :
+         parsedMosh->peers.value().value_or(std::vector<ParsedMoshPeerConfig>{})) {
+      mosh->peers.push_back(resolveUpstream(peer, peer.cost.value().value_or(1)));
+    }
+  } else if (const auto& parsedFabric = config.fabric.value()) {
     // MoQ Cluster stays off, although an absent cluster block normally enables it.
     fabric = resolveFabric(*parsedFabric, relayID);
   } else {
@@ -2351,11 +2421,13 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .logging = std::move(loggingConfig),
               .cluster = cluster,
               .fabric = std::move(fabric),
+              .mosh = mosh,
               .drain = std::move(drainConfig),
           },
       .warnings = std::move(warnings),
       .relayIdGenerated = relayIdGenerated,
       .hopIdGenerated = hopIdGenerated,
+      .moshNodeIdGenerated = moshNodeIdGenerated,
   };
 }
 

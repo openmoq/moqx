@@ -87,6 +87,18 @@ std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::Up
   return verifier;
 }
 
+PeerLink::State toPeerLinkState(UpstreamProvider::State state) {
+  switch (state) {
+  case UpstreamProvider::State::Connected:
+    return PeerLink::State::Connected;
+  case UpstreamProvider::State::Connecting:
+    return PeerLink::State::Connecting;
+  case UpstreamProvider::State::Disconnected:
+    return PeerLink::State::Disconnected;
+  }
+  return PeerLink::State::Disconnected;
+}
+
 MoqtRelayBackend::MoqtRelayBackend(
     std::shared_ptr<MoqxRelay> relay,
     const config::ServiceConfig& service,
@@ -386,9 +398,7 @@ folly::coro::Task<void> MoqtRelayBackend::visitPeers(PeerVisitor& visitor) const
       auto state = i < states.size() ? states[i] : UpstreamProvider::State::Disconnected;
       visitor.onPeer(PeerLink{
           .direction = PeerLink::Direction::Dialed,
-          .state = state == UpstreamProvider::State::Connected    ? PeerLink::State::Connected
-                   : state == UpstreamProvider::State::Connecting ? PeerLink::State::Connecting
-                                                                  : PeerLink::State::Disconnected,
+          .state = toPeerLinkState(state),
           .address = configs_[i].url,
       });
     }
@@ -433,15 +443,6 @@ ParticipantRouting MoqtRelayBackend::routingFor(const ParticipantInfo& info) con
   routing.wantsUpdates = true;
   routing.exclusion = RouteExclusion{.session = info.sessionId, .hop = info.routing.peerHopID};
   return routing;
-}
-
-folly::coro::Task<PeerAdminResult> MoqtRelayBackend::executePeerAdminOp(PeerAdminOp op) {
-  co_return PeerAdminResult{
-      .error = PeerAdminResult::Error::Unsupported,
-      .peer = std::move(op.peer),
-      .metric = op.metric,
-      .message = "MoQT relay peering does not support peer admin"
-  };
 }
 
 } // namespace openmoq::moqx

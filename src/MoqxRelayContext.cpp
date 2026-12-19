@@ -10,6 +10,8 @@
 #include "SessionUidExtension.h"
 #include "fabric/FabricBackend.h"
 #include "logging/access/MoQSessionAccessLog.h"
+#include "mosh/MoshBackend.h"
+#include "mosh/MoshWire.h"
 #include "peering/MoqtRelayBackend.h"
 #include "relay/AuthFilters.h"
 #include "relay/ExecutorCheck.h"
@@ -75,10 +77,14 @@ MoqxRelayContext::MoqxRelayContext(
     bool useRelayThread,
     bool useLocalForwarders,
     std::optional<config::ClusterConfig> cluster,
-    std::shared_ptr<FabricCore> fabric
+    std::shared_ptr<FabricCore> fabric,
+    std::optional<config::MoshConfig> mosh
 )
     : relayID_(relayID), cluster_(cluster), useRelayThread_(useRelayThread),
       useLocalForwarders_(useLocalForwarders), fabric_(std::move(fabric)) {
+  if (mosh) {
+    moshNode_ = std::make_shared<mosh::MoshNode>(*mosh);
+  }
   for (const auto& [name, svc] : services) {
     // A throw here unwinds the services built so far; none has been started.
     try {
@@ -139,13 +145,17 @@ std::vector<std::shared_ptr<MoQExtension>> MoqxRelayContext::makeServerExtension
   if (const auto hopID = getRelayHopID()) {
     extensions.push_back(std::make_shared<MoQClusterExtension>(*hopID));
   }
+  if (moshNode_) {
+    extensions.push_back(moshNode_->makeExtension(/*linkCost=*/1));
+  }
   return extensions;
 }
 
 std::string_view MoqxRelayContext::accessLogPeerClass(const ClientSetup& clientSetup) const {
-  return getRelayHopID() && clientSetup.params.hasParam(MoQClusterExtension::kHopIdOption)
-             ? logging::kAccessLogRelayPeer
-             : logging::kAccessLogParticipant;
+  const bool clusterPeer =
+      getRelayHopID() && clientSetup.params.hasParam(MoQClusterExtension::kHopIdOption);
+  const bool moshPeer = moshNode_ && clientSetup.params.hasParam(mosh::kNodeIdOption);
+  return clusterPeer || moshPeer ? logging::kAccessLogRelayPeer : logging::kAccessLogParticipant;
 }
 
 folly::coro::Task<MoqxRelayContext::AddResult>
@@ -287,6 +297,9 @@ MoqxRelayContext::prepareService(const std::string& name, const config::ServiceC
   if (fabric_ && svc.scopeId) {
     peering = std::make_unique<FabricBackend>(relay, fabric_, FabricAnnouncer::Scope{*svc.scopeId});
     relay->setPeering(peering.get());
+  } else if (moshNode_) {
+    peering = std::make_unique<mosh::MoshBackend>(relay, svc.scopeId.value_or(0), moshNode_);
+    relay->setPeering(peering.get());
   } else {
     auto moqt = std::make_unique<MoqtRelayBackend>(relay, svc, getRelayHopID());
     relay->setPeering(moqt.get());
@@ -317,6 +330,10 @@ void MoqxRelayContext::initUpstreams(folly::EventBase* workerEvb) {
     fabric_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(workerEvb));
     fabric_->arm();
   }
+  if (moshNode_) {
+    // Before the services, which register their Scopes with it.
+    moshNode_->start(workerEvb);
+  }
   for (auto* entry : entries()) {
     entry->peering->start(workerEvb);
   }
@@ -326,6 +343,9 @@ void MoqxRelayContext::stop() {
   stopping_.requestCancellation();
   for (auto* entry : entries()) {
     entry->peering->stop();
+  }
+  if (moshNode_) {
+    moshNode_->stop();
   }
 }
 
@@ -551,6 +571,9 @@ void MoqxRelayContext::setAccessLog(std::shared_ptr<logging::AccessLog> accessLo
   for (auto* entry : entries()) {
     entry->peering->setAccessLog(accessLog_, entry->name);
   }
+  if (moshNode_) {
+    moshNode_->setAccessLog(accessLog_);
+  }
 }
 
 void MoqxRelayContext::onSetupRejected(
@@ -686,6 +709,15 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
       return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
     }
     return folly::makeUnexpected(SessionCloseErrorCode::UNAUTHORIZED);
+  }
+  if (moshNode_ && clientSetup.params.hasParam(mosh::kNodeIdOption)) {
+    // A MOSH link carries every service's Scope, so the node serves it rather than the relay of
+    // the service that the listener matched. That service's auth still admits it, and its drain
+    // does not track the link.
+    auto handler = moshNode_->makeLinkSessionHandler(std::move(accessLogContext));
+    session->setPublishHandler(handler);
+    session->setSubscribeHandler(std::move(handler));
+    return folly::unit;
   }
   // After authentication, so that only an authorized client learns the destination.
   auto accepted = std::dynamic_pointer_cast<MoqxRelaySession>(session);
@@ -919,7 +951,10 @@ std::vector<MoqxRelayContext::ServiceRef> MoqxRelayContext::snapshotServices(std
   std::vector<ServiceRef> out;
   auto table = services_.rlock();
   auto add = [&](const std::string& serviceName, const ServiceEntry& entry) {
-    out.push_back({serviceName, entry.relay, entry.peering.get(), !entry.config.upstreams.empty()});
+    // A MOSH service reports the node's links, which come from the mosh.peers list.
+    const bool upstreamList =
+        !entry.config.upstreams.empty() || (moshNode_ && moshNode_->peerCount() > 1);
+    out.push_back({serviceName, entry.relay, entry.peering.get(), upstreamList});
   };
   if (!name.empty()) {
     if (auto it = table->find(name); it != table->end()) {

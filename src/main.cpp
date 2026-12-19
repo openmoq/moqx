@@ -265,7 +265,8 @@ int main(int argc, char* argv[]) {
         config.useRelayThread,
         config.useLocalForwarders,
         config.cluster,
-        fabricCore
+        fabricCore,
+        config.mosh
     );
   } catch (const std::exception& e) {
     // An unreadable upstream CA throws here, before any thread starts.

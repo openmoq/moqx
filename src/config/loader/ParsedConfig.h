@@ -440,6 +440,29 @@ struct ParsedClusterConfig {
       hop_id;
 };
 
+struct ParsedMoshPeerConfig {
+  rfl::Description<"Peer relay URL (moqt://host:port/path)", std::string> url;
+  rfl::Description<"TLS configuration for the link", ParsedUpstreamTlsConfig> tls;
+  rfl::Description<"QUIC connect timeout in milliseconds (default: 5000)", std::optional<uint32_t>>
+      connect_timeout_ms;
+  rfl::Description<
+      "MoQ session idle timeout in milliseconds (default: 5000)",
+      std::optional<uint32_t>>
+      idle_timeout_ms;
+  rfl::Description<"The link's cost, at least 1 (default: 1)", std::optional<uint64_t>> cost;
+};
+
+struct ParsedMoshConfig {
+  rfl::Description<
+      "This relay's MOSH Node ID (optional; random if absent, never 0)",
+      std::optional<uint64_t>>
+      node_id;
+  rfl::Description<
+      "Peer relays dialed when the process starts. Each link carries every service's scope.",
+      std::optional<std::vector<ParsedMoshPeerConfig>>>
+      peers;
+};
+
 using ParsedFabricNodeType = rfl::Literal<"edge", "via", "stub">;
 
 struct ParsedFabricTlsConfig {
@@ -752,8 +775,8 @@ struct ParsedServiceConfig {
       std::optional<uint32_t>>
       max_publishers_per_track;
   rfl::Description<
-      "The service's moq-fabric scope; no two services may use the same one. A service "
-      "without one does not peer over fabric",
+      "The service's moq-fabric or MOSH scope; no two services may use the same one. A "
+      "service without one does not peer over fabric, and uses scope 0 over MOSH",
       std::optional<uint64_t>>
       scope_id;
 };
@@ -928,6 +951,12 @@ struct ParsedConfig {
       "be combined with cluster or with service upstreams.",
       std::optional<ParsedFabricConfig>>
       fabric;
+  rfl::Description<
+      "MOSH relay mesh settings (draft-frindell-moq-mosh). Setting this block peers every "
+      "service over MOSH links to mosh.peers instead of MoQ Cluster. Cannot be combined with "
+      "cluster, fabric or service upstreams.",
+      std::optional<ParsedMoshConfig>>
+      mosh;
   rfl::Description<
       "How the relay moves its clients elsewhere before it stops",
       std::optional<ParsedDrainConfig>>

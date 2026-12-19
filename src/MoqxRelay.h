@@ -51,6 +51,10 @@ class ServiceDrain;
 // participant reads it to tell a replacement from an ended track.
 inline constexpr char kPublisherReplacedReason[] = "publisher replaced";
 
+// Strips the first prefixLen labels off a namespace, yielding the suffix that a
+// downstream subscriber (which subscribed with that prefix) should see.
+moxygen::TrackNamespace makeNamespaceSuffix(const moxygen::TrackNamespace& src, size_t prefixLen);
+
 // Visitor interface for relay state inspection.
 // MoqxRelay::dumpState() calls these methods while walking internal state.
 // Implement this to serialize state into any format without adding format

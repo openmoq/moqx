@@ -1,0 +1,315 @@
+Mosh: A Relay Mesh for Media over QUIC.
+
+An Internet-Draft by Alan Frindell.
+
+Abstract.
+
+Mosh is an extension to Media over QUIC Transport, or M O Q T, that lets relays form a mesh. Relays exchange path-vector routes to each other and announce what their attached publishers serve. A request travels only toward the relay that serves it, along the best route to that relay. Mosh carries its state in M O Q T tracks, so relays distribute it with the same subscription, caching and fan-out machinery they use for media.
+
+Section 1. Conventions and Definitions.
+
+The key words MUST, SHOULD and MAY are used as described in BCP 14.
+
+This document uses the terms Track, Group, Object, Location, Full Track Name, Track Namespace, Relay, Original Publisher and Scope as defined in the M O Q T draft. Encodings use the notation of the M O Q T draft, which marks variable-length integers and structures defined elsewhere.
+
+Node. A relay that has negotiated mosh with at least one peer.
+
+Node ID. A non-zero sixty-four bit integer that names a Node in the mesh. An operator MAY configure it. Otherwise a Node picks it at random when it starts.
+
+Boot ID. A sixty-four bit integer that a Node picks each time it starts. It changes on every start, and it SHOULD increase from one start to the next, for example by using the start time in milliseconds. The pair of Node ID and Boot ID names one run of a Node.
+
+Mosh session. An M O Q T session on which both endpoints negotiated mosh.
+
+Link Generation. A number a Node assigns to each mosh session it opens or accepts. Within one Boot ID, each new session gets a higher number than every earlier one.
+
+Link Cost. The cost of sending across one mosh session, declared by the sending Node.
+
+Route. A path from one Node to another, the Link Costs along it, and flags.
+
+Hop. One entry in a Route's path.
+
+Announcement. A Track Namespace or Full Track Name that a Node can serve on behalf of its attached publishers.
+
+Source Node. The Node that made an Announcement.
+
+Source Cost. The cost the Source Node attaches to an Announcement.
+
+Scope ID. A sixty-four bit integer that names an M O Q T Scope across the mesh.
+
+Section 2. Introduction.
+
+A single relay serves the publishers and subscribers connected to it. A deployment with many relays needs them to find each other's publishers, choose a path between them, and avoid loops.
+
+Mosh builds that mesh from three pieces.
+
+First. Each Node publishes a Routes track to each neighbour on their shared mosh session. It carries the Node's best Route to every Node it can reach, in the style of a path-vector protocol.
+
+Second. Each Node publishes one Announcements track for the mesh. It lists the namespaces and tracks that the Node's own publishers serve. Every other Node subscribes to it through the mesh.
+
+Third. A Node that receives a request from a subscriber picks a Source Node from the Announcements it holds. It adds a mosh source parameter naming that Node and forwards the request along its Route. Each later Node forwards the request toward the named Source Node without choosing again.
+
+Subscriber interest travels only toward publishers. A Node does not flood subscriptions or send a request to a Node that did not announce the content.
+
+A Node announces only what its own publishers serve. It does not announce a track it only relays or caches, so two copies of a track do not appear as two sources.
+
+Section 2.1. Relationship to Other Work.
+
+Mosh takes its route layer from moq-lite, where routes lead to relays and announcements ride on those routes. It takes path costs, longest-prefix resolution and terminal refusals from the M O Q Cluster extension. Unlike M O Q Cluster, mosh does not carry a hop path on every namespace advertisement. A link failure changes one Route per Node behind the link, however many namespaces those Nodes serve.
+
+Section 3. Negotiation.
+
+An endpoint offers mosh by sending the NODE ID Setup Option in SETUP. The NODE ID Setup Option has a type that is to be determined, and carries the sender's Node ID, Boot ID and Link Cost.
+
+Mosh is negotiated on a session when both endpoints send NODE ID. An endpoint MUST NOT send NODE ID unless it forwards requests between sessions.
+
+An endpoint MUST close the session with PROTOCOL VIOLATION when NODE ID carries a Node ID of zero or a Link Cost of zero. An endpoint SHOULD close the session when the peer's Node ID equals its own. That usually means a Node reached itself through another address.
+
+Link Cost is the cost of sending from the declaring Node to its peer. Each direction declares its own. A receiver adds the peer's Link Cost to every Route it learns from the peer, as described in Route Selection. A receiver MAY use a locally configured value of at least one in its place.
+
+Mosh can be used with M O Q T draft 22. It relies on session-level tracks, Location Filters with a relative start, FILL PARAMETERS and RENDEZVOUS TIMEOUT from that version.
+
+Section 3.1. Scopes on a mosh Session.
+
+One mosh session between two Nodes carries the traffic of every Scope the Nodes serve. M O Q T ties a session to one Scope, so mosh qualifies names on a mosh session by Scope ID.
+
+On a mosh session, every Track Namespace outside the reserved namespaces starts with one extra Track Namespace Field: the Scope ID in decimal ASCII digits, without leading zeros. A Node adds this field when it sends a name from a Scope into a mosh session. It removes the field when it delivers the name to a session of that Scope.
+
+A Node assigns each session that is not a mosh session to one Scope ID, by local configuration. A Node rejects a request on a mosh session with DOES NOT EXIST when the name lacks a valid Scope ID field.
+
+The extra field counts toward the M O Q T limit of 32 Track Namespace Fields. A Node rejects a name from a Scope when the added field would exceed that limit.
+
+Section 4. Message Encoding.
+
+The Routes and Announcements tracks carry mosh messages in Objects. Each Object payload holds exactly one message. A mosh message carries a type, the length of its payload, and the payload.
+
+Length is the number of bytes in Payload. A receiver MUST treat an unknown Type, or a Payload that does not match its Type's layout, as a malformed track.
+
+Each group of these tracks starts with a snapshot of the publisher's current state, followed by SYNC DONE. SYNC DONE is message type hex zero, with an empty payload.
+
+The Objects after SYNC DONE in the same group are changes to that snapshot. A publisher MAY start a new group at any time, for example once the changes outgrow the snapshot. A receiver holds the publisher's complete state once it reaches SYNC DONE. When a new group's SYNC DONE arrives, the receiver replaces its copy with the new snapshot and the changes that follow it.
+
+The publisher sends each group on one subgroup, so the Objects of a group arrive in order. These tracks MUST NOT use a delivery timeout. A subscriber MUST discard a group with a gap in its Object IDs, and rejoin at the start of the current group or the next one.
+
+Section 5. Routes.
+
+Section 5.1. The Routes Track.
+
+Each Node publishes a session-level track on every mosh session, in the namespace dot session, mosh, with the track name routes. Each endpoint of a mosh session subscribes to the peer's Routes track as soon as mosh is negotiated. Nodes do not forward it to another session, because it is a session-level track, as described in the Session-Level Tracks and Namespaces section of the M O Q T draft. Its content belongs to that session alone.
+
+The publisher starts a new group for each new subscription. A subscriber sends REQUEST UPDATE with NEW GROUP REQUEST when it loses a group's continuity, and the publisher starts a new group with a fresh snapshot. The publisher SHOULD give the Routes track the highest priority on the session.
+
+Section 5.2. Route Messages.
+
+The ROUTE message, type hex one, carries a hop count, a list of hops, a route cost and flags. Each hop carries a Node ID, a Boot ID and a Link Generation.
+
+ROUTE gives the sender's best Route to the Node named in the first Hop, called the destination. It replaces any earlier Route from the same sender to the same destination Node ID.
+
+The path runs from the destination to the sender. Each Hop names a Node and the Link Generation of the session on which that Node learned the Route. The destination's own Hop has Link Generation zero. Hop Count is between one and 32. Route Cost is the sum of the Link Costs from the sender to the destination.
+
+Flag hex one is Draining, as described in the Draining section. Other flag bits MUST be zero.
+
+The ROUTE DONE message, type hex two, carries a Node ID. ROUTE DONE withdraws the sender's Route to the named Node.
+
+The TOPOLOGY CHANGE message, type hex three, carries an entry count and a list of entries. Each entry carries a status, a Node ID, a Boot ID, and an optional Link Generation.
+
+Status zero is Link Down and carries Link Generation. It reports that the named Node closed the session with that Link Generation. Status one is Draining and omits Link Generation.
+
+A receiver MUST close the session with PROTOCOL VIOLATION on a Hop Count of zero or more than 32, on a ROUTE whose last Hop is not the sender, or on an unknown Status.
+
+Section 5.3. Route Selection.
+
+A Node holds every Route its neighbours sent. For each neighbour's Route, it computes a candidate. The path is the neighbour's path, followed by a Hop for this Node with the Link Generation of the session it arrived on. The cost is the Route Cost plus the neighbour's Link Cost, saturating at two to the sixty-second minus one.
+
+A Node MUST ignore a Route whose path contains its own Node ID, and treats it as a withdrawal of that neighbour's earlier Route to the destination. A Node MUST ignore a Route with 32 Hops, because it cannot add its own.
+
+For each destination, a Node selects the best candidate by these rules, in order. First, a Route without the Draining flag. Second, the lowest cost. Third, the fewest Hops. Fourth, the lowest neighbour Node ID.
+
+A Node selects a new best Route as soon as the candidates change. It does not hold a Route back to wait for better ones.
+
+Each Node also holds a Route to itself. Its path is one Hop with the Node's own Node ID, Boot ID and Link Generation zero, and its cost is zero.
+
+Section 5.4. Exporting Routes.
+
+A Node sends each neighbour its best Route to every destination, on the Routes track of their session. It does not send a Route whose path contains the receiving neighbour's Node ID. When the best Route to a destination changes, the Node sends the new Route. It sends ROUTE DONE when it loses its last Route to a destination, or when its best Route starts to pass through the receiving neighbour.
+
+Section 5.5. Closed Sessions.
+
+When a mosh session closes, each endpoint drops every Route it learned on that session.
+
+The Node also tells the rest of the mesh which link failed. It sends a TOPOLOGY CHANGE with a Link Down entry, naming itself, its Boot ID and the session's Link Generation, to each neighbour. Each receiver drops every Route that contains the named Hop, whichever neighbour sent the Route. It then sends the entry to each of its other neighbours, once.
+
+A Node remembers, for each pair of Node and far Node, the highest Link Generation that closed. It ignores later Routes whose path contains a Hop for that Node and Boot ID, preceded by that far Node, at or below the remembered Link Generation. This keeps a delayed Route through the closed session from returning after the two Nodes reconnect. The memory for a Node ends when that Node's Boot ID changes.
+
+The Link Down entry lets a Node drop alternate Routes through the failed link before the neighbours that sent them have withdrawn them. Without it, the Node could switch through several of those Routes in turn.
+
+Section 5.6. Draining.
+
+A Node that sends GO AWAY on a mosh session, or receives one, marks the draining Node. It sends a TOPOLOGY CHANGE with a Draining entry for that Node to each neighbour, once. Each receiver sets the Draining flag on every Route through the named Node, and forwards the entry to its other neighbours, once. A draining Route ranks below every other Route, but stays usable. The Draining state ends when the Node's Boot ID changes or every Route through the Node is gone.
+
+Section 6. Announcements.
+
+Section 6.1. The Announcements Track.
+
+Each Node publishes one track whose namespace is dot mosh, followed by its Node ID and Boot ID, with the track name announcements. Node ID and Boot ID appear as decimal ASCII digits without leading zeros. The track lists the Node's Announcements, with each Announcement's Scope ID.
+
+A Node announces each Track Namespace that an attached publisher published with PUBLISH NAMESPACE, and each track that an attached publisher sent with PUBLISH.
+
+A Node does not announce what it learned from other Nodes, what it caches, or what it resolved for a subscriber. An Announcement states that the Node can serve requests under it. It does not state that a particular track exists.
+
+Every Node subscribes to the Announcements track of each Node it holds a Route to. It subscribes with a LOCATION FILTER of Relative Start with Start Group one, and with FILL PARAMETERS. The subscription therefore starts at the beginning of the current group and receives its snapshot through the fill. Any Node that holds the current group can serve it from its cache.
+
+Requests for the Announcements track are routed by the Node ID in its namespace, along the Route to that Node, as described in Forwarding. They are not resolved through Announcements. A Node unsubscribes when it no longer holds a Route to the Node, or when the Route names a different Boot ID.
+
+The publisher SHOULD support dynamic groups, so that a subscriber that lost continuity can ask for a new snapshot with NEW GROUP REQUEST.
+
+Section 6.2. Announcement Messages.
+
+The ANNOUNCE message, type hex one zero, carries a Scope ID, a kind, a Track Namespace, a Track Name when the kind is a track, and a Source Cost. The ANNOUNCE DONE message, type hex one one, carries the same fields without the Source Cost.
+
+Kind zero announces a Track Namespace and omits the Track Name. Kind one announces a single track. Track Namespace uses the Track Namespace structure of the M O Q T draft and does not carry the Scope ID field described in Scopes on a mosh Session.
+
+ANNOUNCE adds an Announcement, or replaces the Source Cost of an existing one with the same Scope ID, Kind and name. ANNOUNCE DONE removes one.
+
+Source Cost is the cost of serving from this source. A live publisher's Node announces zero. A Node MAY announce a higher cost for content it produces on demand, such as a standby transcoder, and lower it once the content is live. A Node does not lower a Source Cost because it caches or relays the content.
+
+Section 6.3. Losing a Source Node.
+
+When a Node loses every Route to a Source Node, it holds that Node's Announcements for a short time before removing them. During the hold, the Node ranks those Announcements below every reachable one and keeps existing subscriptions. New requests that resolve only to them wait or fail. A hold of 800 milliseconds is RECOMMENDED: about the time a reroute takes across 32 Hops. If a Route to the Source Node returns with the same Boot ID before the hold ends, the Node keeps the Announcements.
+
+When a Source Node's Boot ID changes, the Node drops the Announcements of the earlier Boot ID once it holds the new snapshot.
+
+Section 7. Request Routing.
+
+Section 7.1. The mosh source Parameter.
+
+The mosh source parameter has a type that is to be determined, and carries a Node ID and a Boot ID.
+
+Mosh source names the Source Node that a request is for. It MAY appear in SUBSCRIBE, FETCH, TRACK STATUS and SUBSCRIBE TRACKS sent on a mosh session. It MUST NOT appear on a session that did not negotiate mosh.
+
+Section 7.2. Resolution.
+
+A Node resolves a request that arrives without mosh source. That includes every request from a session that is not a mosh session. It considers the Announcements and attached publishers in the request's Scope, by these rules.
+
+First, only the longest matching name counts. A track Announcement matches its Full Track Name exactly. A namespace Announcement or publisher matches every name beneath it.
+
+Second, sources that the Node cannot reach rank last.
+
+Third, draining sources rank next to last.
+
+Fourth, among the rest, the lowest total cost wins. The total cost is the cost of the Route to the Source Node plus the Source Cost. An attached publisher's total cost is its Source Cost.
+
+Fifth, an attached publisher wins a tie with a remote Source Node.
+
+Sixth, remaining ties go to the lowest rendezvous hash: sixty-four bit F N V one A over the Full Track Name, without the Scope ID field, followed by the Source Node ID as eight bytes in network byte order. Every Node then picks the same source for a given track, and the tracks of a pool of equal sources spread across the pool.
+
+A refusal is final. A Node does not retry a refused request at a shorter prefix or at another source. To shed load, a source withdraws its Announcement or raises its Source Cost.
+
+Section 7.3. Forwarding.
+
+After resolving a request to a remote Source Node, the Node adds mosh source and sends the request to the next Node on its Route to the Source Node.
+
+A Node does not resolve a request that carries mosh source again. Instead, it follows these rules.
+
+If mosh source names this Node and its current Boot ID, the Node serves the request from its attached publishers.
+
+If mosh source names another Node, the Node forwards the request, unchanged, along its Route to that Node.
+
+If mosh source names this Node with another Boot ID, or names a Node this Node cannot reach, the request fails with DOES NOT EXIST.
+
+A Node MUST NOT forward a request back on the session it arrived on.
+
+When a Node already receives a track from upstream, it serves new requests for that track from the same subscription, even when mosh source names a different Source Node. Within a Scope, tracks with the same Full Track Name carry the same Objects, as described in the Multiple Publishers section of the M O Q T draft.
+
+Requests for an Announcements track carry the Node ID and Boot ID in the track's namespace, and Nodes forward them the same way without mosh source.
+
+Section 7.4. Subscribers Before Publishers.
+
+A subscriber can arrive before any source announces its track. The first Node holds such a SUBSCRIBE for the RENDEZVOUS TIMEOUT the subscriber asked for, capped by local policy. Announcements reach every Node, so the first Node learns when a source appears, and then resolves and forwards the request. A Node does not send such a request toward other Nodes before a matching Announcement arrives.
+
+Section 7.5. Namespace Subscriptions.
+
+A Node answers SUBSCRIBE NAMESPACE from its attached publishers and from the Announcements it holds in the subscriber's Scope. Nodes do not send SUBSCRIBE NAMESPACE or PUBLISH NAMESPACE to each other on mosh sessions. The Announcements tracks carry that information instead.
+
+Section 7.6. Tracks Sent with PUBLISH.
+
+A publisher's PUBLISH reaches remote subscribers in two ways.
+
+Its Node announces the track, as described in Announcements. A remote subscriber's SUBSCRIBE then reaches the Source Node like any other request.
+
+A remote subscriber can also ask for PUBLISH with SUBSCRIBE TRACKS. The subscriber's Node sends SUBSCRIBE TRACKS for the requested prefix, with mosh source, toward each Source Node with an Announcement that overlaps the prefix. Each Node merges such requests from several neighbours into one request toward the Source Node. The Source Node sends PUBLISH for its matching tracks, and each Node on the path forwards the PUBLISH back toward the subscribers that asked. Only prefixes that local subscribers asked for travel through the mesh. Nodes SHOULD send these PUBLISH messages with FORWARD set to zero and resume forwarding with REQUEST UPDATE once a downstream subscriber reads the track.
+
+A Node MUST NOT send PUBLISH on a mosh session except in answer to SUBSCRIBE TRACKS.
+
+Section 8. Measuring Link Cost.
+
+This section is informative.
+
+A Node MAY derive its declared Link Cost from the measured round-trip time of the session, such as its smoothed RTT in milliseconds. A cost that tracks RTT changes Routes as the network changes. To keep Routes from moving with every sample, an implementation can update the cost only when it moves past a threshold, and no more often than a minimum interval. A changed Link Cost takes effect through new ROUTE messages, because the receiver adds it to every Route from the declaring Node. Mosh does not define a message to change Link Cost after SETUP.
+
+Section 9. Filtering Announcements by Scope.
+
+This section applies to M O Q T draft 22 and later.
+
+A Node can ask for the Announcements of only the Scopes it serves. The publisher of an Announcements track adds an Object Property, mosh scope, with the Scope ID, to each ANNOUNCE and ANNOUNCE DONE Object. It adds an Object Property, mosh sync, with value one to each SYNC DONE Object. If MAX FILTER RANGES was negotiated, a subscriber can then subscribe with two sets of OBJECT PROPERTY FILTER. One set selects its Scope IDs in mosh scope, and the other selects mosh sync equal to one.
+
+The scope of an Announcement does not change, so a filtered subscriber does not miss a change from one Scope to another.
+
+Section 10. Implementation Status.
+
+This section records known implementations and is to be removed before publication.
+
+The moqx relay from OpenMOQ, a C plus plus relay on moxygen. A first implementation, covering negotiation, the Routes and Announcements tracks, and routing SUBSCRIBE, FETCH and TRACK STATUS, is in progress.
+
+Section 11. Security Considerations.
+
+Node IDs are declared, not proven. A Node SHOULD negotiate mosh only with peers it authenticated, for example with mutual TLS, and trusts with every Scope on the session. A peer can attract traffic by announcing low costs or short Routes, and can then drop it. Authorization decisions MUST NOT depend on Node IDs.
+
+Routes reveal the mesh's topology and Boot IDs reveal restart times. A Boot ID that is not a timestamp hides the restart time.
+
+A Node SHOULD bound the number of Routes, Announcements and held requests it keeps, and close sessions that exceed those bounds. A namespace Announcement can attract requests for any name beneath it, so a Node SHOULD bound the work such requests cause.
+
+Section 12. IANA Considerations.
+
+This document requests the following registrations.
+
+Section 12.1. M O Q T Setup Options.
+
+NODE ID, with a value to be determined, defined in this document.
+
+Section 12.2. M O Q T Parameters.
+
+Mosh source, with a value to be determined, defined in this document.
+
+Section 12.3. M O Q T Object Properties.
+
+Mosh scope and mosh sync, each with a value to be determined, defined in this document. Both values are even, so each carries a single integer.
+
+Section 12.4. Reserved Track Namespaces.
+
+This document reserves the Track Namespace whose first field is dot mosh.
+
+Section 12.5. Session-Level Tracks.
+
+This document registers the session-level namespace dot session, mosh, and its track routes.
+
+Appendix. Open Issues.
+
+Provisional values: implementations use NODE ID equal to hex three zero D five one, mosh source equal to hex three zero D five three, mosh scope equal to hex three zero D five four, and mosh sync equal to hex three zero D five six, until IANA assigns them.
+
+Names under discussion: Route Cost, Source Cost and mosh source.
+
+Link Cost has a minimum of one, so every Hop adds cost and a longer Route ranks strictly worse. A free link would need path length to break ties among equal-cost Routes.
+
+A preference that ranks ahead of cost, like moq-lite's Priority, is not defined yet.
+
+Links between operators: Routes reveal topology, so such links might carry Announcements without Routes, with a list of the Nodes an Announcement crossed to prevent loops. Upstream-only links, which do not carry traffic between two upstreams, also belong here.
+
+A request names one Source Node. A Node that merges several sources of a track could instead name several.
+
+When the next Hop toward a Source Node changes, a Node could subscribe on the new path before ending the old subscription, and merge the two.
+
+Whether PUBLISH across the mesh starts paused.
+
+Acknowledgments.
+
+The route layer follows moq-lite and the M O Q Cluster extension by Luke Curley. Scope IDs and the topology change notification come from moq-fabric.

@@ -23,11 +23,12 @@
 namespace {
 using namespace openmoq::moqx::config;
 
-static_assert(rfl::num_fields<Config> == 12, "Config changed — update serializeConfig()");
+static_assert(rfl::num_fields<Config> == 13, "Config changed — update serializeConfig()");
 static_assert(
     rfl::num_fields<ClusterConfig> == 1,
     "ClusterConfig changed — update serializeConfig()"
 );
+static_assert(rfl::num_fields<MoshConfig> == 2, "MoshConfig changed — update serializeConfig()");
 static_assert(
     rfl::num_fields<FabricConfig> == 10,
     "FabricConfig changed — update serializeConfig()"

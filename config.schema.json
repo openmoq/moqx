@@ -1190,6 +1190,17 @@
                         }
                     ]
                 },
+                "mosh": {
+                    "description": "MOSH relay mesh settings (draft-frindell-moq-mosh). Setting this block peers every service over MOSH links to mosh.peers instead of MoQ Cluster. Cannot be combined with cluster, fabric or service upstreams.",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedMoshConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "drain": {
                     "description": "How the relay moves its clients elsewhere before it stops",
                     "anyOf": [
@@ -1735,6 +1746,87 @@
             },
             "required": [
                 "dir"
+            ]
+        },
+        "openmoq__moqx__config__ParsedMoshConfig": {
+            "type": "object",
+            "properties": {
+                "node_id": {
+                    "description": "This relay's MOSH Node ID (optional; random if absent, never 0)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "peers": {
+                    "description": "Peer relays dialed when the process starts. Each link carries every service's scope.",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/openmoq__moqx__config__ParsedMoshPeerConfig"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
+        },
+        "openmoq__moqx__config__ParsedMoshPeerConfig": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Peer relay URL (moqt://host:port/path)"
+                },
+                "tls": {
+                    "$ref": "#/$defs/openmoq__moqx__config__ParsedUpstreamTlsConfig",
+                    "description": "TLS configuration for the link"
+                },
+                "connect_timeout_ms": {
+                    "description": "QUIC connect timeout in milliseconds (default: 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "idle_timeout_ms": {
+                    "description": "MoQ session idle timeout in milliseconds (default: 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "cost": {
+                    "description": "The link's cost, at least 1 (default: 1)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "url",
+                "tls"
             ]
         },
         "openmoq__moqx__config__ParsedMvfstConfig": {
@@ -2460,7 +2552,7 @@
                     ]
                 },
                 "scope_id": {
-                    "description": "The service's moq-fabric scope; no two services may use the same one. A service without one does not peer over fabric",
+                    "description": "The service's moq-fabric or MOSH scope; no two services may use the same one. A service without one does not peer over fabric, and uses scope 0 over MOSH",
                     "anyOf": [
                         {
                             "type": "integer"

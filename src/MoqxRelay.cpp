@@ -119,14 +119,6 @@ folly::coro::Task<void> doNewGroupRequestUpdate(
   }
 }
 
-// Strips the first prefixLen labels off a namespace, yielding the suffix that a
-// downstream subscriber (which subscribed with that prefix) should see.
-moxygen::TrackNamespace makeNamespaceSuffix(const moxygen::TrackNamespace& src, size_t prefixLen) {
-  return moxygen::TrackNamespace(
-      std::vector<std::string>(src.trackNamespace.begin() + prefixLen, src.trackNamespace.end())
-  );
-}
-
 // True when participant announced the route, or the route's path runs through participant's
 // exclusion hop. The relay does not advertise such a route to participant.
 bool touches(
@@ -202,6 +194,12 @@ moxygen::SubscribeRequest makeUpstreamSubReq(
 using namespace moxygen;
 
 namespace openmoq::moqx {
+
+TrackNamespace makeNamespaceSuffix(const TrackNamespace& src, size_t prefixLen) {
+  return TrackNamespace(
+      std::vector<std::string>(src.trackNamespace.begin() + prefixLen, src.trackNamespace.end())
+  );
+}
 
 // === LocalSubscribeFilter and LocalPublishFilter ===
 
@@ -4076,6 +4074,7 @@ std::function<void(std::shared_ptr<TrackConsumer>, Fetch)> MoqxRelay::makeFillHa
 
 void MoqxRelay::serveFill(std::shared_ptr<TrackConsumer> consumer, Fetch fetch) {
   serveFillFromFetch(
+      requestParticipant().info->executor,
       maybeCrossExec(relayExec_, std::shared_ptr<Publisher>(shared_from_this())),
       std::move(consumer),
       std::move(fetch)

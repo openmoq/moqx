@@ -167,6 +167,15 @@ moqx_add_gtest(moqx_relay_unit_test
     fabric/FabricObjectTest.cpp
     fabric/FabricSessionTest.cpp
     fabric/FabricLogTest.cpp
+    mosh/AnnouncementsTest.cpp
+    mosh/MoshExtensionTest.cpp
+    mosh/MoshWireTest.cpp
+    mosh/NodeRelayTest.cpp
+    mosh/RequestRouterTest.cpp
+    mosh/RouteTableTest.cpp
+    mosh/SourcePlanTest.cpp
+    mosh/TrackReaderTest.cpp
+    mosh/TrackWriterTest.cpp
   LIBS
     moqx_core
     moqx_cache
@@ -247,7 +256,7 @@ target_include_directories(moqx_logging_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 # through MOQ_HARNESS_QUIC_STACK, which the Python harness and the shell tests
 # both read. Each draft in MOQT_VERSIONS other than 16 adds a _d<N> variant
 # that pins the clients through MOQ_HARNESS_MOQT_VERSION. PEERING lists the
-# interconnects to run the topology over: cluster (the default), fabric. Each
+# interconnects to run the topology over: cluster (the default), fabric, mosh. Each
 # one after the first adds a _<peering> suffix.
 #
 # Without PORT_SLOTS, all variants claim the same ports from test/test_ports.sh,
@@ -309,7 +318,7 @@ moqx_add_dual_stack_test(relay_chain
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_chain.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
-  PEERING cluster fabric
+  PEERING cluster fabric mosh
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -317,7 +326,7 @@ moqx_add_dual_stack_test(relay_hops_cycle
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_hops_cycle.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
-  PEERING cluster fabric
+  PEERING cluster fabric mosh
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -325,7 +334,23 @@ moqx_add_dual_stack_test(relay_pyramid
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_pyramid.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
-  PEERING cluster fabric
+  PEERING cluster fabric mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_publish_hops
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_publish_hops.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_shared_links
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_shared_links.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -355,9 +380,9 @@ moqx_add_dual_stack_test(relay_cluster_diamond
 moqx_add_dual_stack_test(fabric_restart
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_restart.py $<TARGET_FILE:moqx>
   PORT_SLOTS
-  TIMEOUT 60
+  TIMEOUT 90
   MOQT_VERSIONS 16 18 22
-  PEERING fabric
+  PEERING fabric mosh
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -373,7 +398,7 @@ moqx_add_dual_stack_test(fabric_fanout
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_fabric_fanout.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
-  PEERING fabric
+  PEERING fabric mosh
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -381,6 +406,7 @@ moqx_add_dual_stack_test(relay_upstreams
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_upstreams.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster mosh
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
@@ -400,6 +426,7 @@ moqx_add_dual_stack_test(listener_services
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_listener_services.py $<TARGET_FILE:moqx>
   PORT_SLOTS
   MOQT_VERSIONS 16 18 22
+  PEERING cluster mosh
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 

@@ -444,6 +444,9 @@ folly::coro::Task<void> UpstreamProvider::doConnect() {
   if (hopID_) {
     client->addExtension(std::make_shared<MoQClusterExtension>(*hopID_, relayCost_));
   }
+  for (const auto& extension : extensions_) {
+    client->addExtension(extension);
+  }
 
   quic::TransportSettings ts;
   ts.orderedReadCallbacks = true;
@@ -473,14 +476,14 @@ folly::coro::Task<void> UpstreamProvider::doConnect() {
     pub = participant;
     sub = std::move(participant);
   }
-  // Relay links use draft 18 only.
+  // Relay links use draft 18 unless the peering backend set other drafts.
   auto setup = co_await folly::coro::co_awaitTry(client->setupMoQSession(
       connectTimeout_,
       idleTimeout_,
       std::move(pub),
       std::move(sub),
       ts,
-      getMoqtProtocols("18", /*useStandard=*/true)
+      getMoqtProtocols(moqtVersions_, /*useStandard=*/true)
   ));
   if (accessLogContext && client->moqSession_) {
     accessLogContext->setup(

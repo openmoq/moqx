@@ -481,6 +481,17 @@ add_library(moqx_core STATIC
   src/stats/QuicStatsCollector.cpp
   src/stats/EventBaseStatsCollector.cpp
   src/UpstreamProvider.cpp
+  src/mosh/Announcements.cpp
+  src/mosh/MoshBackend.cpp
+  src/mosh/MoshExtension.cpp
+  src/mosh/MoshNode.cpp
+  src/mosh/MoshScope.cpp
+  src/mosh/MoshWire.cpp
+  src/mosh/RequestRouter.cpp
+  src/mosh/RouteTable.cpp
+  src/mosh/SourcePlan.cpp
+  src/mosh/TrackReader.cpp
+  src/mosh/TrackWriter.cpp
   src/peering/MoqtRelayBackend.cpp
   src/relay/MoqClusterRouteCodec.cpp
   src/relay/AuthFilters.cpp

@@ -95,6 +95,12 @@ public:
 
   // Takes effect on the next connect; 0 is unlimited.
   void setSubscriptionBufferBytes(uint64_t bytes) { subscriptionBufferBytes_ = bytes; }
+  // Added to each connection's client before its SETUP. Call before start().
+  void addExtension(std::shared_ptr<moxygen::MoQExtension> extension) {
+    extensions_.push_back(std::move(extension));
+  }
+  // The drafts that each connection offers, as getMoqtProtocols() takes them. Call before start().
+  void setMoqtVersions(std::string versions) { moqtVersions_ = std::move(versions); }
   // Takes effect on the next connect.
   void setAccessLog(std::shared_ptr<logging::AccessLog> log, std::string service) {
     accessLog_ = std::move(log);
@@ -247,6 +253,8 @@ private:
   // implements it incompatibly. Loop detection then does not cross the link.
   std::optional<uint64_t> hopID_;
   uint64_t relayCost_;
+  std::vector<std::shared_ptr<moxygen::MoQExtension>> extensions_;
+  std::string moqtVersions_{"18"};
   // The backend that chooses each session's routing. Null gives plain routing.
   const PeeringBackend* peering_;
   uint64_t subscriptionBufferBytes_{0};

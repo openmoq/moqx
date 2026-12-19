@@ -281,6 +281,7 @@ _DEFAULT_MATCH = '      - authority: {any: true}\n        path: {prefix: "/"}\n'
 
 
 # MOQ_HARNESS_PEERING=fabric makes each upstream link a fabric peer that the downstream relay dials.
+# MOQ_HARNESS_PEERING=mosh makes each upstream link a MOSH peer that the downstream relay dials.
 _PEERING = os.environ.get("MOQ_HARNESS_PEERING", "cluster")
 
 
@@ -341,6 +342,16 @@ _CONFIG_UPSTREAMS_ENTRY = Template(
           insecure: true
         idle_timeout_ms: 60000
         relay_cost: $relay_cost
+"""
+)
+
+_CONFIG_MOSH_PEER = Template(
+    """\
+    - url: "moqt://localhost:$port/moq-relay"
+      tls:
+        insecure: true
+      idle_timeout_ms: 60000
+      cost: $cost
 """
 )
 
@@ -564,9 +575,12 @@ class Harness:
                 "MOQT_CLIENT_VERSION is not declared in test/test_versions.sh"
             )
         self.quic_stack = _QUIC_STACK
-        if peering not in ("cluster", "fabric"):
-            raise HarnessError(f"MOQ_HARNESS_PEERING={peering}: want cluster or fabric")
+        if peering not in ("cluster", "fabric", "mosh"):
+            raise HarnessError(
+                f"MOQ_HARNESS_PEERING={peering}: want cluster, fabric or mosh"
+            )
         self.fabric = peering == "fabric"
+        self.mosh = peering == "mosh"
         # picoquic does not report acks, so a relay closes a session with no open
         # requests without waiting for the client to receive its GOAWAY.
         self.goaway_reaches_idle = self.quic_stack != "picoquic"
@@ -602,6 +616,11 @@ class Harness:
     @staticmethod
     def _link_name(link):
         return link[0] if isinstance(link, tuple) else link
+
+    @staticmethod
+    def _link_and_cost(link, default):
+        """A link is a relay name, or a (name, cost) tuple."""
+        return link if isinstance(link, tuple) else (link, default)
 
     @classmethod
     def _links(cls, relay):
@@ -780,7 +799,8 @@ class Harness:
             line = ""
             if listeners is not None:
                 line = f"    listeners: {json.dumps(listeners)}\n"
-            if self.fabric:
+            # Fabric and MOSH give each service on a relay its own scope.
+            if self.fabric or self.mosh:
                 scope = self._scope_ids.setdefault(name, len(self._scope_ids) + 1)
                 line += f"    scope_id: {scope}\n"
             rules = relay.service_matches.get(name)
@@ -801,13 +821,14 @@ class Harness:
 
         parts.append("services:\n")
         parts.append(service("default", relay.service_listeners))
-        if relay.upstream and not self.fabric:
+        peered = self.fabric or self.mosh
+        if relay.upstream and not peered:
             upstream = self.relay_of(f"relay {relay.name}", relay.upstream)
             parts.append(_CONFIG_UPSTREAM.substitute(port=upstream.listen))
-        elif relay.upstreams and not self.fabric:
+        elif relay.upstreams and not peered:
             parts.append("    upstreams:\n")
             for link in relay.upstreams:
-                name, cost = link if isinstance(link, tuple) else (link, 1)
+                name, cost = self._link_and_cost(link, 1)
                 upstream = self.relay_of(f"relay {relay.name}", name)
                 parts.append(
                     _CONFIG_UPSTREAMS_ENTRY.substitute(
@@ -825,7 +846,7 @@ class Harness:
             if links:
                 parts.append("  peers:\n")
             for link in relay.upstreams or links:
-                name, metric = link if isinstance(link, tuple) else (link, None)
+                name, metric = self._link_and_cost(link, None)
                 peer = self.relay_of(f"relay {relay.name}", name)
                 metric_line = f"      metric: {metric}\n" if metric else ""
                 parts.append(
@@ -833,6 +854,16 @@ class Harness:
                         port=peer.admin, metric_line=metric_line
                     )
                 )
+        if self.mosh:
+            node_id = list(self.relays).index(relay.name) + 1
+            parts.append(f"mosh:\n  node_id: {node_id}\n")
+            links = relay.upstreams or self._links(relay)
+            if links:
+                parts.append("  peers:\n")
+            for link in links:
+                name, cost = self._link_and_cost(link, 1)
+                peer = self.relay_of(f"relay {relay.name}", name)
+                parts.append(_CONFIG_MOSH_PEER.substitute(port=peer.listen, cost=cost))
         parts.append(_CONFIG_ADMIN.substitute(port=relay.admin))
         parts.append(
             _CONFIG_ACCESS_LOG.substitute(
@@ -1414,10 +1445,10 @@ class Harness:
     def received_count(self, actor):
         return len(_data_lines(_lines(actor.out_path)))
 
-    def wait_received(self, actor, want):
+    def wait_received(self, actor, want, timeout=READY_TIMEOUT):
         """Wait until `actor` has received at least `want` data lines."""
         got = 0
-        for _ in _until(READY_TIMEOUT):
+        for _ in _until(timeout):
             got = self.received_count(actor)
             if got >= want:
                 self._pass(f"[{actor.name}] received {got} (want {want})")
@@ -1469,6 +1500,22 @@ class Harness:
             self._fail(f"[{name} log] no line matches /{pattern}/")
             self._dump_relay_log(name)
 
+    def expect_no_relay_log(self, name, pattern, since=0):
+        """`since`: a relay_log_mark(); only lines logged after it count."""
+        relay = self.relay_of("expect_no_relay_log", name)
+        regex = re.compile(pattern)
+        hits = (
+            [line for line in _lines(relay.log_path)[since:] if regex.search(line)]
+            if relay.log_path
+            else []
+        )
+        if hits:
+            self._fail(
+                f"[{name} log] unexpected line matches /{pattern}/: {hits[0].strip()}"
+            )
+        else:
+            self._pass(f"[{name} log] no line matches /{pattern}/")
+
     def expect_no_errors(self, actor):
         bad = [line for line in _lines(actor.out_path) if _ACTOR_ERROR.search(line)]
         if bad:
@@ -1509,11 +1556,11 @@ class Harness:
         else:
             self._fail(f"[{name} /state] namespace_tree missing {ns}")
 
-    def wait_peer_count(self, name, want):
+    def wait_peer_count(self, name, want, timeout=READY_TIMEOUT):
         """Wait until relay `name` lists exactly `want` downstream peers."""
         self.relay_of("wait_peer_count", name)
         got = None
-        for _ in _until(READY_TIMEOUT):
+        for _ in _until(timeout):
             # A failed fetch is None, not 0: want=0 must not pass on it.
             peers = _dig(self._state(name), "services", "default", "downstream_peers")
             got = len(peers) if isinstance(peers, list) else None

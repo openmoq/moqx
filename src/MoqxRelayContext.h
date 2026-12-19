@@ -38,6 +38,10 @@
 
 namespace openmoq::moqx {
 
+namespace mosh {
+class MoshNode;
+} // namespace mosh
+
 namespace logging {
 class AccessLog;
 class AccessLogSessionContext;
@@ -119,7 +123,8 @@ public:
       bool useRelayThread = true,
       bool useLocalForwarders = false,
       std::optional<config::ClusterConfig> cluster = config::ClusterConfig{},
-      std::shared_ptr<FabricCore> fabric = nullptr
+      std::shared_ptr<FabricCore> fabric = nullptr,
+      std::optional<config::MoshConfig> mosh = std::nullopt
   );
   ~MoqxRelayContext();
 
@@ -368,6 +373,8 @@ private:
   // Process-wide moq-fabric state. Null when the method is cluster. main shuts it down before
   // the relays in services_ go, so the destructor's disarm() is for a context destroyed early.
   std::shared_ptr<FabricCore> fabric_;
+  // This process's MOSH node, when the mosh block selects MOSH. Every service peers through it.
+  std::shared_ptr<mosh::MoshNode> moshNode_;
   // Set at startup (installServiceViews, initThreadStatsCollectors), before admin starts, and only
   // read after that. Raw pointers: holding keep-alives would pin the I/O pool past
   // ioExecutor.reset().

@@ -12,6 +12,7 @@
 #include <folly/Function.h>
 #include <folly/coro/Task.h>
 #include <folly/io/async/EventBase.h>
+#include <moxygen/MoQSession.h>
 #include <moxygen/MoQTypes.h>
 
 #include <cstdint>
@@ -145,20 +146,51 @@ public:
 
   // On the relay executor. Returns true while a configured peer is still connecting or
   // reconnecting, so waitForPeers() could still find a route.
-  virtual bool peersPending() const = 0;
+  virtual bool peersPending() const { return false; }
 
   // On the relay executor, after a request misses. Completes when routed() returns true,
   // or once every peer has connected or given up. routed() reads relay state, so the
   // backend calls it on the relay executor.
-  virtual folly::coro::Task<void> waitForPeers(folly::Function<bool()> routed) = 0;
+  virtual folly::coro::Task<void> waitForPeers(folly::Function<bool()> /*routed*/) { co_return; }
 
   // On the relay executor. Returns true while the backend holds a handle that keeps a
   // session alive, such as a peering subscription. Debug builds check that this returns
   // false after stop().
-  virtual bool holdsSessionHandles() const = 0;
+  virtual bool holdsSessionHandles() const { return false; }
 
   // Returns the backend's reciprocal peer handler, or null. The result does not change.
   virtual ReciprocalMoqtPeerHandler* reciprocalMoqtPeerHandler() { return nullptr; }
+
+  // Whether the backend serves ftn as a session-level track: one that belongs to a single
+  // session, so the relay must not share or forward it. Pure, so any executor may call it.
+  virtual bool servesSessionTrack(const moxygen::FullTrackName& /*ftn*/) const { return false; }
+
+  // On the session's executor. Serves a SUBSCRIBE for a track that servesSessionTrack() accepts.
+  virtual folly::coro::Task<moxygen::Publisher::SubscribeResult> subscribeSessionTrack(
+      std::shared_ptr<moxygen::MoQSession> /*session*/,
+      Participant /*from*/,
+      moxygen::SubscribeRequest sub,
+      std::shared_ptr<moxygen::TrackConsumer> /*consumer*/
+  ) const {
+    co_return folly::makeUnexpected(moxygen::SubscribeError{
+        sub.requestID,
+        moxygen::SubscribeErrorCode::DOES_NOT_EXIST,
+        "no such session track"
+    });
+  }
+
+  // On the session's executor, after the relay accepts a SUBSCRIBE_TRACKS, or a
+  // SUBSCRIBE_NAMESPACE that asks for PUBLISH. The backend may publish matching tracks into the
+  // relay, and may report a track that it cannot publish through handle on that executor. handle
+  // is null for SUBSCRIBE_NAMESPACE. Returns what the session runs once when the request ends.
+  virtual folly::Function<void()> watchTracks(
+      Participant /*from*/,
+      moxygen::TrackNamespace /*prefix*/,
+      bool /*forward*/,
+      std::shared_ptr<moxygen::Publisher::TracksPublishHandle> /*handle*/
+  ) const {
+    return nullptr;
+  }
 
   // Reports each peer link, for /state and metrics. Any executor may await it. The task
   // reads each piece of state on that state's executor, and calls visitor on the awaiting
@@ -167,7 +199,14 @@ public:
 
   // Runs an admin op from the admin API. Any executor may await it. Ops that the backend
   // does not support fail with Error::Unsupported.
-  virtual folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op) = 0;
+  virtual folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op) {
+    co_return PeerAdminResult{
+        .error = PeerAdminResult::Error::Unsupported,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "the peering backend does not support peer admin"
+    };
+  }
 };
 
 } // namespace openmoq::moqx
