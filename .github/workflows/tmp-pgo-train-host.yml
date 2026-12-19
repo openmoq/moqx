@@ -1,0 +1,308 @@
+name: tmp pgo train host
+# Temporary, never merged. Trains one instrumented moqx on four arms (two hosted
+# runners, the Zen 5c runner at the usual and at 4x subscribers), builds an
+# optimized moqx from each profile as version-release does, and compares relay
+# CPU on the perf VMs. Publishes nothing.
+
+on:
+  push:
+    branches: [tmp/pgo-train-host]
+    paths: ['.github/workflows/tmp-pgo-train-host.yml']
+
+permissions:
+  contents: read
+
+env:
+  CXX_FLAGS: "-march=x86-64-v2 -fno-omit-frame-pointer -fasynchronous-unwind-tables"
+  MOQX_MOXYGEN_PORTABLE: 'ON'
+  MOQX_MOXYGEN_CXX_FLAGS: "-march=x86-64-v2 -fno-omit-frame-pointer -fasynchronous-unwind-tables"
+  # One version string for every arm, so the binaries differ only by profile.
+  VERSION: pgo-train-host
+
+jobs:
+  instrument:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install system dependencies
+        run: |
+          scripts/install-system-deps.sh
+          sudo apt-get install -y --no-install-recommends ca-certificates libdwarf-dev libxxhash-dev libjemalloc2
+      - name: Build OpenSSL
+        run: |
+          scripts/build-openssl.sh "$RUNNER_TEMP/openssl"
+          echo "OPENSSL_ROOT_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
+      - name: Configure and build the instrumented pass
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ARGS=(
+            -DMOQX_VERSION_STRING="$VERSION"
+            -DCMAKE_C_FLAGS="$CXX_FLAGS"
+            -DCMAKE_CXX_FLAGS="$CXX_FLAGS"
+            '-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib'
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+            -DCMAKE_DISABLE_FIND_PACKAGE_LibUnwind=TRUE
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/_install"
+          )
+          scripts/configure.sh release-pgo --moxygen from-source "${ARGS[@]}"
+          cmake --build build/release-pgo -j "$(getconf _NPROCESSORS_ONLN)"
+      - name: Bundle the instrumented binaries
+        run: |
+          # shellcheck disable=SC1091
+          source build/release-pgo/moqx-tools.env
+          PGO_DIR=$(sed -n 's/^MOQX_PGO_DIR:[A-Z]*=//p' build/release-pgo/CMakeCache.txt)
+          B="$RUNNER_TEMP/bundle"
+          mkdir -p "$B/bin" "$B/lib" meta
+          cp build/release-pgo/moqx "$MOQBIN/moqtest_server" "$MOQBIN/moqperf_test_client" "$B/bin/"
+          ldd "$B"/bin/* | awk -v ws="$GITHUB_WORKSPACE" 'index($3, ws) == 1 {print $3}' | sort -u | xargs -r cp -t "$B/lib/"
+          ldd "$B"/bin/* | grep -E "not found|$GITHUB_WORKSPACE" || true
+          echo "$PGO_DIR" > meta/pgo-dir.txt
+          { gcc --version | head -n 1; echo "workspace $GITHUB_WORKSPACE"; echo "pgo dir $PGO_DIR"; } | tee meta/build.txt
+          tar -C "$B" -czf instrumented.tgz .
+          ls -l instrumented.tgz
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pgo-instrumented
+          path: instrumented.tgz
+          retention-days: 7
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pgo-meta
+          path: meta/
+          retention-days: 7
+
+  train:
+    needs: instrument
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: hosted-a
+            runner: '["ubuntu-22.04"]'
+            subscribers: 200
+          - arm: hosted-b
+            runner: '["ubuntu-22.04"]'
+            subscribers: 200
+          - arm: zen5
+            runner: '["self-hosted", "moqx-001"]'
+            subscribers: 200
+          - arm: zen5-x4
+            runner: '["self-hosted", "moqx-001"]'
+            subscribers: 800
+    name: train (${{ matrix.arm }})
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install runtime dependencies
+        run: |
+          scripts/install-system-deps.sh
+          sudo apt-get install -y --no-install-recommends libjemalloc2
+      - uses: actions/download-artifact@v7
+        with:
+          name: pgo-instrumented
+          path: _inst
+      - uses: actions/download-artifact@v7
+        with:
+          name: pgo-meta
+          path: _meta
+      - name: Train
+        run: |
+          I="$RUNNER_TEMP/inst"
+          rm -rf "$I" "$RUNNER_TEMP/gcov" "$RUNNER_TEMP/pgo-train"
+          mkdir -p "$I"
+          tar xzf _inst/instrumented.tgz -C "$I"
+          PGO_DIR=$(cat _meta/pgo-dir.txt)
+          # The relay writes its counters under GCOV_PREFIX + the build's profile dir.
+          export GCOV_PREFIX="$RUNNER_TEMP/gcov" GCOV_DUMP=gcov-dump-11 LD_LIBRARY_PATH="$I/lib"
+          bash scripts/pgo/train.sh --relay "$I/bin/moqx" --moqbin "$I/bin" --profile-dir "$GCOV_PREFIX$PGO_DIR" --work-dir "$RUNNER_TEMP/pgo-train" --subscribers "${{ matrix.subscribers }}"
+          tar -C "$GCOV_PREFIX$PGO_DIR" -czf "profile-${{ matrix.arm }}.tgz" .
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pgo-profile-${{ matrix.arm }}
+          path: profile-${{ matrix.arm }}.tgz
+          retention-days: 7
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: pgo-train-logs-${{ matrix.arm }}
+          path: ${{ runner.temp }}/pgo-train/*/*.log
+          retention-days: 14
+
+  optimize:
+    needs: [instrument, train]
+    if: ${{ !cancelled() && needs.instrument.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [hosted-a, hosted-b, zen5, zen5-x4]
+    name: optimize (${{ matrix.arm }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: pgo-profile-${{ matrix.arm }}
+          path: _prof
+      - uses: actions/download-artifact@v7
+        with:
+          name: pgo-meta
+          path: _meta
+      - name: Install system dependencies
+        run: |
+          scripts/install-system-deps.sh
+          sudo apt-get install -y --no-install-recommends ca-certificates libdwarf-dev libxxhash-dev libjemalloc2
+      - name: Build OpenSSL
+        run: |
+          scripts/build-openssl.sh "$RUNNER_TEMP/openssl"
+          echo "OPENSSL_ROOT_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
+      # Same pass as the instrument job, so the object paths the profile names exist here.
+      - name: Configure and build the instrumented pass
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ARGS=(
+            -DMOQX_VERSION_STRING="$VERSION"
+            -DCMAKE_C_FLAGS="$CXX_FLAGS"
+            -DCMAKE_CXX_FLAGS="$CXX_FLAGS"
+            '-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib'
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+            -DCMAKE_DISABLE_FIND_PACKAGE_LibUnwind=TRUE
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/_install"
+          )
+          printf '%s\n' "${ARGS[@]}" > "$RUNNER_TEMP/optimize-args"
+          scripts/configure.sh release-pgo --moxygen from-source "${ARGS[@]}"
+          cmake --build build/release-pgo -j "$(getconf _NPROCESSORS_ONLN)"
+      - name: Apply the profile, rebuild with it and LTO
+        run: |
+          PGO_DIR=$(sed -n 's/^MOQX_PGO_DIR:[A-Z]*=//p' build/release-pgo/CMakeCache.txt)
+          [ "$PGO_DIR" = "$(cat _meta/pgo-dir.txt)" ] || { echo "profile dir differs from the instrument job's"; exit 1; }
+          mkdir -p "$PGO_DIR"
+          find "$PGO_DIR" -name '*.gcda' -delete
+          tar xzf "_prof/profile-${{ matrix.arm }}.tgz" -C "$PGO_DIR"
+          echo "profile: $(find "$PGO_DIR" -name '*.gcda' | wc -l) .gcda files"
+          for obj in MoqxRelay.cpp MoQSession.cpp QuicTransportFunctions.cpp sender.c EventBase.cpp; do
+            f=$(find "$PGO_DIR" -name "*#$obj.gcda" -print -quit)
+            o="$(basename "$f" .gcda | tr '#' /).o"
+            if [ -n "$f" ] && [ -f "$o" ]; then echo "$obj: $o"; else echo "::warning::$obj: no matching object (${o})"; fi
+          done
+          mapfile -t ARGS < "$RUNNER_TEMP/optimize-args"
+          scripts/configure.sh release-pgo --moxygen from-source -DMOQX_PGO=use "${ARGS[@]}"
+          cmake --build build/release-pgo -j "$(getconf _NPROCESSORS_ONLN)"
+          cmake --install build/release-pgo
+          echo "lto_priv symbols: $(nm -C _install/bin/moqx 2>/dev/null | grep -c lto_priv || true)"
+          tar -C _install -czf "moqx-pgo-${{ matrix.arm }}.tar.gz" .
+      - uses: actions/upload-artifact@v6
+        with:
+          name: moqx-pgo-${{ matrix.arm }}
+          path: moqx-pgo-${{ matrix.arm }}.tar.gz
+          retention-days: 7
+
+  compare:
+    needs: optimize
+    if: ${{ !cancelled() }}
+    # Outside the perf-test concurrency group: a pending run there replaces the
+    # pending one, which could drop a nightly. The single relay runner serializes.
+    runs-on: [self-hosted, relay]
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: moqx-pgo-*
+          path: _ab
+      - name: Unpack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _ab/tools
+          gh release download v0.4.0-rc3 -R openmoq/moxygen --pattern moxygen-linux-amd64.tar.gz --dir _ab/tools
+          tar xzf _ab/tools/moxygen-linux-amd64.tar.gz -C _ab/tools
+          ARMS=()
+          for a in hosted-a hosted-b zen5 zen5-x4; do
+            t="_ab/moqx-pgo-$a/moqx-pgo-$a.tar.gz"
+            if [ ! -f "$t" ]; then echo "::warning::no build for $a"; continue; fi
+            mkdir -p "_ab/$a"
+            tar xzf "$t" -C "_ab/$a"
+            echo "$a: $(sha256sum "_ab/$a/bin/moqx" | cut -c1-16) $("_ab/$a/bin/moqx" --version 2>&1 | head -n 1)"
+            ARMS+=("$a")
+          done
+          (( ${#ARMS[@]} >= 2 )) || { echo "fewer than two arms built"; exit 1; }
+          echo "ARMS=${ARMS[*]}" >> "$GITHUB_ENV"
+          ls -l _ab/tools/bin/moqtest_server _ab/tools/bin/moqperf_test_client
+      - name: Configure SSH for perf VMs
+        env:
+          PERF_SSH_KEY: ${{ secrets.PERF_SSH_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$PERF_SSH_KEY" > ~/.ssh/perf-key
+          chmod 600 ~/.ssh/perf-key
+          echo "PERF_SSH_KEY_FILE=$HOME/.ssh/perf-key" >> "$GITHUB_ENV"
+      # Nightly arguments. The arm order rotates each round.
+      - name: Compare on the perf VMs
+        env:
+          PERF_RELAY_HOST:  ${{ secrets.PERF_RELAY_HOST }}
+          PERF_CLIENT_HOST: ${{ secrets.PERF_CLIENT_HOST }}
+        run: |
+          read -r -a arms <<< "$ARMS"
+          n=${#arms[@]}
+          for r in 1 2 3; do
+            order=()
+            for i in $(seq 0 $((n - 1))); do order+=("${arms[$(( (i + (r - 1) * (n / 2 + 1)) % n ))]}"); done
+            for stack in mvfst picoquic; do
+              for profile in 1mbps 16mbps; do
+                read -r rate subs first other < <(jq -r --arg id "$profile" '.profiles[] | select(.id == $id)
+                  | [.mbps_per_subscriber, .subscribers_at_300pct_cpu, .first_object_size, .other_object_size] | @tsv' scripts/perf/profiles.json)
+                for a in "${order[@]}"; do
+                  echo "::group::round $r $stack $profile $a"
+                  OUT="_ab/run_${stack}_${profile}_${a}_${r}"
+                  bash scripts/perf/perf-test-ci.sh \
+                    --binary "$PWD/_ab/$a/bin/moqx" --moqbin "$PWD/_ab/tools/bin" \
+                    --duration 120 --subscriber-max "$subs" --delivery-timeout 5000 --ramp 150 \
+                    --io-threads 4 --client-threads 8 --cooldown 10 \
+                    --client-args "--first_object_size=$first --other_object_size=$other --objects_per_group 60" \
+                    --quic-stack "$stack" --profile "$profile" --target-cpu-pct 300 \
+                    --profile-rate-mbps "$rate" --first-object-size "$first" --other-object-size "$other" \
+                    --output "$OUT.json" \
+                    || echo "::warning::round $r $stack $profile $a failed"
+                  echo "::endgroup::"
+                done
+              done
+            done
+          done
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob, json, os, statistics
+          rows = []
+          for f in sorted(glob.glob("_ab/run_*.json")):
+              _, stack, profile, arm, rnd = os.path.basename(f)[:-5].split("_")
+              res = json.load(open(f)).get("results", {})
+              rows.append((stack, profile, arm, int(rnd), res))
+          keys = ["relay_cpu_pct", "throughput_mbps", "throughput_per_core_mbps", "latency_p50_ms", "latency_p99_ms", "relay_rss_mb", "total_resets", "delivery_success_pct"]
+          print("| stack | profile | arm | runs | median relay CPU % | each run | Mbps per core | p99 ms | RSS MB | resets | delivery % |")
+          print("|---|---|---|---|---|---|---|---|---|---|---|")
+          groups = {}
+          for stack, profile, arm, rnd, res in rows:
+              groups.setdefault((stack, profile, arm), []).append((rnd, res))
+          for (stack, profile, arm), runs in sorted(groups.items()):
+              runs.sort()
+              def med(k):
+                  v = [r[k] for _, r in runs if isinstance(r.get(k), (int, float))]
+                  return round(statistics.median(v), 1) if v else "n/a"
+              each = " / ".join(str(r.get("relay_cpu_pct", "n/a")) for _, r in runs)
+              print(f"| {stack} | {profile} | {arm} | {len(runs)} | {med('relay_cpu_pct')} | {each} | {med('throughput_per_core_mbps')} | {med('latency_p99_ms')} | {med('relay_rss_mb')} | {med('total_resets')} | {med('delivery_success_pct')} |")
+          EOF
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: pgo-train-host-results
+          path: |
+            _ab/run_*.json
+            _ab/run_*.log
+            _ab/run_*.txt
+          retention-days: 30
