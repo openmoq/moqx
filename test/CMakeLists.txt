@@ -379,6 +379,24 @@ moqx_add_dual_stack_test(mosh_two_sources_end
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+moqx_add_dual_stack_test(mosh_redundancy
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_redundancy.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 180
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_source_limit
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_source_limit.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 180
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 moqx_add_dual_stack_test(relay_multi_publisher
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_multi_publisher.py $<TARGET_FILE:moqx>
   PORT_SLOTS

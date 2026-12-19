@@ -1413,25 +1413,51 @@ class Harness:
 
     def expect_each_second_once(self, actor):
         """moqdateserver's seconds reached the subscriber in order, each exactly once."""
-        seconds = [
+        self.expect_each_tick_once(actor, per_minute=60)
+
+    def expect_each_tick_once(self, actor, per_minute, ordered=True):
+        """moqdateserver's ticks reached the subscriber, each exactly once.
+
+        Each object's payload is its tick in the minute, so ticks wrap at per_minute. With
+        ordered=False, ticks may arrive out of order, as objects on separate streams can.
+        """
+        ticks = [
             int(line) for line in _data_lines(_lines(actor.out_path)) if line.isdigit()
         ]
-        breaks = [
-            (prev, cur)
-            for prev, cur in zip(seconds, seconds[1:])
-            if (cur - prev) % 60 != 1
-        ]
-        if len(seconds) < 2:
-            self._fail(f"[{actor.name}] received {len(seconds)} seconds, want a run")
-        elif breaks:
-            prev, cur = breaks[0]
-            self._fail(f"[{actor.name}] second {cur} followed {prev}")
+        if len(ticks) < 2:
+            self._fail(f"[{actor.name}] received {len(ticks)} ticks, want a run")
+            return
+        # Unwrap the minute: each tick is taken as the one nearest the tick before it.
+        absolute = [ticks[0]]
+        for tick in ticks[1:]:
+            base = absolute[-1] - absolute[-1] % per_minute
+            absolute.append(
+                min(
+                    (base + tick + d for d in (-per_minute, 0, per_minute)),
+                    key=lambda a: abs(a - absolute[-1]),
+                )
+            )
+        if ordered:
+            breaks = [
+                (prev, cur)
+                for prev, cur in zip(absolute, absolute[1:])
+                if cur - prev != 1
+            ]
+        else:
+            seen = sorted(absolute)
+            breaks = [
+                (prev, cur) for prev, cur in zip(seen, seen[1:]) if cur - prev != 1
+            ]
+        if breaks:
+            prev, cur = (t % per_minute for t in breaks[0])
+            self._fail(
+                f"[{actor.name}] tick {cur} followed {prev} ({len(breaks)} breaks)"
+            )
             print("\n".join(_tail(actor.out_path, 40)), file=sys.stderr)
             self._dump_relay_log(actor.relay)
         else:
-            self._pass(
-                f"[{actor.name}] {len(seconds)} seconds in order, each exactly once"
-            )
+            order = "in order" if ordered else "in any order"
+            self._pass(f"[{actor.name}] {len(ticks)} ticks {order}, each exactly once")
 
     def expect_nothing_received(self, actor):
         out = _lines(actor.out_path)
