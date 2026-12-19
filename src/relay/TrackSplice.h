@@ -56,8 +56,9 @@ public:
   );
 
   // Fails after the track has ended. With maxInputs sources live, it removes the source that has
-  // been idle longest, or fails if evict is false.
-  std::optional<Input> addInput(bool evict = true);
+  // been idle longest, or fails if evict is false. overflow allows one input past maxInputs, for a
+  // source that replaces another once it has joined.
+  std::optional<Input> addInput(bool evict = true, bool overflow = false);
 
   // Resets the source's open subgroup streams and fails its later calls. After the last source
   // goes, the latest publishDone goes downstream. If no source sent one, the caller ends the track.

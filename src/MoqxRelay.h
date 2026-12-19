@@ -682,7 +682,15 @@ private:
       const moxygen::FullTrackName& ftn,
       std::optional<moxygen::SessionId> except = std::nullopt
   );
-  folly::coro::Task<void> subscribeStandby(moxygen::FullTrackName ftn, Participant route);
+  // Subscribes ftn at route. A route that replaces a costlier source takes an input past the
+  // limit, and that source retires once route has joined.
+  folly::coro::Task<void> subscribeStandby(
+      moxygen::FullTrackName ftn,
+      Participant route,
+      std::optional<moxygen::SessionId> replaces = std::nullopt
+  );
+  // Retires ftn's source on session: its open subgroups end, and it is unsubscribed.
+  void retireSource(const moxygen::FullTrackName& ftn, moxygen::SessionId session);
 
   // Get or create the PropertyRanking for propertyType on node, the tracksTree_
   // node at ns. A new ranking registers the tracks already published under ns.
@@ -1009,7 +1017,12 @@ private:
   routePublisher(const moxygen::TrackNamespace& ns, const RouteExclusion& exclusion);
   // The participants that a row pulls: its namespace's routes, or for a view row only the routes
   // that feed the view. A merged row pulls each view's row in place of that view's routes.
-  std::vector<Participant> rowSources(const moxygen::FullTrackName& ftn);
+  struct RowSource {
+    Participant participant;
+    uint64_t cost;
+  };
+  // Cheapest first.
+  std::vector<RowSource> rowSources(const moxygen::FullTrackName& ftn);
   // route itself, or for a route that feeds a view, the relay's own row for that view.
   Participant viewSource(const Participant& route);
   // route, asked for the part of view that it reaches if it reads view keys.

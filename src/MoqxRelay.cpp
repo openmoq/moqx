@@ -27,6 +27,7 @@
 #include "relay/WeakRelayForwarderCallback.h"
 #include <algorithm>
 #include <folly/container/F14Set.h>
+#include <limits>
 #include <moxygen/FillFetch.h>
 #include <moxygen/MoQFilters.h>
 #include <moxygen/MoQTrackProperties.h>
@@ -2112,13 +2113,14 @@ std::optional<SubscriptionRegistry::Source> MoqxRelay::removeSpliceSource(
 namespace {
 
 folly::coro::Task<std::optional<TrackSplice::Input>>
-addSpliceInput(SubscriptionRegistry::SpliceRef splice, bool evict = true) {
+addSpliceInput(SubscriptionRegistry::SpliceRef splice, bool evict = true, bool overflow = false) {
   co_return co_await folly::coro::co_withExecutor(
       folly::getKeepAliveToken(splice.exec),
       folly::coro::co_invoke(
-          [weak = splice.splice, evict]() -> folly::coro::Task<std::optional<TrackSplice::Input>> {
+          [weak = splice.splice, evict, overflow](
+          ) -> folly::coro::Task<std::optional<TrackSplice::Input>> {
             auto locked = weak.lock();
-            co_return locked ? locked->addInput(evict) : std::nullopt;
+            co_return locked ? locked->addInput(evict, overflow) : std::nullopt;
           }
       )
   );
@@ -2406,32 +2408,99 @@ void MoqxRelay::settleWithoutFirstSource(
 
 void MoqxRelay::subscribeStandbys(const FullTrackName& ftn, std::optional<SessionId> except) {
   XDCHECK(onRelayExec());
-  for (auto& route : rowSources(ftn)) {
-    if (route.info->sessionId == except) {
+  auto candidates = rowSources(ftn);
+  // ftn's sources, costliest first. A PUBLISH costs nothing, and a pulled source whose route is
+  // gone costs the most.
+  std::vector<std::pair<uint64_t, SessionId>> current;
+  registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
+    const auto session = source.participant.info->sessionId;
+    uint64_t cost = source.isPublish ? 0 : std::numeric_limits<uint64_t>::max();
+    for (const auto& candidate : candidates) {
+      if (candidate.participant.info->sessionId == session) {
+        cost = candidate.cost;
+      }
+    }
+    current.emplace_back(cost, session);
+  });
+  std::sort(current.begin(), current.end(), [](const auto& a, const auto& b) {
+    return a.first > b.first;
+  });
+  size_t free =
+      maxPublishersPerTrack_ > current.size() ? maxPublishersPerTrack_ - current.size() : 0;
+  size_t costliest = 0;
+  // Cheapest first, so free inputs go to the cheapest routes, and each one past them replaces
+  // the costliest source that it beats.
+  for (auto& candidate : candidates) {
+    const auto& info = *candidate.participant.info;
+    if (info.sessionId == except) {
       continue;
     }
-    auto target = joinTarget(ftn, *route.info);
-    if (target && !target->sameSession) {
-      launchUpdate(
-          relayExec(),
-          folly::coro::co_invoke(
-              [relay = shared_from_this(), ftn, route = std::move(route)](
-              ) mutable -> folly::coro::Task<void> {
-                co_await relay->subscribeStandby(std::move(ftn), std::move(route));
-              }
-          )
-      );
+    auto target = joinTarget(ftn, info);
+    if (!target || target->sameSession) {
+      continue;
     }
+    std::optional<SessionId> replaces;
+    if (free > 0) {
+      --free;
+    } else if (costliest < current.size() && candidate.cost < current[costliest].first) {
+      XLOG(DBG1) << "A route at cost " << candidate.cost << " replaces a source of " << ftn
+                 << " at cost " << current[costliest].first;
+      replaces = current[costliest++].second;
+    } else {
+      continue;
+    }
+    launchUpdate(
+        relayExec(),
+        folly::coro::co_invoke(
+            [relay = shared_from_this(), ftn, route = std::move(candidate.participant), replaces](
+            ) mutable -> folly::coro::Task<void> {
+              co_await relay->subscribeStandby(std::move(ftn), std::move(route), replaces);
+            }
+        )
+    );
   }
 }
 
-folly::coro::Task<void> MoqxRelay::subscribeStandby(FullTrackName ftn, Participant route) {
+void MoqxRelay::retireSource(const FullTrackName& ftn, SessionId session) {
+  XDCHECK(onRelayExec());
+  auto view = registry_.getSpliceView(ftn);
+  if (!view) {
+    return;
+  }
+  std::optional<TrackSplice::InputId> input;
+  registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
+    if (source.participant.info->sessionId == session) {
+      input = source.input;
+    }
+  });
+  if (!input) {
+    return;
+  }
+  view->splice.exec->add([weak = view->splice.splice, id = *input] {
+    if (auto splice = weak.lock()) {
+      splice->retireInput(id);
+    }
+  });
+  if (auto removed = removeSpliceSource(ftn, view->splice.id, *input)) {
+    removed->handle.post([](const auto& h) { h->unsubscribe(); });
+  }
+}
+
+folly::coro::Task<void> MoqxRelay::subscribeStandby(
+    FullTrackName ftn,
+    Participant route,
+    std::optional<SessionId> replaces
+) {
   auto view = registry_.getSpliceView(ftn);
   if (!view) {
     co_return;
   }
-  // A standby takes only a free input.
-  auto input = co_await addSpliceInput(view->splice, /*evict=*/false);
+  // A standby takes only a free input, or one past the limit while it replaces a source.
+  auto input = co_await addSpliceInput(
+      view->splice,
+      /*evict=*/false,
+      /*overflow=*/replaces.has_value()
+  );
   if (!input) {
     co_return;
   }
@@ -2476,6 +2545,9 @@ folly::coro::Task<void> MoqxRelay::subscribeStandby(FullTrackName ftn, Participa
   syncForward(ftn);
   if (cache_ && largest) {
     cache_->updateLargest(ftn, *largest);
+  }
+  if (replaces) {
+    retireSource(ftn, *replaces);
   }
 }
 
@@ -4496,8 +4568,8 @@ Participant MoqxRelay::keyedSource(const Participant& route, const TrackView& vi
   );
 }
 
-std::vector<Participant> MoqxRelay::rowSources(const FullTrackName& ftn) {
-  std::vector<Participant> sources;
+std::vector<MoqxRelay::RowSource> MoqxRelay::rowSources(const FullTrackName& ftn) {
+  std::vector<RowSource> sources;
   auto [routeNs, view] = splitViewNamespace(ftn.trackNamespace);
   const auto* node = namespaceTree_.findRouteNode(routeNs);
   if (!node) {
@@ -4509,13 +4581,18 @@ std::vector<Participant> MoqxRelay::rowSources(const FullTrackName& ftn) {
     }
     auto source =
         view.empty() ? viewSource(route.participant) : keyedSource(route.participant, view);
-    const bool seen = std::any_of(sources.begin(), sources.end(), [&](const Participant& p) {
-      return p.info->sessionId == source.info->sessionId;
+    auto it = std::find_if(sources.begin(), sources.end(), [&](const RowSource& s) {
+      return s.participant.info->sessionId == source.info->sessionId;
     });
-    if (!seen) {
-      sources.push_back(std::move(source));
+    if (it == sources.end()) {
+      sources.push_back({std::move(source), route.cost});
+    } else {
+      it->cost = std::min(it->cost, route.cost);
     }
   }
+  std::stable_sort(sources.begin(), sources.end(), [](const RowSource& a, const RowSource& b) {
+    return a.cost < b.cost;
+  });
   return sources;
 }
 

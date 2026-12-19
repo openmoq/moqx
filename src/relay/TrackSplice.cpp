@@ -239,12 +239,12 @@ TrackSplice::TrackSplice(
   XCHECK_GE(options_.maxInputs, 1u) << "TrackSplice " << track_ << ": maxInputs must be at least 1";
 }
 
-std::optional<TrackSplice::Input> TrackSplice::addInput(bool evict) {
+std::optional<TrackSplice::Input> TrackSplice::addInput(bool evict, bool overflow) {
   if (publishDoneSent_) {
     return std::nullopt;
   }
   std::optional<InputId> evicted;
-  if (liveInputs_.size() >= options_.maxInputs) {
+  if (liveInputs_.size() >= options_.maxInputs + (overflow ? 1 : 0)) {
     if (!evict) {
       return std::nullopt;
     }
