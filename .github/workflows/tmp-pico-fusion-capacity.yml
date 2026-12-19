@@ -1,0 +1,198 @@
+name: tmp pico fusion capacity
+
+# Temporary, never merged. Finds the most 16 Mbps subscribers the picoquic
+# listener serves with 2 IO threads, for moqx with picotls's fusion engine (the
+# "on" binary of openmoq/moxygen#720's "tmp pico fusion" run) and for v0.4.0-rc3.
+# Publishes nothing. Starts when .github/pico-fusion-run names that moxygen run.
+
+on:
+  push:
+    branches: [tmp/pico-fusion-capacity]
+    paths: ['.github/pico-fusion-run']
+
+permissions:
+  contents: read
+
+jobs:
+  capacity:
+    runs-on: [self-hosted, relay]
+    timeout-minutes: 300
+    concurrency:
+      group: perf-test
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the moxygen run
+        id: run
+        run: echo "id=$(tr -cd 0-9 < .github/pico-fusion-run)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@v3
+        id: moxygen
+        with:
+          client-id: ${{ vars.OMOQ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OMOQ_APP_PRIV_KEY }}
+          owner: openmoq
+          repositories: moxygen
+          permission-actions: read
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: moqx-pico-fusion
+          path: _ab
+          repository: openmoq/moxygen
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ steps.moxygen.outputs.token }}
+
+      - name: Unpack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf _ab/rc3 _ab/tools _ab/on _cap
+          mkdir -p _ab/rc3 _ab/tools _ab/on _cap
+          gh release download v0.4.0-rc3 -R openmoq/moqx --pattern moqx-linux-amd64.tar.gz --dir _ab/rc3
+          gh release download v0.4.0-rc3 -R openmoq/moxygen --pattern moxygen-linux-amd64.tar.gz --dir _ab/tools
+          tar xzf _ab/rc3/moqx-linux-amd64.tar.gz -C _ab/rc3
+          tar xzf _ab/tools/moxygen-linux-amd64.tar.gz -C _ab/tools
+          tar xzf _ab/moqx-fusion-on.tar.gz -C _ab/on
+          for v in on rc3; do
+            echo "$v: $("_ab/$v/bin/moqx" --version 2>&1 | head -1) / $(strings -a "_ab/$v/bin/moqx" | grep -m1 -oE '^OpenSSL [0-9.]+')"
+          done
+          ls -l _ab/tools/bin/moqtest_server _ab/tools/bin/moqperf_test_client
+
+      - name: Configure SSH for perf VMs
+        env:
+          PERF_SSH_KEY: ${{ secrets.PERF_SSH_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$PERF_SSH_KEY" > ~/.ssh/perf-key
+          chmod 600 ~/.ssh/perf-key
+          echo "PERF_SSH_KEY_FILE=$HOME/.ssh/perf-key" >> "$GITHUB_ENV"
+
+      # Receiver lines only, so no addresses reach the log.
+      - name: Link check
+        env:
+          PERF_RELAY_HOST:  ${{ secrets.PERF_RELAY_HOST }}
+          PERF_CLIENT_HOST: ${{ secrets.PERF_CLIENT_HOST }}
+        run: |
+          SSH=(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -i "$PERF_SSH_KEY_FILE")
+          {
+            if ! "${SSH[@]}" "$PERF_RELAY_HOST" 'command -v iperf3' > /dev/null || ! "${SSH[@]}" "$PERF_CLIENT_HOST" 'command -v iperf3' > /dev/null; then
+              echo "iperf3 is not installed on both VMs; no link check"
+              exit 0
+            fi
+            for dir in relay-to-client client-to-relay; do
+              if [ "$dir" = relay-to-client ]; then srv=$PERF_CLIENT_HOST; cli=$PERF_RELAY_HOST; else srv=$PERF_RELAY_HOST; cli=$PERF_CLIENT_HOST; fi
+              ip=$("${SSH[@]}" "$srv" "hostname -I | awk '{print \$1}'")
+              "${SSH[@]}" "$srv" "pkill -f 'iperf3 -s -p 4445' ; nohup timeout 120 iperf3 -s -p 4445 > /dev/null 2>&1 &" || true
+              sleep 2
+              for p in 1 4; do
+                line=$("${SSH[@]}" "$cli" "timeout 40 iperf3 -c $ip -p 4445 -u -b 0 -l 1400 -t 10 -P $p 2>&1" | grep receiver | tail -1 || true)
+                echo "$dir, $p flow(s): ${line:-no result}"
+              done
+              "${SSH[@]}" "$srv" "pkill -f 'iperf3 -s -p 4445'" || true
+            done
+          } 2>&1 | tee _cap/link.txt
+
+      # Each search starts at START subscribers, steps by 16 until a step fails,
+      # then by 4 between the last pass and that failure. A step passes with full
+      # delivery, no failures and every subscriber connected in steady state.
+      - name: Capacity on the perf VMs
+        env:
+          PERF_RELAY_HOST:  ${{ secrets.PERF_RELAY_HOST }}
+          PERF_CLIENT_HOST: ${{ secrets.PERF_CLIENT_HOST }}
+        run: |
+          SSH=(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -i "$PERF_SSH_KEY_FILE")
+          if "${SSH[@]}" "$PERF_RELAY_HOST" 'command -v python3' > /dev/null && "${SSH[@]}" "$PERF_CLIENT_HOST" 'command -v python3' > /dev/null; then
+            "${SSH[@]}" "$PERF_RELAY_HOST" "timeout 18000 python3 -u - moqx,moqtest" < .github/tmp-cpu-sampler.py > _cap/cpu-relay.txt 2>&1 &
+            S1=$!
+            "${SSH[@]}" "$PERF_CLIENT_HOST" "timeout 18000 python3 -u - moqperf" < .github/tmp-cpu-sampler.py > _cap/cpu-client.txt 2>&1 &
+            S2=$!
+            trap 'kill $S1 $S2 2>/dev/null || true' EXIT
+          else
+            echo "::warning::python3 missing on a VM; no CPU samples"
+          fi
+
+          read -r rate first other < <(jq -r '.profiles[] | select(.id == "16mbps") | [.mbps_per_subscriber, .first_object_size, .other_object_size] | @tsv' scripts/perf/profiles.json)
+          START=96
+          CAP=256
+          printf 'round\tbuild\tsubscribers\tresult\tcpu\tmbps\tmbps_per_core\tp99_ms\tdelivery\tresets\tfailures\tpeak_subs\n' > _cap/steps.tsv
+          printf 'round\tbuild\tmax\n' > _cap/max.tsv
+
+          run_step() {
+            local v=$1 n=$2 r=$3 out="_cap/run-$1-$2-$3" try ok=fail
+            for try in 1 2; do
+              echo "::group::round $r $v $n subscribers (try $try)"
+              rm -f "$out.json"
+              bash scripts/perf/perf-test-ci.sh \
+                --binary "$PWD/_ab/$v/bin/moqx" --moqbin "$PWD/_ab/tools/bin" \
+                --duration 60 --subscriber-max "$n" --delivery-timeout 5000 --ramp 150 \
+                --io-threads 2 --client-threads 8 --cooldown 10 \
+                --client-args "--first_object_size=$first --other_object_size=$other --objects_per_group 60" \
+                --quic-stack picoquic --profile 16mbps --profile-rate-mbps "$rate" \
+                --first-object-size "$first" --other-object-size "$other" \
+                --output "$out.json" || echo "::warning::round $r $v $n: harness exit $?"
+              echo "engine: $(grep -m1 -oE 'uses fusion|CPU cannot run fusion' "$out.relay.log" 2>/dev/null || echo 'not logged')"
+              echo "::endgroup::"
+              [ -s "$out.json" ] && break
+            done
+            if [ ! -s "$out.json" ]; then
+              printf '%s\t%s\t%s\tno result\n' "$r" "$v" "$n" >> _cap/steps.tsv
+              return 1
+            fi
+            if jq -e --argjson n "$n" '.results | .delivery_success_pct >= 100 and .total_failures == 0 and .peak_subscribers >= $n' "$out.json" > /dev/null; then
+              ok=pass
+            fi
+            jq -r --arg k "$r	$v	$n	$ok" '.results | [$k, .relay_cpu_pct, .throughput_mbps, .throughput_per_core_mbps, .latency_p99_ms, .delivery_success_pct, .total_resets, .total_failures, .peak_subscribers] | map(tostring) | join("\t")' "$out.json" >> _cap/steps.tsv
+            echo "round $r $v $n subscribers: $ok"
+            [ "$ok" = pass ]
+          }
+
+          search() {
+            local v=$1 r=$2 last=0 n m
+            if run_step "$v" "$START" "$r"; then
+              last=$START
+              while [ $((last + 16)) -le "$CAP" ] && run_step "$v" $((last + 16)) "$r"; do
+                last=$((last + 16))
+              done
+            else
+              for ((n = START - 16; n >= 16; n -= 16)); do
+                if run_step "$v" "$n" "$r"; then last=$n; break; fi
+              done
+            fi
+            m=$((last + 4))
+            while [ "$m" -lt $((last + 16)) ] && [ "$m" -le "$CAP" ] && run_step "$v" "$m" "$r"; do
+              m=$((m + 4))
+            done
+            printf '%s\t%s\t%s\n' "$r" "$v" $((m - 4)) >> _cap/max.tsv
+            echo "round $r $v: most subscribers with full delivery: $((m - 4))"
+          }
+
+          ORDERS=("on rc3" "rc3 on" "on rc3")
+          for r in 1 2 3; do
+            for v in ${ORDERS[r-1]}; do
+              search "$v" "$r"
+            done
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### Link'
+            cat _cap/link.txt 2>/dev/null || echo 'no link check'
+            echo
+            echo '### Most subscribers with full delivery (16 Mbps each, 2 IO threads)'
+            { column -t -s $'\t' _cap/max.tsv 2>/dev/null || cat _cap/max.tsv; } | sed 's/^/    /'
+            echo
+            echo '### Steps'
+            { column -t -s $'\t' _cap/steps.tsv 2>/dev/null || cat _cap/steps.tsv; } | sed 's/^/    /'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: pico-fusion-capacity-results
+          path: |
+            _cap/
+          retention-days: 14
