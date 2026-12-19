@@ -463,11 +463,11 @@ private:
       std::shared_ptr<moxygen::Publisher> upstream
   );
 
-  // What upstream answered for the ranges of one FETCH, as exclusive ends.
-  struct UpstreamBounds {
+  // What one FETCH has covered so far, as exclusive ends.
+  struct FetchBounds {
     // Upstream has nothing at or after this.
     std::optional<moxygen::AbsoluteLocation> emptyFrom;
-    // Highest End Location upstream returned for a range.
+    // End of what the cache served or an upstream FETCH_OK covered.
     moxygen::AbsoluteLocation servedEnd{0, 0};
   };
 
@@ -482,7 +482,7 @@ private:
       std::shared_ptr<CacheTrack> track,
       std::shared_ptr<moxygen::FetchConsumer> consumer,
       std::shared_ptr<moxygen::Publisher> upstream,
-      UpstreamBounds& bounds
+      FetchBounds& bounds
   );
 
   folly::coro::Task<folly::Expected<folly::Unit, moxygen::FetchError>>

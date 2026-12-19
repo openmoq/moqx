@@ -1691,16 +1691,14 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   XCHECK(standalone);
   auto token = co_await folly::coro::co_current_cancellation_token;
   std::optional<AbsoluteLocation> fetchStart;
-  UpstreamBounds bounds;
-  // After a refusal, End Location stops after the last Object known to exist:
-  // every other location below the refused start is cached as absent or was
-  // answered by upstream.
+  FetchBounds bounds;
+  // After a refusal, End Location stops after what this FETCH covered; the rest
+  // below the refused start is known absent. Not the track's Largest: a
+  // subscription can raise it meanwhile.
   auto responseEnd = [&] {
     auto end = standalone->end;
-    if (bounds.emptyFrom && track->largestGroupAndObject) {
-      auto known =
-          std::max(bounds.servedEnd, track->largestGroupAndObject->next().value_or(kLocationMax));
-      end = std::min({end, *bounds.emptyFrom, known});
+    if (bounds.emptyFrom) {
+      end = std::min({end, *bounds.emptyFrom, bounds.servedEnd});
     }
     return track->fetchOkEnd(standalone->start, end);
   };
@@ -1827,6 +1825,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
       }
     } // else publish success
     servedOneObject |= exists(object->status);
+    bounds.servedEnd = std::max(bounds.servedEnd, current.next().value_or(kLocationMax));
   }
   if (fetchStart) {
     auto intervals = getFetchIntervals(
@@ -1943,7 +1942,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchUpstream(
     std::shared_ptr<CacheTrack> track,
     std::shared_ptr<FetchConsumer> consumer,
     std::shared_ptr<Publisher> upstream,
-    UpstreamBounds& bounds
+    FetchBounds& bounds
 ) {
   XLOG(DBG1) << "Fetching upstream for {" << fetchStart.group << "," << fetchStart.object << "}, {"
              << fetchEnd.group << "," << fetchEnd.object << "}";

@@ -1017,6 +1017,36 @@ CO_TEST_F(MoqxCacheTest, TestOpenEndedFetchDescEndsAtUpstreamEnd) {
   EXPECT_TRUE(tail->endOfFetch().hasValue());
 }
 
+// As above, but a subscription raises the cached Largest to {0,5} while the
+// rest of group 0 is fetched. End Location still covers only {0,1}.
+CO_TEST_F(MoqxCacheTest, TestOpenEndedFetchDescEndIgnoresLaterLargest) {
+  populateCacheRange({0, 0}, {0, 1});
+  const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
+  expectUpstreamFetch({1, 0}, kLocationMax, refused);
+  std::shared_ptr<FetchConsumer> tail;
+  EXPECT_CALL(*upstream_, fetch(FetchRangeIs(AbsoluteLocation{0, 1}, AbsoluteLocation{0, 0}), _))
+      .WillOnce([this, &tail](Fetch, std::shared_ptr<FetchConsumer> consumer) {
+        tail = std::move(consumer);
+        cache_.updateLargest(kTestTrackName, {0, 5});
+        return folly::coro::makeTask<Publisher::FetchResult>(
+            std::make_shared<moxygen::MockFetchHandle>(
+                FetchOk{0, GroupOrder::NewestFirst, false, {0, 2}, {}}
+            )
+        );
+      });
+  expectFetchObjects({0, 0}, {0, 2}, true);
+  auto res = co_await cache_.fetch(
+      getFetch({0, 0}, {kEightByteLimit, 0}, GroupOrder::NewestFirst),
+      trackingConsumer_,
+      upstream_
+  );
+  CO_ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 2}));
+  CO_ASSERT_TRUE(tail);
+  serveObjects(*tail, 0, 1, 2);
+  EXPECT_TRUE(tail->endOfFetch().hasValue());
+}
+
 CO_TEST_F(MoqxCacheTest, TestFetchMissNoTrackUpstreamCompleteHit) {
   // Test case for fetch when no track is present, full range served by upstream
   expectUpstreamFetch({0, 0}, {0, 10}, 0, AbsoluteLocation{1, 0});
