@@ -32,9 +32,12 @@
 #include <optional>
 #include <vector>
 
+namespace moxygen {
+class MoQSession;
+} // namespace moxygen
+
 namespace openmoq::moqx {
 class MoqxRelay;
-class SessionParticipant;
 class UpstreamProvider;
 namespace logging {
 class AccessLog;
@@ -75,9 +78,11 @@ public:
   // Before start().
   void setAccessLog(std::shared_ptr<logging::AccessLog> log) { accessLog_ = std::move(log); }
 
-  // The session handler for an accepted session that sends NODE_ID. Any thread, after start().
-  std::shared_ptr<SessionParticipant>
-  makeLinkSessionHandler(std::shared_ptr<logging::AccessLogSessionContext> accessLog);
+  // Serves an accepted session that sends NODE_ID. On the session's executor, after start().
+  void acceptLinkSession(
+      const std::shared_ptr<moxygen::MoQSession>& session,
+      std::shared_ptr<logging::AccessLogSessionContext> accessLog
+  );
 
   void addScope(std::shared_ptr<MoshScope> scope);
   void removeScope(uint64_t scopeId);
@@ -109,17 +114,32 @@ public:
   folly::coro::Task<TrackStatusResult> trackStatus(moxygen::TrackStatus trackStatus) override;
 
   // A session to a peer that negotiated MOSH. Idempotent.
-  void addLink(Participant participant, NodeIdOption peer, bool dialed);
+  void addLink(
+      Participant participant,
+      std::weak_ptr<moxygen::MoQSession> session,
+      NodeIdOption peer,
+      bool dialed
+  );
 
   // Every link, dialed and accepted. Any thread.
   folly::coro::Task<void> visitPeers(PeerVisitor& visitor);
 
 private:
-  class RoutesTrackBackend;
+  class LinkBackend;
+  class RoutesPublisher;
   class OwnTrackPublisher;
+
+  // Lets the peer subscribe to this node's Routes track on session. On the session's executor,
+  // before the peer can learn of the link.
+  void serveRoutes(
+      const std::shared_ptr<moxygen::MoQSession>& session,
+      std::shared_ptr<logging::AccessLogSessionContext> accessLog
+  );
 
   struct Link {
     Participant participant;
+    // Closed when the link goes down, so that a dialer redials at once.
+    std::weak_ptr<moxygen::MoQSession> session;
     NodeIdOption peer;
     uint64_t generation{0};
     bool dialed{false};
@@ -209,7 +229,7 @@ private:
   NodeRef self_;
   std::vector<config::UpstreamConfig> peers_;
   std::shared_ptr<logging::AccessLog> accessLog_;
-  std::unique_ptr<RoutesTrackBackend> routesTrackBackend_;
+  std::unique_ptr<LinkBackend> linkBackend_;
   std::vector<std::shared_ptr<UpstreamProvider>> dialers_;
   bool stopped_{false};
   bool holdTimerPending_{false};

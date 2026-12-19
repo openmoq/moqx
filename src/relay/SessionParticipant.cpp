@@ -408,14 +408,6 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> SessionParticipant::subsc
   attachToRequest();
   // A copy: a SUBSCRIBE parked on a rendezvous can outlive this adapter.
   auto participant = *participant_;
-  if (peering_ && peering_->servesSessionTrack(sub.fullTrackName)) {
-    co_return co_await peering_->subscribeSessionTrack(
-        getSession(),
-        std::move(participant),
-        std::move(sub),
-        std::move(consumer)
-    );
-  }
   auto result = co_await publisher_->subscribe(std::move(sub), std::move(consumer));
   if (result.hasValue()) {
     result =

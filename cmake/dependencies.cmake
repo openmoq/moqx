@@ -15,7 +15,7 @@
 # on the next reconfigure of an existing build dir. A cached pin would silently
 # shadow the file's value.
 set(MOXYGEN_REPOSITORY "openmoq/moxygen")
-set(MOXYGEN_REV "8400a2419b1cbc7a44cd658779578381813c9a7f")
+set(MOXYGEN_REV "0311afa19a15cbec06573788dd1e9d0f094aadc3")
 
 set(CATAPULT_REPOSITORY "Quicr/catapult")
 set(CATAPULT_REV "dd2066d316c920f94a91afe1b3ce930df1a9a4c6")

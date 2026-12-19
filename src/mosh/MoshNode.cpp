@@ -59,12 +59,9 @@ uint64_t bootIdNow() {
 
 } // namespace
 
-// The PeeringBackend of each link session. It serves the Routes track, because only the session
-// handler can reach the MoQSession that the peer's NODE_ID comes from.
-class MoshNode::RoutesTrackBackend : public PeeringBackend {
+// The PeeringBackend of each link session.
+class MoshNode::LinkBackend : public PeeringBackend {
 public:
-  explicit RoutesTrackBackend(std::weak_ptr<MoshNode> node) : node_(std::move(node)) {}
-
   void start(folly::EventBase* /*evb*/) override {}
   void stop() override {}
   // The relay does not send a link's request back over that link.
@@ -74,27 +71,41 @@ public:
     return routing;
   }
   folly::coro::Task<void> visitPeers(PeerVisitor& /*visitor*/) const override { co_return; }
+};
 
-  bool servesSessionTrack(const FullTrackName& ftn) const override { return ftn == routesTrack(); }
+// This node's Routes track on one link session. The session calls it on the session's executor.
+class MoshNode::RoutesPublisher : public Publisher, public SessionScoped {
+public:
+  RoutesPublisher(
+      std::weak_ptr<MoshNode> node,
+      std::shared_ptr<logging::AccessLogSessionContext> accessLog
+  )
+      : node_(std::move(node)), accessLog_(std::move(accessLog)) {}
 
   // The peer subscribes to this node's Routes track on every link, which is how the node learns of
   // an accepted one.
-  folly::coro::Task<Publisher::SubscribeResult> subscribeSessionTrack(
-      std::shared_ptr<MoQSession> session,
-      Participant from,
-      SubscribeRequest sub,
-      std::shared_ptr<TrackConsumer> consumer
-  ) const override {
+  folly::coro::Task<SubscribeResult>
+  subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
     auto node = node_.lock();
+    auto session = getSession();
     auto peer = node && session ? MoshExtension::peerNodeId(*session) : std::nullopt;
-    if (!peer) {
-      co_return folly::makeUnexpected(
-          doesNotExist(sub.requestID, "the session did not negotiate MOSH")
-      );
+    if (!peer || sub.fullTrackName != routesTrack()) {
+      co_return folly::makeUnexpected(doesNotExist(sub.requestID, "no such MOSH session track"));
     }
+    auto from = SessionParticipant::makeParticipant(
+        session,
+        node->worker(),
+        node->linkBackend_.get(),
+        accessLog_
+    );
+    // The node finds the link by the participant that the request carries.
+    attachParticipant(from);
     auto addLink = folly::coro::co_invoke(
-        [node, from = std::move(from), peer = *peer]() mutable -> folly::coro::Task<void> {
-          node->addLink(std::move(from), peer, /*dialed=*/false);
+        [node,
+         from = std::move(from),
+         weakSession = std::weak_ptr<MoQSession>(session),
+         peer = *peer]() mutable -> folly::coro::Task<void> {
+          node->addLink(std::move(from), std::move(weakSession), peer, /*dialed=*/false);
           co_return;
         }
     );
@@ -105,6 +116,7 @@ public:
 
 private:
   std::weak_ptr<MoshNode> node_;
+  std::shared_ptr<logging::AccessLogSessionContext> accessLog_;
 };
 
 // This node's own Announcements track, as the publisher behind the node's relay. The relay calls it
@@ -173,7 +185,7 @@ void MoshNode::runLater(std::chrono::milliseconds delay, folly::Function<void(Mo
 void MoshNode::start(folly::EventBase* evb) {
   evb_ = evb;
   worker_ = std::make_shared<moxygen::MoQFollyExecutorImpl>(evb);
-  routesTrackBackend_ = std::make_unique<RoutesTrackBackend>(weak_from_this());
+  linkBackend_ = std::make_unique<LinkBackend>();
   XLOG(INFO) << "MOSH node " << self_.nodeId << " boot " << self_.bootId << " dials "
              << peers_.size() << " peer(s)";
   worker_->add([node = shared_from_this()] { node->startRelay(); });
@@ -229,17 +241,19 @@ void MoshNode::dial(const config::UpstreamConfig& peer) {
       XLOG(ERR) << "MOSH peer did not negotiate MOSH; it carries no mesh traffic";
       co_return;
     }
+    node->serveRoutes(session, accessLogContext);
     auto participant = SessionParticipant::makeParticipant(
         session,
         node->worker(),
-        node->routesTrackBackend_.get(),
+        node->linkBackend_.get(),
         std::move(accessLogContext)
     );
     // The link costs what this node configured for it, or more if the peer says so.
     peerId->linkCost = std::max(peerId->linkCost, linkCost);
-    node->worker()->add([node, participant, peerId = *peerId]() {
-      node->addLink(participant, peerId, /*dialed=*/true);
-    });
+    node->worker()->add(
+        [node, participant, weakSession = std::weak_ptr<MoQSession>(session), peerId = *peerId](
+        ) mutable { node->addLink(participant, std::move(weakSession), peerId, /*dialed=*/true); }
+    );
   };
   auto onDisconnect = [weak = weak_from_this()](std::shared_ptr<MoQSession> session) {
     if (auto node = weak.lock()) {
@@ -259,7 +273,7 @@ void MoshNode::dial(const config::UpstreamConfig& peer) {
       peer.idleTimeout,
       std::nullopt,
       peer.relayCost,
-      routesTrackBackend_.get()
+      linkBackend_.get()
   );
   dialer->addExtension(makeExtension(peer.relayCost));
   dialer->setMoqtVersions("22");
@@ -268,15 +282,30 @@ void MoshNode::dial(const config::UpstreamConfig& peer) {
   co_withExecutor(worker_.get(), dialer->start()).start();
 }
 
-std::shared_ptr<SessionParticipant>
-MoshNode::makeLinkSessionHandler(std::shared_ptr<logging::AccessLogSessionContext> accessLog) {
+void MoshNode::acceptLinkSession(
+    const std::shared_ptr<MoQSession>& session,
+    std::shared_ptr<logging::AccessLogSessionContext> accessLog
+) {
+  serveRoutes(session, accessLog);
   auto node = shared_from_this();
-  return std::make_shared<SessionParticipant>(
+  auto handler = std::make_shared<SessionParticipant>(
       std::make_shared<PublisherCrossExecFilter>(worker_.get(), node),
       std::make_shared<SubscriberCrossExecFilter>(worker_.get(), node),
       worker_.get(),
-      routesTrackBackend_.get(),
+      linkBackend_.get(),
       std::move(accessLog)
+  );
+  session->setPublishHandler(handler);
+  session->setSubscribeHandler(std::move(handler));
+}
+
+void MoshNode::serveRoutes(
+    const std::shared_ptr<MoQSession>& session,
+    std::shared_ptr<logging::AccessLogSessionContext> accessLog
+) {
+  session->setSessionTrackPublisher(
+      routesTrack().trackNamespace,
+      std::make_shared<RoutesPublisher>(weak_from_this(), std::move(accessLog))
   );
 }
 
@@ -389,7 +418,12 @@ void MoshNode::withdraw(uint64_t scopeId, const AnnouncementKey& key) {
 
 // ── Links and Routes ─────────────────────────────────────────────────────────
 
-void MoshNode::addLink(Participant participant, NodeIdOption peer, bool dialed) {
+void MoshNode::addLink(
+    Participant participant,
+    std::weak_ptr<MoQSession> session,
+    NodeIdOption peer,
+    bool dialed
+) {
   if (stopped_) {
     return;
   }
@@ -404,7 +438,13 @@ void MoshNode::addLink(Participant participant, NodeIdOption peer, bool dialed) 
              << participant.info->address << " generation " << generation;
   links_.emplace(
       id,
-      Link{.participant = participant, .peer = peer, .generation = generation, .dialed = dialed}
+      Link{
+          .participant = participant,
+          .session = std::move(session),
+          .peer = peer,
+          .generation = generation,
+          .dialed = dialed
+      }
   );
   linkByGeneration_[generation] = id;
   routes_.addNeighbor(generation, {peer.nodeId, peer.bootId}, peer.linkCost);
@@ -428,6 +468,15 @@ void MoshNode::removeLink(SessionId session, std::optional<uint64_t> generation)
   linkByGeneration_.erase(link.generation);
   XLOG(INFO) << "MOSH link down: node " << link.peer.nodeId << " generation " << link.generation;
   endRoutes(link, "MOSH link closed");
+  // The connection can outlive the link by an idle timeout, and the dialer redials only once it
+  // ends.
+  if (auto session = link.session.lock()) {
+    session->getExecutor()->add([weak = link.session] {
+      if (auto session = weak.lock()) {
+        session->close(SessionCloseErrorCode::NO_ERROR);
+      }
+    });
+  }
   auto down = routes_.removeNeighbor(link.generation);
   floodTopology({down}, std::nullopt);
   sendPendingRoutesChanges();

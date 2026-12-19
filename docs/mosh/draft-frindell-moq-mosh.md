@@ -21,6 +21,7 @@ normative:
 informative:
   moql: I-D.draft-lcurley-moq-lite-07
   moqcluster: I-D.draft-lcurley-moq-cluster-01
+  moqmix: I-D.draft-nandakumar-moq-mix-00
   moqfabric:
     title: "Fabric protocol"
     target: https://github.com/Quicr/moq-fabric/blob/main/docs/relay-protocol.md
@@ -150,6 +151,13 @@ MOSH differs from moq-lite in three ways:
 Unlike MoQ Cluster, MOSH does not carry a hop path on every namespace advertisement.
 A link failure changes one Route per Node behind the link, however many namespaces those Nodes serve.
 
+MoQ Interconnect Exchange (MIX) {{moqmix}} also connects relays with state carried in MOQT tracks.
+Like MOSH, it keeps reachability to relays apart from what each relay publishes, joins its state tracks with a fill, and keeps a path to each relay from every peer.
+MOSH differs from MIX in two ways:
+
+- Subscriber interest travels only toward publishers. MIX advertises each relay's subscribers to every relay and pushes Objects along trees built from them.
+- Relays exchange ordinary MOQT requests and Objects, so they cache them and serve FETCH and fills. MIX forwards Objects on a separate data session, with forwarding state of its own.
+
 
 # Negotiation {#negotiation}
 
@@ -253,6 +261,9 @@ Its content belongs to that session alone.
 The Routes track has a single Subgroup, with Subgroup ID 0.
 The publisher starts a new group for each new subscription, and for each NEW_GROUP_REQUEST ({{snapshots}}).
 The publisher SHOULD give the Routes track the highest priority on the session.
+Priority orders what a sender writes, but every stream on the session shares the connection's flow-control limit.
+Media that the receiver has not read can therefore hold back the Routes and Announcements tracks.
+A receiver SHOULD keep reading, or reset, the streams that hold connection credit, so that control Objects can still be sent.
 
 
 ## Route Messages

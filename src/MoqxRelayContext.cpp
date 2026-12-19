@@ -714,9 +714,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     // A MOSH link carries every service's Scope, so the node serves it rather than the relay of
     // the service that the listener matched. That service's auth still admits it, and its drain
     // does not track the link.
-    auto handler = moshNode_->makeLinkSessionHandler(std::move(accessLogContext));
-    session->setPublishHandler(handler);
-    session->setSubscribeHandler(std::move(handler));
+    moshNode_->acceptLinkSession(session, std::move(accessLogContext));
     return folly::unit;
   }
   // After authentication, so that only an authorized client learns the destination.

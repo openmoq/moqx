@@ -12,7 +12,6 @@
 #include <folly/Function.h>
 #include <folly/coro/Task.h>
 #include <folly/io/async/EventBase.h>
-#include <moxygen/MoQSession.h>
 #include <moxygen/MoQTypes.h>
 
 #include <cstdint>
@@ -160,24 +159,6 @@ public:
 
   // Returns the backend's reciprocal peer handler, or null. The result does not change.
   virtual ReciprocalMoqtPeerHandler* reciprocalMoqtPeerHandler() { return nullptr; }
-
-  // Whether the backend serves ftn as a session-level track: one that belongs to a single
-  // session, so the relay must not share or forward it. Pure, so any executor may call it.
-  virtual bool servesSessionTrack(const moxygen::FullTrackName& /*ftn*/) const { return false; }
-
-  // On the session's executor. Serves a SUBSCRIBE for a track that servesSessionTrack() accepts.
-  virtual folly::coro::Task<moxygen::Publisher::SubscribeResult> subscribeSessionTrack(
-      std::shared_ptr<moxygen::MoQSession> /*session*/,
-      Participant /*from*/,
-      moxygen::SubscribeRequest sub,
-      std::shared_ptr<moxygen::TrackConsumer> /*consumer*/
-  ) const {
-    co_return folly::makeUnexpected(moxygen::SubscribeError{
-        sub.requestID,
-        moxygen::SubscribeErrorCode::DOES_NOT_EXIST,
-        "no such session track"
-    });
-  }
 
   // On the session's executor, after the relay accepts a SUBSCRIBE_TRACKS, or a
   // SUBSCRIBE_NAMESPACE that asks for PUBLISH. The backend may publish matching tracks into the
