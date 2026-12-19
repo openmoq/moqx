@@ -194,12 +194,19 @@ void MoshNode::start(folly::EventBase* evb) {
   }
 }
 
-void MoshNode::startRelay() {
+std::shared_ptr<MoqxRelay>
+MoshNode::makeAnnouncementsRelay(std::shared_ptr<MoQFollyExecutorImpl> worker) {
   config::CacheConfig cache{
       .maxCachedTracks = kCachedTracks,
       .maxCachedGroupsPerTrack = kCachedGroups
   };
-  relay_ = std::make_shared<MoqxRelay>(MoqxRelay::Config{.cache = cache}, "mosh", worker_);
+  // Announcements keep their priority over media on every hop.
+  MoqxRelay::Config config{.cache = cache, .upstreamPriority = kMoshPriority};
+  return std::make_shared<MoqxRelay>(std::move(config), "mosh", std::move(worker));
+}
+
+void MoshNode::startRelay() {
+  relay_ = makeAnnouncementsRelay(worker_);
   auto info = std::make_shared<ParticipantInfo>();
   info->sessionId = makeSessionId();
   info->version = kVersionDraft22;

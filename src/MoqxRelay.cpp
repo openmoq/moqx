@@ -37,7 +37,6 @@
 #include "relay/SessionConfined.h"
 
 namespace {
-constexpr uint8_t kDefaultUpstreamPriority = 128;
 
 // Fire-and-forget an upstream-update coroutine on exec — the
 // co_withExecutor(getKeepAliveToken(exec), ...).start() idiom shared by the
@@ -171,7 +170,8 @@ bool isNextGroupStart(const moxygen::LocationFilter& filter) {
 moxygen::SubscribeRequest makeUpstreamSubReq(
     moxygen::SubscribeRequest base,
     bool forward,
-    const openmoq::moqx::ParticipantInfo& upstream
+    const openmoq::moqx::ParticipantInfo& upstream,
+    uint8_t priority
 ) {
   // A downstream's RENDEZVOUS_TIMEOUT is for this hop only.
   if (moxygen::getDraftMajorVersion(upstream.version) >= 18) {
@@ -179,7 +179,7 @@ moxygen::SubscribeRequest makeUpstreamSubReq(
   }
   // A downstream's SUBGROUP_DELIVERY_TIMEOUT applies to its own subscription only.
   base.params.eraseAllParamsOfType(moxygen::TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT);
-  base.priority = kDefaultUpstreamPriority;
+  base.priority = priority;
   base.groupOrder.reset();
   // Next Group Start goes upstream as is, so the rest of the current group cannot arrive ahead
   // of SUBSCRIBE_OK. The relay widens it afterward.
@@ -2511,7 +2511,7 @@ folly::coro::Task<void> MoqxRelay::subscribeStandby(
   const bool forward = view->forwarding;
   SubscribeRequest base;
   base.fullTrackName = ftn;
-  auto subReq = makeUpstreamSubReq(std::move(base), forward, *route.info);
+  auto subReq = makeUpstreamSubReq(std::move(base), forward, *route.info, upstreamPriority_);
   auto consumer = inputConsumerFor(input->consumer, view->splice.exec, route.info->executor);
   auto result = co_await route.runOnExecutor(
       [subReq = std::move(subReq), consumer = std::move(consumer)](Participant::OnExecutor upstream
@@ -3458,7 +3458,7 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
     const auto clientRequestID = subReq.requestID;
     // forward updated to its real value in attachNewLocalForwarderOnRelayExec.
     SubscribeRequest upstreamSubReq =
-        makeUpstreamSubReq(subReq, /*forward=*/false, *upstream->info);
+        makeUpstreamSubReq(subReq, /*forward=*/false, *upstream->info, upstreamPriority_);
 
     // first->consumer is the publisher forwarder (lives on publisherExec == upstream's
     // executor). No cross-exec wrapping — upstream delivers on that executor directly.
@@ -3786,7 +3786,8 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     subReq = makeUpstreamSubReq(
         std::move(subReq),
         first->forwarder->numForwardingSubscribers() > 0 || active,
-        *upstream->info
+        *upstream->info,
+        upstreamPriority_
     );
 
     // Upstream subscribe + apply OK to the forwarder (NGR recorded without firing).
@@ -4002,7 +4003,7 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
       ));
     }
   }
-  fetch.priority = kDefaultUpstreamPriority;
+  fetch.priority = upstreamPriority_;
   // A view row keeps no cache of its own, so the cache and upstream see the track's own name.
   fetch.fullTrackName = wireName(fetch.fullTrackName);
 

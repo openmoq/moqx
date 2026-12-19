@@ -5,6 +5,7 @@
  */
 
 #include "MoqxRelay.h"
+#include "mosh/MoshNode.h"
 #include "mosh/TrackReader.h"
 #include "mosh/TrackWriter.h"
 #include "relay/Participant.h"
@@ -39,31 +40,34 @@ public:
 
   folly::coro::Task<SubscribeResult>
   subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
+    priorities.push_back(sub.priority);
     SubscribeResult result = writer_.addSubscriber(makeSessionId(), sub, std::move(consumer));
     return folly::coro::makeTask<SubscribeResult>(std::move(result));
   }
   folly::coro::Task<FetchResult>
   fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) override {
     ++fetches;
+    priorities.push_back(fetch.priority);
     return folly::coro::makeTask<FetchResult>(
         writer_.fetch(std::move(fetch), std::move(consumer), exec_)
     );
   }
 
   int fetches{0};
+  // The subscriber priority of each SUBSCRIBE and FETCH, in arrival order.
+  std::vector<uint8_t> priorities;
 
 private:
   TrackWriter& writer_;
   folly::Executor* exec_;
 };
 
-// A node's relay in RelayExec mode on one EventBase, as MoshNode runs it, with a route to an
+// The node's relay in RelayExec mode on one EventBase, as MoshNode runs it, with a route to an
 // origin and a reader that subscribes into it.
 class NodeRelayTest : public ::testing::Test {
 protected:
   NodeRelayTest() {
-    config::CacheConfig cache{.maxCachedTracks = 16, .maxCachedGroupsPerTrack = 2};
-    relay_ = std::make_shared<MoqxRelay>(MoqxRelay::Config{.cache = cache}, "test", exec_);
+    relay_ = MoshNode::makeAnnouncementsRelay(exec_);
     origin_ = std::make_shared<Origin>(writer_, exec_.get());
     PublishNamespace pub;
     pub.requestID = RequestID(1);
@@ -211,6 +215,15 @@ TEST_F(NodeRelayTest, ARefillOnTheSameSubscriptionComesFromTheCache) {
       })
   );
   EXPECT_EQ(origin_->fetches, 1);
+}
+
+// The node's relay subscribes and fetches upstream at kMoshPriority, so Announcements stay ahead of
+// media on every hop.
+TEST_F(NodeRelayTest, TheRelayAsksUpstreamAtMoshPriority) {
+  write(0, true);
+  subscribe();
+  drive();
+  EXPECT_EQ(origin_->priorities, std::vector<uint8_t>({kMoshPriority, kMoshPriority}));
 }
 
 TEST_F(NodeRelayTest, ASubscriberBeforeAnyObjectGetsNoFill) {

@@ -70,6 +70,9 @@ public:
   size_t peerCount() const { return peers_.size(); }
   // NODE_ID for a session whose link costs linkCost. Any thread.
   std::shared_ptr<moxygen::MoQExtension> makeExtension(uint64_t linkCost) const;
+  // The relay that serves the Announcements tracks, on worker.
+  static std::shared_ptr<MoqxRelay>
+  makeAnnouncementsRelay(std::shared_ptr<moxygen::MoQFollyExecutorImpl> worker);
 
   // Runs the node on evb and dials the peers. Before any link session starts.
   void start(folly::EventBase* evb);

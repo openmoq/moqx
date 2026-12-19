@@ -133,6 +133,9 @@ struct MoqxRelayConfig {
   std::vector<config::ActiveTrackRule> activeTracks;
   // Sources merged into one track. Past it, a new PUBLISH removes the source idle longest.
   size_t maxPublishersPerTrack{2};
+  // The subscriber priority of every SUBSCRIBE and FETCH that the relay sends upstream. Unset
+  // means kDefaultUpstreamPriority.
+  std::optional<uint8_t> upstreamPriority;
 };
 
 class MoqxRelay : public moxygen::Publisher,
@@ -152,6 +155,7 @@ public:
   // Declared as MAX_TOP_TRACKS. moxygen closes the session of a peer that asks for more.
   // Below kMaxNamespaceMatches, so a filter from the wire never counts toward that limit.
   static constexpr uint64_t kMaxTopTracks = 100;
+  static constexpr uint8_t kDefaultUpstreamPriority = 128;
 
   using Config = MoqxRelayConfig;
 
@@ -168,10 +172,12 @@ public:
       std::chrono::milliseconds activityThreshold = kDefaultActivityThreshold
   )
       : activeTracks_(std::move(relayConfig.activeTracks)),
-        maxPublishersPerTrack_(relayConfig.maxPublishersPerTrack), relayID_(std::move(relayID)),
-        ownedRelayExec_(std::move(relayExec)), relayExec_(ownedRelayExec_.get()),
-        useLocalForwarders_(useLocalForwarders), maxDeselected_(maxDeselected),
-        idleTimeout_(idleTimeout), activityThreshold_(activityThreshold) {
+        maxPublishersPerTrack_(relayConfig.maxPublishersPerTrack),
+        upstreamPriority_(relayConfig.upstreamPriority.value_or(kDefaultUpstreamPriority)),
+        relayID_(std::move(relayID)), ownedRelayExec_(std::move(relayExec)),
+        relayExec_(ownedRelayExec_.get()), useLocalForwarders_(useLocalForwarders),
+        maxDeselected_(maxDeselected), idleTimeout_(idleTimeout),
+        activityThreshold_(activityThreshold) {
     const auto& cache = relayConfig.cache;
     if (relayExec_) {
       auto* follyExec = dynamic_cast<moxygen::MoQFollyExecutorImpl*>(relayExec_);
@@ -724,6 +730,7 @@ private:
   moxygen::TrackNamespace allowedNamespacePrefix_;
   const std::vector<config::ActiveTrackRule> activeTracks_;
   const size_t maxPublishersPerTrack_;
+  const uint8_t upstreamPriority_;
   // Operational identity used by relay authentication and upstream routing.
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
