@@ -109,15 +109,19 @@ const NamespaceTree::NamespaceNode* NamespaceTree::findRouteNode(const TrackName
   return deepest;
 }
 
-std::optional<Participant>
-NamespaceTree::findPublisher(const TrackNamespace& ns, const RouteExclusion& exclusion) {
+std::optional<Participant> NamespaceTree::findPublisher(
+    const TrackNamespace& ns,
+    const RouteExclusion& exclusion,
+    std::optional<uint64_t> view
+) {
   const auto* node = findRouteNode(ns);
   if (!node) {
     return std::nullopt;
   }
   const auto* route = node->selectRoute([&](const NamespaceNode::Route& r) {
     return (!exclusion.session || r.participant.info->sessionId != *exclusion.session) &&
-           !clusterPathContains(r.path, exclusion.hop);
+           !clusterPathContains(r.path, exclusion.hop) &&
+           (!view || r.participant.info->routing.view == *view);
   });
   return route ? std::optional(route->participant) : std::nullopt;
 }

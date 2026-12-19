@@ -17,11 +17,13 @@
 #include "relay/InitialTrackState.h"
 #include "relay/LocalForwarderCallback.h"
 #include "relay/NullConsumers.h"
+#include "relay/PlainRouteCodec.h"
 #include "relay/PublisherCrossExecFilter.h"
 #include "relay/SubscriberCrossExecFilter.h"
 #include "relay/TrackEventCallback.h"
 #include "relay/TrackSplice.h"
 #include "relay/TrackStatsFilter.h"
+#include "relay/TrackView.h"
 #include "relay/WeakRelayForwarderCallback.h"
 #include <algorithm>
 #include <folly/container/F14Set.h>
@@ -187,6 +189,7 @@ moxygen::SubscribeRequest makeUpstreamSubReq(
   base.fill.reset();
   base.forward = forward;
   base.requestID = moxygen::RequestID(0);
+  base.fullTrackName = openmoq::moqx::wireName(base.fullTrackName);
   return base;
 }
 } // namespace
@@ -482,7 +485,7 @@ std::shared_ptr<Subscriber::PublishNamespaceHandle> MoqxRelay::doPublishNamespac
     // Each track under the namespace subscribes the routes that do not feed it yet.
     std::vector<FullTrackName> tracks;
     registry_.forEach([&](const SubscriptionRegistry::EntryView& e) {
-      if (e.ftn.trackNamespace.startsWith(pubNs.trackNamespace)) {
+      if (splitViewNamespace(e.ftn.trackNamespace).first.startsWith(pubNs.trackNamespace)) {
         tracks.push_back(e.ftn);
       }
     });
@@ -922,6 +925,7 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
     return folly::makeUnexpected(std::move(*err));
   }
 
+  pub.fullTrackName = viewKey(pub.fullTrackName, routing.view);
   // The reply points the shell at a splice input. The session writes to it only after the reply.
   auto shell = std::make_shared<TrackConsumerFilter>(nullptr);
   auto reply = folly::coro::co_invoke(
@@ -1036,6 +1040,7 @@ MoqxRelay::publish(PublishRequest pub, std::shared_ptr<Publisher::SubscriptionHa
   XCHECK(mode() != Mode::LocalForwarder) << "publish() bypassed by LocalPublishFilter in LF mode";
 
   maybeSetSessionExec(*publisher.info);
+  pub.fullTrackName = viewKey(pub.fullTrackName, publisher.info->routing.view);
   if (auto joined = joinSpliceInline(pub, handle, publisher)) {
     return std::move(*joined);
   }
@@ -1146,7 +1151,11 @@ folly::Expected<PublishOk, PublishError> MoqxRelay::completePublication(
     chainForwarder = publisherRef.getIfOwned();
   }
   const bool active = publication.active;
-  registerPublication(pub.fullTrackName, *registered, pub.extensions);
+  // A view row is the relay's own. Its merged row is the publication that others see.
+  const bool viewRow = isViewNamespace(pub.fullTrackName.trackNamespace);
+  if (!viewRow) {
+    registerPublication(pub.fullTrackName, *registered, pub.extensions);
+  }
 
   switch (mode()) {
   case Mode::SingleThread:
@@ -1161,7 +1170,8 @@ folly::Expected<PublishOk, PublishError> MoqxRelay::completePublication(
     break;
   }
 
-  const auto offered = offerPublication(pub.fullTrackName, *registered, publisherRef);
+  const auto offered =
+      viewRow ? Offered{} : offerPublication(pub.fullTrackName, *registered, publisherRef);
 
   // Forward if a direct subscriber is forwarding, or for any TRACK_FILTER subscriber
   // (PropertyRanking needs objects to evaluate property values for ranking).
@@ -1184,9 +1194,17 @@ folly::Expected<PublishOk, PublishError> MoqxRelay::completePublication(
   registry_.settleForward(pub.fullTrackName, shouldForward);
   syncForward(pub.fullTrackName);
 
-  // Wake any SUBSCRIBE that's parked waiting for this exact track (draft 18+
-  // RENDEZVOUS_TIMEOUT).
-  pendingRendezvous_.wakeForTrack(pub.fullTrackName);
+  if (viewRow) {
+    auto source = viewSource(*registered);
+    launchUpdate(
+        source.info->executor,
+        publishFromView(shared_from_this(), pub, std::move(source))
+    );
+  } else {
+    // Wake any SUBSCRIBE that's parked waiting for this exact track (draft 18+
+    // RENDEZVOUS_TIMEOUT).
+    pendingRendezvous_.wakeForTrack(pub.fullTrackName);
+  }
   subscribeStandbys(pub.fullTrackName);
 
   return PublishOk{
@@ -2084,13 +2102,6 @@ std::optional<SubscriptionRegistry::Source> MoqxRelay::removeSpliceSource(
       namespaceTree_.addPublish(ftn, first->participant);
     }
   }
-  if (removed && onTrackSources_) {
-    std::vector<SessionId> sources;
-    registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
-      sources.push_back(source.participant.info->sessionId);
-    });
-    onTrackSources_(ftn, std::move(sources));
-  }
   // A track that goes on has a free input now. The source that left does not take it back.
   if (removed && registry_.firstSource(ftn)) {
     subscribeStandbys(ftn, removed->participant.info->sessionId);
@@ -2395,20 +2406,16 @@ void MoqxRelay::settleWithoutFirstSource(
 
 void MoqxRelay::subscribeStandbys(const FullTrackName& ftn, std::optional<SessionId> except) {
   XDCHECK(onRelayExec());
-  const auto* node = namespaceTree_.findRouteNode(ftn.trackNamespace);
-  if (!node) {
-    return;
-  }
-  for (const auto& route : node->routes()) {
-    if (route.participant.info->sessionId == except) {
+  for (auto& route : rowSources(ftn)) {
+    if (route.info->sessionId == except) {
       continue;
     }
-    auto target = joinTarget(ftn, *route.participant.info);
+    auto target = joinTarget(ftn, *route.info);
     if (target && !target->sameSession) {
       launchUpdate(
           relayExec(),
           folly::coro::co_invoke(
-              [relay = shared_from_this(), ftn, route = route.participant](
+              [relay = shared_from_this(), ftn, route = std::move(route)](
               ) mutable -> folly::coro::Task<void> {
                 co_await relay->subscribeStandby(std::move(ftn), std::move(route));
               }
@@ -2478,8 +2485,10 @@ MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForward
     // Multi-iothread with local forwarders: publisher writes directly to forwarder on
     // publisherExec. relayChainFilter (added by publish()) fans off to
     // topNFilter/termination/cache.
+    // The merged row caches a track for all of its views.
+    const bool cached = cache_ && !isViewNamespace(ftn.trackNamespace);
     std::shared_ptr<TrackConsumer> chainEnd =
-        cache_ ? cache_->makePassiveConsumer(ftn) : std::make_shared<moxygen::NullTrackConsumer>();
+        cached ? cache_->makePassiveConsumer(ftn) : std::make_shared<moxygen::NullTrackConsumer>();
     auto ingest = std::make_shared<IngestCounters>();
     auto ingestFilter =
         std::make_shared<RelayIngestFilter>(shared_from_this(), ftn, ingest, std::move(chainEnd));
@@ -2501,7 +2510,7 @@ MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForward
 
   // Single-threaded: chain wraps forwarder directly (no cross-exec needed).
   // Cache attaches as a passive subscriber of the forwarder.
-  if (cache_) {
+  if (cache_ && !isViewNamespace(ftn.trackNamespace)) {
     forwarder->addSubscriber(
         makeSessionId(),
         /*forward=*/true,
@@ -3874,6 +3883,8 @@ MoqxRelay::fetchImpl(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
     }
   }
   fetch.priority = kDefaultUpstreamPriority;
+  // A view row keeps no cache of its own, so the cache and upstream see the track's own name.
+  fetch.fullTrackName = wireName(fetch.fullTrackName);
 
   if (!cache_ || joining) {
     // We can't use the cache on an unresolved joining fetch - we don't know
@@ -3965,6 +3976,7 @@ folly::coro::Task<Publisher::TrackStatusResult> MoqxRelay::trackStatusImpl(Track
           "no such namespace or track"
       });
     }
+    trackStatus.fullTrackName = wireName(trackStatus.fullTrackName);
     auto result = co_await upstreamPublisher->trackStatus(std::move(trackStatus));
 
     if (result.hasError()) {
@@ -4420,16 +4432,208 @@ void MoqxRelay::dumpState(RelayStateVisitor& visitor) const {
 
 std::optional<Participant>
 MoqxRelay::resolvePublisher(const TrackNamespace& ns, const RouteExclusion& exclusion) {
-  if (auto publisher = namespaceTree_.findPublisher(ns, exclusion)) {
+  if (auto publisher = routePublisher(ns, exclusion)) {
     return publisher;
   }
-  if (!peeringFallback_) {
+  if (!peeringFallback_ || isViewNamespace(ns)) {
     return std::nullopt;
   }
   if (exclusion.session && *exclusion.session == peeringFallback_->info->sessionId) {
     return std::nullopt;
   }
   return peeringFallback_;
+}
+
+std::optional<Participant>
+MoqxRelay::routePublisher(const TrackNamespace& ns, const RouteExclusion& exclusion) {
+  auto [routeNs, view] = splitViewNamespace(ns);
+  if (view != 0) {
+    return namespaceTree_.findPublisher(routeNs, exclusion, view);
+  }
+  auto publisher = namespaceTree_.findPublisher(routeNs, exclusion);
+  return publisher ? std::optional(viewSource(*publisher)) : std::nullopt;
+}
+
+std::vector<Participant> MoqxRelay::rowSources(const FullTrackName& ftn) {
+  std::vector<Participant> sources;
+  auto [routeNs, view] = splitViewNamespace(ftn.trackNamespace);
+  const auto* node = namespaceTree_.findRouteNode(routeNs);
+  if (!node) {
+    return sources;
+  }
+  for (const auto& route : node->routes()) {
+    const auto routeView = route.participant.info->routing.view;
+    if (view != 0 && routeView != view) {
+      continue;
+    }
+    auto source = view != 0 ? route.participant : viewSource(route.participant);
+    const bool seen = std::any_of(sources.begin(), sources.end(), [&](const Participant& p) {
+      return p.info->sessionId == source.info->sessionId;
+    });
+    if (!seen) {
+      sources.push_back(std::move(source));
+    }
+  }
+  return sources;
+}
+
+// A merged row's source for a view: the relay's own row for the view, read through its
+// publisher filter like any subscriber's request.
+class MoqxRelay::ViewPublisher : public Publisher {
+public:
+  ViewPublisher(
+      std::weak_ptr<MoqxRelay> relay,
+      std::shared_ptr<const ParticipantInfo> info,
+      uint64_t view
+  )
+      : relay_(std::move(relay)), info_(std::move(info)), view_(view) {}
+
+  folly::coro::Task<SubscribeResult>
+  subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
+    auto relay = relay_.lock();
+    if (!relay) {
+      co_return folly::makeUnexpected(
+          SubscribeError{sub.requestID, SubscribeErrorCode::INTERNAL_ERROR, "relay gone"}
+      );
+    }
+    sub.fullTrackName = viewKey(sub.fullTrackName, view_);
+    ParticipantScope scope(participant());
+    co_return co_await relay->createPublisherFilter()->subscribe(
+        std::move(sub),
+        std::move(consumer)
+    );
+  }
+  folly::coro::Task<FetchResult>
+  fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) override {
+    auto relay = relay_.lock();
+    if (!relay) {
+      co_return folly::makeUnexpected(
+          FetchError{fetch.requestID, FetchErrorCode::INTERNAL_ERROR, "relay gone"}
+      );
+    }
+    fetch.fullTrackName = viewKey(fetch.fullTrackName, view_);
+    ParticipantScope scope(participant());
+    co_return co_await relay->createPublisherFilter()->fetch(std::move(fetch), std::move(consumer));
+  }
+  folly::coro::Task<TrackStatusResult> trackStatus(TrackStatus trackStatus) override {
+    auto relay = relay_.lock();
+    if (!relay) {
+      co_return folly::makeUnexpected(TrackStatusError{
+          trackStatus.requestID,
+          TrackStatusErrorCode::INTERNAL_ERROR,
+          "relay gone"
+      });
+    }
+    trackStatus.fullTrackName = viewKey(trackStatus.fullTrackName, view_);
+    ParticipantScope scope(participant());
+    co_return co_await relay->createPublisherFilter()->trackStatus(std::move(trackStatus));
+  }
+
+private:
+  Participant participant() const {
+    return Participant(info_, nullptr, std::make_shared<Subscriber>());
+  }
+
+  std::weak_ptr<MoqxRelay> relay_;
+  std::shared_ptr<const ParticipantInfo> info_;
+  uint64_t view_;
+};
+
+Participant MoqxRelay::viewSource(const Participant& route) {
+  XDCHECK(onRelayExec());
+  const auto view = route.info->routing.view;
+  if (view == 0) {
+    return route;
+  }
+  auto [it, added] = viewSessions_.try_emplace(view);
+  if (added) {
+    it->second = makeSessionId();
+  }
+  auto info = std::make_shared<ParticipantInfo>();
+  info->sessionId = it->second;
+  info->version = route.info->version;
+  info->executor = route.info->executor;
+  info->address = "view";
+  info->routing = plainRouting({});
+  std::shared_ptr<const ParticipantInfo> shared = std::move(info);
+  return Participant(
+      shared,
+      std::make_shared<ViewPublisher>(weak_from_this(), shared, view),
+      std::make_shared<Subscriber>()
+  );
+}
+
+// The merged row's handle on the view row that feeds it. It binds once the relay has subscribed
+// to the view row. All calls run on the view's executor.
+class MoqxRelay::ViewBridgeHandle : public Publisher::SubscriptionHandle {
+public:
+  ViewBridgeHandle() : SubscriptionHandle(SubscribeOk{}) {}
+
+  // Returns the forward state that the merged row asked for before the bind, if any.
+  std::optional<bool> bind(std::shared_ptr<Publisher::SubscriptionHandle> inner) {
+    if (unsubscribed_) {
+      inner->unsubscribe();
+      return std::nullopt;
+    }
+    inner_ = std::move(inner);
+    return std::exchange(forward_, std::nullopt);
+  }
+  void unsubscribe(ResetStreamErrorCode code) override {
+    unsubscribed_ = true;
+    if (auto inner = std::move(inner_)) {
+      inner->unsubscribe(code);
+    }
+  }
+  folly::coro::Task<RequestUpdateResult> requestUpdate(RequestUpdate update) override {
+    if (!inner_) {
+      forward_ = update.forward ? update.forward : forward_;
+      co_return RequestOk{update.requestID};
+    }
+    co_return co_await inner_->requestUpdate(std::move(update));
+  }
+
+private:
+  std::shared_ptr<Publisher::SubscriptionHandle> inner_;
+  std::optional<bool> forward_;
+  bool unsubscribed_{false};
+};
+
+folly::coro::Task<void> MoqxRelay::publishFromView(
+    std::shared_ptr<MoqxRelay> relay,
+    PublishRequest pub,
+    Participant source
+) {
+  const auto ftn = wireName(pub.fullTrackName);
+  auto handle = std::make_shared<ViewBridgeHandle>();
+  PublishRequest merged = pub;
+  merged.fullTrackName = ftn;
+  ParticipantScope scope(source);
+  auto published = relay->createSubscriberFilter()->publish(std::move(merged), handle);
+  if (published.hasError()) {
+    XLOG(DBG1) << "Merged publication of " << ftn << " failed: " << published.error().reasonPhrase;
+    co_return;
+  }
+  auto consumer = std::move(published->consumer);
+  auto reply = co_await folly::coro::co_awaitTry(std::move(published->reply));
+  if (reply.hasException() || reply->hasError()) {
+    co_return;
+  }
+  auto sub = SubscribeRequest::make(ftn, kDefaultPriority, std::nullopt, reply->value().forward);
+  auto viewSub = co_await source.publisher->subscribe(std::move(sub), consumer);
+  if (viewSub.hasError()) {
+    XLOG(DBG1) << "Merged row of " << ftn
+               << " cannot read its view: " << viewSub.error().reasonPhrase;
+    consumer->publishDone(
+        {RequestID(0), PublishDoneStatusCode::INTERNAL_ERROR, 0, "view unavailable"}
+    );
+    co_return;
+  }
+  auto inner = viewSub.value();
+  if (auto forward = handle->bind(std::move(viewSub.value()))) {
+    RequestUpdate update;
+    update.forward = *forward;
+    co_await inner->requestUpdate(std::move(update));
+  }
 }
 
 // Parks (at most once) until a publisher resolves for ftn or `timeout` elapses. A wake

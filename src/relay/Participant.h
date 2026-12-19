@@ -49,6 +49,8 @@ struct ParticipantRouting {
   bool wantsUpdates{false};
   // Routes that its requests skip and that the relay does not advertise to it.
   std::optional<RouteExclusion> exclusion;
+  // The view (see TrackView.h) that its routes feed. 0 merges it with every other source.
+  uint64_t view{0};
 };
 
 // Facts about whoever is on the other end of a request, taken at its first request. It is a value,

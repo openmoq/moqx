@@ -236,13 +236,7 @@ public:
 
   // Set before the relay serves requests.
   void setPeering(PeeringBackend* peering) { peering_ = peering; }
-  // Runs on the relay executor after a source of a track leaves, with the sessions that still feed
-  // it. Set before the relay serves requests.
-  using TrackSourcesCallback =
-      folly::Function<void(const moxygen::FullTrackName&, std::vector<moxygen::SessionId>)>;
-  void setTrackSourcesCallback(TrackSourcesCallback callback) {
-    onTrackSources_ = std::move(callback);
-  }
+
   const PeeringBackend* peering() const { return peering_; }
 
   // Serves a SUBSCRIBE that arrives before any publisher has announced the track.
@@ -375,6 +369,14 @@ private:
   class RelayIngestFilter;
   class LocalSubscribeFilter;
   class LocalPublishFilter;
+  class ViewPublisher;
+  class ViewBridgeHandle;
+  // Publishes ftn's merged row, fed by the view row that pub created, as source.
+  static folly::coro::Task<void> publishFromView(
+      std::shared_ptr<MoqxRelay> relay,
+      moxygen::PublishRequest pub,
+      Participant source
+  );
 
   // tracks says whether the subscription registered in tracksTree_ too.
   void unsubscribeNamespace(
@@ -710,7 +712,6 @@ private:
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
   PeeringBackend* peering_{nullptr};
-  TrackSourcesCallback onTrackSources_;
   std::optional<Participant> peeringFallback_;
   // Part of *peering_, or null.
   ReciprocalMoqtPeerHandler* reciprocal_{nullptr};
@@ -999,9 +1000,19 @@ private:
       const moxygen::TrackNamespace& ns,
       const std::optional<RouteExclusion>& exclusion = std::nullopt
   ) {
-    auto publisher = namespaceTree_.findPublisher(ns, exclusion.value_or(RouteExclusion{}));
+    auto publisher = routePublisher(ns, exclusion.value_or(RouteExclusion{}));
     return publisher ? publisher->publisher : nullptr;
   }
+  // The best route's participant for a row's namespace, by view (see rowSources).
+  std::optional<Participant>
+  routePublisher(const moxygen::TrackNamespace& ns, const RouteExclusion& exclusion);
+  // The participants that a row pulls: its namespace's routes, or for a view row only the routes
+  // that feed the view. A merged row pulls each view's row in place of that view's routes.
+  std::vector<Participant> rowSources(const moxygen::FullTrackName& ftn);
+  // route itself, or for a route that feeds a view, the relay's own row for that view.
+  Participant viewSource(const Participant& route);
+  // On relayExec_: one session per view, so a merged row pulls each view once.
+  folly::F14FastMap<uint64_t, moxygen::SessionId> viewSessions_;
 
   bool useLocalForwarders_{false};
   folly::ThreadLocalPtr<LocalForwarderRegistry> tlForwarders_;
