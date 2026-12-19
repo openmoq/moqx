@@ -21,6 +21,7 @@
 #include <moxygen/Subscriber.h>
 
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,6 +33,13 @@ class MoqxRelay;
 namespace openmoq::moqx::mosh {
 
 class MoshNode;
+
+// The hop of every route that MOSH installs in a service's relay. MOSH's own participants and its
+// links exclude it, so their requests reach only this node's publishers.
+constexpr uint64_t kMoshHopId = 0x4d4f5348;
+
+// A participant whose routes carry kMoshHopId, and whose requests skip them.
+ParticipantRouting moshRouting(uint64_t linkCost);
 
 // The REQUEST_ERROR for a request that MOSH cannot route or serve.
 inline moxygen::RequestError doesNotExist(moxygen::RequestID id, std::string reason) {
@@ -84,8 +92,8 @@ public:
   // participant. Null once the Scope stops.
   std::shared_ptr<moxygen::Publisher> relayPublisher() const;
 
-  // Other nodes' Announcements in this Scope that were added, re-costed or withdrawn.
-  void applyRemoteAnnouncements(const AnnouncementMirror::Changes& changes);
+  // source's Announcements in this Scope that were added, re-costed or withdrawn.
+  void applyRemoteAnnouncements(const NodeRef& source, const AnnouncementMirror::Changes& changes);
 
   // A local session asks for PUBLISH of the remote tracks under key.prefix. exec runs handle.
   void addInterest(
@@ -110,6 +118,14 @@ private:
     uint32_t announcementCount{0};
     bool pending{false};
     std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle> handle;
+  };
+
+  // A Source Node as the relay sees it: a namespace publisher of its own, whose requests go to
+  // that node. The relay merges the tracks that several Source Nodes serve.
+  struct RemoteSource {
+    Participant participant;
+    folly::F14NodeMap<moxygen::TrackNamespace, RemoteNamespace, moxygen::TrackNamespace::hash>
+        namespaces;
   };
 
   // A track that a remote Kind 1 Announcement names. It is installed in the relay as a PUBLISH
@@ -166,9 +182,12 @@ private:
   void announce(AnnounceKind kind, const moxygen::FullTrackName& ftn);
   void withdraw(AnnounceKind kind, const moxygen::FullTrackName& ftn);
 
-  void addRemoteNamespace(const moxygen::TrackNamespace& ns);
-  void removeRemoteNamespace(const moxygen::TrackNamespace& ns);
-  folly::coro::Task<void> installNamespace(moxygen::TrackNamespace ns);
+  Participant sourceParticipant(const NodeRef& source);
+  void addRemoteNamespace(const NodeRef& source, const moxygen::TrackNamespace& ns);
+  void removeRemoteNamespace(const NodeRef& source, const moxygen::TrackNamespace& ns);
+  folly::coro::Task<void> installNamespace(NodeRef source, moxygen::TrackNamespace ns);
+  // Erases source once it has no namespaces left.
+  void eraseNamespace(const NodeRef& source, const moxygen::TrackNamespace& ns);
   void addRemoteTrack(const moxygen::FullTrackName& ftn);
   void removeRemoteTrack(const moxygen::FullTrackName& ftn);
   // Installs or uninstalls ftn to match the interests and the relay's forward state.
@@ -194,8 +213,7 @@ private:
   folly::F14FastMap<moxygen::FullTrackName, uint64_t, moxygen::FullTrackName::hash> localPublishes_;
   // Namespaces that a local publisher announced, as the relay reported them.
   folly::F14FastSet<moxygen::TrackNamespace, moxygen::TrackNamespace::hash> localNamespaces_;
-  folly::F14NodeMap<moxygen::TrackNamespace, RemoteNamespace, moxygen::TrackNamespace::hash>
-      remoteNamespaces_;
+  std::map<NodeRef, RemoteSource> remoteSources_;
   folly::F14NodeMap<moxygen::FullTrackName, RemoteTrack, moxygen::FullTrackName::hash>
       remoteTracks_;
   folly::F14NodeMap<TracksInterestKey, TracksInterest, TracksInterestKeyHash> interests_;

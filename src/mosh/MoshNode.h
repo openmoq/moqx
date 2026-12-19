@@ -186,8 +186,8 @@ private:
   void onSourceEnded(uint64_t nodeId, uint64_t attempt);
   void dropSource(uint64_t nodeId);
   void unsubscribeSource(SourceNode& source);
-  // Hands each Scope its part of changes.
-  void applyRemoteAnnouncements(const AnnouncementMirror::Changes& changes);
+  // Hands each Scope its part of source's changes.
+  void applyRemoteAnnouncements(const NodeRef& source, const AnnouncementMirror::Changes& changes);
 
   // The relay that serves a peer's request: the node's own for an Announcements track, otherwise
   // the one of the Scope that MOSH_SOURCE names.

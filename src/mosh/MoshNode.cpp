@@ -66,10 +66,10 @@ public:
 
   void start(folly::EventBase* /*evb*/) override {}
   void stop() override {}
-  // The relay does not send a link's request back over that link.
+  // The relay does not send a link's request back over that link, or to another node.
   ParticipantRouting routingFor(const ParticipantInfo& info) const override {
     auto routing = plainRouting(info.routing);
-    routing.exclusion = RouteExclusion{.session = info.sessionId};
+    routing.exclusion = RouteExclusion{.session = info.sessionId, .hop = kMoshHopId};
     return routing;
   }
   folly::coro::Task<void> visitPeers(PeerVisitor& /*visitor*/) const override { co_return; }
@@ -357,17 +357,17 @@ void MoshNode::addScope(std::shared_ptr<MoshScope> scope) {
   const auto scopeId = scope->scopeId();
   scopes_[scopeId] = scope;
   // The Scope starts from the Announcements already mirrored.
-  AnnouncementMirror::Changes known;
   for (const auto& [_, source] : sources_) {
     auto state = source.announcements.state().find(scopeId);
     if (state == source.announcements.state().end()) {
       continue;
     }
+    AnnouncementMirror::Changes known;
     for (const auto& [key, cost] : state->second) {
       known.added.emplace_back(scopeId, key, cost);
     }
+    scope->applyRemoteAnnouncements(source.node, known);
   }
-  scope->applyRemoteAnnouncements(known);
 }
 
 void MoshNode::removeScope(uint64_t scopeId) {
@@ -725,8 +725,9 @@ void MoshNode::dropSource(uint64_t nodeId) {
     route->publishNamespaceDone();
   }
   auto changes = it->second.announcements.clear();
+  const auto node = it->second.node;
   sources_.erase(it);
-  applyRemoteAnnouncements(changes);
+  applyRemoteAnnouncements(node, changes);
 }
 
 folly::coro::Task<void> MoshNode::subscribeSource(uint64_t nodeId, uint64_t attempt) {
@@ -815,7 +816,7 @@ void MoshNode::onSourceObject(uint64_t nodeId, uint64_t attempt, ReceivedObject 
               << " from node " << nodeId << ": "
               << (messages.hasError() ? messages.error() : "a message of the wrong type");
   }
-  applyRemoteAnnouncements(changes);
+  applyRemoteAnnouncements(source.node, changes);
   if (changes.resync) {
     refillSource(nodeId, source);
   }
@@ -871,12 +872,15 @@ void MoshNode::onSourceEnded(uint64_t nodeId, uint64_t attempt) {
   });
 }
 
-void MoshNode::applyRemoteAnnouncements(const AnnouncementMirror::Changes& changes) {
+void MoshNode::applyRemoteAnnouncements(
+    const NodeRef& source,
+    const AnnouncementMirror::Changes& changes
+) {
   if (changes.empty()) {
     return;
   }
   for (auto& [_, scope] : scopes_) {
-    scope->applyRemoteAnnouncements(changes);
+    scope->applyRemoteAnnouncements(source, changes);
   }
 }
 
