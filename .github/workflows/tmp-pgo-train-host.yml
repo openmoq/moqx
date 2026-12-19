@@ -117,7 +117,14 @@ jobs:
           PGO_DIR=$(cat _meta/pgo-dir.txt)
           # The relay writes its counters under GCOV_PREFIX + the build's profile dir.
           export GCOV_PREFIX="$RUNNER_TEMP/gcov" GCOV_DUMP=gcov-dump-11 LD_LIBRARY_PATH="$I/lib"
-          bash scripts/pgo/train.sh --relay "$I/bin/moqx" --moqbin "$I/bin" --profile-dir "$GCOV_PREFIX$PGO_DIR" --work-dir "$RUNNER_TEMP/pgo-train" --subscribers "${{ matrix.subscribers }}"
+          # Where train.sh's ports are taken (a relay on the self-hosted box), train
+          # in a private network namespace; elsewhere on the host, as releases do.
+          NS=()
+          if ss -Hlntu '( sport = :4433 or sport = :19701 )' | grep -q .; then
+            NS=(unshare -r -n bash -c 'ip link set lo up && exec "$@"' _)
+            echo "ports in use; training in a private network namespace"
+          fi
+          "${NS[@]}" bash scripts/pgo/train.sh --relay "$I/bin/moqx" --moqbin "$I/bin" --profile-dir "$GCOV_PREFIX$PGO_DIR" --work-dir "$RUNNER_TEMP/pgo-train" --subscribers "${{ matrix.subscribers }}"
           tar -C "$GCOV_PREFIX$PGO_DIR" -czf "profile-${{ matrix.arm }}.tgz" .
       - uses: actions/upload-artifact@v6
         with:
