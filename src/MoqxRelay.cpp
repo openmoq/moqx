@@ -2408,13 +2408,14 @@ void MoqxRelay::settleWithoutFirstSource(
 
 void MoqxRelay::subscribeStandbys(const FullTrackName& ftn, std::optional<SessionId> except) {
   XDCHECK(onRelayExec());
+  constexpr uint64_t kRouteGone = std::numeric_limits<uint64_t>::max();
   auto candidates = rowSources(ftn);
   // ftn's sources, costliest first. A PUBLISH costs nothing, and a pulled source whose route is
   // gone costs the most.
   std::vector<std::pair<uint64_t, SessionId>> current;
   registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
     const auto session = source.participant.info->sessionId;
-    uint64_t cost = source.isPublish ? 0 : std::numeric_limits<uint64_t>::max();
+    uint64_t cost = source.isPublish ? 0 : kRouteGone;
     for (const auto& candidate : candidates) {
       if (candidate.participant.info->sessionId == session) {
         cost = candidate.cost;
@@ -2439,13 +2440,16 @@ void MoqxRelay::subscribeStandbys(const FullTrackName& ftn, std::optional<Sessio
     if (!target || target->sameSession) {
       continue;
     }
+    // A source whose route is gone retires once any route has joined in its place.
+    const bool gone = costliest < current.size() && current[costliest].first == kRouteGone;
     std::optional<SessionId> replaces;
-    if (free > 0) {
-      --free;
-    } else if (costliest < current.size() && candidate.cost < current[costliest].first) {
+    if (gone ||
+        (free == 0 && costliest < current.size() && candidate.cost < current[costliest].first)) {
       XLOG(DBG1) << "A route at cost " << candidate.cost << " replaces a source of " << ftn
                  << " at cost " << current[costliest].first;
       replaces = current[costliest++].second;
+    } else if (free > 0) {
+      --free;
     } else {
       continue;
     }
@@ -2547,8 +2551,52 @@ folly::coro::Task<void> MoqxRelay::subscribeStandby(
     cache_->updateLargest(ftn, *largest);
   }
   if (replaces) {
-    retireSource(ftn, *replaces);
+    // The replacement subscribed from the object after its upstream's Largest.
+    const AbsoluteLocation start =
+        largest ? AbsoluteLocation{largest->group, largest->object + 1} : AbsoluteLocation{0, 0};
+    handOverSource(ftn, *replaces, input->id, start);
   }
+}
+
+void MoqxRelay::handOverSource(
+    const FullTrackName& ftn,
+    SessionId replaced,
+    TrackSplice::InputId replacement,
+    AbsoluteLocation replacementStart
+) {
+  XDCHECK(onRelayExec());
+  auto view = registry_.getSpliceView(ftn);
+  std::optional<TrackSplice::InputId> old;
+  registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
+    if (source.participant.info->sessionId == replaced) {
+      old = source.input;
+    }
+  });
+  if (!view || !old) {
+    return;
+  }
+  // Once the splice retires the old input, the relay drops its source and its subscription.
+  auto retired = [relay = weak_from_this(), relayExec = relayExec_, ftn, replaced] {
+    auto retire = [relay, ftn, replaced] {
+      if (auto strong = relay.lock()) {
+        strong->retireSource(ftn, replaced);
+      }
+    };
+    if (!relayExec || isOnExecutor(relayExec)) {
+      retire();
+    } else {
+      relayExec->add(std::move(retire));
+    }
+  };
+  view->splice.exec->add([weak = view->splice.splice,
+                          old = *old,
+                          replacement,
+                          replacementStart,
+                          retired = std::move(retired)]() mutable {
+    if (auto splice = weak.lock()) {
+      splice->handOver(old, replacement, replacementStart, std::move(retired));
+    }
+  });
 }
 
 SubscriptionRegistry::FilterChainResult

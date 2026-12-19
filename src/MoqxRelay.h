@@ -691,6 +691,13 @@ private:
   );
   // Retires ftn's source on session: its open subgroups end, and it is unsubscribed.
   void retireSource(const moxygen::FullTrackName& ftn, moxygen::SessionId session);
+  // Retires ftn's source on replaced once the source on input replacement has caught up to it.
+  void handOverSource(
+      const moxygen::FullTrackName& ftn,
+      moxygen::SessionId replaced,
+      TrackSplice::InputId replacement,
+      moxygen::AbsoluteLocation replacementStart
+  );
 
   // Get or create the PropertyRanking for propertyType on node, the tracksTree_
   // node at ns. A new ranking registers the tracks already published under ns.
