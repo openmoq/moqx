@@ -47,9 +47,10 @@ std::string encodeNodeIdOption(const NodeIdOption& option);
 // Unset for a Node ID of 0, a Link Cost of 0, or a malformed value.
 std::optional<NodeIdOption> decodeNodeIdOption(std::string_view value);
 
-// The MOSH_SOURCE request parameter: the Source Node and the Scope of the requested name.
+// The MOSH_SOURCE request parameter: the Source Nodes that may serve the request, and the Scope
+// of the requested name. Nodes are sorted by Node ID.
 struct SourceParam {
-  NodeRef node;
+  std::vector<NodeRef> nodes;
   uint64_t scopeId{0};
   bool operator==(const SourceParam&) const = default;
 };

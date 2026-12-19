@@ -257,6 +257,21 @@ folly::Expected<Message, std::string> readBody(uint64_t type, Reader& r) {
   }
 }
 
+// The first count varints of value, which may hold more.
+std::optional<std::vector<uint64_t>> readVarintPrefix(std::string_view value, size_t count) {
+  auto buf = folly::IOBuf::wrapBuffer(value.data(), value.size());
+  Reader r(buf.get(), value.size());
+  std::vector<uint64_t> out;
+  for (size_t i = 0; i < count; ++i) {
+    auto v = r.varint();
+    if (!v) {
+      return std::nullopt;
+    }
+    out.push_back(*v);
+  }
+  return out;
+}
+
 std::optional<std::vector<uint64_t>> readVarints(std::string_view value, size_t count) {
   auto buf = folly::IOBuf::wrapBuffer(value.data(), value.size());
   Reader r(buf.get(), value.size());
@@ -302,18 +317,38 @@ std::optional<NodeIdOption> decodeNodeIdOption(std::string_view value) {
 
 std::string encodeSourceParam(const SourceParam& source) {
   Writer w;
-  w.varint(source.node.nodeId);
-  w.varint(source.node.bootId);
   w.varint(source.scopeId);
+  w.varint(source.nodes.size());
+  for (const auto& node : source.nodes) {
+    w.varint(node.nodeId);
+    w.varint(node.bootId);
+  }
   return w.moveToString();
 }
 
 std::optional<SourceParam> decodeSourceParam(std::string_view value) {
-  auto fields = readVarints(value, 3);
-  if (!fields || (*fields)[0] == 0) {
+  auto head = readVarintPrefix(value, 2);
+  if (!head || (*head)[1] == 0) {
     return std::nullopt;
   }
-  return SourceParam{{(*fields)[0], (*fields)[1]}, (*fields)[2]};
+  auto fields = readVarints(value, 2 + 2 * (*head)[1]);
+  if (!fields) {
+    return std::nullopt;
+  }
+  SourceParam source{.nodes = {}, .scopeId = (*fields)[0]};
+  for (size_t i = 2; i < fields->size(); i += 2) {
+    if ((*fields)[i] == 0) {
+      return std::nullopt;
+    }
+    source.nodes.push_back({(*fields)[i], (*fields)[i + 1]});
+  }
+  // A node named twice, or out of order, is malformed.
+  for (size_t i = 1; i < source.nodes.size(); ++i) {
+    if (source.nodes[i - 1].nodeId >= source.nodes[i].nodeId) {
+      return std::nullopt;
+    }
+  }
+  return source;
 }
 
 std::unique_ptr<folly::IOBuf> encodeObject(const std::vector<Message>& messages) {

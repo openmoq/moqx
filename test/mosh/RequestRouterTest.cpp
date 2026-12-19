@@ -54,7 +54,7 @@ protected:
 
   TrackRequestParameters naming(NodeRef node, uint64_t scope) const {
     auto params = none();
-    (void)params.insertParam(moxygen::Parameter(kSourceParam, encodeSourceParam({node, scope})));
+    (void)params.insertParam(moxygen::Parameter(kSourceParam, encodeSourceParam({{node}, scope})));
     return params;
   }
 

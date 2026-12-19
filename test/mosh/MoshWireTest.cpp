@@ -91,9 +91,13 @@ TEST(MoshWireTest, NodeIdOption) {
 }
 
 TEST(MoshWireTest, SourceParameterNamesTheNodeAndTheScope) {
-  SourceParam source{{99, 123}, 7};
+  SourceParam source{{{99, 123}}, 7};
   EXPECT_EQ(decodeSourceParam(encodeSourceParam(source)), source);
-  EXPECT_FALSE(decodeSourceParam(encodeSourceParam({{0, 1}, 7})));
+  SourceParam several{{{3, 1}, {99, 123}, {400, 5}}, 7};
+  EXPECT_EQ(decodeSourceParam(encodeSourceParam(several)), several);
+  EXPECT_FALSE(decodeSourceParam(encodeSourceParam({{{0, 1}}, 7})));
+  EXPECT_FALSE(decodeSourceParam(encodeSourceParam({{}, 7})));
+  EXPECT_FALSE(decodeSourceParam(encodeSourceParam({{{99, 1}, {3, 1}}, 7})));
   EXPECT_FALSE(decodeSourceParam(encodeSourceParam(source) + "x"));
 }
 

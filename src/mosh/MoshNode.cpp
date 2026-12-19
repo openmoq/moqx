@@ -599,6 +599,24 @@ void MoshNode::floodTopology(
   }
 }
 
+std::optional<uint64_t> MoshNode::nextHopGeneration(uint64_t nodeId) const {
+  auto best = routes_.bestRoute(nodeId);
+  return best ? best->nextHop : std::nullopt;
+}
+
+std::optional<Participant> MoshNode::linkParticipant(uint64_t generation) const {
+  auto session = linkByGeneration_.find(generation);
+  if (session == linkByGeneration_.end()) {
+    return std::nullopt;
+  }
+  auto link = links_.find(session->second);
+  return link == links_.end() ? std::nullopt : std::optional(link->second.participant);
+}
+
+std::vector<NodeRef> MoshNode::rankSources(uint64_t scopeId, const FullTrackName& ftn) const {
+  return RequestRouter(self_, scopeId).rank(ftn, sourceViews(scopeId), routes_);
+}
+
 std::optional<Participant> MoshNode::nextHop(uint64_t nodeId) const {
   auto best = routes_.bestRoute(nodeId);
   if (!best || !best->nextHop) {
@@ -670,6 +688,9 @@ void MoshNode::followReachableSources() {
   }
   for (auto& [_, source] : sources_) {
     routeSource(source);
+  }
+  for (auto& [_, scope] : scopes_) {
+    scope->onRoutesChanged();
   }
   if (plan.holding && !std::exchange(holdTimerPending_, true)) {
     runLater(kUnreachableHold, [](MoshNode& owner) {
@@ -918,7 +939,7 @@ MoshNode::routeRequest(uint64_t scopeId, const FullTrackName& ftn, TrackRequestP
     return folly::makeUnexpected(std::string("no Route to the source"));
   }
   params.eraseAllParamsOfType(kSourceParam);
-  (void)params.insertParam(Parameter(kSourceParam, encodeSourceParam({*source, scopeId})));
+  (void)params.insertParam(Parameter(kSourceParam, encodeSourceParam({{*source}, scopeId})));
   return *hop;
 }
 
@@ -938,16 +959,20 @@ MoshNode::servingRelay(FullTrackName& ftn, TrackRequestParameters& params) const
   if (!source) {
     return folly::makeUnexpected(std::string("malformed MOSH_SOURCE"));
   }
-  if (source->node.nodeId == self_.nodeId && source->node.bootId != self_.bootId) {
-    return folly::makeUnexpected(std::string("MOSH_SOURCE names an earlier boot of this node"));
+  TrackView view;
+  for (const auto& node : source->nodes) {
+    if (node.nodeId == self_.nodeId && node.bootId != self_.bootId) {
+      return folly::makeUnexpected(std::string("MOSH_SOURCE names an earlier boot of this node"));
+    }
+    view.push_back(node.nodeId);
   }
   auto scope = scopes_.find(source->scopeId);
   auto relay = scope == scopes_.end() ? nullptr : scope->second->relayPublisher();
   if (!relay) {
     return folly::makeUnexpected(std::string("MOSH_SOURCE names a Scope that this node lacks"));
   }
-  // The service's relay serves the request from its row for that source alone.
-  ftn = viewKey(ftn, source->node.nodeId);
+  // The service's relay serves the request from its row for those sources alone.
+  ftn = viewKey(ftn, view);
   params.eraseAllParamsOfType(kSourceParam);
   return relay;
 }

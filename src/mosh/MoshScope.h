@@ -94,6 +94,22 @@ public:
 
   // source's Announcements in this Scope that were added, re-costed or withdrawn.
   void applyRemoteAnnouncements(const NodeRef& source, const AnnouncementMirror::Changes& changes);
+  // A source's next hop may have moved.
+  void onRoutesChanged() { reconcileNeighbors(); }
+  // A request that a neighbour's participant sends over its link, for the sources of view that
+  // announce the track. FETCH and TRACK_STATUS ask the best of them only.
+  folly::coro::Task<SubscribeResult> subscribeVia(
+      uint64_t generation,
+      moxygen::SubscribeRequest sub,
+      std::shared_ptr<moxygen::TrackConsumer> consumer
+  );
+  folly::coro::Task<FetchResult> fetchVia(
+      uint64_t generation,
+      moxygen::Fetch fetch,
+      std::shared_ptr<moxygen::FetchConsumer> consumer
+  );
+  folly::coro::Task<TrackStatusResult>
+  trackStatusVia(uint64_t generation, moxygen::TrackStatus trackStatus);
 
   // A local session asks for PUBLISH of the remote tracks under key.prefix. exec runs handle.
   void addInterest(
@@ -114,17 +130,18 @@ public:
   void onForwardedSubscribeEnded(const moxygen::FullTrackName& ftn);
 
 private:
-  struct RemoteNamespace {
-    uint32_t announcementCount{0};
-    bool pending{false};
+  // A namespace route of a neighbour's participant. The handle is unset while it installs.
+  struct InstalledNamespace {
     std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle> handle;
   };
 
-  // A Source Node as the relay sees it: a namespace publisher of its own, whose requests go to
-  // that node. The relay merges the tracks that several Source Nodes serve.
-  struct RemoteSource {
+  // The relay's participant for one link: it reaches the Source Nodes whose next hop is that
+  // link, and announces their namespaces. A request names the sources it wants by view key, and
+  // the participant asks the link for them in one request.
+  struct Neighbor {
     Participant participant;
-    folly::F14NodeMap<moxygen::TrackNamespace, RemoteNamespace, moxygen::TrackNamespace::hash>
+    std::vector<NodeRef> sources;
+    folly::F14NodeMap<moxygen::TrackNamespace, InstalledNamespace, moxygen::TrackNamespace::hash>
         namespaces;
   };
 
@@ -182,12 +199,28 @@ private:
   void announce(AnnounceKind kind, const moxygen::FullTrackName& ftn);
   void withdraw(AnnounceKind kind, const moxygen::FullTrackName& ftn);
 
-  Participant sourceParticipant(const NodeRef& source);
-  void addRemoteNamespace(const NodeRef& source, const moxygen::TrackNamespace& ns);
-  void removeRemoteNamespace(const NodeRef& source, const moxygen::TrackNamespace& ns);
-  folly::coro::Task<void> installNamespace(NodeRef source, moxygen::TrackNamespace ns);
-  // Erases source once it has no namespaces left.
-  void eraseNamespace(const NodeRef& source, const moxygen::TrackNamespace& ns);
+  Participant neighborParticipant(uint64_t generation, const std::vector<NodeRef>& sources);
+  // Matches the neighbours' participants and namespace routes to the sources' Announcements and
+  // the Routes.
+  void reconcileNeighbors();
+  void withdrawNamespaces(Neighbor& neighbor);
+  // The sources of view, among those behind generation's link, that announce ftn, best first. An
+  // empty view names them all.
+  std::vector<NodeRef> askedSources(
+      uint64_t generation,
+      const moxygen::FullTrackName& ftn,
+      const std::vector<uint64_t>& view
+  ) const;
+  // Strips the view key from ftn and pins params to the sources asked: all of them, or the best.
+  // The error answers the request.
+  folly::Expected<Participant, std::string> pinAsked(
+      uint64_t generation,
+      moxygen::FullTrackName& ftn,
+      moxygen::TrackRequestParameters& params,
+      bool bestOnly
+  );
+  folly::coro::Task<void>
+  installNamespace(uint64_t generation, moxygen::SessionId participant, moxygen::TrackNamespace ns);
   void addRemoteTrack(const moxygen::FullTrackName& ftn);
   void removeRemoteTrack(const moxygen::FullTrackName& ftn);
   // Installs or uninstalls ftn to match the interests and the relay's forward state.
@@ -213,7 +246,13 @@ private:
   folly::F14FastMap<moxygen::FullTrackName, uint64_t, moxygen::FullTrackName::hash> localPublishes_;
   // Namespaces that a local publisher announced, as the relay reported them.
   folly::F14FastSet<moxygen::TrackNamespace, moxygen::TrackNamespace::hash> localNamespaces_;
-  std::map<NodeRef, RemoteSource> remoteSources_;
+  // Each remote source's namespaces in this Scope, counted by the Announcements that name them.
+  std::map<
+      NodeRef,
+      folly::F14FastMap<moxygen::TrackNamespace, uint32_t, moxygen::TrackNamespace::hash>>
+      sourceNamespaces_;
+  // By link generation.
+  std::map<uint64_t, Neighbor> neighbors_;
   folly::F14NodeMap<moxygen::FullTrackName, RemoteTrack, moxygen::FullTrackName::hash>
       remoteTracks_;
   folly::F14NodeMap<TracksInterestKey, TracksInterest, TracksInterestKeyHash> interests_;

@@ -45,7 +45,7 @@ void MoshBackend::stop() {
 ParticipantRouting MoshBackend::routingFor(const ParticipantInfo& info) const {
   // A local session's routes feed this node's own view, which peers' requests for it read.
   auto routing = plainRouting(info.routing);
-  routing.view = node_->self().nodeId;
+  routing.views = {node_->self().nodeId};
   return routing;
 }
 

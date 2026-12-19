@@ -104,10 +104,13 @@ folly::Expected<NodeRef, std::string> RequestRouter::choose(
     if (requested->scopeId != scopeId_) {
       return folly::makeUnexpected(std::string("MOSH_SOURCE names another Scope"));
     }
-    if (requested->node.nodeId == self_.nodeId) {
+    if (requested->nodes.size() != 1) {
+      return folly::makeUnexpected(std::string("MOSH_SOURCE names more than one node"));
+    }
+    if (requested->nodes[0].nodeId == self_.nodeId) {
       return folly::makeUnexpected(std::string("no local publisher"));
     }
-    source = requested->node;
+    source = requested->nodes[0];
   } else {
     auto ranked = rank(ftn, sources, routes);
     if (ranked.empty()) {

@@ -92,6 +92,12 @@ public:
       moxygen::TrackRequestParameters& params
   );
 
+  // The link generation of the best route to nodeId, if any.
+  std::optional<uint64_t> nextHopGeneration(uint64_t nodeId) const;
+  std::optional<Participant> linkParticipant(uint64_t generation) const;
+  // The Source Nodes that announced a name matching ftn in scopeId, best first.
+  std::vector<NodeRef> rankSources(uint64_t scopeId, const moxygen::FullTrackName& ftn) const;
+
   // Requests that peers send over the links.
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,

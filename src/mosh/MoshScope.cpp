@@ -13,6 +13,7 @@
 #include "relay/PlainRouteCodec.h"
 #include "relay/PublisherCrossExecFilter.h"
 #include "relay/SubscriberCrossExecFilter.h"
+#include "relay/TrackView.h"
 
 #include <folly/MapUtil.h>
 #include <folly/logging/xlog.h>
@@ -136,12 +137,11 @@ public:
   }
 };
 
-// A Source Node's publisher in the relay. Its requests name the node in MOSH_SOURCE, so the
-// Scope sends them to that node.
-class SourcePublisher : public Publisher {
+// A neighbour's participant's publisher in the relay. Each request goes over that link.
+class NeighborPublisher : public Publisher {
 public:
-  SourcePublisher(std::weak_ptr<MoshScope> scope, SourceParam source)
-      : scope_(std::move(scope)), source_(encodeSourceParam(source)) {}
+  NeighborPublisher(std::weak_ptr<MoshScope> scope, uint64_t generation)
+      : scope_(std::move(scope)), generation_(generation) {}
 
   folly::coro::Task<SubscribeResult>
   subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
@@ -149,8 +149,7 @@ public:
     if (!scope) {
       co_return folly::makeUnexpected(doesNotExist(sub.requestID, "MOSH scope stopped"));
     }
-    pin(sub.params);
-    co_return co_await scope->subscribe(std::move(sub), std::move(consumer));
+    co_return co_await scope->subscribeVia(generation_, std::move(sub), std::move(consumer));
   }
   folly::coro::Task<FetchResult>
   fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) override {
@@ -158,26 +157,19 @@ public:
     if (!scope) {
       co_return folly::makeUnexpected(doesNotExist(fetch.requestID, "MOSH scope stopped"));
     }
-    pin(fetch.params);
-    co_return co_await scope->fetch(std::move(fetch), std::move(consumer));
+    co_return co_await scope->fetchVia(generation_, std::move(fetch), std::move(consumer));
   }
   folly::coro::Task<TrackStatusResult> trackStatus(TrackStatus trackStatus) override {
     auto scope = scope_.lock();
     if (!scope) {
       co_return folly::makeUnexpected(doesNotExist(trackStatus.requestID, "MOSH scope stopped"));
     }
-    pin(trackStatus.params);
-    co_return co_await scope->trackStatus(std::move(trackStatus));
+    co_return co_await scope->trackStatusVia(generation_, std::move(trackStatus));
   }
 
 private:
-  void pin(TrackRequestParameters& params) const {
-    params.eraseAllParamsOfType(kSourceParam);
-    (void)params.insertParam(Parameter(kSourceParam, source_));
-  }
-
   std::weak_ptr<MoshScope> scope_;
-  std::string source_;
+  uint64_t generation_;
 };
 
 // The relay's handle on a SUBSCRIBE that this Scope forwarded. The Scope does not install the
@@ -330,14 +322,11 @@ void MoshScope::stop() {
     node_->withdraw(scopeId_, {AnnounceKind::Namespace, ns, ""});
   }
   localNamespaces_.clear();
-  for (auto& [_, source] : remoteSources_) {
-    for (auto& entry : source.namespaces) {
-      if (entry.second.handle) {
-        entry.second.handle->publishNamespaceDone();
-      }
-    }
+  for (auto& [_, neighbor] : neighbors_) {
+    withdrawNamespaces(neighbor);
   }
-  remoteSources_.clear();
+  neighbors_.clear();
+  sourceNamespaces_.clear();
   for (auto& [_, track] : remoteTracks_) {
     uninstallTrack(track, "MOSH stopped");
   }
@@ -411,7 +400,7 @@ void MoshScope::applyRemoteAnnouncements(
     }
     // A remote track is a PUBLISH only while a local track subscription covers it. The
     // namespace route brings this Scope a SUBSCRIBE for it at other times.
-    addRemoteNamespace(source, key.trackNamespace);
+    ++sourceNamespaces_[source][key.trackNamespace];
     if (key.kind == AnnounceKind::Track) {
       addRemoteTrack({key.trackNamespace, key.trackName});
     }
@@ -423,11 +412,21 @@ void MoshScope::applyRemoteAnnouncements(
     if (key.kind == AnnounceKind::Track) {
       removeRemoteTrack({key.trackNamespace, key.trackName});
     }
-    removeRemoteNamespace(source, key.trackNamespace);
+    auto it = sourceNamespaces_.find(source);
+    auto* count =
+        it == sourceNamespaces_.end() ? nullptr : folly::get_ptr(it->second, key.trackNamespace);
+    if (count && --*count == 0) {
+      it->second.erase(key.trackNamespace);
+      if (it->second.empty()) {
+        sourceNamespaces_.erase(it);
+      }
+    }
   }
+  reconcileNeighbors();
 }
 
-Participant MoshScope::sourceParticipant(const NodeRef& source) {
+Participant
+MoshScope::neighborParticipant(uint64_t generation, const std::vector<NodeRef>& sources) {
   auto info = std::make_shared<ParticipantInfo>();
   info->sessionId = makeSessionId();
   info->version = kVersionDraft22;
@@ -435,9 +434,12 @@ Participant MoshScope::sourceParticipant(const NodeRef& source) {
   info->address = "mosh";
   // Not fromPeering: the relay merges a track's sources only when they are not peers.
   info->routing = moshRouting(kRemoteRouteCost);
-  info->routing.view = source.nodeId;
+  for (const auto& source : sources) {
+    info->routing.views.push_back(source.nodeId);
+  }
+  info->routing.readsViewKeys = true;
   std::shared_ptr<Publisher> publisher =
-      std::make_shared<SourcePublisher>(weak_from_this(), SourceParam{source, scopeId_});
+      std::make_shared<NeighborPublisher>(weak_from_this(), generation);
   auto onExecutor = publisher;
   if (crossExec_) {
     publisher = std::make_shared<PublisherCrossExecFilter>(worker(), publisher);
@@ -450,81 +452,201 @@ Participant MoshScope::sourceParticipant(const NodeRef& source) {
   );
 }
 
-void MoshScope::addRemoteNamespace(const NodeRef& source, const TrackNamespace& ns) {
-  auto it = remoteSources_.find(source);
-  if (it == remoteSources_.end()) {
-    it = remoteSources_.emplace(source, RemoteSource{sourceParticipant(source), {}}).first;
-  }
-  auto& remote = it->second.namespaces[ns];
-  if (remote.announcementCount++ > 0 || remote.pending || remote.handle) {
+void MoshScope::reconcileNeighbors() {
+  if (stopped_) {
     return;
   }
-  remote.pending = true;
-  spawn(installNamespace(source, ns));
+  struct Wanted {
+    std::vector<NodeRef> sources;
+    folly::F14FastSet<TrackNamespace, TrackNamespace::hash> namespaces;
+  };
+  std::map<uint64_t, Wanted> wanted;
+  for (const auto& [source, namespaces] : sourceNamespaces_) {
+    auto generation = node_->nextHopGeneration(source.nodeId);
+    if (!generation) {
+      continue;
+    }
+    auto& entry = wanted[*generation];
+    entry.sources.push_back(source);
+    for (const auto& [ns, _] : namespaces) {
+      entry.namespaces.insert(ns);
+    }
+  }
+  for (auto it = neighbors_.begin(); it != neighbors_.end();) {
+    auto want = wanted.find(it->first);
+    // A neighbour that reaches other sources now gets a participant with the new tag.
+    if (want == wanted.end() || want->second.sources != it->second.sources) {
+      withdrawNamespaces(it->second);
+      it = neighbors_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& [generation, want] : wanted) {
+    auto it = neighbors_.find(generation);
+    if (it == neighbors_.end()) {
+      it = neighbors_
+               .emplace(
+                   generation,
+                   Neighbor{neighborParticipant(generation, want.sources), want.sources, {}}
+               )
+               .first;
+    }
+    auto& neighbor = it->second;
+    for (auto ns = neighbor.namespaces.begin(); ns != neighbor.namespaces.end();) {
+      if (want.namespaces.contains(ns->first)) {
+        ++ns;
+        continue;
+      }
+      if (auto handle = std::move(ns->second.handle)) {
+        handle->publishNamespaceDone();
+      }
+      ns = neighbor.namespaces.erase(ns);
+    }
+    for (const auto& ns : want.namespaces) {
+      if (neighbor.namespaces.try_emplace(ns).second) {
+        spawn(installNamespace(generation, neighbor.participant.info->sessionId, ns));
+      }
+    }
+  }
 }
 
-void MoshScope::removeRemoteNamespace(const NodeRef& source, const TrackNamespace& ns) {
-  auto* remoteSource = folly::get_ptr(remoteSources_, source);
-  auto* remote = remoteSource ? folly::get_ptr(remoteSource->namespaces, ns) : nullptr;
-  if (!remote || remote->announcementCount == 0 || --remote->announcementCount > 0 ||
-      remote->pending) {
-    return;
+void MoshScope::withdrawNamespaces(Neighbor& neighbor) {
+  for (auto& [_, installed] : neighbor.namespaces) {
+    if (auto handle = std::move(installed.handle)) {
+      handle->publishNamespaceDone();
+    }
   }
-  auto handle = std::move(remote->handle);
-  eraseNamespace(source, ns);
-  if (handle) {
-    handle->publishNamespaceDone();
-  }
+  neighbor.namespaces.clear();
 }
 
-void MoshScope::eraseNamespace(const NodeRef& source, const TrackNamespace& ns) {
-  auto it = remoteSources_.find(source);
-  if (it == remoteSources_.end()) {
-    return;
-  }
-  it->second.namespaces.erase(ns);
-  if (it->second.namespaces.empty()) {
-    remoteSources_.erase(it);
-  }
-}
-
-folly::coro::Task<void> MoshScope::installNamespace(NodeRef source, TrackNamespace ns) {
+folly::coro::Task<void>
+MoshScope::installNamespace(uint64_t generation, SessionId participant, TrackNamespace ns) {
+  // The neighbour's entry for ns, while it still belongs to participant.
+  auto current = [&]() -> InstalledNamespace* {
+    auto* neighbor = folly::get_ptr(neighbors_, generation);
+    if (!neighbor || neighbor->participant.info->sessionId != participant) {
+      return nullptr;
+    }
+    return folly::get_ptr(neighbor->namespaces, ns);
+  };
   auto relaySub = relaySubscriber();
-  auto* remoteSource = folly::get_ptr(remoteSources_, source);
-  if (!relaySub || stopped_ || !remoteSource) {
+  if (!relaySub || stopped_ || !current()) {
     co_return;
   }
-  ParticipantScope scope(remoteSource->participant);
+  ParticipantScope scope(neighbors_.at(generation).participant);
   PublishNamespace pub;
   pub.requestID = RequestID(nextRequestId_++);
   pub.trackNamespace = ns;
   auto result = co_await relaySub->publishNamespace(std::move(pub), nullptr);
-  remoteSource = folly::get_ptr(remoteSources_, source);
-  auto* remote = remoteSource ? folly::get_ptr(remoteSource->namespaces, ns) : nullptr;
+  auto* installed = current();
   if (result.hasError()) {
     XLOG(WARNING) << "MOSH namespace not installed: " << result.error().reasonPhrase;
-    if (!remote) {
-      co_return;
+    if (installed) {
+      // The next reconcile installs it again.
+      neighbors_.at(generation).namespaces.erase(ns);
+      runLater(kRetryDelay, [](MoshScope& self) { self.reconcileNeighbors(); });
     }
-    if (remote->announcementCount == 0 || stopped_) {
-      eraseNamespace(source, ns);
-      co_return;
-    }
-    // The entry stays pending, so a withdraw before the retry leaves the cleanup to it.
-    runLater(kRetryDelay, [source, ns](MoshScope& self) {
-      self.spawn(self.installNamespace(source, ns));
-    });
     co_return;
   }
-  if (!remote || remote->announcementCount == 0 || stopped_) {
-    if (remote) {
-      eraseNamespace(source, ns);
-    }
+  if (!installed) {
     result.value()->publishNamespaceDone();
     co_return;
   }
-  remote->pending = false;
-  remote->handle = std::move(result.value());
+  installed->handle = std::move(result.value());
+}
+
+std::vector<NodeRef> MoshScope::askedSources(
+    uint64_t generation,
+    const FullTrackName& ftn,
+    const std::vector<uint64_t>& view
+) const {
+  std::vector<NodeRef> asked;
+  const auto* neighbor = folly::get_ptr(neighbors_, generation);
+  if (!neighbor) {
+    return asked;
+  }
+  for (const auto& node : node_->rankSources(scopeId_, ftn)) {
+    const bool behind = std::find(neighbor->sources.begin(), neighbor->sources.end(), node) !=
+                        neighbor->sources.end();
+    const bool named = view.empty() || std::binary_search(view.begin(), view.end(), node.nodeId);
+    if (behind && named) {
+      asked.push_back(node);
+    }
+  }
+  return asked;
+}
+
+folly::Expected<Participant, std::string> MoshScope::pinAsked(
+    uint64_t generation,
+    FullTrackName& ftn,
+    TrackRequestParameters& params,
+    bool bestOnly
+) {
+  auto [ns, view] = splitViewNamespace(ftn.trackNamespace);
+  ftn.trackNamespace = std::move(ns);
+  auto asked = askedSources(generation, ftn, view);
+  if (asked.empty()) {
+    return folly::makeUnexpected(std::string("no source of the view announces the name"));
+  }
+  if (bestOnly) {
+    asked.resize(1);
+  }
+  std::sort(asked.begin(), asked.end(), [](const NodeRef& a, const NodeRef& b) {
+    return a.nodeId < b.nodeId;
+  });
+  auto link = node_->linkParticipant(generation);
+  if (!link || stopped_) {
+    return folly::makeUnexpected(std::string("the link is gone"));
+  }
+  params.eraseAllParamsOfType(kSourceParam);
+  (void)params.insertParam(Parameter(kSourceParam, encodeSourceParam({asked, scopeId_})));
+  return *link;
+}
+
+folly::coro::Task<Publisher::SubscribeResult> MoshScope::subscribeVia(
+    uint64_t generation,
+    SubscribeRequest sub,
+    std::shared_ptr<TrackConsumer> consumer
+) {
+  auto link = pinAsked(generation, sub.fullTrackName, sub.params, /*bestOnly=*/false);
+  if (link.hasError()) {
+    XLOG(DBG1) << "MOSH cannot route " << safeName(sub.fullTrackName) << ": " << link.error();
+    co_return folly::makeUnexpected(doesNotExist(sub.requestID, link.error()));
+  }
+  auto self = shared_from_this();
+  auto ftn = sub.fullTrackName;
+  ++forwardedSubscribes_[ftn];
+  auto result = co_await link->publisher->subscribe(std::move(sub), std::move(consumer));
+  if (result.hasError()) {
+    onForwardedSubscribeEnded(ftn);
+    co_return result;
+  }
+  co_return std::make_shared<ForwardedSubscribeHandle>(
+      std::move(result.value()),
+      weak_from_this(),
+      worker(),
+      std::move(ftn)
+  );
+}
+
+folly::coro::Task<Publisher::FetchResult>
+MoshScope::fetchVia(uint64_t generation, Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+  auto link = pinAsked(generation, fetch.fullTrackName, fetch.params, /*bestOnly=*/true);
+  if (link.hasError()) {
+    co_return folly::makeUnexpected(doesNotExist(fetch.requestID, link.error()));
+  }
+  co_return co_await link->publisher->fetch(std::move(fetch), std::move(consumer));
+}
+
+folly::coro::Task<Publisher::TrackStatusResult>
+MoshScope::trackStatusVia(uint64_t generation, TrackStatus trackStatus) {
+  auto link =
+      pinAsked(generation, trackStatus.fullTrackName, trackStatus.params, /*bestOnly=*/true);
+  if (link.hasError()) {
+    co_return folly::makeUnexpected(doesNotExist(trackStatus.requestID, link.error()));
+  }
+  co_return co_await link->publisher->trackStatus(std::move(trackStatus));
 }
 
 // ── Remote tracks sent with PUBLISH ──────────────────────────────────────────
