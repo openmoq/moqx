@@ -408,6 +408,12 @@ protected:
     }
   }
 
+  // Caches {group, object} as the last Object of its group.
+  void cacheLastInGroup(uint64_t group, uint64_t object) {
+    auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+    writeback->datagram(ObjectHeader(group, 0, object, 0, 100), makeBuf(100), /*lastInGroup=*/true);
+  }
+
   void populateCacheRange(
       AbsoluteLocation start,
       AbsoluteLocation end,
@@ -953,10 +959,7 @@ CO_TEST_F(MoqxCacheTest, TestFetchPastCachedObjectsRefusedUpstream) {
 // past the requested start. The requested start is still past Largest, so the
 // refusal stands.
 CO_TEST_F(MoqxCacheTest, TestFetchPastEndOfGroupRefusedUpstream) {
-  {
-    auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
-    writeback->datagram(ObjectHeader(0, 0, 0, 0, 100), makeBuf(100), /*lastInGroup=*/true);
-  }
+  cacheLastInGroup(0, 0);
   const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
   expectUpstreamFetch({1, 0}, kLocationMax, refused);
   EXPECT_CALL(*consumer_, reset(_));
@@ -964,6 +967,54 @@ CO_TEST_F(MoqxCacheTest, TestFetchPastEndOfGroupRefusedUpstream) {
       co_await cache_.fetch(getFetch({0, 1}, {kEightByteLimit, 0}), trackingConsumer_, upstream_);
   CO_ASSERT_TRUE(res.hasError());
   EXPECT_EQ(res.error().errorCode, FetchErrorCode::INVALID_RANGE);
+}
+
+// {0,0} ends its group, so upstream is asked from {1,0}. End Location is
+// still right after {0,0}.
+CO_TEST_F(MoqxCacheTest, TestOpenEndedFetchEndsAfterEndOfGroup) {
+  cacheLastInGroup(0, 0);
+  const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
+  expectUpstreamFetch({1, 0}, kLocationMax, refused);
+  expectFetchObjects({0, 0}, {0, 1}, true);
+  auto res =
+      co_await cache_.fetch(getFetch({0, 0}, {kEightByteLimit, 0}), trackingConsumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 1}));
+}
+
+CO_TEST_F(MoqxCacheTest, TestOpenEndedFetchDescEndsAfterEndOfGroup) {
+  cacheLastInGroup(0, 0);
+  const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
+  expectUpstreamFetch({1, 0}, kLocationMax, refused);
+  expectFetchObjects({0, 0}, {0, 1}, false);
+  auto res = co_await cache_.fetch(
+      getFetch({0, 0}, {kEightByteLimit, 0}, GroupOrder::NewestFirst),
+      trackingConsumer_,
+      upstream_
+  );
+  CO_ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 1}));
+}
+
+// Descending, upstream refuses the groups above the cached object, then serves
+// {0,1} from the rest of its group. End Location covers {0,1}.
+CO_TEST_F(MoqxCacheTest, TestOpenEndedFetchDescEndsAtUpstreamEnd) {
+  populateCacheRange({0, 0}, {0, 1});
+  const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
+  expectUpstreamFetch({1, 0}, kLocationMax, refused);
+  std::shared_ptr<FetchConsumer> tail;
+  expectOpenUpstreamFetch({0, 1}, {0, 0}, {0, 2}, tail);
+  expectFetchObjects({0, 0}, {0, 2}, true);
+  auto res = co_await cache_.fetch(
+      getFetch({0, 0}, {kEightByteLimit, 0}, GroupOrder::NewestFirst),
+      trackingConsumer_,
+      upstream_
+  );
+  CO_ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 2}));
+  CO_ASSERT_TRUE(tail);
+  serveObjects(*tail, 0, 1, 2);
+  EXPECT_TRUE(tail->endOfFetch().hasValue());
 }
 
 CO_TEST_F(MoqxCacheTest, TestFetchMissNoTrackUpstreamCompleteHit) {
