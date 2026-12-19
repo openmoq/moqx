@@ -925,7 +925,7 @@ Subscriber::PublishResult MoqxRelay::publishFromPublisherExec(
     return folly::makeUnexpected(std::move(*err));
   }
 
-  pub.fullTrackName = viewKey(pub.fullTrackName, routing.view);
+  pub.fullTrackName = viewKey(pub.fullTrackName, routing.views);
   // The reply points the shell at a splice input. The session writes to it only after the reply.
   auto shell = std::make_shared<TrackConsumerFilter>(nullptr);
   auto reply = folly::coro::co_invoke(
@@ -1040,7 +1040,7 @@ MoqxRelay::publish(PublishRequest pub, std::shared_ptr<Publisher::SubscriptionHa
   XCHECK(mode() != Mode::LocalForwarder) << "publish() bypassed by LocalPublishFilter in LF mode";
 
   maybeSetSessionExec(*publisher.info);
-  pub.fullTrackName = viewKey(pub.fullTrackName, publisher.info->routing.view);
+  pub.fullTrackName = viewKey(pub.fullTrackName, publisher.info->routing.views);
   if (auto joined = joinSpliceInline(pub, handle, publisher)) {
     return std::move(*joined);
   }
@@ -4447,11 +4447,53 @@ MoqxRelay::resolvePublisher(const TrackNamespace& ns, const RouteExclusion& excl
 std::optional<Participant>
 MoqxRelay::routePublisher(const TrackNamespace& ns, const RouteExclusion& exclusion) {
   auto [routeNs, view] = splitViewNamespace(ns);
-  if (view != 0) {
-    return namespaceTree_.findPublisher(routeNs, exclusion, view);
+  if (!view.empty()) {
+    auto publisher = namespaceTree_.findPublisher(routeNs, exclusion, &view);
+    return publisher ? std::optional(keyedSource(*publisher, view)) : std::nullopt;
   }
   auto publisher = namespaceTree_.findPublisher(routeNs, exclusion);
   return publisher ? std::optional(viewSource(*publisher)) : std::nullopt;
+}
+
+// Asks route for the part of view that it reaches. The key reaches only a participant that
+// reads it, and the relay strips it from every other upstream request.
+class MoqxRelay::KeyedPublisher : public Publisher {
+public:
+  KeyedPublisher(std::shared_ptr<Publisher> inner, TrackView view)
+      : inner_(std::move(inner)), view_(std::move(view)) {}
+
+  folly::coro::Task<SubscribeResult>
+  subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
+    sub.fullTrackName = viewKey(wireName(sub.fullTrackName), view_);
+    auto inner = inner_;
+    co_return co_await inner->subscribe(std::move(sub), std::move(consumer));
+  }
+  folly::coro::Task<FetchResult>
+  fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) override {
+    fetch.fullTrackName = viewKey(wireName(fetch.fullTrackName), view_);
+    auto inner = inner_;
+    co_return co_await inner->fetch(std::move(fetch), std::move(consumer));
+  }
+  folly::coro::Task<TrackStatusResult> trackStatus(TrackStatus trackStatus) override {
+    trackStatus.fullTrackName = viewKey(wireName(trackStatus.fullTrackName), view_);
+    auto inner = inner_;
+    co_return co_await inner->trackStatus(std::move(trackStatus));
+  }
+
+private:
+  std::shared_ptr<Publisher> inner_;
+  TrackView view_;
+};
+
+Participant MoqxRelay::keyedSource(const Participant& route, const TrackView& view) {
+  if (!route.info->routing.readsViewKeys) {
+    return route;
+  }
+  return Participant(
+      route.info,
+      std::make_shared<KeyedPublisher>(route.publisher, intersect(route.info->routing.views, view)),
+      route.subscriber
+  );
 }
 
 std::vector<Participant> MoqxRelay::rowSources(const FullTrackName& ftn) {
@@ -4462,11 +4504,11 @@ std::vector<Participant> MoqxRelay::rowSources(const FullTrackName& ftn) {
     return sources;
   }
   for (const auto& route : node->routes()) {
-    const auto routeView = route.participant.info->routing.view;
-    if (view != 0 && routeView != view) {
+    if (!view.empty() && intersect(route.participant.info->routing.views, view).empty()) {
       continue;
     }
-    auto source = view != 0 ? route.participant : viewSource(route.participant);
+    auto source =
+        view.empty() ? viewSource(route.participant) : keyedSource(route.participant, view);
     const bool seen = std::any_of(sources.begin(), sources.end(), [&](const Participant& p) {
       return p.info->sessionId == source.info->sessionId;
     });
@@ -4484,9 +4526,9 @@ public:
   ViewPublisher(
       std::weak_ptr<MoqxRelay> relay,
       std::shared_ptr<const ParticipantInfo> info,
-      uint64_t view
+      TrackView view
   )
-      : relay_(std::move(relay)), info_(std::move(info)), view_(view) {}
+      : relay_(std::move(relay)), info_(std::move(info)), view_(std::move(view)) {}
 
   folly::coro::Task<SubscribeResult>
   subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
@@ -4536,16 +4578,16 @@ private:
 
   std::weak_ptr<MoqxRelay> relay_;
   std::shared_ptr<const ParticipantInfo> info_;
-  uint64_t view_;
+  TrackView view_;
 };
 
 Participant MoqxRelay::viewSource(const Participant& route) {
   XDCHECK(onRelayExec());
-  const auto view = route.info->routing.view;
-  if (view == 0) {
+  const auto& view = route.info->routing.views;
+  if (view.empty()) {
     return route;
   }
-  auto [it, added] = viewSessions_.try_emplace(view);
+  auto [it, added] = viewSessions_.try_emplace(folly::join(',', view));
   if (added) {
     it->second = makeSessionId();
   }

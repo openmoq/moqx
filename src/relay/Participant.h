@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace openmoq::moqx {
 
@@ -49,8 +50,10 @@ struct ParticipantRouting {
   bool wantsUpdates{false};
   // Routes that its requests skip and that the relay does not advertise to it.
   std::optional<RouteExclusion> exclusion;
-  // The view (see TrackView.h) that its routes feed. 0 merges it with every other source.
-  uint64_t view{0};
+  // The sources (see TrackView.h) that its routes reach, sorted. Empty: an untagged source.
+  std::vector<uint64_t> views;
+  // Its requests may name a view row by its key, which it reads to pick the sources it asks.
+  bool readsViewKeys{false};
 };
 
 // Facts about whoever is on the other end of a request, taken at its first request. It is a value,

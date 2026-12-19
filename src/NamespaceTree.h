@@ -181,11 +181,11 @@ public:
 
   // Participant of the best route at the deepest node covering ns that has routes.
   // Unset if that node has no eligible route: shorter prefixes are not consulted.
-  // With a view, only routes whose participant feeds that view are eligible.
+  // With a view, only routes whose participant reaches one of its sources are eligible.
   std::optional<Participant> findPublisher(
       const moxygen::TrackNamespace& ns,
       const RouteExclusion& exclusion = {},
-      std::optional<uint64_t> view = std::nullopt
+      const std::vector<uint64_t>* view = nullptr
   );
 
   std::shared_ptr<NamespaceNode> findNode(

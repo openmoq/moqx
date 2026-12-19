@@ -370,6 +370,7 @@ private:
   class LocalSubscribeFilter;
   class LocalPublishFilter;
   class ViewPublisher;
+  class KeyedPublisher;
   class ViewBridgeHandle;
   // Publishes ftn's merged row, fed by the view row that pub created, as source.
   static folly::coro::Task<void> publishFromView(
@@ -1011,8 +1012,10 @@ private:
   std::vector<Participant> rowSources(const moxygen::FullTrackName& ftn);
   // route itself, or for a route that feeds a view, the relay's own row for that view.
   Participant viewSource(const Participant& route);
+  // route, asked for the part of view that it reaches if it reads view keys.
+  Participant keyedSource(const Participant& route, const std::vector<uint64_t>& view);
   // On relayExec_: one session per view, so a merged row pulls each view once.
-  folly::F14FastMap<uint64_t, moxygen::SessionId> viewSessions_;
+  folly::F14FastMap<std::string, moxygen::SessionId> viewSessions_;
 
   bool useLocalForwarders_{false};
   folly::ThreadLocalPtr<LocalForwarderRegistry> tlForwarders_;

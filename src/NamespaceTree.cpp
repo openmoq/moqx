@@ -5,7 +5,9 @@
  */
 
 #include "NamespaceTree.h"
+
 #include "relay/ClusterPath.h"
+#include "relay/TrackView.h"
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
@@ -112,7 +114,7 @@ const NamespaceTree::NamespaceNode* NamespaceTree::findRouteNode(const TrackName
 std::optional<Participant> NamespaceTree::findPublisher(
     const TrackNamespace& ns,
     const RouteExclusion& exclusion,
-    std::optional<uint64_t> view
+    const std::vector<uint64_t>* view
 ) {
   const auto* node = findRouteNode(ns);
   if (!node) {
@@ -121,7 +123,7 @@ std::optional<Participant> NamespaceTree::findPublisher(
   const auto* route = node->selectRoute([&](const NamespaceNode::Route& r) {
     return (!exclusion.session || r.participant.info->sessionId != *exclusion.session) &&
            !clusterPathContains(r.path, exclusion.hop) &&
-           (!view || r.participant.info->routing.view == *view);
+           (!view || !intersect(r.participant.info->routing.views, *view).empty());
   });
   return route ? std::optional(route->participant) : std::nullopt;
 }
