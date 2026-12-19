@@ -65,7 +65,7 @@ TEST(ParseDrainCommandTest, RejectsInvalidBodies) {
         R"({"service": "live", "timeout_ms": 1.5})",
         R"({"service": "live", "timeout_ms": "1000"})",
         R"({"service": "live", "destination": null})",
-        R"({"service": "live", "destination": "https://b"})"}) {
+        R"({"service": "live", "destination": "http://b"})"}) {
     EXPECT_TRUE(parseDrainCommand(body, kDefaults).hasError()) << body;
   }
 }

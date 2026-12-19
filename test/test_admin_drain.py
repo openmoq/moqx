@@ -58,7 +58,7 @@ def run(h):
 
     h.case("An invalid request drains nothing")
     h.expect_drain("A", want=400, service="default", timeout_ms=0)
-    h.expect_drain("A", want=400, service="default", destination="https://relay-b.test")
+    h.expect_drain("A", want=400, service="default", destination="http://relay-b.test")
     h.expect_drain("A", want=404, service="missing", timeout_ms=TIMEOUT_MS)
     h.wait_drain("A", "default", state="accepting")
     h.wait_drain("A", "other", state="accepting")
@@ -70,12 +70,16 @@ def run(h):
     sub = client("sub", "subscriber", "default", NAMESPACE, timeout=30)
     sub.start()
     h.wait_access_log("A", SUBSCRIBED)
+    # Raw QUIC clients get an https:// destination as moqt://.
     h.expect_drain(
-        "A", service="default", timeout_ms=TIMEOUT_MS, destination=DESTINATION
+        "A",
+        service="default",
+        timeout_ms=TIMEOUT_MS,
+        destination=DESTINATION.replace("moqt://", "https://"),
     )
     sub.wait()
     h.expect_exited(sub)
-    uri = r"moqt://relay-b\.test:4433$"
+    uri = r"https://relay-b\.test:4433$"
     h.expect_actor_output(sub, rf"Goaway uri={uri}")
     h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {uri}")
     # Idle as soon as the subscriber leaves.
@@ -99,7 +103,8 @@ def run(h):
         late_quic.run()
         h.expect_exited(late_quic)
         h.expect_nothing_received(late_quic)
-        h.expect_actor_output(late_quic, rf"Goaway uri={uri}")
+        # The close can overtake the GOAWAY at a raw QUIC client, so look at the relay's side.
+        h.wait_access_log("A", rf" GOAWAY \S+ \S+ tx {DESTINATION}$")
 
     h.case("The other service is unaffected")
     other_pub = client("other-pub", "publisher", "other", OTHER_NAMESPACE)

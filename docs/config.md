@@ -1287,7 +1287,7 @@ when the signal arrives keeps sending new clients there until the relay stops.
 ### Drain endpoint
 
 ```sh
-curl -X POST http://localhost:8080/drain -d '{"service": "live", "timeout_ms": 30000, "destination": "moqt://relay-b.example.com:4433"}'
+curl -X POST http://localhost:8080/drain -d '{"service": "live", "timeout_ms": 30000, "destination": "moqt://relay-b.example.com:4433/moq-relay"}'
 curl -X POST http://localhost:8080/drain
 curl http://localhost:8080/drain
 ```
@@ -1296,7 +1296,7 @@ curl http://localhost:8080/drain
 |---|---|
 | `service` | The service to drain. Without it every service drains, and a [reload](#reloading) cannot add services after that. |
 | `timeout_ms` | Overrides `drain.timeout_ms`, from 1 to `86400000`. |
-| `destination` | Where to send clients: a `moqt://` URI without userinfo or a fragment, sent as it is. Clients add their own credentials. Without it, open sessions get a GOAWAY without a URI and new sessions are refused. |
+| `destination` | Where to send clients: a `moqt://` or `https://` URI without userinfo or a fragment. See the [scheme](#destination-scheme) each client gets. Every client gets the same path, so give one that the destination serves on both WebTransport and raw QUIC. Clients add their own credentials. Without it, open sessions get a GOAWAY without a URI and new sessions are refused. |
 
 `POST` returns the status of the services it selected, once they accept no new sessions. `GET`
 returns the status of every service:
@@ -1316,6 +1316,16 @@ Repeating a request changes nothing and returns the current status. After `SIGTE
 draining ends within `drain.timeout_ms` plus 1 s of the signal, even if the earlier drain has a later
 deadline. [Teardown](#stop-timeout) follows and closes any session still open. An invalid body gets
 `400`, and an unknown service `404`.
+
+#### Destination scheme
+
+| `destination` | WebTransport clients get | Raw QUIC and QMux clients get |
+|---|---|---|
+| `moqt://relay-b:4433/live` | `moqt://relay-b:4433/live` | `moqt://relay-b:4433/live` |
+| `https://relay-b:4433/live` | `https://relay-b:4433/live` | `moqt://relay-b:4433/live` |
+
+Prefer `moqt://`: since draft 18 it lets a client choose between raw QUIC and WebTransport. Use
+`https://` for WebTransport clients that accept only that, which includes any on draft 16.
 
 ### Stop timeout
 

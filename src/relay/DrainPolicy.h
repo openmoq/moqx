@@ -16,14 +16,16 @@
 
 namespace openmoq::moqx {
 
-inline constexpr std::string_view kDrainDestinationScheme = "moqt://";
-
 // GOAWAY's limit on the New Session URI, in bytes.
 inline constexpr size_t kMaxNewSessionUriLength = 8192;
 
-// Why uri cannot be a drain destination, or nullopt when it can. A destination is a moqt:// URI
-// with a host, and without userinfo or a fragment.
+// Why uri cannot be a drain destination, or nullopt when it can. A destination is a moqt:// or
+// https:// URI with a host, and without userinfo or a fragment.
 std::optional<std::string> drainDestinationError(std::string_view uri);
+
+// The New Session URI for a destination that passed drainDestinationError(): the destination as it
+// is, except that clients without WebTransport get an https:// one as moqt://.
+std::string drainDestinationUri(std::string_view destination, bool webTransport);
 
 // A session on a draining service.
 struct DrainSession {
