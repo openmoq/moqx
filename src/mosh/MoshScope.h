@@ -141,6 +141,8 @@ private:
   struct Neighbor {
     Participant participant;
     std::vector<NodeRef> sources;
+    // The Route cost to the nearest of them, part of the participant's link cost.
+    uint64_t cost{0};
     folly::F14NodeMap<moxygen::TrackNamespace, InstalledNamespace, moxygen::TrackNamespace::hash>
         namespaces;
   };
@@ -199,7 +201,8 @@ private:
   void announce(AnnounceKind kind, const moxygen::FullTrackName& ftn);
   void withdraw(AnnounceKind kind, const moxygen::FullTrackName& ftn);
 
-  Participant neighborParticipant(uint64_t generation, const std::vector<NodeRef>& sources);
+  Participant
+  neighborParticipant(uint64_t generation, const std::vector<NodeRef>& sources, uint64_t cost);
   // Matches the neighbours' participants and namespace routes to the sources' Announcements and
   // the Routes.
   void reconcileNeighbors();

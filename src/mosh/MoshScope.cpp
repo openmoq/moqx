@@ -17,6 +17,8 @@
 
 #include <folly/MapUtil.h>
 #include <folly/logging/xlog.h>
+
+#include <limits>
 #include <moxygen/MoQFilters.h>
 
 using namespace moxygen;
@@ -425,15 +427,19 @@ void MoshScope::applyRemoteAnnouncements(
   reconcileNeighbors();
 }
 
-Participant
-MoshScope::neighborParticipant(uint64_t generation, const std::vector<NodeRef>& sources) {
+Participant MoshScope::neighborParticipant(
+    uint64_t generation,
+    const std::vector<NodeRef>& sources,
+    uint64_t cost
+) {
   auto info = std::make_shared<ParticipantInfo>();
   info->sessionId = makeSessionId();
   info->version = kVersionDraft22;
   info->executor = worker();
   info->address = "mosh";
   // Not fromPeering: the relay merges a track's sources only when they are not peers.
-  info->routing = moshRouting(kRemoteRouteCost);
+  // The relay prefers the link with the nearest source.
+  info->routing = moshRouting(kRemoteRouteCost + cost);
   for (const auto& source : sources) {
     info->routing.views.push_back(source.nodeId);
   }
@@ -458,6 +464,7 @@ void MoshScope::reconcileNeighbors() {
   }
   struct Wanted {
     std::vector<NodeRef> sources;
+    uint64_t cost{std::numeric_limits<uint64_t>::max()};
     folly::F14FastSet<TrackNamespace, TrackNamespace::hash> namespaces;
   };
   std::map<uint64_t, Wanted> wanted;
@@ -468,14 +475,16 @@ void MoshScope::reconcileNeighbors() {
     }
     auto& entry = wanted[*generation];
     entry.sources.push_back(source);
+    entry.cost = std::min(entry.cost, node_->routeCost(source.nodeId).value_or(entry.cost));
     for (const auto& [ns, _] : namespaces) {
       entry.namespaces.insert(ns);
     }
   }
   for (auto it = neighbors_.begin(); it != neighbors_.end();) {
     auto want = wanted.find(it->first);
-    // A neighbour that reaches other sources now gets a participant with the new tag.
-    if (want == wanted.end() || want->second.sources != it->second.sources) {
+    // A neighbour that reaches other sources, or at another cost, gets a new participant.
+    if (want == wanted.end() || want->second.sources != it->second.sources ||
+        want->second.cost != it->second.cost) {
       withdrawNamespaces(it->second);
       it = neighbors_.erase(it);
     } else {
@@ -488,7 +497,12 @@ void MoshScope::reconcileNeighbors() {
       it = neighbors_
                .emplace(
                    generation,
-                   Neighbor{neighborParticipant(generation, want.sources), want.sources, {}}
+                   Neighbor{
+                       neighborParticipant(generation, want.sources, want.cost),
+                       want.sources,
+                       want.cost,
+                       {}
+                   }
                )
                .first;
     }

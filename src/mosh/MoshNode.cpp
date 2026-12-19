@@ -216,7 +216,7 @@ MoshNode::installRoute(TrackNamespace ns, Participant publisher) {
 
 void MoshNode::dial(const config::UpstreamConfig& peer) {
   auto node = shared_from_this();
-  auto onConnect = [weak = weak_from_this()](
+  auto onConnect = [weak = weak_from_this(), linkCost = peer.relayCost](
                        std::shared_ptr<MoQSession> session,
                        std::shared_ptr<logging::AccessLogSessionContext> accessLogContext
                    ) -> folly::coro::Task<void> {
@@ -235,6 +235,8 @@ void MoshNode::dial(const config::UpstreamConfig& peer) {
         node->routesTrackBackend_.get(),
         std::move(accessLogContext)
     );
+    // The link costs what this node configured for it, or more if the peer says so.
+    peerId->linkCost = std::max(peerId->linkCost, linkCost);
     node->worker()->add([node, participant, peerId = *peerId]() {
       node->addLink(participant, peerId, /*dialed=*/true);
     });
@@ -602,6 +604,11 @@ void MoshNode::floodTopology(
 std::optional<uint64_t> MoshNode::nextHopGeneration(uint64_t nodeId) const {
   auto best = routes_.bestRoute(nodeId);
   return best ? best->nextHop : std::nullopt;
+}
+
+std::optional<uint64_t> MoshNode::routeCost(uint64_t nodeId) const {
+  auto best = routes_.bestRoute(nodeId);
+  return best ? std::optional(best->route.cost) : std::nullopt;
 }
 
 std::optional<Participant> MoshNode::linkParticipant(uint64_t generation) const {
