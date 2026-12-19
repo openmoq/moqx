@@ -28,7 +28,7 @@ name: perf test
 # main with `publish`. Other runs upload the artifact for inspection only.
 # A `release` run is marked with its tag: the dashboard draws it apart from the
 # nightly line, perf-compare.py leaves it out of the baseline, and it stays
-# past the rolling window.
+# past the rolling window. Its results average 3 runs of each case (`runs`).
 
 on:
   schedule:
@@ -94,6 +94,10 @@ on:
         description: 'add the results to the dashboard at openmoq.org/moqx/ (main only; a release run shows as a marked point)'
         type: boolean
         default: false
+      runs:
+        description: 'runs of each case to average, 1 to 9 (blank = 3 for a release, else 1)'
+        type: string
+        default: ''
 
   workflow_call:
     inputs:
@@ -130,6 +134,10 @@ on:
         required: false
         default: false
       pr:
+        type: string
+        required: false
+        default: ''
+      runs:
         type: string
         required: false
         default: ''
@@ -218,6 +226,7 @@ jobs:
           COMMIT_SHORT: ${{ steps.sha.outputs.short }}
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
+          RUNS: ${{ inputs.runs }}
         run: |
           # A release tag measures its published portable tarball instead of this
           # build. The moqtest tools still come from the build's moxygen prefix.
@@ -269,67 +278,86 @@ jobs:
             echo "ERROR: duration must be a positive integer" >&2
             exit 1
           fi
+          if [[ -z "$RUNS" ]]; then
+            RUNS=1
+            [[ -z "$RELEASE" ]] || RUNS=3
+          fi
+          if [[ ! "$RUNS" =~ ^[1-9]$ ]]; then
+            echo "ERROR: runs must be 1 to 9" >&2
+            exit 1
+          fi
 
           RUN_FILES=()
           FAILED_CASES=()
-          for PROFILE in "${PROFILES[@]}"; do
-            PROFILE_DATA=$(jq -c --arg id "$PROFILE" '.profiles[] | select(.id == $id)' scripts/perf/profiles.json)
-            PROFILE_RATE=$(jq -r '.mbps_per_subscriber' <<< "$PROFILE_DATA")
-            PROFILE_BASE_SUBSCRIBERS=$(jq -r '.subscribers_at_300pct_cpu' <<< "$PROFILE_DATA")
-            FIRST_OBJECT_SIZE=$(jq -r '.first_object_size' <<< "$PROFILE_DATA")
-            OTHER_OBJECT_SIZE=$(jq -r '.other_object_size' <<< "$PROFILE_DATA")
-            DERIVED_SUBSCRIBERS=$(jq -nr --argjson target "$TARGET_CPU_PCT" --argjson subscribers "$PROFILE_BASE_SUBSCRIBERS" '((($target * $subscribers / 300 / 8) | ceil) * 8) | if . < 8 then 8 else . end')
-            if ((SUBSCRIBER_OVERRIDE > 0)); then
-              RUN_SUBSCRIBERS="$SUBSCRIBER_OVERRIDE"
-            else
-              RUN_SUBSCRIBERS="$DERIVED_SUBSCRIBERS"
-            fi
-            CLIENT_ARGS="--first_object_size=${FIRST_OBJECT_SIZE} --other_object_size=${OTHER_OBJECT_SIZE} --objects_per_group 60"
+          # One round measures every case, so a change on the VMs affects them alike.
+          for ((ROUND = 1; ROUND <= RUNS; ROUND++)); do
+            for PROFILE in "${PROFILES[@]}"; do
+              PROFILE_DATA=$(jq -c --arg id "$PROFILE" '.profiles[] | select(.id == $id)' scripts/perf/profiles.json)
+              PROFILE_RATE=$(jq -r '.mbps_per_subscriber' <<< "$PROFILE_DATA")
+              PROFILE_BASE_SUBSCRIBERS=$(jq -r '.subscribers_at_300pct_cpu' <<< "$PROFILE_DATA")
+              FIRST_OBJECT_SIZE=$(jq -r '.first_object_size' <<< "$PROFILE_DATA")
+              OTHER_OBJECT_SIZE=$(jq -r '.other_object_size' <<< "$PROFILE_DATA")
+              DERIVED_SUBSCRIBERS=$(jq -nr --argjson target "$TARGET_CPU_PCT" --argjson subscribers "$PROFILE_BASE_SUBSCRIBERS" '((($target * $subscribers / 300 / 8) | ceil) * 8) | if . < 8 then 8 else . end')
+              if ((SUBSCRIBER_OVERRIDE > 0)); then
+                RUN_SUBSCRIBERS="$SUBSCRIBER_OVERRIDE"
+              else
+                RUN_SUBSCRIBERS="$DERIVED_SUBSCRIBERS"
+              fi
+              CLIENT_ARGS="--first_object_size=${FIRST_OBJECT_SIZE} --other_object_size=${OTHER_OBJECT_SIZE} --objects_per_group 60"
 
-            for STACK in "${STACKS[@]}"; do
-              CC_ARGS=()
-              if [[ "$STACK" == "mvfst" && "$MVFST_CC" != "native" ]]; then
-                CC_ARGS=(--cc "$MVFST_CC")
-              fi
-              # Preserve the established 1 Mbps filenames; higher-rate profiles
-              # add a profile component rather than replacing the old series.
-              if [[ "$PROFILE" == "1mbps" ]]; then
-                FILE="run-${RUN_ID}-${STACK}.json"
-              else
-                FILE="run-${RUN_ID}-${PROFILE}-${STACK}.json"
-              fi
-              rm -f "$FILE"
-              echo "Running $PROFILE on $STACK: CPU calibration target=${TARGET_CPU_PCT}% subscribers=$RUN_SUBSCRIBERS"
-              if bash scripts/perf/perf-test-ci.sh \
-                --binary                  "$BINARY" "${MOQBIN_ARG[@]}" \
-                --duration                "$DURATION" \
-                --subscriber-max          "$RUN_SUBSCRIBERS" \
-                --delivery-timeout        5000 \
-                --ramp                    150 \
-                --io-threads              4 \
-                --client-threads          8 \
-                --client-args             "$CLIENT_ARGS" \
-                --cooldown                10 \
-                --quic-stack              "$STACK" \
-                --profile                  "$PROFILE" \
-                --target-cpu-pct          "$TARGET_CPU_PCT" \
-                --profile-rate-mbps       "$PROFILE_RATE" \
-                --first-object-size       "$FIRST_OBJECT_SIZE" \
-                --other-object-size       "$OTHER_OBJECT_SIZE" \
-                "${CC_ARGS[@]}" \
-                --output                  "$FILE"; then
-                # Record the release and its commit, not the commit of the selected ref.
-                if [[ -n "$RELEASE" ]]; then
-                  jq --arg tag "$RELEASE" --arg sha "$RELEASE_SHA" \
-                    '. + {release: $tag, commit: $sha, commit_short: $sha[0:7]}' "$FILE" > "$FILE.tmp"
-                  mv "$FILE.tmp" "$FILE"
+              for STACK in "${STACKS[@]}"; do
+                # A case that failed in an earlier round has no average.
+                [[ " ${FAILED_CASES[*]} " != *" $PROFILE/$STACK "* ]] || continue
+                CC_ARGS=()
+                if [[ "$STACK" == "mvfst" && "$MVFST_CC" != "native" ]]; then
+                  CC_ARGS=(--cc "$MVFST_CC")
                 fi
-                RUN_FILES+=("$FILE")
-              else
-                STATUS=$?
-                echo "WARNING: $PROFILE/$STACK perf run failed (exit $STATUS)" >&2
-                FAILED_CASES+=("$PROFILE/$STACK")
-              fi
+                # Preserve the established 1 Mbps filenames; higher-rate profiles
+                # add a profile component rather than replacing the old series.
+                if [[ "$PROFILE" == "1mbps" ]]; then
+                  FILE="run-${RUN_ID}-${STACK}.json"
+                else
+                  FILE="run-${RUN_ID}-${PROFILE}-${STACK}.json"
+                fi
+                RESULT="$FILE"
+                ((RUNS == 1)) || RESULT="${FILE%.json}.run$ROUND.json"
+                rm -f "$FILE" "$RESULT"
+                echo "Running $PROFILE on $STACK (run $ROUND of $RUNS): CPU calibration target=${TARGET_CPU_PCT}% subscribers=$RUN_SUBSCRIBERS"
+                if bash scripts/perf/perf-test-ci.sh \
+                  --binary                  "$BINARY" "${MOQBIN_ARG[@]}" \
+                  --duration                "$DURATION" \
+                  --subscriber-max          "$RUN_SUBSCRIBERS" \
+                  --delivery-timeout        5000 \
+                  --ramp                    150 \
+                  --io-threads              4 \
+                  --client-threads          8 \
+                  --client-args             "$CLIENT_ARGS" \
+                  --cooldown                10 \
+                  --quic-stack              "$STACK" \
+                  --profile                  "$PROFILE" \
+                  --target-cpu-pct          "$TARGET_CPU_PCT" \
+                  --profile-rate-mbps       "$PROFILE_RATE" \
+                  --first-object-size       "$FIRST_OBJECT_SIZE" \
+                  --other-object-size       "$OTHER_OBJECT_SIZE" \
+                  "${CC_ARGS[@]}" \
+                  --output                  "$RESULT"; then
+                  ((ROUND == RUNS)) || continue
+                  if ((RUNS > 1)); then
+                    python3 scripts/perf/perf-average.py --output "$FILE" "${FILE%.json}".run[1-9].json
+                  fi
+                  # Record the release and its commit, not the commit of the selected ref.
+                  if [[ -n "$RELEASE" ]]; then
+                    jq --arg tag "$RELEASE" --arg sha "$RELEASE_SHA" \
+                      '. + {release: $tag, commit: $sha, commit_short: $sha[0:7]}' "$FILE" > "$FILE.tmp"
+                    mv "$FILE.tmp" "$FILE"
+                  fi
+                  RUN_FILES+=("$FILE")
+                else
+                  STATUS=$?
+                  echo "WARNING: $PROFILE/$STACK perf run failed (exit $STATUS)" >&2
+                  FAILED_CASES+=("$PROFILE/$STACK")
+                fi
+              done
             done
           done
 
@@ -379,12 +407,14 @@ jobs:
               echo '| metric | value |'
               echo '|---|---|'
               jq -r '
-                (if (.metrics | type) == "object" then .metrics
-                 elif (.results | type) == "object" then .results
-                 else {}
-                 end)
+                (.samples // {}) as $samples
+                | (if (.metrics | type) == "object" then .metrics
+                   elif (.results | type) == "object" then .results
+                   else {}
+                   end)
                 | to_entries[]
-                | "| \(.key) | \(.value) |"
+                | ($samples[.key] // [] | map(tostring) | join(", ")) as $runs
+                | "| \(.key) | \(.value)\(if $runs == "" then "" else " (runs: \($runs))" end) |"
               ' "$FILE"
               echo
             done <<< "$FILES"
@@ -481,6 +511,7 @@ jobs:
           name: perf-results
           path: |
             ${{ steps.collect.outputs.run-files }}
+            run-*.run[1-9].json
             run-*.relay.log
             run-*.client.log
             run-*.host.txt

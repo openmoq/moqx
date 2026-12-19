@@ -690,7 +690,7 @@ function renderChart(canvasId, data, metric, color) {
               const d = data[items[0].dataIndex];
               return `${isRelease(d) ? `release ${d.release}` : runLabel(d)} (${d.timestamp?.split('T')[0] || ''})`;
             },
-            afterLabel: item => parameterChanges.get(data[item.dataIndex]) || [],
+            afterLabel: item => pointNotes(data[item.dataIndex], metric),
           }
         }
       },
@@ -715,6 +715,16 @@ function renderChart(canvasId, data, metric, color) {
       }
     }
   });
+}
+
+// Hover text below a point's value: parameter changes, and the spread of an averaged result.
+function pointNotes(run, metric) {
+  const notes = [...(parameterChanges.get(run) || [])];
+  const samples = (run?.samples?.[metric] || []).filter(value => value != null);
+  if (samples.length > 1) {
+    notes.push(`average of ${samples.length} runs: ${Math.min(...samples)} to ${Math.max(...samples)}`);
+  }
+  return notes;
 }
 
 // The line spans release points but stays open where a run lacks the value. Chart.js calls
@@ -758,6 +768,7 @@ function renderComparisonChart(canvasId, data, metric) {
         stack, data.map(group => group.release ? null : group.runs[stack]?.results?.[metric] ?? null),
       ]).flatMap(([stack, line]) => [{
         label: stack,
+        quicStack: stack,
         data: line,
         borderColor: STACK_COLORS[stack],
         backgroundColor: STACK_COLORS[stack],
@@ -773,11 +784,14 @@ function renderComparisonChart(canvasId, data, metric) {
         spanGaps: true,
         segment: { borderColor: seg => gapIsMissingRun(line, i => !!data[i].release, seg) ? 'transparent' : undefined },
         tension: 0.2,
-      }, releaseDataset(
-        data.map(group => group.release ? group.runs[stack]?.results?.[metric] ?? null : null),
-        STACK_COLORS[stack],
-        `${stack} release`,
-      )]),
+      }, {
+        ...releaseDataset(
+          data.map(group => group.release ? group.runs[stack]?.results?.[metric] ?? null : null),
+          STACK_COLORS[stack],
+          `${stack} release`,
+        ),
+        quicStack: stack,
+      }]),
     },
     options: {
       responsive: true,
@@ -794,7 +808,7 @@ function renderComparisonChart(canvasId, data, metric) {
               const group = data[items[0].dataIndex];
               return `${group.release ? `release ${group.label}` : group.label} (${group.timestamp?.split('T')[0] || ''})`;
             },
-            afterLabel: item => parameterChanges.get(data[item.dataIndex]?.runs[item.dataset.label]) || [],
+            afterLabel: item => pointNotes(data[item.dataIndex]?.runs[item.dataset.quicStack], metric),
           },
         },
       },
