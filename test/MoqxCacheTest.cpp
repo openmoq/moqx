@@ -949,6 +949,23 @@ CO_TEST_F(MoqxCacheTest, TestFetchPastCachedObjectsRefusedUpstream) {
   EXPECT_EQ(res.error().errorCode, FetchErrorCode::INVALID_RANGE);
 }
 
+// The end of group 0 is cached as a gap, so the upstream FETCH starts at {1,0},
+// past the requested start. The requested start is still past Largest, so the
+// refusal stands.
+CO_TEST_F(MoqxCacheTest, TestFetchPastEndOfGroupRefusedUpstream) {
+  {
+    auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+    writeback->datagram(ObjectHeader(0, 0, 0, 0, 100), makeBuf(100), /*lastInGroup=*/true);
+  }
+  const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
+  expectUpstreamFetch({1, 0}, kLocationMax, refused);
+  EXPECT_CALL(*consumer_, reset(_));
+  auto res =
+      co_await cache_.fetch(getFetch({0, 1}, {kEightByteLimit, 0}), trackingConsumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().errorCode, FetchErrorCode::INVALID_RANGE);
+}
+
 CO_TEST_F(MoqxCacheTest, TestFetchMissNoTrackUpstreamCompleteHit) {
   // Test case for fetch when no track is present, full range served by upstream
   expectUpstreamFetch({0, 0}, {0, 10}, 0, AbsoluteLocation{1, 0});

@@ -1963,11 +1963,12 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchUpstream(
       writeback
   );
   if (res.hasError()) {
-    // Refused past the requested start and every cached Object: the
-    // publisher's Largest is below fetchStart, so the range is empty for now.
+    // The requested start is not past the publisher's Largest, so a refusal
+    // past every cached Object means this range is empty for now.
     const auto& requestedStart = std::get<StandaloneFetch>(fetch.args).start;
-    if (res.error().errorCode == FetchErrorCode::INVALID_RANGE && requestedStart < fetchStart &&
-        track->largestGroupAndObject && *track->largestGroupAndObject < fetchStart) {
+    const auto& largest = track->largestGroupAndObject;
+    if (res.error().errorCode == FetchErrorCode::INVALID_RANGE && largest &&
+        requestedStart <= *largest && *largest < fetchStart) {
       XLOG(DBG1) << "upstream has nothing from {" << fetchStart.group << "," << fetchStart.object
                  << "}";
       emptyFrom = std::min(emptyFrom.value_or(fetchStart), fetchStart);
