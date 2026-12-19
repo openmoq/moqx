@@ -415,6 +415,42 @@ moqx_add_dual_stack_test(mosh_source_cost
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+moqx_add_dual_stack_test(mosh_reroute
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_reroute.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 180
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_source_set_grows
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_source_set_grows.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 180
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_ring
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_ring.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 180
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_two_publishes
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_two_publishes.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  TIMEOUT 180
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 moqx_add_dual_stack_test(relay_multi_publisher
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_multi_publisher.py $<TARGET_FILE:moqx>
   PORT_SLOTS
