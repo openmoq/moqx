@@ -92,13 +92,6 @@ public:
       moxygen::TrackRequestParameters& params
   );
 
-  // This node's relay, for a request that MOSH_SOURCE pins to a Source Node. It renames the request
-  // to that node's source track, so every request for the track from that node shares one row.
-  folly::Expected<std::shared_ptr<moxygen::Publisher>, std::string>
-  sourceRelay(moxygen::FullTrackName& ftn, moxygen::TrackRequestParameters& params) const;
-  // The participant of the node's own requests to its relay.
-  const Participant& selfParticipant() const { return selfParticipant_; }
-
   // Requests that peers send over the links.
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,
@@ -117,8 +110,6 @@ public:
 private:
   class RoutesTrackBackend;
   class OwnTrackPublisher;
-  class LegPublisher;
-  class OwnSourcePublisher;
 
   struct Link {
     Participant participant;
@@ -141,8 +132,6 @@ private:
     std::chrono::steady_clock::time_point lastFill;
     // The relay's route to the node's Announcements track, through the link of this generation.
     std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle> route;
-    // The relay's route to the node's source tracks, through the same link.
-    std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle> legRoute;
     std::optional<uint64_t> routeGeneration;
     // Set while the node is unreachable. The Announcements stay until the hold ends.
     std::optional<std::chrono::steady_clock::time_point> unreachableSince;
@@ -177,7 +166,6 @@ private:
   void startRelay();
   std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle>
   installRoute(moxygen::TrackNamespace ns, Participant publisher);
-  Participant legParticipant(const Participant& link) const;
   void startAnnouncementsGroup();
   void publishAnnouncements(std::vector<AnnouncementObject> objects);
 
@@ -202,8 +190,8 @@ private:
   // Hands each Scope its part of source's changes.
   void applyRemoteAnnouncements(const NodeRef& source, const AnnouncementMirror::Changes& changes);
 
-  // This node's relay, which serves every peer's request: a MOSH track, or a track from the
-  // Source Node that MOSH_SOURCE names. It may rename the request.
+  // The relay that serves a peer's request: the node's own for a MOSH track, otherwise the
+  // service's relay, renamed to the view of the Source Node that MOSH_SOURCE names.
   folly::Expected<std::shared_ptr<moxygen::Publisher>, std::string>
   servingRelay(moxygen::FullTrackName& ftn, moxygen::TrackRequestParameters& params) const;
   // Each followed Source Node's Announcements in scopeId.
@@ -226,8 +214,6 @@ private:
   // subscriber that reads the followed nodes' tracks.
   Participant selfParticipant_;
   std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle> ownRoute_;
-  // The relay's route to this node's own source tracks.
-  std::shared_ptr<moxygen::Subscriber::PublishNamespaceHandle> ownSourceRoute_;
 
   RouteTable routes_;
   uint64_t nextGeneration_{0};

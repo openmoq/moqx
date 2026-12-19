@@ -118,24 +118,6 @@ TEST(MoshWireTest, Names) {
   EXPECT_FALSE(parseAnnouncementsNamespace(TrackNamespace({".mosh", "15", idField(1)})));
 }
 
-TEST(MoshWireTest, SourceTrackNamesTheSourceAndKeepsTheTrack) {
-  const SourceParam source{.node = {15, 1700}, .scopeId = 3};
-  const FullTrackName ftn{TrackNamespace({"live", "cam"}), "video"};
-  auto named = sourceTrack(source, ftn);
-  EXPECT_TRUE(named.trackNamespace.startsWith(sourceNamespace(source.node)));
-  EXPECT_TRUE(isMoshNamespace(named.trackNamespace));
-  // An Announcements route of the same node does not cover it.
-  EXPECT_FALSE(named.trackNamespace.startsWith(announcementsTrack(source.node).trackNamespace));
-  auto parsed = parseSourceTrack(named);
-  ASSERT_TRUE(parsed);
-  EXPECT_EQ(parsed->source, source);
-  EXPECT_EQ(parsed->ftn, ftn);
-
-  EXPECT_FALSE(parseSourceTrack(ftn));
-  EXPECT_FALSE(parseSourceTrack(announcementsTrack(source.node)));
-  EXPECT_FALSE(parseSourceTrack(sourceTrack({.node = {0, 1}, .scopeId = 3}, ftn)));
-}
-
 TEST(MoshWireTest, IdFields) {
   EXPECT_EQ(idField(0x0102030405060708), "\x01\x02\x03\x04\x05\x06\x07\x08");
   EXPECT_EQ(parseIdField(idField(UINT64_MAX)), UINT64_MAX);

@@ -9,7 +9,6 @@
 #include "MoqxRelay.h"
 #include "SafeTrackName.h"
 #include "mosh/MoshNode.h"
-#include "relay/CrossExecFilter.h"
 #include "relay/NullConsumers.h"
 #include "relay/PlainRouteCodec.h"
 #include "relay/PublisherCrossExecFilter.h"
@@ -181,30 +180,6 @@ private:
   std::string source_;
 };
 
-class OwnServeHandle : public SubscriptionHandleFilter {
-public:
-  OwnServeHandle(
-      std::shared_ptr<SubscriptionHandle> inner,
-      std::weak_ptr<MoshScope> scope,
-      FullTrackName ftn,
-      uint64_t id
-  )
-      : SubscriptionHandleFilter(std::move(inner)), scope_(std::move(scope)), ftn_(std::move(ftn)),
-        id_(id) {}
-
-  void unsubscribe(ResetStreamErrorCode code) override {
-    SubscriptionHandleFilter::unsubscribe(code);
-    if (auto scope = scope_.lock()) {
-      scope->forgetOwnServe(ftn_, id_);
-    }
-  }
-
-private:
-  std::weak_ptr<MoshScope> scope_;
-  FullTrackName ftn_;
-  uint64_t id_;
-};
-
 // The relay's handle on a SUBSCRIBE that this Scope forwarded. The Scope does not install the
 // track as a PUBLISH while one is live, because the relay already serves the track through it.
 class ForwardedSubscribeHandle : public SubscriptionHandleFilter {
@@ -241,40 +216,6 @@ private:
 };
 
 } // namespace
-
-// What the service's relay delivers for a peer's request that names this node, on the worker. The
-// Scope ends it once the node has no publisher of the track.
-class MoshScope::OwnTrackConsumer : public TrackConsumerFilter {
-public:
-  OwnTrackConsumer(
-      std::shared_ptr<TrackConsumer> downstream,
-      std::weak_ptr<MoshScope> scope,
-      FullTrackName ftn,
-      uint64_t id
-  )
-      : TrackConsumerFilter(std::move(downstream)), scope_(std::move(scope)), ftn_(std::move(ftn)),
-        id_(id) {}
-
-  folly::Expected<folly::Unit, MoQPublishError> publishDone(PublishDone done) override {
-    if (auto scope = scope_.lock()) {
-      scope->forgetOwnServe(ftn_, id_);
-    }
-    return TrackConsumerFilter::publishDone(std::move(done));
-  }
-
-  // What the relay delivers afterwards goes nowhere.
-  void end(std::string reason) {
-    auto downstream = std::exchange(downstream_, std::make_shared<NullTrackConsumer>());
-    downstream->publishDone(
-        PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, std::move(reason)}
-    );
-  }
-
-private:
-  std::weak_ptr<MoshScope> scope_;
-  FullTrackName ftn_;
-  uint64_t id_;
-};
 
 ParticipantRouting moshRouting(uint64_t linkCost) {
   static const auto codec = std::make_shared<const MoshRouteCodec>();
@@ -402,13 +343,6 @@ void MoshScope::stop() {
   }
   remoteTracks_.clear();
   interests_.clear();
-  auto ownServes = std::move(ownServes_);
-  for (auto& [_, serves] : ownServes) {
-    for (auto& [id, serve] : serves) {
-      serve.consumer->end("MOSH stopped");
-      serve.handle->unsubscribe();
-    }
-  }
 }
 
 // ── This Scope's local names ─────────────────────────────────────────────────
@@ -501,6 +435,7 @@ Participant MoshScope::sourceParticipant(const NodeRef& source) {
   info->address = "mosh";
   // Not fromPeering: the relay merges a track's sources only when they are not peers.
   info->routing = moshRouting(kRemoteRouteCost);
+  info->routing.view = source.nodeId;
   std::shared_ptr<Publisher> publisher =
       std::make_shared<SourcePublisher>(weak_from_this(), SourceParam{source, scopeId_});
   auto onExecutor = publisher;
@@ -840,77 +775,16 @@ MoshScope::route(const FullTrackName& ftn, TrackRequestParameters& params) {
 }
 
 folly::coro::Task<Publisher::SubscribeResult>
-MoshScope::serveOwn(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) {
-  auto relay = relayPublisher();
-  if (!relay) {
-    co_return folly::makeUnexpected(doesNotExist(sub.requestID, "MOSH scope stopped"));
-  }
-  auto self = shared_from_this();
-  const auto ftn = sub.fullTrackName;
-  const auto id = nextAttempt_++;
-  auto own = std::make_shared<OwnTrackConsumer>(std::move(consumer), weak_from_this(), ftn, id);
-  ParticipantScope scope(asParticipant());
-  auto result = co_await relay->subscribe(std::move(sub), CrossExecFilter::create(worker(), own));
-  if (result.hasError() || stopped_) {
-    co_return result;
-  }
-  ownServes_[ftn].emplace(id, OwnServe{own, result.value()});
-  co_return std::make_shared<OwnServeHandle>(std::move(result.value()), weak_from_this(), ftn, id);
-}
-
-void MoshScope::forgetOwnServe(const FullTrackName& ftn, uint64_t id) {
-  auto it = ownServes_.find(ftn);
-  if (it != ownServes_.end() && it->second.erase(id) > 0 && it->second.empty()) {
-    ownServes_.erase(it);
-  }
-}
-
-void MoshScope::onTrackSources(const FullTrackName& ftn, const std::vector<SessionId>& sources) {
-  auto it = ownServes_.find(ftn);
-  if (it == ownServes_.end()) {
-    return;
-  }
-  auto ownSession = [this](SessionId session) {
-    if (info_ && info_->sessionId == session) {
-      return true;
-    }
-    return std::any_of(remoteSources_.begin(), remoteSources_.end(), [&](const auto& source) {
-      return source.second.participant.info->sessionId == session;
-    });
-  };
-  if (!std::all_of(sources.begin(), sources.end(), ownSession)) {
-    return;
-  }
-  // Only other nodes feed the track, so a request that names this node ends, and two nodes do
-  // not keep the track alive for each other.
-  auto serves = std::move(it->second);
-  ownServes_.erase(it);
-  for (auto& [_, serve] : serves) {
-    serve.consumer->end("MOSH node has no publisher of the track");
-    serve.handle->unsubscribe();
-  }
-}
-
-folly::Expected<std::shared_ptr<Publisher>, std::string>
-MoshScope::sourceRelay(FullTrackName& ftn, TrackRequestParameters& params) {
-  if (stopped_) {
-    return folly::makeUnexpected(std::string("MOSH scope stopped"));
-  }
-  return node_->sourceRelay(ftn, params);
-}
-
-folly::coro::Task<Publisher::SubscribeResult>
 MoshScope::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) {
-  auto ftn = sub.fullTrackName;
-  auto relay = sourceRelay(sub.fullTrackName, sub.params);
-  if (relay.hasError()) {
-    XLOG(DBG1) << "MOSH cannot route " << safeName(ftn) << ": " << relay.error();
-    co_return folly::makeUnexpected(doesNotExist(sub.requestID, relay.error()));
+  auto hop = route(sub.fullTrackName, sub.params);
+  if (hop.hasError()) {
+    XLOG(DBG1) << "MOSH cannot route " << safeName(sub.fullTrackName) << ": " << hop.error();
+    co_return folly::makeUnexpected(doesNotExist(sub.requestID, hop.error()));
   }
   auto self = shared_from_this();
+  auto ftn = sub.fullTrackName;
   ++forwardedSubscribes_[ftn];
-  ParticipantScope scope(node_->selfParticipant());
-  auto result = co_await relay.value()->subscribe(std::move(sub), std::move(consumer));
+  auto result = co_await hop.value().publisher->subscribe(std::move(sub), std::move(consumer));
   if (result.hasError()) {
     onForwardedSubscribeEnded(ftn);
     co_return result;
@@ -934,23 +808,19 @@ void MoshScope::onForwardedSubscribeEnded(const FullTrackName& ftn) {
 
 folly::coro::Task<Publisher::FetchResult>
 MoshScope::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
-  auto relay = sourceRelay(fetch.fullTrackName, fetch.params);
-  if (relay.hasError()) {
-    co_return folly::makeUnexpected(doesNotExist(fetch.requestID, relay.error()));
+  auto hop = route(fetch.fullTrackName, fetch.params);
+  if (hop.hasError()) {
+    co_return folly::makeUnexpected(doesNotExist(fetch.requestID, hop.error()));
   }
-  auto self = shared_from_this();
-  ParticipantScope scope(node_->selfParticipant());
-  co_return co_await relay.value()->fetch(std::move(fetch), std::move(consumer));
+  co_return co_await hop.value().publisher->fetch(std::move(fetch), std::move(consumer));
 }
 
 folly::coro::Task<Publisher::TrackStatusResult> MoshScope::trackStatus(TrackStatus trackStatus) {
-  auto relay = sourceRelay(trackStatus.fullTrackName, trackStatus.params);
-  if (relay.hasError()) {
-    co_return folly::makeUnexpected(doesNotExist(trackStatus.requestID, relay.error()));
+  auto hop = route(trackStatus.fullTrackName, trackStatus.params);
+  if (hop.hasError()) {
+    co_return folly::makeUnexpected(doesNotExist(trackStatus.requestID, hop.error()));
   }
-  auto self = shared_from_this();
-  ParticipantScope scope(node_->selfParticipant());
-  co_return co_await relay.value()->trackStatus(std::move(trackStatus));
+  co_return co_await hop.value().publisher->trackStatus(std::move(trackStatus));
 }
 
 } // namespace openmoq::moqx::mosh

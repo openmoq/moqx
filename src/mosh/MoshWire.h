@@ -145,16 +145,6 @@ bool isReservedNamespace(const moxygen::TrackNamespace& ns);
 // The node that a `.mosh` namespace names, if it names one with both fields.
 std::optional<NodeRef> parseAnnouncementsNamespace(const moxygen::TrackNamespace& ns);
 
-// A track from one Source Node, as the node's own relay names it: (".mosh", "source", Node ID,
-// Boot ID, Scope ID) followed by the track's namespace. These names do not leave the node.
-moxygen::TrackNamespace sourceNamespace(const NodeRef& node);
-moxygen::FullTrackName sourceTrack(const SourceParam& source, const moxygen::FullTrackName& ftn);
-struct SourceTrack {
-  SourceParam source;
-  moxygen::FullTrackName ftn;
-};
-std::optional<SourceTrack> parseSourceTrack(const moxygen::FullTrackName& name);
-
 // A Node ID or Boot ID as a namespace field: 8 bytes in network byte order.
 std::string idField(uint64_t value);
 std::optional<uint64_t> parseIdField(std::string_view field);
