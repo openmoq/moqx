@@ -67,6 +67,16 @@ public:
   // removeInput(), but the source's open subgroups continue to their end.
   void retireInput(InputId input);
 
+  // Retires old once it has delivered the objects before replacementStart, where the
+  // replacement's objects begin, so none falls between them, or after a timeout. Then runs
+  // onRetired. If the replacement leaves first, old stays and onRetired does not run.
+  void handOver(
+      InputId old,
+      InputId replacement,
+      moxygen::AbsoluteLocation replacementStart,
+      folly::Function<void()> onRetired
+  );
+
   // Sources that have not sent publishDone, been removed or been retired.
   size_t liveInputs() const { return liveInputs_.size(); }
 
@@ -106,7 +116,11 @@ private:
   struct LiveInput;
   LiveInput* findLive(InputId input);
   bool isLiveInput(InputId input) { return findLive(input) != nullptr; }
-  void noteObject(InputId input);
+  void noteObject(InputId input, moxygen::AbsoluteLocation location);
+  struct Handover;
+  void checkHandovers();
+  // Retires the old input and runs onRetired, unless the handover is cancelled.
+  void completeHandover(Handover* handover, bool cancelled = false);
   // False if the source was not live.
   bool dropLiveInput(InputId input);
   void sendPublishDoneIfLast();
@@ -131,7 +145,29 @@ private:
     InputId id;
     // objectSeq_ at the source's last object. The lowest has been idle longest.
     uint64_t lastObjectSeq;
+    std::optional<moxygen::AbsoluteLocation> firstObject;
+    std::optional<moxygen::AbsoluteLocation> lastObject;
   };
+  struct Handover : public quic::QuicTimerCallback {
+    Handover(
+        TrackSplice& splice,
+        InputId old,
+        InputId replacement,
+        moxygen::AbsoluteLocation start,
+        folly::Function<void()> onRetired
+    )
+        : splice(splice), old(old), replacement(replacement), start(start),
+          onRetired(std::move(onRetired)) {}
+    void timeoutExpired() noexcept override { splice.completeHandover(this); }
+    void callbackCanceled() noexcept override {}
+
+    TrackSplice& splice;
+    InputId old;
+    InputId replacement;
+    moxygen::AbsoluteLocation start;
+    folly::Function<void()> onRetired;
+  };
+  std::vector<std::unique_ptr<Handover>> handovers_;
   folly::small_vector<LiveInput, 4> liveInputs_;
   uint64_t objectSeq_{0};
   bool publishDoneSent_{false};

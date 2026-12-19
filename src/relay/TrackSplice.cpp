@@ -86,7 +86,7 @@ public:
 
   folly::Expected<folly::Unit, MoQPublishError>
   object(uint64_t objectID, Payload payload, Extensions extensions, bool finSubgroup) override {
-    splice_->noteObject(input_);
+    splice_->noteObject(input_, {subgroup_.key().first, objectID});
     return subgroup_.onEvent(
         stream_,
         SubgroupSplice::ObjectEvent{
@@ -101,7 +101,7 @@ public:
   folly::Expected<folly::Unit, MoQPublishError>
   beginObject(uint64_t objectID, uint64_t length, Payload initialPayload, Extensions extensions)
       override {
-    splice_->noteObject(input_);
+    splice_->noteObject(input_, {subgroup_.key().first, objectID});
     auto initialLength = payloadLength(initialPayload);
     tracker_.beginObjectBytes(length, initialLength);
     return subgroup_.onEvent(
@@ -316,11 +316,83 @@ bool TrackSplice::dropLiveInput(InputId input) {
   return true;
 }
 
-void TrackSplice::noteObject(InputId input) {
+void TrackSplice::noteObject(InputId input, AbsoluteLocation location) {
   ++objectSeq_;
-  if (auto* live = findLive(input)) {
-    live->lastObjectSeq = objectSeq_;
+  auto* live = findLive(input);
+  if (!live) {
+    return;
   }
+  live->lastObjectSeq = objectSeq_;
+  if (!live->firstObject) {
+    live->firstObject = location;
+  }
+  if (!live->lastObject || *live->lastObject < location) {
+    live->lastObject = location;
+  }
+  if (!handovers_.empty()) {
+    checkHandovers();
+  }
+}
+
+void TrackSplice::handOver(
+    InputId old,
+    InputId replacement,
+    AbsoluteLocation replacementStart,
+    folly::Function<void()> onRetired
+) {
+  handovers_.push_back(
+      std::make_unique<Handover>(*this, old, replacement, replacementStart, std::move(onRetired))
+  );
+  timerExec_.scheduleTimeout(handovers_.back().get(), options_.holdTimeout * 4);
+  checkHandovers();
+}
+
+void TrackSplice::checkHandovers() {
+  std::vector<std::pair<Handover*, bool>> done;
+  for (const auto& handover : handovers_) {
+    const auto* old = findLive(handover->old);
+    const auto* replacement = findLive(handover->replacement);
+    if (!replacement) {
+      done.emplace_back(handover.get(), /*cancelled=*/true);
+      continue;
+    }
+    // The replacement starts at the later of its first object and where its subscription began.
+    auto start = handover->start;
+    if (replacement->firstObject && start < *replacement->firstObject) {
+      start = *replacement->firstObject;
+    }
+    // old has nothing left to deliver before start: it is gone, or it reached the object just
+    // before start, or the track had no objects when the replacement began.
+    const bool caughtUp = !old || (old->lastObject ? (old->lastObject->group > start.group ||
+                                                      (old->lastObject->group == start.group &&
+                                                       old->lastObject->object + 1 >= start.object))
+                                                   : start == AbsoluteLocation{0, 0});
+    if (caughtUp) {
+      done.emplace_back(handover.get(), /*cancelled=*/false);
+    }
+  }
+  for (auto [handover, cancelled] : done) {
+    completeHandover(handover, cancelled);
+  }
+}
+
+void TrackSplice::completeHandover(Handover* handover, bool cancelled) {
+  auto it = std::find_if(handovers_.begin(), handovers_.end(), [&](const auto& h) {
+    return h.get() == handover;
+  });
+  if (it == handovers_.end()) {
+    return;
+  }
+  auto owned = std::move(*it);
+  handovers_.erase(it);
+  owned->cancelTimerCallback();
+  if (cancelled) {
+    return;
+  }
+  if (isLiveInput(owned->old)) {
+    retireInput(owned->old);
+  }
+  owned->onRetired();
 }
 
 void TrackSplice::retireInput(InputId input) {
@@ -401,7 +473,7 @@ folly::Expected<folly::Unit, MoQPublishError> TrackSplice::forwardObject(
     bool lastInGroup,
     bool datagram
 ) {
-  noteObject(input);
+  noteObject(input, {header.group, header.id});
   if (!groups_.recordObject(header.group, header.id)) {
     return folly::unit;
   }

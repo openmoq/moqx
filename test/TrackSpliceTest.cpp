@@ -350,6 +350,33 @@ TEST_F(TrackSpliceTest, EndedSubgroupRefusesALateStream) {
   EXPECT_EQ(log().back(), "1.0 object 0 o0");
 }
 
+// A source that replaces another starts past the object the old one is on. The old source retires
+// only once it has delivered the objects in between.
+TEST_F(TrackSpliceTest, HandOverWaitsForTheOldSourceToCatchUp) {
+  auto oldStream = beginStream(primary_);
+  sendObject(oldStream, 0);
+  sendObject(oldStream, 1);
+  bool retired = false;
+  splice_->handOver(primary_.id, backup_.id, AbsoluteLocation{0, 3}, [&] { retired = true; });
+  auto newStream = beginStream(backup_);
+  sendObject(newStream, 3);
+  EXPECT_FALSE(retired);
+  sendObject(oldStream, 2);
+  EXPECT_TRUE(retired);
+  EXPECT_EQ(splice_->liveInputs(), 1u);
+  EXPECT_EQ(log().back(), "0.0 object 3 o3");
+}
+
+// The stream that opened a subgroup leads it. If it closes before sending an object, an object
+// that another stream already sent goes downstream at once.
+TEST_F(TrackSpliceTest, ObjectHeldBehindAClosedLeadGoesDownstream) {
+  auto primaryStream = beginStream(primary_);
+  auto backupStream = beginStream(backup_);
+  sendObject(backupStream, 0, /*fin=*/true);
+  primaryStream->reset(ResetStreamErrorCode::SESSION_CLOSED);
+  EXPECT_EQ(log(), (Log{"0.0 begin", "0.0 object 0 o0 fin"}));
+}
+
 TEST_F(TrackSpliceTest, ResetSubgroupReopensForALateStream) {
   auto primaryStream = beginStream(primary_);
   sendObject(primaryStream, 0);
