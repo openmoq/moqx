@@ -6,6 +6,8 @@
 
 #include "mosh/MoshBackend.h"
 
+#include "MoqxRelay.h"
+
 #include "relay/PlainRouteCodec.h"
 
 #include <folly/logging/xlog.h>
@@ -19,7 +21,18 @@ MoshBackend::MoshBackend(
     uint64_t scopeId,
     std::shared_ptr<MoshNode> node
 )
-    : node_(node), scope_(std::make_shared<MoshScope>(std::move(relay), std::move(node), scopeId)) {
+    : node_(node), scope_(std::make_shared<MoshScope>(relay, std::move(node), scopeId)) {
+  // Weak, because the relay can outlive the backend and the node.
+  relay->setTrackSourcesCallback([scope = std::weak_ptr<MoshScope>(scope_),
+                                  node = std::weak_ptr<MoshNode>(node_
+                                  )](const FullTrackName& ftn, std::vector<SessionId> sources) {
+    auto locked = node.lock();
+    if (locked && locked->worker()) {
+      locked->worker()->add(bindWeak(scope, [ftn, sources = std::move(sources)](MoshScope& s) {
+        s.onTrackSources(ftn, sources);
+      }));
+    }
+  });
 }
 
 void MoshBackend::start(folly::EventBase* /*evb*/) {

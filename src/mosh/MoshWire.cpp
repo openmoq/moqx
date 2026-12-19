@@ -25,6 +25,8 @@ constexpr uint8_t kDrainingFlag = 0x1;
 constexpr std::string_view kSessionField = ".session";
 constexpr std::string_view kMoshField = ".mosh";
 constexpr std::string_view kAnnouncementsTrackName = "announcements";
+// Not 8 bytes, so it cannot be an Announcements namespace's Node ID.
+constexpr std::string_view kSourceField = "source";
 
 class Writer {
 public:
@@ -354,6 +356,49 @@ moxygen::FullTrackName announcementsTrack(const NodeRef& node) {
       moxygen::TrackNamespace({std::string(kMoshField), idField(node.nodeId), idField(node.bootId)}
       ),
       std::string(kAnnouncementsTrackName)
+  };
+}
+
+moxygen::TrackNamespace sourceNamespace(const NodeRef& node) {
+  return moxygen::TrackNamespace(
+      {std::string(kMoshField),
+       std::string(kSourceField),
+       idField(node.nodeId),
+       idField(node.bootId)}
+  );
+}
+
+moxygen::FullTrackName sourceTrack(const SourceParam& source, const moxygen::FullTrackName& ftn) {
+  auto fields = sourceNamespace(source.node).trackNamespace;
+  fields.push_back(idField(source.scopeId));
+  fields.insert(
+      fields.end(),
+      ftn.trackNamespace.trackNamespace.begin(),
+      ftn.trackNamespace.trackNamespace.end()
+  );
+  return {moxygen::TrackNamespace(std::move(fields)), ftn.trackName};
+}
+
+std::optional<SourceTrack> parseSourceTrack(const moxygen::FullTrackName& name) {
+  const auto& ns = name.trackNamespace;
+  constexpr size_t kPrefix = 5;
+  if (ns.size() < kPrefix || ns[0] != kMoshField || ns[1] != kSourceField) {
+    return std::nullopt;
+  }
+  auto node = parseIdField(ns[2]);
+  auto boot = parseIdField(ns[3]);
+  auto scope = parseIdField(ns[4]);
+  if (!node || *node == 0 || !boot || !scope) {
+    return std::nullopt;
+  }
+  return SourceTrack{
+      .source = {.node = {*node, *boot}, .scopeId = *scope},
+      .ftn =
+          {moxygen::TrackNamespace(std::vector<std::string>(
+               ns.trackNamespace.begin() + kPrefix,
+               ns.trackNamespace.end()
+           )),
+           name.trackName},
   };
 }
 

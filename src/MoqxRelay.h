@@ -236,6 +236,13 @@ public:
 
   // Set before the relay serves requests.
   void setPeering(PeeringBackend* peering) { peering_ = peering; }
+  // Runs on the relay executor after a source of a track leaves, with the sessions that still feed
+  // it. Set before the relay serves requests.
+  using TrackSourcesCallback =
+      folly::Function<void(const moxygen::FullTrackName&, std::vector<moxygen::SessionId>)>;
+  void setTrackSourcesCallback(TrackSourcesCallback callback) {
+    onTrackSources_ = std::move(callback);
+  }
   const PeeringBackend* peering() const { return peering_; }
 
   // Serves a SUBSCRIBE that arrives before any publisher has announced the track.
@@ -699,6 +706,7 @@ private:
   std::string relayID_;
   // Owned by the context, which keeps it alive while this relay serves requests.
   PeeringBackend* peering_{nullptr};
+  TrackSourcesCallback onTrackSources_;
   std::optional<Participant> peeringFallback_;
   // Part of *peering_, or null.
   ReciprocalMoqtPeerHandler* reciprocal_{nullptr};

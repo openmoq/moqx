@@ -154,6 +154,103 @@ private:
   folly::Executor* worker_;
 };
 
+// The leg toward a Source Node, as the publisher of the node's source namespace in this node's
+// relay. A request leaves over the link under the track's own name, with MOSH_SOURCE.
+class MoshNode::LegPublisher : public Publisher {
+public:
+  explicit LegPublisher(std::shared_ptr<Publisher> link) : link_(std::move(link)) {}
+
+  folly::coro::Task<SubscribeResult>
+  subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
+    if (!toWire(sub.fullTrackName, sub.params)) {
+      co_return folly::makeUnexpected(doesNotExist(sub.requestID, "not a MOSH source track"));
+    }
+    // The link outlives this route's removal during the call.
+    auto link = link_;
+    co_return co_await link->subscribe(std::move(sub), std::move(consumer));
+  }
+  folly::coro::Task<FetchResult>
+  fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) override {
+    if (!toWire(fetch.fullTrackName, fetch.params)) {
+      co_return folly::makeUnexpected(doesNotExist(fetch.requestID, "not a MOSH source track"));
+    }
+    auto link = link_;
+    co_return co_await link->fetch(std::move(fetch), std::move(consumer));
+  }
+  folly::coro::Task<TrackStatusResult> trackStatus(TrackStatus trackStatus) override {
+    if (!toWire(trackStatus.fullTrackName, trackStatus.params)) {
+      co_return folly::makeUnexpected(doesNotExist(trackStatus.requestID, "not a MOSH source track")
+      );
+    }
+    auto link = link_;
+    co_return co_await link->trackStatus(std::move(trackStatus));
+  }
+
+private:
+  static bool toWire(FullTrackName& ftn, TrackRequestParameters& params) {
+    auto parsed = parseSourceTrack(ftn);
+    if (!parsed) {
+      return false;
+    }
+    ftn = std::move(parsed->ftn);
+    params.eraseAllParamsOfType(kSourceParam);
+    (void)params.insertParam(Parameter(kSourceParam, encodeSourceParam(parsed->source)));
+    return true;
+  }
+
+  std::shared_ptr<Publisher> link_;
+};
+
+// This node's own source tracks, as the publisher of its source namespace in its relay. Each
+// request goes to the Scope that it names, which serves it from the service's relay.
+class MoshNode::OwnSourcePublisher : public Publisher {
+public:
+  explicit OwnSourcePublisher(std::weak_ptr<MoshNode> node) : node_(std::move(node)) {}
+
+  folly::coro::Task<SubscribeResult>
+  subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer) override {
+    auto scope = toScope(sub.fullTrackName);
+    if (!scope) {
+      co_return folly::makeUnexpected(doesNotExist(sub.requestID, "no such MOSH Scope"));
+    }
+    co_return co_await scope->serveOwn(std::move(sub), std::move(consumer));
+  }
+  folly::coro::Task<FetchResult>
+  fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) override {
+    auto scope = toScope(fetch.fullTrackName);
+    auto relay = scope ? scope->relayPublisher() : nullptr;
+    if (!relay) {
+      co_return folly::makeUnexpected(doesNotExist(fetch.requestID, "no such MOSH Scope"));
+    }
+    ParticipantScope participant(scope->participant());
+    co_return co_await relay->fetch(std::move(fetch), std::move(consumer));
+  }
+  folly::coro::Task<TrackStatusResult> trackStatus(TrackStatus trackStatus) override {
+    auto scope = toScope(trackStatus.fullTrackName);
+    auto relay = scope ? scope->relayPublisher() : nullptr;
+    if (!relay) {
+      co_return folly::makeUnexpected(doesNotExist(trackStatus.requestID, "no such MOSH Scope"));
+    }
+    ParticipantScope participant(scope->participant());
+    co_return co_await relay->trackStatus(std::move(trackStatus));
+  }
+
+private:
+  // Renames ftn back to the track's own name.
+  std::shared_ptr<MoshScope> toScope(FullTrackName& ftn) const {
+    auto node = node_.lock();
+    auto parsed = parseSourceTrack(ftn);
+    if (!node || !parsed || parsed->source.node != node->self_) {
+      return nullptr;
+    }
+    ftn = std::move(parsed->ftn);
+    auto* scope = folly::get_ptr(node->scopes_, parsed->source.scopeId);
+    return scope ? *scope : nullptr;
+  }
+
+  std::weak_ptr<MoshNode> node_;
+};
+
 MoshNode::MoshNode(const config::MoshConfig& config)
     : self_{config.nodeId, bootIdNow()}, peers_(config.peers), routes_(self_) {}
 
@@ -202,15 +299,36 @@ void MoshNode::startRelay() {
       bindWeak(weak_from_this(), &MoshNode::startAnnouncementsGroup)
   );
   startAnnouncementsGroup();
-  ownRoute_ = installRoute(self_, selfParticipant_);
+  ownRoute_ = installRoute(announcementsTrack(self_).trackNamespace, selfParticipant_);
+  auto sourceInfo = std::make_shared<ParticipantInfo>(*selfParticipant_.info);
+  sourceInfo->sessionId = makeSessionId();
+  ownSourceRoute_ = installRoute(
+      sourceNamespace(self_),
+      Participant(
+          std::move(sourceInfo),
+          std::make_shared<OwnSourcePublisher>(weak_from_this()),
+          std::make_shared<Subscriber>()
+      )
+  );
 }
 
 std::shared_ptr<Subscriber::PublishNamespaceHandle>
-MoshNode::installRoute(const NodeRef& node, Participant publisher) {
+MoshNode::installRoute(TrackNamespace ns, Participant publisher) {
   PublishNamespace pub;
   pub.requestID = RequestID(nextRequestId_++);
-  pub.trackNamespace = announcementsTrack(node).trackNamespace;
+  pub.trackNamespace = std::move(ns);
   return relay_->doPublishNamespace(std::move(pub), std::move(publisher), nullptr);
+}
+
+Participant MoshNode::legParticipant(const Participant& link) const {
+  // On the worker, which is this relay's executor, so the leg calls the link from there.
+  auto info = std::make_shared<ParticipantInfo>(*link.info);
+  info->executor = worker();
+  return Participant(
+      std::move(info),
+      std::make_shared<LegPublisher>(link.publisher),
+      link.subscriber
+  );
 }
 
 void MoshNode::dial(const config::UpstreamConfig& peer) {
@@ -290,9 +408,7 @@ void MoshNode::stop() {
     }
     for (auto& [_, source] : node->sources_) {
       node->unsubscribeSource(source);
-      if (auto route = std::move(source.route)) {
-        route->publishNamespaceDone();
-      }
+      node->uninstallRoutes(source);
     }
     node->sources_.clear();
     for (auto& [_, link] : node->links_) {
@@ -300,8 +416,10 @@ void MoshNode::stop() {
     }
     node->links_.clear();
     node->linkByGeneration_.clear();
-    if (auto route = std::move(node->ownRoute_)) {
-      route->publishNamespaceDone();
+    for (auto* route : {&node->ownRoute_, &node->ownSourceRoute_}) {
+      if (auto handle = std::move(*route)) {
+        handle->publishNamespaceDone();
+      }
     }
     endTrack(node->announcementsTrack_, "MOSH stopped");
     // On the worker, which is the relay's executor, so that it is destroyed there.
@@ -697,14 +815,22 @@ void MoshNode::routeSource(SourceNode& source) {
   }
   // The relay drops the subscriptions of a route that another route displaces, so the old route
   // goes first.
-  if (auto route = std::move(source.route)) {
-    route->publishNamespaceDone();
-  }
+  uninstallRoutes(source);
   source.routeGeneration = hop;
   auto* session = hop ? folly::get_ptr(linkByGeneration_, *hop) : nullptr;
   auto link = session ? links_.find(*session) : links_.end();
   if (link != links_.end()) {
-    source.route = installRoute(source.node, link->second.participant);
+    const auto& participant = link->second.participant;
+    source.route = installRoute(announcementsTrack(source.node).trackNamespace, participant);
+    source.legRoute = installRoute(sourceNamespace(source.node), legParticipant(participant));
+  }
+}
+
+void MoshNode::uninstallRoutes(SourceNode& source) {
+  for (auto* route : {&source.route, &source.legRoute}) {
+    if (auto handle = std::move(*route)) {
+      handle->publishNamespaceDone();
+    }
   }
 }
 
@@ -721,9 +847,7 @@ void MoshNode::dropSource(uint64_t nodeId) {
     return;
   }
   unsubscribeSource(it->second);
-  if (auto route = std::move(it->second.route)) {
-    route->publishNamespaceDone();
-  }
+  uninstallRoutes(it->second);
   auto changes = it->second.announcements.clear();
   const auto node = it->second.node;
   sources_.erase(it);
@@ -921,7 +1045,7 @@ MoshNode::routeRequest(uint64_t scopeId, const FullTrackName& ftn, TrackRequestP
 }
 
 folly::Expected<std::shared_ptr<Publisher>, std::string>
-MoshNode::servingRelay(const FullTrackName& ftn, const TrackRequestParameters& params) const {
+MoshNode::servingRelay(FullTrackName& ftn, TrackRequestParameters& params) const {
   if (isMoshNamespace(ftn.trackNamespace)) {
     if (!relay_) {
       return folly::makeUnexpected(std::string("MOSH stopped"));
@@ -936,12 +1060,25 @@ MoshNode::servingRelay(const FullTrackName& ftn, const TrackRequestParameters& p
   if (!source) {
     return folly::makeUnexpected(std::string("malformed MOSH_SOURCE"));
   }
-  auto scope = scopes_.find(source->scopeId);
-  auto relay = scope == scopes_.end() ? nullptr : scope->second->relayPublisher();
-  if (!relay) {
-    return folly::makeUnexpected(std::string("MOSH_SOURCE names a Scope that this node lacks"));
+  if (source->node.nodeId == self_.nodeId && source->node.bootId != self_.bootId) {
+    return folly::makeUnexpected(std::string("MOSH_SOURCE names an earlier boot of this node"));
   }
-  return relay;
+  return sourceRelay(ftn, params);
+}
+
+folly::Expected<std::shared_ptr<Publisher>, std::string>
+MoshNode::sourceRelay(FullTrackName& ftn, TrackRequestParameters& params) const {
+  const auto* param = params.getFirstParam(kSourceParam);
+  auto source = param ? decodeSourceParam(param->asString) : std::nullopt;
+  if (!source) {
+    return folly::makeUnexpected(std::string("a request for another node needs MOSH_SOURCE"));
+  }
+  if (!relay_) {
+    return folly::makeUnexpected(std::string("MOSH stopped"));
+  }
+  ftn = sourceTrack(*source, ftn);
+  params.eraseAllParamsOfType(kSourceParam);
+  return std::static_pointer_cast<Publisher>(relay_);
 }
 
 folly::coro::Task<Publisher::SubscribeResult>

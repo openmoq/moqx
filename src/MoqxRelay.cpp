@@ -2084,6 +2084,13 @@ std::optional<SubscriptionRegistry::Source> MoqxRelay::removeSpliceSource(
       namespaceTree_.addPublish(ftn, first->participant);
     }
   }
+  if (removed && onTrackSources_) {
+    std::vector<SessionId> sources;
+    registry_.forEachSource(ftn, [&](const SubscriptionRegistry::Source& source) {
+      sources.push_back(source.participant.info->sessionId);
+    });
+    onTrackSources_(ftn, std::move(sources));
+  }
   return removed;
 }
 

@@ -354,6 +354,30 @@ moqx_add_dual_stack_test(mosh_shared_links
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
 
+moqx_add_dual_stack_test(mosh_publisher_moves
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_publisher_moves.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_pass_through
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_pass_through.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
+moqx_add_dual_stack_test(mosh_two_sources_end
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_mosh_two_sources_end.py $<TARGET_FILE:moqx>
+  PORT_SLOTS
+  MOQT_VERSIONS 16 18 22
+  PEERING mosh
+  ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
+)
+
 moqx_add_dual_stack_test(relay_multi_publisher
   COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/test_relay_multi_publisher.py $<TARGET_FILE:moqx>
   PORT_SLOTS

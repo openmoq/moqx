@@ -69,7 +69,7 @@ public:
   void start();
   void stop();
 
-  // Requests that the relay routes to a name that another node announced.
+  // Requests that a Source Node's participant pinned to that node.
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,
       std::shared_ptr<moxygen::TrackConsumer> consumer
@@ -91,6 +91,15 @@ public:
   // Serves the requests that peers send over the links for names in this Scope, as the link's
   // participant. Null once the Scope stops.
   std::shared_ptr<moxygen::Publisher> relayPublisher() const;
+  // The Scope as the service's relay sees it.
+  Participant participant() { return asParticipant(); }
+  // A peer's request that names this node, while the node has a publisher of the track.
+  folly::coro::Task<SubscribeResult>
+  serveOwn(moxygen::SubscribeRequest sub, std::shared_ptr<moxygen::TrackConsumer> consumer);
+  void forgetOwnServe(const moxygen::FullTrackName& ftn, uint64_t id);
+  // The relay's report of the sessions that still feed ftn.
+  void
+  onTrackSources(const moxygen::FullTrackName& ftn, const std::vector<moxygen::SessionId>& sources);
 
   // source's Announcements in this Scope that were added, re-costed or withdrawn.
   void applyRemoteAnnouncements(const NodeRef& source, const AnnouncementMirror::Changes& changes);
@@ -144,6 +153,12 @@ private:
     std::shared_ptr<moxygen::TrackConsumer> consumer;
   };
 
+  class OwnTrackConsumer;
+  struct OwnServe {
+    std::shared_ptr<OwnTrackConsumer> consumer;
+    std::shared_ptr<moxygen::SubscriptionHandle> handle;
+  };
+
   struct TracksInterest {
     bool forward{false};
     std::shared_ptr<moxygen::Publisher::TracksPublishHandle> handle;
@@ -174,6 +189,9 @@ private:
     spawnWith(worker(), shared_from_this(), std::move(task));
   }
   void runLater(std::chrono::milliseconds delay, folly::Function<void(MoshScope&)> fn);
+  // The node's relay, for a request that a Source Node's participant pinned to that node.
+  folly::Expected<std::shared_ptr<moxygen::Publisher>, std::string>
+  sourceRelay(moxygen::FullTrackName& ftn, moxygen::TrackRequestParameters& params);
   // The link toward ftn's Source Node, with MOSH_SOURCE set in params.
   folly::Expected<Participant, std::string>
   route(const moxygen::FullTrackName& ftn, moxygen::TrackRequestParameters& params);
@@ -217,6 +235,10 @@ private:
   folly::F14NodeMap<moxygen::FullTrackName, RemoteTrack, moxygen::FullTrackName::hash>
       remoteTracks_;
   folly::F14NodeMap<TracksInterestKey, TracksInterest, TracksInterestKeyHash> interests_;
+  // Peers' requests that name this node, by track.
+  folly::
+      F14NodeMap<moxygen::FullTrackName, std::map<uint64_t, OwnServe>, moxygen::FullTrackName::hash>
+          ownServes_;
   // Live SUBSCRIBEs that this Scope forwarded, by track.
   folly::F14FastMap<moxygen::FullTrackName, uint32_t, moxygen::FullTrackName::hash>
       forwardedSubscribes_;
