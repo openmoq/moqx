@@ -93,6 +93,18 @@ for tool in ss curl openssl envsubst "$GCOV_DUMP"; do
   command -v "$tool" >/dev/null || die "$tool is required"
 done
 
+# The CPU picks which AES code runs, and so which paths the profile covers.
+cpu_summary() {
+  local model flags f picked=()
+  model=$(lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1 || true)
+  flags=" $(grep -m 1 -E '^(flags|Features)' /proc/cpuinfo 2>/dev/null | cut -d: -f2 || true) "
+  for f in aes pclmulqdq avx2 vaes vpclmulqdq avx512f pmull; do
+    if [[ "$flags" == *" $f "* ]]; then picked+=("$f"); fi
+  done
+  printf '%s, %s cores, %s' "${model:-unknown}" "$(nproc)" "${picked[*]:-no AES features}"
+}
+log "cpu: $(cpu_summary)"
+
 [[ -n "$WORK_DIR" ]] || WORK_DIR="$(mktemp -d)"
 mkdir -p "$WORK_DIR" "$PROFILE_DIR"
 find "$PROFILE_DIR" -name '*.gcda' -delete
