@@ -2091,6 +2091,10 @@ std::optional<SubscriptionRegistry::Source> MoqxRelay::removeSpliceSource(
     });
     onTrackSources_(ftn, std::move(sources));
   }
+  // A track that goes on has a free input now. The source that left does not take it back.
+  if (removed && registry_.firstSource(ftn)) {
+    subscribeStandbys(ftn, removed->participant.info->sessionId);
+  }
   return removed;
 }
 
@@ -2389,13 +2393,16 @@ void MoqxRelay::settleWithoutFirstSource(
   settleEntry(ftn, forward);
 }
 
-void MoqxRelay::subscribeStandbys(const FullTrackName& ftn) {
+void MoqxRelay::subscribeStandbys(const FullTrackName& ftn, std::optional<SessionId> except) {
   XDCHECK(onRelayExec());
   const auto* node = namespaceTree_.findRouteNode(ftn.trackNamespace);
   if (!node) {
     return;
   }
   for (const auto& route : node->routes()) {
+    if (route.participant.info->sessionId == except) {
+      continue;
+    }
     auto target = joinTarget(ftn, *route.participant.info);
     if (target && !target->sameSession) {
       launchUpdate(

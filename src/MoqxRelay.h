@@ -674,7 +674,11 @@ private:
       bool forward
   );
   // Subscribes a track at each local route of its namespace that is not a source yet.
-  void subscribeStandbys(const moxygen::FullTrackName& ftn);
+  // Subscribes ftn at each namespace publisher that does not feed it yet, except one session.
+  void subscribeStandbys(
+      const moxygen::FullTrackName& ftn,
+      std::optional<moxygen::SessionId> except = std::nullopt
+  );
   folly::coro::Task<void> subscribeStandby(moxygen::FullTrackName ftn, Participant route);
 
   // Get or create the PropertyRanking for propertyType on node, the tracksTree_

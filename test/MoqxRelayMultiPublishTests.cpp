@@ -440,6 +440,40 @@ TEST_P(MultiPublishTest, StandbyDoesNotEvictAPublisher) {
   driveIfMultiThread();
 }
 
+// A source that leaves frees its input, and a route that stood by takes it.
+TEST_P(MultiPublishTest, StandbyTakesAnInputThatASourceFreed) {
+  auto p1 = createMockSession();
+  auto p2 = createMockSession();
+  auto p3 = createMockSession();
+  auto sub = createMockSession();
+  std::shared_ptr<TrackConsumer> up1;
+  std::shared_ptr<TrackConsumer> up2;
+  std::shared_ptr<TrackConsumer> up3;
+  expectUpstreamSubscribe(p1, up1);
+  expectUpstreamSubscribe(p2, up2);
+  doPublishNamespace(p1, kTestNamespace);
+  doPublishNamespace(p2, kTestNamespace);
+  auto consumer = subscriberConsumer(createMockSubgroupConsumer());
+  subscribeToTrack(sub, kTestTrackName, consumer, RequestID(1));
+  ASSERT_TRUE(driveUntil([&] { return up1 && up2; }));
+
+  // Both inputs are taken.
+  EXPECT_CALL(*p3, subscribe(_, _)).Times(0);
+  doPublishNamespace(p3, kTestNamespace);
+  drain();
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(p3.get()));
+
+  expectUpstreamSubscribe(p3, up3);
+  EXPECT_TRUE(up1->publishDone(trackEnded()).hasValue());
+  ASSERT_TRUE(driveUntil([&] { return up3 != nullptr; }));
+
+  removeSession(sub);
+  removeSession(p1);
+  removeSession(p2);
+  removeSession(p3);
+  driveIfMultiThread();
+}
+
 // Group order sets only a subscription's default priority, so a source in another order joins.
 TEST_P(MultiPublishTest, PublishInAnotherGroupOrderJoins) {
   auto p1 = createMockSession();
