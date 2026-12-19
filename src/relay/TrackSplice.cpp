@@ -28,6 +28,38 @@ MoQPublishError cancelled(const char* msg) {
   return MoQPublishError(MoQPublishError::CANCELLED, msg);
 }
 
+// A stream that the splice refuses. Its first call returns the refusal, which stops only this
+// stream: a session stops reading it, and a forwarder skips the subgroup but keeps the source.
+class RefusedSubgroup : public SubgroupConsumer {
+public:
+  explicit RefusedSubgroup(MoQPublishError error) : error_(std::move(error)) {}
+
+  folly::Expected<folly::Unit, MoQPublishError>
+  object(uint64_t, Payload, Extensions, bool) override {
+    return refused();
+  }
+  folly::Expected<folly::Unit, MoQPublishError>
+  beginObject(uint64_t, uint64_t, Payload, Extensions) override {
+    return refused();
+  }
+  folly::Expected<ObjectPublishStatus, MoQPublishError> objectPayload(Payload, bool) override {
+    return folly::makeUnexpected(error_);
+  }
+  folly::Expected<folly::Unit, MoQPublishError> endOfGroup(uint64_t) override { return refused(); }
+  folly::Expected<folly::Unit, MoQPublishError> endOfTrackAndGroup(uint64_t) override {
+    return refused();
+  }
+  folly::Expected<folly::Unit, MoQPublishError> endOfSubgroup() override { return refused(); }
+  void reset(ResetStreamErrorCode) override {}
+
+private:
+  folly::Expected<folly::Unit, MoQPublishError> refused() const {
+    return folly::makeUnexpected(error_);
+  }
+
+  MoQPublishError error_;
+};
+
 } // namespace
 
 class TrackSplice::InputSubgroup : public SubgroupConsumer {
@@ -171,7 +203,12 @@ public:
     if (!splice_->isLiveInput(input_)) {
       return folly::makeUnexpected(cancelled("source ended"));
     }
-    return splice_->beginSubgroup(input_, {groupID, subgroupID}, priority, options);
+    auto stream = splice_->beginSubgroup(input_, {groupID, subgroupID}, priority, options);
+    // A forwarder upstream drops a source whose beginSubgroup fails with CANCELLED.
+    if (stream.hasError() && stream.error().code == MoQPublishError::CANCELLED) {
+      return std::make_shared<RefusedSubgroup>(std::move(stream.error()));
+    }
+    return stream;
   }
 
   folly::Expected<folly::Unit, MoQPublishError>

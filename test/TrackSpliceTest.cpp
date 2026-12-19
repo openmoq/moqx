@@ -339,9 +339,15 @@ TEST_F(TrackSpliceTest, SubgroupResetsAfterEverySourceStream) {
 TEST_F(TrackSpliceTest, EndedSubgroupRefusesALateStream) {
   auto primaryStream = beginStream(primary_);
   sendObject(primaryStream, 0, /*fin=*/true);
+  // The stream opens, so the source stays, and its first object is refused.
   auto late = backup_.consumer->beginSubgroup(0, 0, kDefaultPriority);
-  ASSERT_TRUE(late.hasError());
-  EXPECT_EQ(late.error().code, MoQPublishError::CANCELLED);
+  ASSERT_TRUE(late.hasValue());
+  auto refused = late.value()->object(0, buf("o0"), noExtensions(), /*finSubgroup=*/true);
+  ASSERT_TRUE(refused.hasError());
+  EXPECT_EQ(refused.error().code, MoQPublishError::CANCELLED);
+  auto next = beginStream(backup_, 1);
+  sendObject(next, 0);
+  EXPECT_EQ(log().back(), "1.0 object 0 o0");
 }
 
 TEST_F(TrackSpliceTest, ResetSubgroupReopensForALateStream) {
@@ -389,11 +395,13 @@ TEST_F(TrackSpliceTest, RebegunStreamIgnoresTheReplacedConsumer) {
 
 TEST_F(TrackSpliceTest, DownstreamRefusalReachesEverySource) {
   track_->failSubgroups = true;
-  auto first = primary_.consumer->beginSubgroup(0, 0, kDefaultPriority);
-  ASSERT_TRUE(first.hasError());
-  auto second = backup_.consumer->beginSubgroup(0, 0, kDefaultPriority);
-  ASSERT_TRUE(second.hasError());
-  EXPECT_EQ(second.error().code, MoQPublishError::CANCELLED);
+  for (auto* source : {&primary_, &backup_}) {
+    auto stream = source->consumer->beginSubgroup(0, 0, kDefaultPriority);
+    ASSERT_TRUE(stream.hasValue());
+    auto refused = stream.value()->object(0, buf("o0"), noExtensions(), false);
+    ASSERT_TRUE(refused.hasError());
+    EXPECT_EQ(refused.error().code, MoQPublishError::CANCELLED);
+  }
 }
 
 TEST_F(TrackSpliceTest, HeldBytesOverTheBudgetReopenTheSubgroup) {
@@ -559,7 +567,8 @@ TEST_F(TrackSpliceTest, SparseGroupIdsKeepEndedSubgroups) {
     sendObject(stream, 0, /*fin=*/true);
   }
   auto replay = backup_.consumer->beginSubgroup(0, 0, kDefaultPriority);
-  ASSERT_TRUE(replay.hasError());
+  ASSERT_TRUE(replay.hasValue());
+  EXPECT_TRUE(replay.value()->object(0, buf("o0"), noExtensions(), true).hasError());
 }
 
 TEST_F(TrackSpliceTest, EndedSubgroupsInOneGroupAreBounded) {
@@ -573,7 +582,9 @@ TEST_F(TrackSpliceTest, EndedSubgroupsInOneGroupAreBounded) {
   for (uint64_t subgroup = 0; subgroup < 1024; ++subgroup) {
     open.push_back(primary_.consumer->beginSubgroup(1, subgroup, kDefaultPriority).value());
   }
-  EXPECT_TRUE(primary_.consumer->beginSubgroup(1, 1024, kDefaultPriority).hasError());
+  auto refused = primary_.consumer->beginSubgroup(1, 1024, kDefaultPriority);
+  ASSERT_TRUE(refused.hasValue());
+  EXPECT_TRUE(refused.value()->object(0, buf("x"), noExtensions(), true).hasError());
 }
 
 TEST_F(TrackSpliceTest, EndedSourcesAreRefused) {
@@ -744,8 +755,10 @@ TEST_F(TrackSpliceTest, DownstreamErrorEndsTheSubgroup) {
   ASSERT_TRUE(result.hasError());
   EXPECT_EQ(result.error().code, MoQPublishError::CANCELLED);
   auto late = backup_.consumer->beginSubgroup(0, 0, kDefaultPriority);
-  ASSERT_TRUE(late.hasError());
-  EXPECT_EQ(late.error().msg, "refused");
+  ASSERT_TRUE(late.hasValue());
+  auto refused = late.value()->object(0, buf("o0"), noExtensions(), false);
+  ASSERT_TRUE(refused.hasError());
+  EXPECT_EQ(refused.error().msg, "refused");
 }
 
 TEST_F(TrackSpliceTest, RefusedReopenEndsTheSubgroup) {
@@ -767,7 +780,9 @@ TEST_F(TrackSpliceTest, ObjectCompletedByAFinalChunkEndsTheSubgroup) {
       ObjectPublishStatus::DONE
   );
   EXPECT_EQ(log().back(), "0.0 payload cd fin");
-  EXPECT_TRUE(backup_.consumer->beginSubgroup(0, 0, kDefaultPriority).hasError());
+  auto late = backup_.consumer->beginSubgroup(0, 0, kDefaultPriority);
+  ASSERT_TRUE(late.hasValue());
+  EXPECT_TRUE(late.value()->object(0, buf("o0"), noExtensions(), false).hasError());
 }
 
 TEST_F(TrackSpliceTest, WholeObjectInTheFirstChunk) {
