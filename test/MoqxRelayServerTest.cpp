@@ -15,8 +15,12 @@
 #include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
 #include <moxygen/util/QuicConnector.h>
 #include <quic/client/QuicClientTransport.h>
+#include <quic/client/handshake/ClientHandshake.h>
+#include <quic/client/state/ClientStateMachine.h>
+#include <quic/handshake/TransportParameters.h>
 #include <quic/state/StateData.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -126,6 +130,26 @@ TEST_F(MoqxRelayServerTest, AdvertisesReliableResetSupportForWebTransport) {
   ASSERT_NE(client_, nullptr);
   ASSERT_NE(client_->getState(), nullptr);
   EXPECT_TRUE(client_->getState()->peerAdvertisedReliableStreamResetSupport);
+}
+
+// Apple's Network.framework (Safari) recognizes only the earlier codepoint.
+TEST_F(MoqxRelayServerTest, AdvertisesReliableResetUnderBothCodepoints) {
+  connect("h3", true);
+
+  ASSERT_NE(client_, nullptr);
+  const auto* conn = dynamic_cast<const quic::QuicClientConnectionState*>(client_->getState());
+  ASSERT_NE(conn, nullptr);
+  const auto& params = conn->clientHandshakeLayer->getServerTransportParams();
+  ASSERT_TRUE(params.has_value());
+  auto sent = [&](quic::TransportParameterId id) {
+    return std::any_of(
+        params->parameters.begin(),
+        params->parameters.end(),
+        [id](const quic::TransportParameter& p) { return p.parameter == id; }
+    );
+  };
+  EXPECT_TRUE(sent(quic::TransportParameterId::reliable_stream_reset));
+  EXPECT_TRUE(sent(quic::TransportParameterId::reliable_stream_reset_legacy));
 }
 
 TEST_F(MoqxRelayServerTest, AcceptsHttp3PeerWithoutReliableResetSupport) {

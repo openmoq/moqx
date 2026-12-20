@@ -1,0 +1,1 @@
+- Safari could not connect over WebTransport to mvfst listeners: Apple's Network.framework recognizes reset_stream_at only under its earlier transport parameter codepoint, which mvfst no longer sent by default. Listeners now send both. ([#1264](https://github.com/openmoq/moqx/issues/1264))
