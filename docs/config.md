@@ -1115,6 +1115,7 @@ session's QUIC transport stats.
 | `d_ack_us_avg` | periodic | Average time from queueing to ack for the objects acked in the interval. Send only. |
 | `srtt_us`, `min_rtt_us`, `cwnd`, `inflight` | session, periodic | Smoothed and minimum RTT, congestion window and bytes in flight, when the line is written. |
 | `pkts_sent`, `pkts_lost`, `bytes_retx` | session, periodic | Packets sent and declared lost, and bytes retransmitted, over the session so far. |
+| `tid` | all | OS thread ID of the IO thread that runs the session, as in `/proc/<pid>/task/<tid>`, to match sessions with per-thread CPU use. No built-in template prints it. |
 
 Send-only variables apply to data that the relay sends, such as the objects of a
 subscription that a peer made to the relay. They print `-` on data that the relay

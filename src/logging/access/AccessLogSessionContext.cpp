@@ -11,6 +11,7 @@
 #include <folly/IPAddress.h>
 #include <folly/io/async/EventBase.h>
 #include <folly/logging/xlog.h>
+#include <folly/system/ThreadId.h>
 
 #include "relay/SessionConfined.h"
 
@@ -84,6 +85,7 @@ void AccessLogSessionContext::setup(AccessLogSessionSource source, AccessLogSess
   auto info = std::make_shared<AccessLogSessionInfo>(*info_);
   info->sessionId = source.sessionId;
   info->sessionUid = std::move(source.sessionUid);
+  info->tid = folly::getOSThreadID();
   info->upstream = std::move(source.upstream);
   if (source.peer.isInitialized()) {
     info->peer = source.peer.describe();

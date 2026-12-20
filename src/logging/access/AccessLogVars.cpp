@@ -268,6 +268,7 @@ const auto kVars = std::to_array<AccessLogVar>({
     {"service", kAll, kEscaped, MOQX_SESSION_TEXT(service)},
     {"session", kAll, kPlain, MOQX_SESSION_OPT(sessionId)},
     {"session_uid", kAll, kPlain, MOQX_SESSION_TEXT(sessionUid)},
+    {"tid", kAll, kPlain, MOQX_SESSION_OPT(tid)},
     {"opened", kAll, kPlain, valueOpened},
     {"peer", kAll, kEscaped, MOQX_SESSION_TEXT(peer)},
     {"local", kAll, kEscaped, MOQX_SESSION_TEXT(local)},

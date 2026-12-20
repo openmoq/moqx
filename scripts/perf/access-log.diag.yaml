@@ -1,0 +1,29 @@
+# Relay access log for perf-test-ci.sh --diag, appended to config.bench.yaml.
+# perf-test-ci.sh fills in @ACCESS_LOG@ and keeps each $ through envsubst.
+logging:
+  access_log:
+    sinks:
+      - name: diag
+        file: "@ACCESS_LOG@"
+        batch: { records: 1024, flush_ms: 1000 }
+        format:
+          session: >-
+            $msec $event session=$session tid=$tid peer=$peer status=$status
+            error_code=$error_code duration_ms=$duration_ms requests=$requests
+            srtt_us=$srtt_us min_rtt_us=$min_rtt_us cwnd=$cwnd inflight=$inflight
+            pkts_sent=$pkts_sent pkts_lost=$pkts_lost
+          request: >-
+            $msec $event session=$session tid=$tid dir=$dir req=$req ftn=$ftn
+            status=$status latency_ms=$latency_ms end_reason=$end_reason
+            objects=$objects groups=$groups resets=$resets
+            last_reset_code=$last_reset_code bytes_queued=$bytes_queued
+            bytes_acked=$bytes_acked bytes_dropped=$bytes_dropped
+            bytes_cancelled=$bytes_cancelled objects_acked=$objects_acked
+            ack_us_avg=$ack_us_avg ack_us_max=$ack_us_max
+          periodic: >-
+            $msec $event session=$session tid=$tid req=$req interval_ms=$interval_ms
+            d_objects=$d_objects d_bytes=$d_bytes d_resets=$d_resets
+            open_subgroups=$open_subgroups d_bytes_queued=$d_bytes_queued
+            d_bytes_acked=$d_bytes_acked d_objects_acked=$d_objects_acked
+            d_ack_us_avg=$d_ack_us_avg ack_us_max=$ack_us_max srtt_us=$srtt_us
+            cwnd=$cwnd inflight=$inflight pkts_lost=$pkts_lost
