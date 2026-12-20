@@ -42,6 +42,10 @@
 #   --diag                Also write the relay access log (scripts/perf/access-log.diag.yaml,
 #                         SUB_STATS every second) and sample per-thread CPU on the relay,
 #                         saved as <output>.access.log.gz and <output>.threads.log.gz
+#   --publisher-priority MODE
+#                         constant: every group at one publisher priority;
+#                         alternating: moqtest_server's default, 200/201 by
+#                         group parity (default: constant)
 #
 # The relay config is rendered on the relay VM by scripts/moqx-run.sh from
 # scripts/perf/config.bench.yaml — the SAME path scripts/perf/perf-test.sh uses — so the
@@ -75,6 +79,7 @@ WARMUP=""          # empty = auto (subscriber_max/ramp + 10); see below
 COOLDOWN=5
 DIAG=0
 DIAG_INTERVAL_MS=1000
+PUBLISHER_PRIORITY="constant"
 
 RELAY_HOST="${PERF_RELAY_HOST:-}"
 CLIENT_HOST="${PERF_CLIENT_HOST:-}"
@@ -108,6 +113,7 @@ while [[ $# -gt 0 ]]; do
     --warmup)          WARMUP="$2";          shift 2 ;;
     --cooldown)        COOLDOWN="$2";        shift 2 ;;
     --diag)            DIAG=1;               shift ;;
+    --publisher-priority) PUBLISHER_PRIORITY="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -140,6 +146,12 @@ fi
 case "$QUIC_STACK" in
   mvfst|picoquic) ;;
   *) echo "ERROR: --quic-stack must be 'mvfst' or 'picoquic'" >&2; exit 1 ;;
+esac
+
+case "$PUBLISHER_PRIORITY" in
+  constant)    PRIORITY_FLAG="--constant_publisher_priority=true" ;;
+  alternating) PRIORITY_FLAG="" ;;
+  *) echo "ERROR: --publisher-priority must be 'constant' or 'alternating'" >&2; exit 1 ;;
 esac
 
 # Same bind for every stack. The publisher and the client reach the relay over
@@ -394,7 +406,7 @@ QUIC_FLAG="--quic_transport=true"
 
 echo "Starting moqtest_server on $RELAY_HOST..."
 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "
-  nohup env LD_LIBRARY_PATH=${REMOTE_DIR}/lib ${REMOTE_DIR}/moqtest_server --relay_url='${RELAY_URL}' ${QUIC_FLAG} --include_timestamp_extension=true > ${REMOTE_DIR}/server.log 2>&1 &
+  nohup env LD_LIBRARY_PATH=${REMOTE_DIR}/lib ${REMOTE_DIR}/moqtest_server --relay_url='${RELAY_URL}' ${QUIC_FLAG} ${PRIORITY_FLAG} --include_timestamp_extension=true > ${REMOTE_DIR}/server.log 2>&1 &
 "
 
 # Wait for publisher to connect
@@ -528,6 +540,7 @@ bash "$REPO/scripts/perf/perf-results-to-json.sh" \
   --relay-rss-kb "$POST_RSS" \
   --net-throughput-mbps "$NET_THROUGHPUT" \
   --delivery-timeout "$DELIVERY_TIMEOUT" \
+  --publisher-priority "$PUBLISHER_PRIORITY" \
   --transport "$TRANSPORT" \
   --quic-stack "$QUIC_STACK" \
   --profile "$PROFILE" \

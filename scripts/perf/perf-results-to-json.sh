@@ -26,6 +26,7 @@
 #   --first-object-size N  Profile's first object size in bytes
 #   --other-object-size N  Profile's other object size in bytes
 #   --cc ALGO              Congestion control the relay ran with
+#   --publisher-priority MODE  constant | alternating (moqtest_server publisher)
 #   --output PATH          Output JSON file
 
 set -euo pipefail
@@ -34,7 +35,8 @@ set -euo pipefail
 # dashboard) treat missing stack/profile fields as mvfst/1mbps.
 # v4: CPU calibration target replaces aggregate throughput target.
 # v5: latency percentiles, max and sample count.
-SCHEMA_VERSION=5
+# v6: params.publisher_priority; a run without it used alternating.
+SCHEMA_VERSION=6
 
 # ── Defaults ───────────────────────────────────────────────────────────────────
 CLIENT_OUTPUT=""
@@ -61,6 +63,7 @@ PROFILE_RATE_MBPS="1"
 FIRST_OBJECT_SIZE="0"
 OTHER_OBJECT_SIZE="0"
 CC=""
+PUBLISHER_PRIORITY="alternating"
 OUTPUT="perf-results.json"
 
 # ── Arg parsing ────────────────────────────────────────────────────────────────
@@ -90,6 +93,7 @@ while [[ $# -gt 0 ]]; do
     --first-object-size)   FIRST_OBJECT_SIZE="$2";   shift 2 ;;
     --other-object-size)   OTHER_OBJECT_SIZE="$2";   shift 2 ;;
     --cc)                  CC="$2";                  shift 2 ;;
+    --publisher-priority)  PUBLISHER_PRIORITY="$2";  shift 2 ;;
     --output)              OUTPUT="$2";              shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -347,6 +351,7 @@ cat > "$OUTPUT" <<EOF
     "first_object_size": $FIRST_OBJECT_SIZE,
     "other_object_size": $OTHER_OBJECT_SIZE,
     "cc": "$CC",
+    "publisher_priority": "$PUBLISHER_PRIORITY",
     "client_window": "$CLIENT_WINDOW"
   },
   "results": {

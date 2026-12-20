@@ -58,6 +58,11 @@
 #   --udp-socket-buffer-bytes N
 #                          UDP socket send/recv buffer size in bytes for the
 #                          relay listener (defaults to net.core.wmem_max).
+#   --publisher-priority MODE
+#                          constant: every group at one publisher priority;
+#                          alternating: moqtest_server's default, 200/201 by
+#                          group parity (default: constant; alternating when
+#                          the moqtest_server build lacks the option)
 #
 # Linux-only options (not supported on macOS):
 #   --metrics, --perf-duration, --perf-events, --perf-stat, --jemalloc,
@@ -94,6 +99,7 @@ UDP_SOCKET_BUFFER_BYTES=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 10
 TRACE_SCRIPT=""
 CLIENT_EXTRA_ARGS=()
 METRICS_OUT=""
+PUBLISHER_PRIORITY="constant"
 
 RELAY_PORT=4433
 RELAY_ADMIN_PORT=19701
@@ -130,6 +136,7 @@ while [[ $# -gt 0 ]]; do
     --client-metrics)   METRICS_OUT="$2";         shift 2 ;;
     --remote-client)    REMOTE_CLIENT_HOST="$2";  shift 2 ;;
     --udp-socket-buffer-bytes) UDP_SOCKET_BUFFER_BYTES="$2"; shift 2 ;;
+    --publisher-priority) PUBLISHER_PRIORITY="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -292,6 +299,21 @@ esac
 VERSIONS_FLAG=()
 [[ -n "$DRAFT" ]] && VERSIONS_FLAG=(--versions="$DRAFT")
 
+PRIORITY_FLAG=()
+case "$PUBLISHER_PRIORITY" in
+  constant)
+    # gflags exits non-zero after printing help.
+    if [[ "$("$MOQTEST_SERVER" --helpfull 2>&1 || true)" == *constant_publisher_priority* ]]; then
+      PRIORITY_FLAG=(--constant_publisher_priority=true)
+    else
+      echo "WARNING: $MOQTEST_SERVER has no --constant_publisher_priority; publishing alternating priorities" >&2
+      PUBLISHER_PRIORITY="alternating"
+    fi
+    ;;
+  alternating) ;;
+  *) echo "ERROR: --publisher-priority must be 'constant' or 'alternating'" >&2; exit 1 ;;
+esac
+
 # ── Cleanup ───────────────────────────────────────────────────────────────────
 PIDS=()
 RELAY_PID=""
@@ -346,6 +368,7 @@ trap cleanup EXIT
   echo "ramp:             $RAMP"
   echo "duration:         $DURATION"
   echo "delivery_timeout: $DELIVERY_TIMEOUT"
+  echo "publisher_priority: $PUBLISHER_PRIORITY"
   echo "client_threads:   $CLIENT_THREADS"
   echo "jemalloc:         ${JEMALLOC:-none}"
   echo "udp_socket_buf:     $UDP_SOCKET_BUFFER_BYTES"
@@ -432,6 +455,7 @@ echo "Starting moqtest_server -> $RELAY_URL ..."
   --relay_url="$RELAY_URL" \
   $TRANSPORT_FLAG \
   "${VERSIONS_FLAG[@]+"${VERSIONS_FLAG[@]}"}" \
+  "${PRIORITY_FLAG[@]+"${PRIORITY_FLAG[@]}"}" \
   --include_timestamp_extension=true \
   >"$SERVER_LOG" 2>&1 &
 PIDS+=($!)
