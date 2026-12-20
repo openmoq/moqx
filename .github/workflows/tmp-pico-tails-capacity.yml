@@ -1,0 +1,172 @@
+name: tmp pico tails capacity
+
+# Temporary, never merged. Capacity runs for the picoquic tail latency of #1211,
+# with the moqx builds of openmoq/moxygen's "tmp pico tails" run:
+#   A: #728, #731 and #732 on moqx's moxygen pin, with the moqtest tools
+#   B: A without #731
+# Every run uses the 16 Mbps profile and a 5 s delivery timeout, and --diag
+# unless its name ends in -nodiag. Publishes nothing. Starts when
+# .github/pico-tails-run names that moxygen run.
+
+on:
+  push:
+    branches: [tmp/pico-tails-capacity]
+    paths: ['.github/pico-tails-run']
+
+permissions:
+  contents: read
+
+jobs:
+  capacity:
+    runs-on: [self-hosted, relay]
+    timeout-minutes: 150
+    concurrency:
+      group: perf-test
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the moxygen run
+        id: run
+        run: echo "id=$(tr -cd 0-9 < .github/pico-tails-run)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@v3
+        id: moxygen
+        with:
+          client-id: ${{ vars.OMOQ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OMOQ_APP_PRIV_KEY }}
+          owner: openmoq
+          repositories: moxygen
+          permission-actions: read
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: moqx-pico-tails-*
+          merge-multiple: true
+          path: _ab
+          repository: openmoq/moxygen
+          run-id: ${{ steps.run.outputs.id }}
+          github-token: ${{ steps.moxygen.outputs.token }}
+
+      - name: Unpack
+        run: |
+          rm -rf _ab/A _ab/B _cap
+          mkdir -p _ab/A _ab/B _cap
+          for v in A B; do
+            tar xzf "_ab/moqx-pico-tails-$v.tar.gz" -C "_ab/$v"
+            echo "$v: $("_ab/$v/bin/moqx" --version 2>&1 | head -1)"
+          done
+          ls -l _ab/A/bin/moqtest_server _ab/A/bin/moqperf_test_client
+
+      - name: Configure SSH for perf VMs
+        env:
+          PERF_SSH_KEY: ${{ secrets.PERF_SSH_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$PERF_SSH_KEY" > ~/.ssh/perf-key
+          chmod 600 ~/.ssh/perf-key
+          echo "PERF_SSH_KEY_FILE=$HOME/.ssh/perf-key" >> "$GITHUB_ENV"
+
+      # Receiver lines only, so no addresses reach the log.
+      - name: Link check
+        env:
+          PERF_RELAY_HOST:  ${{ secrets.PERF_RELAY_HOST }}
+          PERF_CLIENT_HOST: ${{ secrets.PERF_CLIENT_HOST }}
+        run: |
+          SSH=(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -i "$PERF_SSH_KEY_FILE")
+          {
+            if ! "${SSH[@]}" "$PERF_RELAY_HOST" 'command -v iperf3' > /dev/null || ! "${SSH[@]}" "$PERF_CLIENT_HOST" 'command -v iperf3' > /dev/null; then
+              echo "iperf3 is not installed on both VMs; no link check"
+              exit 0
+            fi
+            for dir in relay-to-client client-to-relay; do
+              if [ "$dir" = relay-to-client ]; then srv=$PERF_CLIENT_HOST; cli=$PERF_RELAY_HOST; else srv=$PERF_RELAY_HOST; cli=$PERF_CLIENT_HOST; fi
+              ip=$("${SSH[@]}" "$srv" "hostname -I | awk '{print \$1}'")
+              "${SSH[@]}" "$srv" "pkill -f 'iperf3 -s -p 4445' ; nohup timeout 120 iperf3 -s -p 4445 > /dev/null 2>&1 &" || true
+              sleep 2
+              for p in 1 4; do
+                line=$("${SSH[@]}" "$cli" "timeout 40 iperf3 -c $ip -p 4445 -u -b 0 -l 1400 -t 10 -P $p 2>&1" | grep receiver | tail -1 || true)
+                echo "$dir, $p flow(s): ${line:-no result}"
+              done
+              "${SSH[@]}" "$srv" "pkill -f 'iperf3 -s -p 4445'" || true
+            done
+          } 2>&1 | tee _cap/link.txt
+
+      # A case is build-priority-stack-threads-subscribers[-nodiag].
+      - name: Runs on the perf VMs
+        env:
+          PERF_RELAY_HOST:  ${{ secrets.PERF_RELAY_HOST }}
+          PERF_CLIENT_HOST: ${{ secrets.PERF_CLIENT_HOST }}
+        run: |
+          read -r rate first other < <(jq -r '.profiles[] | select(.id == "16mbps") | [.mbps_per_subscriber, .first_object_size, .other_object_size] | @tsv' scripts/perf/profiles.json)
+          printf 'round\tcase\tcpu\tmbps\tdelivered_pct_of_offered\tp99_ms\tp999_ms\tmax_ms\tdelivery_pct\tresets\tfailures\tpeak_subs\n' > _cap/runs.tsv
+
+          run_case() {
+            local r=$1 c=$2 duration=$3 build prio stack threads subs diag=(--diag) out try
+            IFS=- read -r build prio stack threads subs _ <<< "$c"
+            [[ "$c" == *-nodiag ]] && diag=()
+            out="_cap/r$r-$c"
+            for try in 1 2; do
+              echo "::group::round $r $c (try $try)"
+              rm -f "$out.json"
+              bash scripts/perf/perf-test-ci.sh \
+                --binary "$PWD/_ab/$build/bin/moqx" --moqbin "$PWD/_ab/A/bin" \
+                --duration "$duration" --subscriber-max "$subs" --delivery-timeout 5000 --ramp 150 \
+                --io-threads "$threads" --client-threads 8 --cooldown 10 \
+                --client-args "--first_object_size=$first --other_object_size=$other --objects_per_group 60" \
+                --quic-stack "$stack" --profile 16mbps --profile-rate-mbps "$rate" \
+                --first-object-size "$first" --other-object-size "$other" \
+                --publisher-priority "$prio" "${diag[@]}" \
+                --output "$out.json" || echo "::warning::round $r $c: harness exit $?"
+              echo "::endgroup::"
+              [ -s "$out.json" ] && break
+            done
+            if [ ! -s "$out.json" ]; then
+              printf '%s\t%s\tno result\n' "$r" "$c" >> _cap/runs.tsv
+              return 0
+            fi
+            jq -r --arg k "$r	$c" --argjson offered "$(jq -n "$subs * $rate")" '.results | [$k, .relay_cpu_pct, .throughput_mbps, ((.throughput_mbps / $offered * 1000 | round) / 10), .latency_p99_ms, .latency_p999_ms, .latency_max_ms, .delivery_success_pct, .total_resets, .total_failures, .peak_subscribers] | map(tostring) | join("\t")' "$out.json" >> _cap/runs.tsv
+          }
+
+          # 2 IO threads on picoquic; the order rotates each round.
+          BLOCK1=(B-alternating-picoquic-2-80
+                  B-alternating-picoquic-2-96 B-constant-picoquic-2-96 A-alternating-picoquic-2-96 A-constant-picoquic-2-96
+                  B-alternating-picoquic-2-112 B-constant-picoquic-2-112 A-alternating-picoquic-2-112 A-constant-picoquic-2-112
+                  A-constant-picoquic-2-112-nodiag)
+          for r in 1 2 3; do
+            n=${#BLOCK1[@]}
+            for ((i = 0; i < n; i++)); do
+              run_case "$r" "${BLOCK1[(i + (r - 1) * 3) % n]}" 60
+            done
+          done
+
+          # mvfst at its own saturation.
+          for subs in 48 64 80; do
+            run_case 1 "A-alternating-mvfst-1-$subs" 60
+          done
+
+          # The nightly's shape.
+          for r in 1 2; do
+            for c in B-alternating-picoquic-4-168 A-alternating-picoquic-4-168 A-constant-picoquic-4-168; do
+              run_case "$r" "$c" 120
+            done
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### Link'
+            cat _cap/link.txt 2>/dev/null || echo 'no link check'
+            echo
+            echo '### Runs (16 Mbps per subscriber)'
+            { column -t -s $'\t' _cap/runs.tsv 2>/dev/null || cat _cap/runs.tsv; } | sed 's/^/    /'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: pico-tails-capacity-results
+          path: |
+            _cap/
+          retention-days: 14
