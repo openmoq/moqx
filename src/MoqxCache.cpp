@@ -1691,6 +1691,19 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   XCHECK(standalone);
   auto token = co_await folly::coro::co_current_cancellation_token;
   std::optional<AbsoluteLocation> fetchStart;
+  FetchBounds bounds;
+  // Keeps End Location at or above the start when nothing is served.
+  bounds.servedEnd = standalone->start;
+  // After a refusal, End Location stops after what this FETCH covered; the rest
+  // below the refused start is known absent. Not the track's Largest: a
+  // subscription can raise it meanwhile.
+  auto responseEnd = [&] {
+    auto end = standalone->end;
+    if (bounds.emptyFrom) {
+      end = std::min({end, *bounds.emptyFrom, bounds.servedEnd});
+    }
+    return track->fetchOkEnd(standalone->start, end);
+  };
   bool servedOneObject = false;
   folly::CancellationCallback cancelCallback(token, [consumer] {
     XLOG(DBG1) << "Fetch cancelled";
@@ -1766,7 +1779,8 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
             fetch,
             track,
             consumer,
-            upstream
+            upstream,
+            bounds
         );
         cachedNow = now();
         if (res.hasError()) {
@@ -1813,6 +1827,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
       }
     } // else publish success
     servedOneObject |= exists(object->status);
+    bounds.servedEnd = std::max(bounds.servedEnd, current.next().value_or(kLocationMax));
   }
   if (fetchStart) {
     auto intervals = getFetchIntervals(
@@ -1834,18 +1849,19 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
           fetch,
           track,
           consumer,
-          upstream
+          upstream,
+          bounds
       );
       if (res.hasError()) {
         co_return folly::makeUnexpected(res.error());
       }
     }
-    if (!fetchHandle) {
-      XCHECK(res.value());
+    // A null handle: upstream had nothing in the last range, so finish below.
+    if (res.value() && !fetchHandle) {
       if (fetch.groupOrder != GroupOrder::NewestFirst) {
         co_return std::move(res.value());
       } else {
-        auto okEnd = track->fetchOkEnd(standalone->start, standalone->end);
+        auto okEnd = responseEnd();
         fetchHandle = std::make_shared<FetchHandle>(FetchOk{
             fetch.requestID,
             fetch.groupOrder,
@@ -1856,7 +1872,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
         fetchHandle->setUpstreamFetchHandle(res.value());
         co_return fetchHandle;
       }
-    } else {
+    } else if (res.value()) {
       co_return nullptr;
     }
   }
@@ -1866,7 +1882,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   }
   if (!fetchHandle) {
     XLOG(DBG1) << "Fetch completed entirely from cache";
-    auto okEnd = track->fetchOkEnd(standalone->start, standalone->end);
+    auto okEnd = responseEnd();
     co_return std::make_shared<FetchHandle>(FetchOk{
         fetch.requestID,
         fetch.groupOrder,
@@ -1927,7 +1943,8 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchUpstream(
     Fetch fetch,
     std::shared_ptr<CacheTrack> track,
     std::shared_ptr<FetchConsumer> consumer,
-    std::shared_ptr<Publisher> upstream
+    std::shared_ptr<Publisher> upstream,
+    FetchBounds& bounds
 ) {
   XLOG(DBG1) << "Fetching upstream for {" << fetchStart.group << "," << fetchStart.object << "}, {"
              << fetchEnd.group << "," << fetchEnd.object << "}";
@@ -1954,6 +1971,17 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchUpstream(
       writeback
   );
   if (res.hasError()) {
+    // The requested start is not past the publisher's Largest, so a refusal
+    // past every cached Object means this range is empty for now.
+    const auto& requestedStart = std::get<StandaloneFetch>(fetch.args).start;
+    const auto& largest = track->largestGroupAndObject;
+    if (res.error().errorCode == FetchErrorCode::INVALID_RANGE && largest &&
+        requestedStart <= *largest && *largest < fetchStart) {
+      XLOG(DBG1) << "upstream has nothing from {" << fetchStart.group << "," << fetchStart.object
+                 << "}";
+      bounds.emptyFrom = std::min(bounds.emptyFrom.value_or(fetchStart), fetchStart);
+      co_return nullptr;
+    }
     XLOG(ERR) << "upstream fetch failed err=" << res.error().reasonPhrase;
     consumer->reset(ResetStreamErrorCode::CANCELLED);
     co_return folly::makeUnexpected(
@@ -1963,6 +1991,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchUpstream(
 
   XLOG(DBG1) << "upstream success";
   writeback->setUpstreamEnd(res.value()->fetchOk().endLocation);
+  bounds.servedEnd = std::max(bounds.servedEnd, res.value()->fetchOk().endLocation);
   track->extensions = res.value()->fetchOk().extensions;
   recordUpstreamEndOfTrack(*track, res);
   if (lastObject) {

@@ -463,6 +463,16 @@ private:
       std::shared_ptr<moxygen::Publisher> upstream
   );
 
+  // What one FETCH has covered so far, as exclusive ends.
+  struct FetchBounds {
+    // Upstream has nothing at or after this.
+    std::optional<moxygen::AbsoluteLocation> emptyFrom;
+    // End of what the cache served or an upstream FETCH_OK covered.
+    moxygen::AbsoluteLocation servedEnd{0, 0};
+  };
+
+  // Records upstream's answer in bounds. When upstream has nothing from
+  // fetchStart on, returns a null handle, even for the last range.
   folly::coro::Task<moxygen::Publisher::FetchResult> fetchUpstream(
       std::shared_ptr<MoqxCache::FetchHandle> fetchHandle,
       const moxygen::AbsoluteLocation& fetchStart,
@@ -471,7 +481,8 @@ private:
       moxygen::Fetch fetch,
       std::shared_ptr<CacheTrack> track,
       std::shared_ptr<moxygen::FetchConsumer> consumer,
-      std::shared_ptr<moxygen::Publisher> upstream
+      std::shared_ptr<moxygen::Publisher> upstream,
+      FetchBounds& bounds
   );
 
   folly::coro::Task<folly::Expected<folly::Unit, moxygen::FetchError>>
