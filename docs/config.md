@@ -779,6 +779,10 @@ services:
       idle_timeout_ms: 5000          # optional; default 5000
 ```
 
+`idle_timeout_ms` is the timeout of MoQT requests to the upstream and the QUIC idle timeout of
+its connection. The relay sends keepalive pings, so the connection closes only when the
+upstream stops answering for that long.
+
 To peer with several relays, list them under `upstreams` instead. Each entry
 takes the same fields as `upstream`, and a service cannot set both:
 

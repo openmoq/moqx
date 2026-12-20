@@ -1,0 +1,1 @@
+- An [upstream](/docs/config.md#upstreams)'s `idle_timeout_ms` now also sets the QUIC idle timeout of its connection, with keepalive pings, so a relay notices an upstream that stopped answering within that time. Before, it set only the timeout of MoQT requests.
