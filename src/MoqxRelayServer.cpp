@@ -40,8 +40,10 @@ buildTransportSettings(const config::QuicConfig& quic, const config::MvfstConfig
   // Start with MoQServer's optimized defaults, then apply config overrides.
   quic::TransportSettings ts;
   // WebTransport over HTTP/3 requires reset_stream_at; native MoQT peers
-  // that do not enable it are unaffected.
+  // that do not enable it are unaffected. Also sent under the earlier
+  // codepoint, the only one Apple's Network.framework (Safari) recognizes.
   ts.advertisedReliableResetStreamSupport = true;
+  ts.advertisedReliableResetStreamLegacyParameter = true;
   ts.defaultCongestionController = quic::CongestionControlType::Copa;
   ts.pacingEnabled = mvfst.pacingEnabled;
   ts.maxCwndInMss = mvfst.maxCwndInMss;
