@@ -101,7 +101,7 @@ cpu_summary() {
   for f in aes pclmulqdq avx2 vaes vpclmulqdq avx512f pmull; do
     if [[ "$flags" == *" $f "* ]]; then picked+=("$f"); fi
   done
-  printf '%s, %s cores, %s' "${model:-unknown}" "$(nproc)" "${picked[*]:-no AES features}"
+  printf '%s, %s CPUs, %s' "${model:-unknown}" "$(nproc 2>/dev/null || echo '?')" "${picked[*]:-no AES features}"
 }
 log "cpu: $(cpu_summary)"
 
