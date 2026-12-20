@@ -1047,6 +1047,20 @@ CO_TEST_F(MoqxCacheTest, TestOpenEndedFetchDescEndIgnoresLaterLargest) {
   EXPECT_TRUE(tail->endOfFetch().hasValue());
 }
 
+// Largest {0,5} sits in the cached gap after {0,2}, so nothing is served and
+// upstream refuses {1,0} on. End Location stays at the start.
+CO_TEST_F(MoqxCacheTest, TestOpenEndedFetchNothingServedEndsAtStart) {
+  cacheLastInGroup(0, 2);
+  cache_.updateLargest(kTestTrackName, {0, 5});
+  const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
+  expectUpstreamFetch({1, 0}, kLocationMax, refused);
+  EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+  auto res =
+      co_await cache_.fetch(getFetch({0, 3}, {kEightByteLimit, 0}), trackingConsumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 3}));
+}
+
 CO_TEST_F(MoqxCacheTest, TestFetchMissNoTrackUpstreamCompleteHit) {
   // Test case for fetch when no track is present, full range served by upstream
   expectUpstreamFetch({0, 0}, {0, 10}, 0, AbsoluteLocation{1, 0});

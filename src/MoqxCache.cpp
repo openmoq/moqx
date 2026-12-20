@@ -1692,6 +1692,8 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   auto token = co_await folly::coro::co_current_cancellation_token;
   std::optional<AbsoluteLocation> fetchStart;
   FetchBounds bounds;
+  // Keeps End Location at or above the start when nothing is served.
+  bounds.servedEnd = standalone->start;
   // After a refusal, End Location stops after what this FETCH covered; the rest
   // below the refused start is known absent. Not the track's Largest: a
   // subscription can raise it meanwhile.
