@@ -238,6 +238,11 @@ jobs:
           BINARY=build/default/moqx
           MOQBIN_ARG=()
           RUN_ID="$COMMIT_SHORT"
+          # The diag access log template needs $tid, which older releases lack.
+          if [[ -n "$RELEASE" && "$DIAG" == true ]]; then
+            echo "ERROR: diag runs on a build of the selected ref, not on a release" >&2
+            exit 1
+          fi
           if [[ -n "$RELEASE" ]]; then
             # The tag becomes part of the result file names.
             [[ "$RELEASE" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "ERROR: invalid release tag: $RELEASE" >&2; exit 1; }

@@ -229,7 +229,7 @@ THREADS_LOG_OUTPUT="${OUTPUT%.json}.threads.log.gz"
 # DOLLAR, so ${DOLLAR} comes out as the $ of a template variable.
 RELAY_CONFIG="$RELAY_CONFIG_TEMPLATE"
 if [[ "$DIAG" == 1 ]]; then
-  RELAY_CONFIG="/tmp/moqx-perf-config-$$.yaml"
+  RELAY_CONFIG="$(mktemp)"
   {
     awk -v ms="$DIAG_INTERVAL_MS" '
       { print }
@@ -305,6 +305,16 @@ fi
 cleanup() {
   echo "Cleaning up remote processes..."
   timeout 5 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "cat ${REMOTE_DIR}/relay.log" > "$RELAY_LOG_OUTPUT" 2>/dev/null || true
+  # In the exit trap, so a failed run keeps them too.
+  if [[ "$DIAG" == 1 && -n "${RELAY_PID:-}" ]]; then
+    # Gives the access log sink time to write the subscribers' end lines.
+    sleep 2
+    timeout 60 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "gzip -c ${REMOTE_DIR}/access.log" > "$ACCESS_LOG_OUTPUT" 2>/dev/null || rm -f "$ACCESS_LOG_OUTPUT"
+    timeout 60 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "gzip -c ${REMOTE_DIR}/threads.log" > "$THREADS_LOG_OUTPUT" 2>/dev/null || rm -f "$THREADS_LOG_OUTPUT"
+  fi
+  if [[ "$DIAG" == 1 ]]; then
+    rm -f "$RELAY_CONFIG"
+  fi
   timeout 5 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "pkill -f '^${REMOTE_DIR}/moqx' 2>/dev/null || true; pkill -f '^${REMOTE_DIR}/moqtest_server' 2>/dev/null || true; pkill -f '^bash ${REMOTE_DIR}/perf-metrics.sh' 2>/dev/null || true" 2>/dev/null || true
   timeout 5 ssh "${SSH_OPTS[@]}" "$CLIENT_HOST" "pkill -f '^${REMOTE_DIR}/moqperf_test_client' 2>/dev/null || true" 2>/dev/null || true
 }
@@ -440,13 +450,6 @@ echo "Client finished"
 
 MEASURE_END_EPOCH=$(ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "date +%s")
 
-if [[ "$DIAG" == 1 ]]; then
-  # Gives the sink time to write the subscribers' end lines.
-  sleep 2
-  ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "gzip -c ${REMOTE_DIR}/access.log" > "$ACCESS_LOG_OUTPUT" || true
-  ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "gzip -c ${REMOTE_DIR}/threads.log" > "$THREADS_LOG_OUTPUT" || true
-fi
-
 # ── Capture post-test system state ────────────────────────────────────────────
 POST_RSS=$(ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "
   cat /proc/${RELAY_PID}/status 2>/dev/null | grep VmRSS | awk '{print \$2}' || echo 0
@@ -542,6 +545,3 @@ cat "$OUTPUT"
 
 # Cleanup local lib directory
 rm -rf "$LOCAL_LIBDIR"
-if [[ "$DIAG" == 1 ]]; then
-  rm -f "$RELAY_CONFIG"
-fi
