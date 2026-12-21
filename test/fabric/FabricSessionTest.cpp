@@ -797,5 +797,32 @@ TEST_F(FabricSessionTest, FetchAfterDisarmOpensNoSession) {
   stop();
 }
 
+TEST_F(FabricSessionTest, BusyListenPortIsReported) {
+  // Held on every IPv4 address, where moq-fabric listens.
+  const int held = ::socket(AF_INET, SOCK_DGRAM, 0);
+  ASSERT_GE(held, 0);
+  SCOPE_EXIT {
+    ::close(held);
+  };
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  socklen_t len = sizeof(addr);
+  ASSERT_EQ(::bind(held, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::getsockname(held, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  const uint16_t port = ntohs(addr.sin_port);
+
+  core_ = std::make_shared<FabricCore>(makeConfig("busy", port));
+  core_->setWorker(std::make_shared<moxygen::MoQFollyExecutorImpl>(worker_.getEventBase()));
+  try {
+    core_->arm();
+    FAIL() << "moq-fabric started on a busy UDP port";
+  } catch (const std::runtime_error& ex) {
+    const std::string what = ex.what();
+    EXPECT_NE(what.find("failed to start moq-fabric"), std::string::npos) << what;
+    EXPECT_NE(what.find("UDP port " + std::to_string(port)), std::string::npos) << what;
+  }
+}
+
 } // namespace
 } // namespace openmoq::moqx

@@ -23,8 +23,8 @@ set(CATAPULT_REV "dd2066d316c920f94a91afe1b3ce930df1a9a4c6")
 # Release tags, not shas — these projects publish stable tagged releases.
 set(YAMLCPP_VERSION "yaml-cpp-0.9.0")
 set(REFLECTCPP_VERSION "v0.27.1")
-set(MOQ_FABRIC_REPOSITORY "quicr/moq-fabric")
-set(MOQ_FABRIC_REV "5aeb1c7c349451055f0dd9d18629f06d8161c728")
+set(MOQ_FABRIC_REPOSITORY "gmarzot/moq-fabric")
+set(MOQ_FABRIC_REV "0b2edbb33a1ab0168aab7d9d92a94dee4fd0bb68")
 
 # Not fetched via CPM: scripts/build-openssl.sh builds it for the optimized Linux
 # release tarballs; other builds use the system's. The hash is the source
