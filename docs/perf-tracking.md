@@ -48,7 +48,6 @@ Supported `workflow_dispatch` inputs (schedule runs use the defaults below):
 | `pr` | _(blank)_ | PR number to also post the report to; blank = report stays in the step summary only |
 | `release` | _(blank)_ | Release tag whose `moqx-linux-amd64.tar.gz` is measured instead of a build of the selected branch; see [Release runs](#release-runs) |
 | `publish` | `false` | Add the results to the dashboard. Only on `main`, where the Pages environment deploys |
-| `diag` | `false` | Also save the relay access log, with `SUB_STATS` every second and the session's IO thread (`tid`), and per-thread CPU samples, as `run-*.access.log.gz` and `run-*.threads.log.gz` in the `perf-results` artifact. Adds relay load, so it cannot be combined with `publish` |
 
 The nightly run and default manual dispatch test each profile against both
 stacks sequentially on the same VM pair. They are not a matrix because the

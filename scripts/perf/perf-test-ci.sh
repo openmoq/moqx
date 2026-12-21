@@ -39,9 +39,6 @@
 #                         (default: subscriber_max/ramp + 10)
 #   --cooldown N          Seconds before the client finishes to stop sampling,
 #                         excluding teardown noise (default: 5)
-#   --diag                Also write the relay access log (scripts/perf/access-log.diag.yaml,
-#                         SUB_STATS every second) and sample per-thread CPU on the relay,
-#                         saved as <output>.access.log.gz and <output>.threads.log.gz
 #
 # The relay config is rendered on the relay VM by scripts/moqx-run.sh from
 # scripts/perf/config.bench.yaml — the SAME path scripts/perf/perf-test.sh uses — so the
@@ -73,8 +70,6 @@ KEY=""
 CLIENT_EXTRA_ARGS=()
 WARMUP=""          # empty = auto (subscriber_max/ramp + 10); see below
 COOLDOWN=5
-DIAG=0
-DIAG_INTERVAL_MS=1000
 
 RELAY_HOST="${PERF_RELAY_HOST:-}"
 CLIENT_HOST="${PERF_CLIENT_HOST:-}"
@@ -107,7 +102,6 @@ while [[ $# -gt 0 ]]; do
     --key)             KEY="$2";             shift 2 ;;
     --warmup)          WARMUP="$2";          shift 2 ;;
     --cooldown)        COOLDOWN="$2";        shift 2 ;;
-    --diag)            DIAG=1;               shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -174,9 +168,8 @@ MOQPERF_CLIENT="$MOQBIN/moqperf_test_client"
 
 RELAY_RUN_SCRIPT="$REPO/scripts/moqx-run.sh"
 RELAY_CONFIG_TEMPLATE="$REPO/scripts/perf/config.bench.yaml"
-DIAG_ACCESS_LOG_TEMPLATE="$REPO/scripts/perf/access-log.diag.yaml"
 
-for f in "$BINARY" "$MOQTEST_SERVER" "$MOQPERF_CLIENT" "$RELAY_RUN_SCRIPT" "$RELAY_CONFIG_TEMPLATE" "$DIAG_ACCESS_LOG_TEMPLATE"; do
+for f in "$BINARY" "$MOQTEST_SERVER" "$MOQPERF_CLIENT" "$RELAY_RUN_SCRIPT" "$RELAY_CONFIG_TEMPLATE"; do
   if [[ ! -f "$f" ]]; then
     echo "ERROR: not found: $f" >&2; exit 1
   fi
@@ -213,7 +206,6 @@ echo "  Bind address: $RELAY_BIND_ADDR"
 [[ ${#CLIENT_EXTRA_ARGS[@]} -gt 0 ]] && echo "  Client args:  ${CLIENT_EXTRA_ARGS[*]}"
 echo "  Warmup:       ${WARMUP}s (skip after client start)"
 echo "  Cooldown:     ${COOLDOWN}s (skip before client end)"
-[[ "$DIAG" == 1 ]] && echo "  Diagnostics:  access log (SUB_STATS every ${DIAG_INTERVAL_MS} ms), per-thread CPU"
 echo "═══════════════════════════════════════════════════════════"
 
 # ── Remote directory setup ─────────────────────────────────────────────────────
@@ -221,26 +213,8 @@ REMOTE_DIR="/tmp/moqx-perf-ci"
 RELAY_LOG_OUTPUT="${OUTPUT%.json}.relay.log"
 CLIENT_LOG_OUTPUT="${OUTPUT%.json}.client.log"
 HOST_REPORT_OUTPUT="${OUTPUT%.json}.host.txt"
-ACCESS_LOG_OUTPUT="${OUTPUT%.json}.access.log.gz"
-THREADS_LOG_OUTPUT="${OUTPUT%.json}.threads.log.gz"
 
-# --diag: config.bench.yaml plus a SUB_STATS interval and the access log sink.
-# moqx-run.sh runs envsubst over the whole config, and the relay env sets
-# DOLLAR, so ${DOLLAR} comes out as the $ of a template variable.
-RELAY_CONFIG="$RELAY_CONFIG_TEMPLATE"
-if [[ "$DIAG" == 1 ]]; then
-  RELAY_CONFIG="$(mktemp)"
-  {
-    awk -v ms="$DIAG_INTERVAL_MS" '
-      { print }
-      /^service_defaults:$/ { print "  access_log:"; print "    periodic_interval_ms: " ms }
-    ' "$RELAY_CONFIG_TEMPLATE"
-    echo
-    sed -e 's/\$/${DOLLAR}/g' -e "s|@ACCESS_LOG@|${REMOTE_DIR}/access.log|" "$DIAG_ACCESS_LOG_TEMPLATE"
-  } > "$RELAY_CONFIG"
-fi
-
-timeout 5 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "mkdir -p $REMOTE_DIR; rm -f $REMOTE_DIR/access.log $REMOTE_DIR/threads.log" || true
+timeout 5 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "mkdir -p $REMOTE_DIR" || true
 timeout 5 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "pkill -f '^${REMOTE_DIR}/moqx' 2>/dev/null || true; pkill -f '^${REMOTE_DIR}/moqtest_server' 2>/dev/null || true; pkill -f '^bash ${REMOTE_DIR}/perf-metrics.sh' 2>/dev/null || true" || true
 timeout 5 ssh "${SSH_OPTS[@]}" "$CLIENT_HOST" "mkdir -p $REMOTE_DIR" || true
 timeout 5 ssh "${SSH_OPTS[@]}" "$CLIENT_HOST" "pkill -f '^${REMOTE_DIR}/moqperf_test_client' 2>/dev/null || true" || true
@@ -252,7 +226,7 @@ rsync -az -e "ssh ${SSH_OPTS[*]}" "$MOQTEST_SERVER" "${RELAY_HOST}:${REMOTE_DIR}
 rsync -az -e "ssh ${SSH_OPTS[*]}" "$MOQPERF_CLIENT" "${CLIENT_HOST}:${REMOTE_DIR}/moqperf_test_client"
 rsync -az -e "ssh ${SSH_OPTS[*]}" "$REPO/scripts/perf/perf-metrics.sh" "${RELAY_HOST}:${REMOTE_DIR}/perf-metrics.sh"
 rsync -az -e "ssh ${SSH_OPTS[*]}" "$RELAY_RUN_SCRIPT" "${RELAY_HOST}:${REMOTE_DIR}/moqx-run.sh"
-rsync -az -e "ssh ${SSH_OPTS[*]}" "$RELAY_CONFIG" "${RELAY_HOST}:${REMOTE_DIR}/config.bench.yaml"
+rsync -az -e "ssh ${SSH_OPTS[*]}" "$RELAY_CONFIG_TEMPLATE" "${RELAY_HOST}:${REMOTE_DIR}/config.bench.yaml"
 rsync -az -e "ssh ${SSH_OPTS[*]}" "$LOCAL_LIBDIR/" "${RELAY_HOST}:${REMOTE_DIR}/lib/"
 rsync -az -e "ssh ${SSH_OPTS[*]}" "$LOCAL_LIBDIR/" "${CLIENT_HOST}:${REMOTE_DIR}/lib/"
 rsync -az -e "ssh ${SSH_OPTS[*]}" "$REPO/scripts/host-check.sh" "$REPO/scripts/host" "${RELAY_HOST}:${REMOTE_DIR}/"
@@ -305,16 +279,6 @@ fi
 cleanup() {
   echo "Cleaning up remote processes..."
   timeout 5 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "cat ${REMOTE_DIR}/relay.log" > "$RELAY_LOG_OUTPUT" 2>/dev/null || true
-  # In the exit trap, so a failed run keeps them too.
-  if [[ "$DIAG" == 1 && -n "${RELAY_PID:-}" ]]; then
-    # Gives the access log sink time to write the subscribers' end lines.
-    sleep 2
-    timeout 60 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "gzip -c ${REMOTE_DIR}/access.log" > "$ACCESS_LOG_OUTPUT" 2>/dev/null || rm -f "$ACCESS_LOG_OUTPUT"
-    timeout 60 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "gzip -c ${REMOTE_DIR}/threads.log" > "$THREADS_LOG_OUTPUT" 2>/dev/null || rm -f "$THREADS_LOG_OUTPUT"
-  fi
-  if [[ "$DIAG" == 1 ]]; then
-    rm -f "$RELAY_CONFIG"
-  fi
   timeout 5 ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "pkill -f '^${REMOTE_DIR}/moqx' 2>/dev/null || true; pkill -f '^${REMOTE_DIR}/moqtest_server' 2>/dev/null || true; pkill -f '^bash ${REMOTE_DIR}/perf-metrics.sh' 2>/dev/null || true" 2>/dev/null || true
   timeout 5 ssh "${SSH_OPTS[@]}" "$CLIENT_HOST" "pkill -f '^${REMOTE_DIR}/moqperf_test_client' 2>/dev/null || true" 2>/dev/null || true
 }
@@ -329,7 +293,6 @@ ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "
   ulimit -n 65536 2>/dev/null || echo \"WARNING: relay open-file limit stays at \$(ulimit -n) (hard limit \$(ulimit -Hn))\" >&2
   nohup env LD_LIBRARY_PATH=${REMOTE_DIR}/lib \
     MOQX_RELAY_ID=perf-ci-relay \
-    DOLLAR='\$' \
     MOQX_RESOLVED_CONFIG=${REMOTE_DIR}/relay.yaml \
     bash ${REMOTE_DIR}/moqx-run.sh \
       ${RELAY_TLS_ARGS} --no-cache --ignore-path-mtu --batch-writes \
@@ -361,22 +324,6 @@ until ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "curl -sf http://localhost:${ADMIN_PORT
   sleep 0.5
 done
 echo "Relay ready"
-
-# ── Per-thread CPU sampler (--diag) ───────────────────────────────────────────
-# A "T <epoch>" line, then /proc/<pid>/task/*/stat, every 0.5 s while the relay runs.
-if [[ "$DIAG" == 1 ]]; then
-  ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "cat > ${REMOTE_DIR}/thread-sampler.sh" <<'SAMPLER'
-pid=$1
-while kill -0 "$pid" 2>/dev/null; do
-  echo "T $(date +%s.%N)"
-  cat /proc/"$pid"/task/*/stat 2>/dev/null
-  sleep 0.5
-done > "$2"
-SAMPLER
-  ssh "${SSH_OPTS[@]}" "$RELAY_HOST" "
-    nohup bash ${REMOTE_DIR}/thread-sampler.sh ${RELAY_PID} ${REMOTE_DIR}/threads.log > /dev/null 2>&1 &
-  "
-fi
 
 # ── Start metrics poller ──────────────────────────────────────────────────────
 # Anchor the poller's t=0 to the relay VM clock so we can map the metrics.log

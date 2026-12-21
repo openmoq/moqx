@@ -94,10 +94,6 @@ on:
         description: 'add the results to the dashboard at openmoq.org/moqx/ (main only; a release run shows as a marked point)'
         type: boolean
         default: false
-      diag:
-        description: 'also save the relay access log and per-thread CPU samples (adds relay load; not with publish)'
-        type: boolean
-        default: false
 
   workflow_call:
     inputs:
@@ -137,10 +133,6 @@ on:
         type: string
         required: false
         default: ''
-      diag:
-        type: boolean
-        required: false
-        default: false
 
 concurrency:
   group: perf-test
@@ -164,14 +156,9 @@ jobs:
         if: inputs.publish
         env:
           REF: ${{ github.ref }}
-          DIAG: ${{ inputs.diag }}
         run: |
           if [[ "$REF" != refs/heads/main ]]; then
             echo "ERROR: publish needs a run on main, not $REF" >&2
-            exit 1
-          fi
-          if [[ "$DIAG" == true ]]; then
-            echo "ERROR: diag adds relay load, so its results are not published" >&2
             exit 1
           fi
 
@@ -231,18 +218,12 @@ jobs:
           COMMIT_SHORT: ${{ steps.sha.outputs.short }}
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
-          DIAG: ${{ inputs.diag }}
         run: |
           # A release tag measures its published portable tarball instead of this
           # build. The moqtest tools still come from the build's moxygen prefix.
           BINARY=build/default/moqx
           MOQBIN_ARG=()
           RUN_ID="$COMMIT_SHORT"
-          # The diag access log template needs $tid, which older releases lack.
-          if [[ -n "$RELEASE" && "$DIAG" == true ]]; then
-            echo "ERROR: diag runs on a build of the selected ref, not on a release" >&2
-            exit 1
-          fi
           if [[ -n "$RELEASE" ]]; then
             # The tag becomes part of the result file names.
             [[ "$RELEASE" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "ERROR: invalid release tag: $RELEASE" >&2; exit 1; }
@@ -288,9 +269,6 @@ jobs:
             echo "ERROR: duration must be a positive integer" >&2
             exit 1
           fi
-
-          DIAG_ARGS=()
-          [[ "$DIAG" == true ]] && DIAG_ARGS=(--diag)
 
           RUN_FILES=()
           FAILED_CASES=()
@@ -338,7 +316,7 @@ jobs:
                 --profile-rate-mbps       "$PROFILE_RATE" \
                 --first-object-size       "$FIRST_OBJECT_SIZE" \
                 --other-object-size       "$OTHER_OBJECT_SIZE" \
-                "${CC_ARGS[@]}" "${DIAG_ARGS[@]}" \
+                "${CC_ARGS[@]}" \
                 --output                  "$FILE"; then
                 # Record the release and its commit, not the commit of the selected ref.
                 if [[ -n "$RELEASE" ]]; then
@@ -506,8 +484,6 @@ jobs:
             run-*.relay.log
             run-*.client.log
             run-*.host.txt
-            run-*.access.log.gz
-            run-*.threads.log.gz
             perf-out/
           retention-days: 30
 
