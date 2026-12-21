@@ -14,7 +14,7 @@
 namespace openmoq::moqx::config {
 
 folly::Expected<folly::Unit, std::string> useCertKeyPair(SSL_CTX* ctx, const CertKeyPair& pair) {
-  bool ok = SSL_CTX_use_certificate(ctx, pair.certs.front().get()) == 1 &&
+  bool ok = ctx && SSL_CTX_use_certificate(ctx, pair.certs.front().get()) == 1 &&
             SSL_CTX_use_PrivateKey(ctx, pair.key.get()) == 1;
   for (size_t i = 1; ok && i < pair.certs.size(); ++i) {
     ok = SSL_CTX_add1_chain_cert(ctx, pair.certs[i].get()) == 1;

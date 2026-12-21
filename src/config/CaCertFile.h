@@ -27,7 +27,7 @@ struct CertKeyPair {
 };
 
 // Makes the TLS context present the pair, or returns why OpenSSL refuses it, such as a key that is
-// too short. The context keeps its own references.
+// too short. The context keeps its own references. A null context is an error.
 folly::Expected<folly::Unit, std::string> useCertKeyPair(SSL_CTX* ctx, const CertKeyPair& pair);
 
 // A PEM certificate chain and its unencrypted private key that OpenSSL accepts for TLS, or why the
