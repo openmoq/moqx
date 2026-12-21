@@ -94,6 +94,15 @@ struct OtlpExportResult {
   size_t rejected{0};
 };
 
+// Changes when a file is rewritten or replaced. Zero for a missing file.
+struct OtlpFileVersion {
+  uint64_t inode{0};
+  // The inode change time. Unlike the modification time, tools cannot set it.
+  int64_t changedSec{0};
+  int64_t changedNsec{0};
+  bool operator==(const OtlpFileVersion&) const = default;
+};
+
 // Sends batches of OTLP/HTTP JSON log records to one collector. Each POST carries one batch,
 // with the envelope's resource and scope. Not thread-safe: one EventBase thread makes every
 // call after make(). Exports that keep failing are logged, but not to an otlp log handler.
@@ -127,23 +136,13 @@ public:
 private:
   struct Response;
 
-  // Changes when a file is rewritten or replaced. Zero for a missing file.
-  struct FileVersion {
-    uint64_t inode{0};
-    // The inode change time. Unlike the modification time, tools cannot set it.
-    int64_t changedSec{0};
-    int64_t changedNsec{0};
-    bool operator==(const FileVersion&) const = default;
-  };
-  static FileVersion fileVersion(const std::string& path);
-
   OtlpLogExporter(
       OtlpExporterOptions options,
       proxygen::URL url,
       std::vector<folly::ssl::X509UniquePtr> caCerts
   );
   folly::coro::Task<OtlpExportResult> sendBody(std::string body, size_t count);
-  std::pair<FileVersion, FileVersion> clientCertVersions() const;
+  std::pair<OtlpFileVersion, OtlpFileVersion> clientCertVersions() const;
   // On an error, clientCert_ stays as it was.
   folly::Expected<folly::Unit, std::string> loadClientCert();
   // Loads the client certificate again when its files changed, and closes the connection so that
@@ -164,7 +163,7 @@ private:
   // Empty without a client certificate.
   config::CertKeyPair clientCert_;
   // Of the certificate and key files that clientCert_ came from.
-  std::pair<FileVersion, FileVersion> clientCertVersions_;
+  std::pair<OtlpFileVersion, OtlpFileVersion> clientCertVersions_;
   // The first failure since the last export that worked.
   std::optional<std::chrono::steady_clock::time_point> failingSince_;
   std::optional<std::chrono::steady_clock::time_point> warnedAt_;

@@ -67,6 +67,23 @@ bool retryable(uint16_t status) {
   return status == 429 || status == 502 || status == 503 || status == 504;
 }
 
+OtlpFileVersion fileVersion(const std::string& path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return {};
+  }
+#ifdef __APPLE__
+  const auto& changed = st.st_ctimespec;
+#else
+  const auto& changed = st.st_ctim;
+#endif
+  return {
+      .inode = uint64_t(st.st_ino),
+      .changedSec = int64_t(changed.tv_sec),
+      .changedNsec = int64_t(changed.tv_nsec),
+  };
+}
+
 int64_t wholeSeconds(std::chrono::steady_clock::duration time) {
   return std::chrono::duration_cast<std::chrono::seconds>(time).count();
 }
@@ -303,25 +320,7 @@ void OtlpLogExporter::exportSucceeded() {
   failingSince_.reset();
 }
 
-OtlpLogExporter::FileVersion OtlpLogExporter::fileVersion(const std::string& path) {
-  struct stat st{};
-  if (::stat(path.c_str(), &st) != 0) {
-    return {};
-  }
-#ifdef __APPLE__
-  const auto& changed = st.st_ctimespec;
-#else
-  const auto& changed = st.st_ctim;
-#endif
-  return {
-      .inode = uint64_t(st.st_ino),
-      .changedSec = int64_t(changed.tv_sec),
-      .changedNsec = int64_t(changed.tv_nsec),
-  };
-}
-
-std::pair<OtlpLogExporter::FileVersion, OtlpLogExporter::FileVersion>
-OtlpLogExporter::clientCertVersions() const {
+std::pair<OtlpFileVersion, OtlpFileVersion> OtlpLogExporter::clientCertVersions() const {
   return {fileVersion(options_.clientCert), fileVersion(options_.clientKey)};
 }
 
