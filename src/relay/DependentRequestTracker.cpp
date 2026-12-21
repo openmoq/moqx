@@ -26,8 +26,7 @@ void DependentRequestTracker::ParentRequest::done() {
     return;
   }
   active_ = false;
-  owner_->removeParent(*this);
-  children_.clear();
+  owner_->releaseParent(*this);
 }
 
 void DependentRequestTracker::ParentRequest::revoke() {
@@ -153,6 +152,13 @@ void DependentRequestTracker::pruneFinishedChildren(ParentRequest& parent) {
   parent.pruneAt_ = std::max(kMinPrune, 2 * parent.children_.size());
 }
 
+void DependentRequestTracker::addChild(ParentRequest& parent, std::shared_ptr<ChildRequest> child) {
+  parent.children_.push_back(std::move(child));
+  if (parent.children_.size() >= parent.pruneAt_) {
+    pruneFinishedChildren(parent);
+  }
+}
+
 DependentRequestTracker::ParentRequest* DependentRequestTracker::findCoveringParent(
     ChildRequest::Type type,
     const TrackNamespace& ns
@@ -177,27 +183,30 @@ DependentRequestTracker::admitChild(ChildRequest::Type type, const FullTrackName
     return nullptr;
   }
   auto child = std::make_shared<ChildRequest>(type, ftn);
-  parent->children_.push_back(child);
-  if (parent->children_.size() >= parent->pruneAt_) {
-    pruneFinishedChildren(*parent);
-  }
+  addChild(*parent, child);
   return child;
 }
 
-void DependentRequestTracker::revokeParent(ParentRequest& parent) {
+std::vector<std::shared_ptr<ChildRequest>>
+DependentRequestTracker::releaseParent(ParentRequest& parent) {
   auto children = std::move(parent.children_);
   removeParent(parent);
-  std::vector<std::shared_ptr<ChildRequest>> ending;
+  std::vector<std::shared_ptr<ChildRequest>> uncovered;
   for (auto& child : children) {
     if (child->finished()) {
       continue;
     }
     if (auto* other = findCoveringParent(child->type_, child->ftn_.trackNamespace)) {
-      other->children_.push_back(std::move(child));
+      addChild(*other, std::move(child));
     } else {
-      ending.push_back(std::move(child));
+      uncovered.push_back(std::move(child));
     }
   }
+  return uncovered;
+}
+
+void DependentRequestTracker::revokeParent(ParentRequest& parent) {
+  auto ending = releaseParent(parent);
   // Ending a child can call back into the tracker, so the list is settled first.
   for (auto& child : ending) {
     if (child->state_ == ChildRequest::State::Active) {
