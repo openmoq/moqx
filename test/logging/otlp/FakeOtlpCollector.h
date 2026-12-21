@@ -54,6 +54,11 @@ inline KeyPtr makeKey() {
   return KeyPtr(EVP_EC_gen("P-256"), EVP_PKEY_free);
 }
 
+// Too short for OpenSSL to use in TLS.
+inline KeyPtr makeShortKey() {
+  return KeyPtr(EVP_RSA_gen(512), EVP_PKEY_free);
+}
+
 // A certificate for `cn`, signed by issuer or self-signed. A CA certificate can sign others,
 // and a server certificate names 127.0.0.1.
 inline CertPtr makeCert(
@@ -149,18 +154,21 @@ public:
   std::string clientCertFile() const { return dir_ / "client.pem"; }
   std::string clientKeyFile() const { return dir_ / "client-key.pem"; }
 
-  // Replaces the client's files with a new key and a certificate for `cn`. Each call gives them
-  // a later modification time.
-  void issueClientCert(std::string_view cn) {
-    auto key = makeKey();
+  // Replaces the client's files with a key and a certificate for `cn`. The new files have a later
+  // modification time, unless keepTime is set.
+  void issueClientCert(std::string_view cn, KeyPtr key = makeKey(), bool keepTime = false) {
     auto cert = makeCert(key.get(), cn, false, caCert_.get(), caKey_.get());
-    writeClientFile(clientCertFile(), pem(cert.get()));
-    writeClientFile(clientKeyFile(), pem(key.get()));
+    writeClientFile(clientCertFile(), pem(cert.get()), keepTime);
+    writeClientFile(clientKeyFile(), pem(key.get()), keepTime);
   }
-  void writeClientFile(const std::string& path, const std::string& text) {
-    std::ofstream(path) << text;
-    fileTime_ += std::chrono::seconds(1);
-    std::filesystem::last_write_time(path, fileTime_);
+  void writeClientFile(const std::string& path, const std::string& text, bool keepTime = false) {
+    const auto next = path + ".new";
+    std::ofstream(next) << text;
+    if (!keepTime) {
+      fileTime_ += std::chrono::seconds(1);
+    }
+    std::filesystem::last_write_time(next, fileTime_);
+    std::filesystem::rename(next, path);
   }
 
   // Owned by the caller. With requireClientCert, a client needs a certificate that the CA signed.

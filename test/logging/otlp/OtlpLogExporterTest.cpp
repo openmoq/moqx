@@ -243,19 +243,22 @@ TEST_F(OtlpLogExporterTest, ARenewedClientCertificateIsUsedOnANewConnection) {
   EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
   EXPECT_THAT(https.clientNames(), ElementsAre("client-1"));
 
-  pki.issueClientCert("client-2");
+  pki.issueClientCert("client-2", test::makeKey(), /*keepTime=*/true);
   EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
   EXPECT_THAT(https.clientNames(), ElementsAre("client-1", "client-2"));
 
-  // A pair that does not load leaves the connection and its certificate in use.
+  // A pair that does not load, or that OpenSSL refuses, leaves the connection and its certificate
+  // in use.
   pki.writeClientFile(pki.clientKeyFile(), "not a key");
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  pki.issueClientCert("short-key", test::makeShortKey());
   EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
   EXPECT_THAT(https.clientNames(), ElementsAre("client-1", "client-2"));
 
   pki.issueClientCert("client-3");
   EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
   EXPECT_THAT(https.clientNames(), ElementsAre("client-1", "client-2", "client-3"));
-  EXPECT_EQ(https.requests().size(), 5u);
+  EXPECT_EQ(https.requests().size(), 6u);
   close(*exporter);
 }
 
@@ -314,6 +317,11 @@ TEST(OtlpLogExporterMakeTest, ABadClientCertificateFails) {
   EXPECT_THAT(error("/nonexistent.pem", pki.clientKeyFile()), HasSubstr("/nonexistent.pem"));
   EXPECT_THAT(error(pki.clientCertFile(), "/nonexistent.pem"), HasSubstr("/nonexistent.pem"));
   EXPECT_THAT(error(pki.clientCertFile(), other.clientKeyFile()), HasSubstr("does not match"));
+  other.issueClientCert("short-key", test::makeShortKey());
+  EXPECT_THAT(
+      error(other.clientCertFile(), other.clientKeyFile()),
+      HasSubstr("OpenSSL refused the certificate")
+  );
 }
 
 TEST(OtlpLogExporterMakeTest, BadOptionsFail) {

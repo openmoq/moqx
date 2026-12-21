@@ -128,9 +128,15 @@ public:
 private:
   struct Response;
 
-  // The modification times of a client certificate file and its key file.
-  using FileTimes = std::pair<std::filesystem::file_time_type, std::filesystem::file_time_type>;
-  FileTimes clientCertFileTimes() const;
+  // Changes when a file is rewritten or replaced. Zero for a missing file.
+  struct FileVersion {
+    uint64_t inode{0};
+    // The inode change time in seconds. Unlike the modification time, tools cannot set it.
+    int64_t changed{0};
+    std::filesystem::file_time_type modified{};
+    bool operator==(const FileVersion&) const = default;
+  };
+  static FileVersion fileVersion(const std::string& path);
 
   OtlpLogExporter(
       OtlpExporterOptions options,
@@ -138,6 +144,8 @@ private:
       std::vector<folly::ssl::X509UniquePtr> caCerts
   );
   folly::coro::Task<OtlpExportResult> sendBody(std::string body, size_t count);
+  std::pair<FileVersion, FileVersion> clientCertVersions() const;
+  // On an error, clientCert_ stays as it was.
   folly::Expected<folly::Unit, std::string> loadClientCert();
   // Loads the client certificate again when its files changed, and closes the connection so that
   // the next one uses it. A pair that does not load leaves the current one in use.
@@ -156,8 +164,8 @@ private:
   std::vector<folly::ssl::X509UniquePtr> caCerts_;
   // Empty without a client certificate.
   config::CertKeyPair clientCert_;
-  // Of the files that clientCert_ came from.
-  FileTimes clientCertTimes_;
+  // Of the certificate and key files that clientCert_ came from.
+  std::pair<FileVersion, FileVersion> clientCertVersions_;
   // The first failure since the last export that worked.
   std::optional<std::chrono::steady_clock::time_point> failingSince_;
   std::optional<std::chrono::steady_clock::time_point> warnedAt_;

@@ -1052,7 +1052,8 @@ chain to the system trust store, or to `ca_cert` when it is set. Every POST carr
 
 `client_cert` and `client_key` need no reload or restart when they are renewed: the first POST
 after either file changes opens a new connection with the new pair. If the new pair does not
-load or match, the relay logs a warning and keeps the previous one.
+load or match, the relay logs a warning and keeps the previous one. A config
+[reload](#reloading) checks the pair too, and fails while it does not load.
 
 Each POST carries at most `batch.records` records. A `429`, `502`, `503` or `504` response,
 a timeout or a connection error retries the batch, after a `Retry-After` delay in seconds
