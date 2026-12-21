@@ -26,8 +26,7 @@ void DependentRequestTracker::ParentRequest::done() {
     return;
   }
   active_ = false;
-  owner_->removeParent(*this);
-  children_.clear();
+  owner_->releaseParent(*this);
 }
 
 void DependentRequestTracker::ParentRequest::revoke() {
@@ -184,10 +183,11 @@ DependentRequestTracker::admitChild(ChildRequest::Type type, const FullTrackName
   return child;
 }
 
-void DependentRequestTracker::revokeParent(ParentRequest& parent) {
+std::vector<std::shared_ptr<ChildRequest>>
+DependentRequestTracker::releaseParent(ParentRequest& parent) {
   auto children = std::move(parent.children_);
   removeParent(parent);
-  std::vector<std::shared_ptr<ChildRequest>> ending;
+  std::vector<std::shared_ptr<ChildRequest>> uncovered;
   for (auto& child : children) {
     if (child->finished()) {
       continue;
@@ -195,9 +195,14 @@ void DependentRequestTracker::revokeParent(ParentRequest& parent) {
     if (auto* other = findCoveringParent(child->type_, child->ftn_.trackNamespace)) {
       other->children_.push_back(std::move(child));
     } else {
-      ending.push_back(std::move(child));
+      uncovered.push_back(std::move(child));
     }
   }
+  return uncovered;
+}
+
+void DependentRequestTracker::revokeParent(ParentRequest& parent) {
+  auto ending = releaseParent(parent);
   // Ending a child can call back into the tracker, so the list is settled first.
   for (auto& child : ending) {
     if (child->state_ == ChildRequest::State::Active) {

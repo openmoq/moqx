@@ -59,7 +59,8 @@ public:
     ParentRequest& operator=(const ParentRequest&) = delete;
     ~ParentRequest() { done(); }
 
-    // The parent ended normally. Its children carry on untracked.
+    // The parent ended normally. Its children move to another active parent that covers them,
+    // or carry on untracked.
     void done();
     void revoke();
 
@@ -115,6 +116,8 @@ private:
   // Null when no active parent covers ftn.
   std::shared_ptr<ChildRequest>
   admitChild(ChildRequest::Type type, const moxygen::FullTrackName& ftn);
+  // Moves the parent's live children to the active parents that cover them; returns the rest.
+  std::vector<std::shared_ptr<ChildRequest>> releaseParent(ParentRequest& parent);
   void revokeParent(ParentRequest& parent);
   void removeParent(const ParentRequest& parent);
 

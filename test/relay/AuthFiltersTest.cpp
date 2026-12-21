@@ -1551,3 +1551,87 @@ TEST_F(AuthFiltersTest, RequestUpdateOkAdvertisesTheRenewedExpiry) {
   EXPECT_GT(*expires, std::chrono::milliseconds(kShort).count());
   EXPECT_LE(*expires, std::chrono::milliseconds(kLong).count());
 }
+
+// A repeated PUBLISH_NAMESPACE replaces the first: the second's token bounds the SUBSCRIBEs still
+// open under the first.
+TEST_F(AuthFiltersTest, RepeatedPublishNamespaceTokenEndsTheFirstsSubscribes) {
+  auto depTracker = std::make_shared<DependentRequestTracker>();
+  auto subscriber = std::make_shared<AuthSubscriberFilter>(
+      subscriberInner_,
+      verifier_,
+      std::make_shared<const std::vector<Grants>>(std::vector<Grants>{makeGrants({Action::Subscribe}
+      )}),
+      &exec_,
+      depTracker
+  );
+  auto firstHandle = std::make_shared<NiceMock<MockPublishNamespaceHandle>>(PublishNamespaceOk{});
+  auto secondHandle = std::make_shared<NiceMock<MockPublishNamespaceHandle>>(PublishNamespaceOk{});
+  EXPECT_CALL(*subscriberInner_, publishNamespace(_, _))
+      .WillOnce([firstHandle](auto, auto) {
+        return folly::coro::makeTask<Subscriber::PublishNamespaceResult>(
+            std::shared_ptr<Subscriber::PublishNamespaceHandle>(firstHandle)
+        );
+      })
+      .WillOnce([secondHandle](auto, auto) {
+        return folly::coro::makeTask<Subscriber::PublishNamespaceResult>(
+            std::shared_ptr<Subscriber::PublishNamespaceHandle>(secondHandle)
+        );
+      });
+  SubscribeOk ok;
+  ok.requestID = RequestID(9);
+  auto childHandle = std::make_shared<NiceMock<MockSubscriptionHandle>>(ok);
+  auto childConsumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  Signal ended;
+  EXPECT_CALL(*childHandle, unsubscribe(_));
+  EXPECT_CALL(
+      *childConsumer,
+      publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::INTERNAL_ERROR))
+  )
+      .WillOnce([ended](PublishDone) {
+        ended.set();
+        return folly::Expected<folly::Unit, MoQPublishError>(folly::unit);
+      });
+
+  auto* evb = eventBase_.getEventBase();
+  const TrackNamespace live{{"live"}};
+  PublishNamespace first;
+  first.requestID = RequestID(5);
+  first.trackNamespace = live;
+  first.params =
+      withAuthToken(FrameType::PUBLISH_NAMESPACE, signSpec({{Action::PublishNamespace}, kLong}));
+  auto firstPublished = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      evb,
+      subscriber
+          ->publishNamespace(first, std::make_shared<NiceMock<MockPublishNamespaceCallback>>())
+  ));
+  auto releaseFirst = releaseOnEventBase(evb, firstPublished);
+  ASSERT_TRUE(firstPublished.hasValue());
+  auto child = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      evb,
+      depTracker->sendSubscribe(
+          FullTrackName{live, "video"},
+          childConsumer,
+          folly::coro::makeTask<Publisher::SubscribeResult>(
+              std::shared_ptr<Publisher::SubscriptionHandle>(childHandle)
+          )
+      )
+  ));
+  ASSERT_TRUE(child.hasValue());
+
+  PublishNamespace second;
+  second.requestID = RequestID(7);
+  second.trackNamespace = live;
+  second.params =
+      withAuthToken(FrameType::PUBLISH_NAMESPACE, signSpec({{Action::PublishNamespace}, kShort}));
+  auto secondPublished = folly::coro::blockingWait(folly::coro::co_withExecutor(
+      evb,
+      subscriber
+          ->publishNamespace(second, std::make_shared<NiceMock<MockPublishNamespaceCallback>>())
+  ));
+  auto releaseSecond = releaseOnEventBase(evb, secondPublished);
+  ASSERT_TRUE(secondPublished.hasValue());
+  // The relay cancels the first, and the session drops its handle.
+  evb->runInEventBaseThreadAndWait([&] { firstPublished = decltype(firstPublished)(); });
+
+  EXPECT_TRUE(ended.waited());
+}

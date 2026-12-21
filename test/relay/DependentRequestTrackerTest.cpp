@@ -145,15 +145,23 @@ TEST_F(DependentRequestTrackerTest, AChildEndsWithTheParentItMovedTo) {
 TEST_F(DependentRequestTrackerTest, ADoneParentReleasesItsChildrenAndAdmitsNoMore) {
   auto finished = depTracker_->addParent(ChildRequest::Type::Subscribe, kLive);
   auto child = subscribeNow(kVideo);
-  auto narrower = depTracker_->addParent(ChildRequest::Type::Subscribe, kVideo.trackNamespace);
   expectLive(child);
   finished->done();
-  narrower->revoke();
 
   Sent late{makeHandle(), std::make_shared<NiceMock<MockTrackConsumer>>(), {}};
   bool sent = false;
   EXPECT_TRUE(folly::coro::blockingWait(subscribe(kVideo, late, &sent)).hasError());
   EXPECT_FALSE(sent);
+}
+
+// A repeated PUBLISH_NAMESPACE replaces the first: its token now bounds the first's subscriptions.
+TEST_F(DependentRequestTrackerTest, ADoneParentsChildEndsWithTheParentThatCoversIt) {
+  auto first = depTracker_->addParent(ChildRequest::Type::Subscribe, kLive);
+  auto child = subscribeNow(kVideo);
+  auto second = depTracker_->addParent(ChildRequest::Type::Subscribe, kLive);
+  first->done();
+  expectEnded(child, PublishDoneStatusCode::INTERNAL_ERROR);
+  second->revoke();
 }
 
 // A finished parent does not keep a child of another parent alive.
