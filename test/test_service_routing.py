@@ -5,7 +5,7 @@ Relay A has one listener and three services:
 
 - default: any authority, prefix "/"
 - live: any authority, prefix "/live/"
-- host: authority 127.0.0.1:<port>, prefix "/"
+- host: authority 127.0.0.1 on any port, prefix "/"
 
 - A publisher on /live/pub and a subscriber on /live/sub share "live"; a
   subscriber on /moq-relay lands in "default" and does not see the namespace.
@@ -30,7 +30,7 @@ def run(h):
         extra_services={"live": None, "host": None},
         service_matches={
             "live": [("{any: true}", '{prefix: "/live/"}')],
-            "host": [('{exact: "127.0.0.1:{port}"}', '{prefix: "/"}')],
+            "host": [('{exact: "127.0.0.1"}', '{prefix: "/"}')],
         },
     )
     h.start()

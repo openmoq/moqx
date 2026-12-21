@@ -185,9 +185,9 @@ on all of them. `extra_services` maps further service names to the listeners
 each is bound to, or to `None` for all of them. Each gets the default service's
 match rule (any authority, prefix `/`), so two such services on one listener
 raise a `HarnessError`. `service_matches` gives a service its own rules instead:
-a list of (authority, path) YAML flow mappings, where `{port}` stands for the
-relay's first listener port, such as
-`[('{exact: "127.0.0.1:{port}"}', '{prefix: "/"}')]`.
+a list of (authority, path) YAML flow mappings, such as
+`[('{exact: "127.0.0.1"}', '{prefix: "/"}')]`. `{port}` in a mapping stands for
+the relay's first listener port.
 
 ```python
 h.start()

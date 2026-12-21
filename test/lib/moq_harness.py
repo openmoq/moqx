@@ -639,7 +639,7 @@ class Harness:
           Each gets the default service's match rule unless service_matches
           gives it its own.
         - service_matches: service name -> (authority, path) YAML flow
-          mappings, such as ('{exact: "127.0.0.1:{port}"}', '{prefix: "/"}').
+          mappings, such as ('{exact: "127.0.0.1"}', '{prefix: "/"}').
           "{port}" becomes the relay's first listener port.
         - drain: the config's drain section. timeout_ms defaults to
           DEFAULT_DRAIN_TIMEOUT_MS.
