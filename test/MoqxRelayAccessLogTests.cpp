@@ -8,8 +8,11 @@
 
 #include <mutex>
 
+#include <folly/system/ThreadId.h>
+
 #include "logging/access/AccessLog.h"
 #include "logging/access/AccessLogFilters.h"
+#include "logging/access/AccessLogTemplate.h"
 #include "logging/access/MoQSessionAccessLog.h"
 
 namespace openmoq::moqx::test {
@@ -38,6 +41,17 @@ public:
   }
   std::chrono::milliseconds periodicInterval(const logging::AccessLogSessionGate&) const override {
     return std::chrono::milliseconds(0);
+  }
+
+  std::vector<AccessLogRecord> lines(AccessLogEvent event) const {
+    std::lock_guard lock(mutex_);
+    std::vector<AccessLogRecord> out;
+    for (const auto& record : records_) {
+      if (record.event == event) {
+        out.push_back(record);
+      }
+    }
+    return out;
   }
 
   std::vector<AccessLogRecord> lines(AccessLogEvent event, AccessLogDir dir) const {
@@ -105,6 +119,28 @@ SubscribeRequest subscribeWithFill(RequestID requestID) {
 }
 
 } // namespace
+
+// A session's records carry the OS thread ID of the thread that set up its log.
+TEST_P(MoQRelayTest, SessionRecordsCarryTheSetupThreadId) {
+  auto log = std::make_shared<CapturingLog>();
+  auto session = createMockSession();
+  auto context = makeContext(log, session);
+  context->write(AccessLogEvent::SETUP, false, [](AccessLogRecord&) {});
+
+  auto setups = log->lines(AccessLogEvent::SETUP);
+  ASSERT_EQ(setups.size(), 1u);
+  ASSERT_NE(setups[0].session, nullptr);
+  EXPECT_EQ(setups[0].session->tid, folly::getOSThreadID());
+  auto tmpl = logging::AccessLogTemplate::parse("$event $tid");
+  ASSERT_TRUE(tmpl.hasValue());
+  logging::AccessLogRelayInfo relayInfo;
+  std::string out;
+  tmpl->render(setups[0], logging::AccessLogRenderContext{relayInfo}, out);
+  EXPECT_EQ(out, "SETUP " + std::to_string(folly::getOSThreadID()));
+
+  removeSession(session);
+  driveIfMultiThread();
+}
 
 // The relay's upstream SUBSCRIBE and the FETCH for the subscriber's fill both name the
 // subscriber's SUBSCRIBE. A second subscriber joins without an upstream SUBSCRIBE, and only

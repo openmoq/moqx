@@ -96,6 +96,8 @@ struct AccessLogSessionInfo {
   std::optional<uint64_t> sessionId;
   // The 16 hex digit ID that a server session sends in SESSION_UID. Linkable across systems.
   std::string sessionUid;
+  // OS thread ID of the thread that set up the session, its IO thread.
+  std::optional<uint64_t> tid;
   AccessLogOpenedBy openedBy{AccessLogOpenedBy::Peer};
   std::string service;
   std::string peer;

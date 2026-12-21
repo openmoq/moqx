@@ -1,0 +1,1 @@
+- The new access log variable [`tid`](/docs/config.md#data-and-transport-variables) prints the OS thread ID of the IO thread that runs the session, to match sessions with per-thread CPU use. Built-in templates leave it out, and `otlp` sinks send it by default.
