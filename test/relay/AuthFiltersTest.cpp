@@ -664,6 +664,9 @@ class Signal {
 public:
   void set() const { promise_->set_value(); }
   bool waited() const { return future_.wait_for(kRevalWait) == std::future_status::ready; }
+  bool isSet() const {
+    return future_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  }
 
 private:
   std::shared_ptr<std::promise<void>> promise_{std::make_shared<std::promise<void>>()};
@@ -1633,5 +1636,6 @@ TEST_F(AuthFiltersTest, RepeatedPublishNamespaceTokenEndsTheFirstsSubscribes) {
   // The relay cancels the first, and the session drops its handle.
   evb->runInEventBaseThreadAndWait([&] { firstPublished = decltype(firstPublished)(); });
 
+  EXPECT_FALSE(ended.isSet());
   EXPECT_TRUE(ended.waited());
 }

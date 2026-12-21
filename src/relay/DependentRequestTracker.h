@@ -109,6 +109,7 @@ private:
   // Unsubscribes, then sends PUBLISH_DONE the other way.
   static void endChildBothWays(ChildRequest& child);
   static void pruneFinishedChildren(ParentRequest& parent);
+  static void addChild(ParentRequest& parent, std::shared_ptr<ChildRequest> child);
 
   // Looks up each prefix of ns, longest first.
   ParentRequest*

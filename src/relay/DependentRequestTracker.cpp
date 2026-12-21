@@ -152,6 +152,13 @@ void DependentRequestTracker::pruneFinishedChildren(ParentRequest& parent) {
   parent.pruneAt_ = std::max(kMinPrune, 2 * parent.children_.size());
 }
 
+void DependentRequestTracker::addChild(ParentRequest& parent, std::shared_ptr<ChildRequest> child) {
+  parent.children_.push_back(std::move(child));
+  if (parent.children_.size() >= parent.pruneAt_) {
+    pruneFinishedChildren(parent);
+  }
+}
+
 DependentRequestTracker::ParentRequest* DependentRequestTracker::findCoveringParent(
     ChildRequest::Type type,
     const TrackNamespace& ns
@@ -176,10 +183,7 @@ DependentRequestTracker::admitChild(ChildRequest::Type type, const FullTrackName
     return nullptr;
   }
   auto child = std::make_shared<ChildRequest>(type, ftn);
-  parent->children_.push_back(child);
-  if (parent->children_.size() >= parent->pruneAt_) {
-    pruneFinishedChildren(*parent);
-  }
+  addChild(*parent, child);
   return child;
 }
 
@@ -193,7 +197,7 @@ DependentRequestTracker::releaseParent(ParentRequest& parent) {
       continue;
     }
     if (auto* other = findCoveringParent(child->type_, child->ftn_.trackNamespace)) {
-      other->children_.push_back(std::move(child));
+      addChild(*other, std::move(child));
     } else {
       uncovered.push_back(std::move(child));
     }
