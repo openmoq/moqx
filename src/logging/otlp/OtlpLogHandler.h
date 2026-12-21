@@ -66,19 +66,6 @@ void setOtlpLogResource(OtlpLogResource resource);
 // Flushes the otlp handlers that the factory made, then stops their sending.
 void shutdownOtlpLogHandlers();
 
-// Marks the thread as doing export work while it lives. An OtlpLogWriter drops the messages
-// that such a thread logs, so a failing export cannot feed itself.
-class OtlpExportThreadScope {
-public:
-  OtlpExportThreadScope();
-  ~OtlpExportThreadScope();
-  OtlpExportThreadScope(const OtlpExportThreadScope&) = delete;
-  OtlpExportThreadScope& operator=(const OtlpExportThreadScope&) = delete;
-
-private:
-  bool previous_;
-};
-
 struct OtlpLogWriterOptions {
   // Messages per POST. A drop report is one more record on top.
   size_t batchRecords{512};

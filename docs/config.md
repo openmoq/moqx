@@ -994,6 +994,7 @@ services:
 | `sinks[].otlp.fields` | `[string]` | most variables | The variables to send as attributes. By default, every variable that applies to the record's class, except three kinds. `path_raw` is left out because its query can include a token, and `session_uid` because it links the session across systems (see [Session ID](#session-id)). `time`, `msec`, `event`, `schema`, `relay_id`, `boot_id`, `host` and `moqx_version` are left out because the record and resource fields under [OTLP sinks](#otlp-sinks) hold their values. |
 | `sinks[].otlp.headers` | `{string: string}` | none | HTTP headers sent with every POST, such as `authorization` for a hosted collector. A name is an HTTP token, and a value must not contain CR, LF or other control bytes. The relay sets `Content-Type`, `Content-Length`, `Host`, `Connection` and `Transfer-Encoding` itself, and refuses the connection headers that HTTP/2 does not send, such as `Keep-Alive` and `Upgrade`. [`GET /config`](#admin-server) shows the names with the values replaced by `<redacted>`, and the relay never logs the values. |
 | `sinks[].otlp.ca_cert` | `string` | system trust store | A PEM file of CA certificates, as for [`upstreams[].tls.ca_cert`](#upstreams). The collector's certificate is checked against these instead of the system trust store. Requires an `https://` endpoint, and the file must load when the config is loaded. |
+| `sinks[].otlp.client_cert`, `sinks[].otlp.client_key` | `string` | none | PEM files with the certificate chain and its unencrypted private key that the relay presents when the collector asks for a client certificate. Set both. They require an `https://` endpoint, and must load and match when the config is loaded. [`GET /config`](#admin-server) shows the two paths. |
 | `sinks[].batch.records`, `sinks[].batch.flush_ms` | `uint32` | `256`, `1000` | A sink writes when it has this many records, or when its oldest record has waited this long. |
 | `sinks[].format.{session,request,periodic,admin}` | `string` | built in | Template for each record class. Variables are `$name` or `${name}`. Every template must include `$event`, and all of a sink's templates must be identical up to and including `$event`, so `$event` is in the same column on every line. Variables that apply to only some classes must come after it. |
 | `sinks[].format.event.<EVENT>` | `string` | — | Template for one event, replacing its class template. |
@@ -1049,12 +1050,23 @@ An `https://` endpoint's certificate must be valid for the host or IP address in
 chain to the system trust store, or to `ca_cert` when it is set. Every POST carries the
 `headers`.
 
+`client_cert` and `client_key` need no reload or restart when they are renewed: the first POST
+after either file changes opens a new connection with the new pair. If the new pair does not
+load or match, the relay logs a warning and keeps the previous one.
+
 Each POST carries at most `batch.records` records. A `429`, `502`, `503` or `504` response,
 a timeout or a connection error retries the batch, after a `Retry-After` delay in seconds
 when the collector sends one. Any other error response drops the batch. When a connection
 to the collector fails to open, the next POST looks up the collector's name again. Records
 that a `partialSuccess` response rejects count as dropped. Dropped records show up in the next
 `LOG_DROPPED` record and in `moqx_access_log_dropped_total`.
+
+When every POST has failed for 60 seconds, for whatever reason, the relay's
+[text log](logging.md) gets a `WARN` message with the endpoint and the last error, repeated at
+most once a minute, and an `INFO` message when a POST succeeds again. These messages are not
+sent to `otlp` log handlers. With TLS 1.3, a collector that refuses the client certificate, or
+needs one that is not set, can show up as a socket that closed: the relay's side of the
+handshake has finished by the time the collector refuses it.
 
 #### Request links
 

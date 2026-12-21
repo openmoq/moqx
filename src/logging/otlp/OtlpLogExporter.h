@@ -7,18 +7,22 @@
 #pragma once
 
 #include <chrono>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include <folly/Expected.h>
+#include <folly/Unit.h>
 #include <folly/coro/Task.h>
 #include <folly/ssl/OpenSSLPtrTypes.h>
 #include <proxygen/lib/utils/URL.h>
 
 #include "admin/JsonWriter.h"
+#include "config/CaCertFile.h"
 #include "logging/otlp/OtlpHeaders.h"
 
 namespace proxygen::coro {
@@ -38,6 +42,29 @@ struct OtlpExporterOptions {
   OtlpHeaders headers;
   // A PEM CA bundle that replaces the system trust store for an https endpoint.
   std::string caCert;
+  // PEM files with the client certificate chain and private key for an https endpoint that asks
+  // for one. Set both or neither.
+  std::string clientCert;
+  std::string clientKey;
+  // How long exports fail before the exporter logs a warning.
+  std::chrono::milliseconds warnAfter{60000};
+};
+
+// Marks the thread as doing export work while it lives. An OtlpLogWriter drops the messages
+// that such a thread logs, so a failing export cannot feed itself.
+class OtlpExportThreadScope {
+public:
+  OtlpExportThreadScope();
+  ~OtlpExportThreadScope();
+  OtlpExportThreadScope(const OtlpExportThreadScope&) = delete;
+  OtlpExportThreadScope& operator=(const OtlpExportThreadScope&) = delete;
+
+  // Marks the calling thread until it exits.
+  static void markThread();
+  static bool active();
+
+private:
+  bool previous_;
 };
 
 // The resource and scope of every record that one exporter sends.
@@ -70,10 +97,10 @@ struct OtlpExportResult {
 
 // Sends batches of OTLP/HTTP JSON log records to one collector. Each POST carries one batch,
 // with the envelope's resource and scope. Not thread-safe: one EventBase thread makes every
-// call after make().
+// call after make(). Exports that keep failing are logged, but not to an otlp log handler.
 class OtlpLogExporter {
 public:
-  // Fails on an invalid endpoint, or a CA bundle that does not load.
+  // Fails on an invalid endpoint, or a CA bundle or client certificate that does not load.
   static folly::Expected<std::unique_ptr<OtlpLogExporter>, std::string>
   make(OtlpExporterOptions options);
   ~OtlpLogExporter();
@@ -101,21 +128,39 @@ public:
 private:
   struct Response;
 
+  // The modification times of a client certificate file and its key file.
+  using FileTimes = std::pair<std::filesystem::file_time_type, std::filesystem::file_time_type>;
+  FileTimes clientCertFileTimes() const;
+
   OtlpLogExporter(
       OtlpExporterOptions options,
       proxygen::URL url,
       std::vector<folly::ssl::X509UniquePtr> caCerts
   );
   folly::coro::Task<OtlpExportResult> sendBody(std::string body, size_t count);
+  folly::Expected<folly::Unit, std::string> loadClientCert();
+  // Loads the client certificate again when its files changed, and closes the connection so that
+  // the next one uses it. A pair that does not load leaves the current one in use.
+  void refreshClientCert();
   folly::coro::Task<void> makePool();
   static proxygen::coro::HTTPSourceReader makeReader(Response& response);
   folly::coro::Task<Response> post(std::string body);
+  void exportFailed(std::string_view error);
+  void exportSucceeded();
 
   proxygen::URL url_;
-  std::chrono::milliseconds timeout_;
-  OtlpHeaders headers_;
+  // The endpoint for log messages: a query can hold a token.
+  std::string urlWithoutQuery_;
+  OtlpExporterOptions options_;
   // Parsed once, and added to the trust store of each TLS context. Empty for the system store.
   std::vector<folly::ssl::X509UniquePtr> caCerts_;
+  // Empty without a client certificate.
+  config::CertKeyPair clientCert_;
+  // Of the files that clientCert_ came from.
+  FileTimes clientCertTimes_;
+  // The first failure since the last export that worked.
+  std::optional<std::chrono::steady_clock::time_point> failingSince_;
+  std::optional<std::chrono::steady_clock::time_point> warnedAt_;
   // The request body up to the log records array, and after it.
   std::string bodyPrefix_;
   std::string bodySuffix_;

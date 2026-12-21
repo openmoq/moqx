@@ -3542,6 +3542,7 @@ TEST(ResolveConfig, AccessLogRejectsABadOtlpSink) {
 }
 
 const std::string kTestCaFile = std::string(FABRIC_TEST_DATA_DIR) + "/cert.pem";
+const std::string kTestKeyFile = std::string(FABRIC_TEST_DATA_DIR) + "/key.pem";
 
 TEST(ResolveConfig, AccessLogResolvesOtlpHeadersAndCaFile) {
   auto sink = makeOtlpSink("https://collector:4318/v1/logs");
@@ -3595,6 +3596,46 @@ TEST(ResolveConfig, AccessLogRejectsABadOtlpCaFile) {
   result = resolveConfig(withAccessSinks({std::move(garbage)}));
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("holds no PEM certificate"));
+}
+
+TEST(ResolveConfig, AccessLogResolvesAnOtlpClientCertificate) {
+  auto sink = makeOtlpSink("https://collector:4318/v1/logs");
+  sink.otlp.value()->client_cert = kTestCaFile;
+  sink.otlp.value()->client_key = kTestKeyFile;
+  auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& output =
+      std::get<AccessLogOtlpOutput>(result.value().config.logging->access->sinks[0].output);
+  EXPECT_EQ(output.clientCertFile, kTestCaFile);
+  EXPECT_EQ(output.clientKeyFile, kTestKeyFile);
+}
+
+TEST(ResolveConfig, AccessLogRejectsABadOtlpClientCertificate) {
+  auto error = [](std::optional<std::string> cert,
+                  std::optional<std::string> key,
+                  std::string endpoint = "https://collector:4318/v1/logs") {
+    auto sink = makeOtlpSink(std::move(endpoint));
+    sink.otlp.value()->client_cert = std::move(cert);
+    sink.otlp.value()->client_key = std::move(key);
+    auto result = resolveConfig(withAccessSinks({std::move(sink)}));
+    return result.hasError() ? result.error() : "";
+  };
+  const auto data = std::string(FABRIC_TEST_DATA_DIR);
+  EXPECT_THAT(error(kTestCaFile, std::nullopt), HasSubstr("must be set together"));
+  EXPECT_THAT(error(std::nullopt, kTestKeyFile), HasSubstr("must be set together"));
+  EXPECT_THAT(
+      error(kTestCaFile, kTestKeyFile, "http://collector:4318/v1/logs"),
+      HasSubstr("otlp.client_cert needs an https:// endpoint")
+  );
+  EXPECT_THAT(
+      error(kTestCaFile, "/nonexistent/key.pem"),
+      HasSubstr("otlp.client_cert: failed to read '/nonexistent/key.pem'")
+  );
+  EXPECT_THAT(error(kTestCaFile, data + "/other-key.pem"), HasSubstr("does not match"));
+  EXPECT_THAT(
+      error(kTestCaFile, data + "/key-encrypted.pem"),
+      HasSubstr("holds no unencrypted PEM private key")
+  );
 }
 
 TEST(ResolveConfig, AccessLogRejectsANanSampleRate) {

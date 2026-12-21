@@ -18,4 +18,15 @@ namespace openmoq::moqx::config {
 folly::Expected<std::vector<folly::ssl::X509UniquePtr>, std::string>
 loadCaCertFile(const std::string& path);
 
+struct CertKeyPair {
+  // The certificate, then any intermediates.
+  std::vector<folly::ssl::X509UniquePtr> certs;
+  folly::ssl::EvpPkeyUniquePtr key;
+};
+
+// A PEM certificate chain and its unencrypted private key, or why the files cannot be used. An
+// error never quotes the key.
+folly::Expected<CertKeyPair, std::string>
+loadCertKeyFiles(const std::string& certPath, const std::string& keyPath);
+
 } // namespace openmoq::moqx::config

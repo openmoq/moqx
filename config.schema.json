@@ -196,6 +196,28 @@
                             "type": "null"
                         }
                     ]
+                },
+                "client_cert": {
+                    "description": "PEM client certificate chain for an https:// endpoint that asks for one; needs client_key",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "client_key": {
+                    "description": "PEM private key of client_cert, not encrypted",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
                 }
             },
             "required": [

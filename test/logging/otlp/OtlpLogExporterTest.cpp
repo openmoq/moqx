@@ -10,6 +10,12 @@
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/logging/LogCategory.h>
+#include <folly/logging/LogHandler.h>
+#include <folly/logging/LogHandlerConfig.h>
+#include <folly/logging/LogMessage.h>
+#include <folly/logging/LoggerDB.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "logging/otlp/FakeOtlpCollector.h"
@@ -22,6 +28,9 @@ using namespace std::chrono_literals;
 using test::FakeOtlpCollector;
 using test::Reply;
 using test::TestPki;
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::Not;
 
 OtlpEnvelope testEnvelope() {
   return OtlpEnvelope{
@@ -33,6 +42,43 @@ OtlpEnvelope testEnvelope() {
       .scope = "moqx.test",
   };
 }
+
+// Captures the exporter's messages at INFO and above while it lives.
+class ExportLog {
+public:
+  ExportLog() : root_(folly::LoggerDB::get().getCategory("")), saved_(root_->getHandlers()) {
+    root_->replaceHandlers({handler_});
+  }
+  ~ExportLog() { root_->replaceHandlers(saved_); }
+
+  // Each message as "LEVEL text".
+  std::vector<std::string> messages() const { return handler_->messages.copy(); }
+
+private:
+  struct Handler : folly::LogHandler {
+    void handleMessage(const folly::LogMessage& message, const folly::LogCategory*) override {
+      if (message.getLevel() < folly::LogLevel::INFO ||
+          message.getMessage().find("OTLP exports to ") == std::string::npos) {
+        return;
+      }
+      // An otlp log handler drops the messages of a marked thread.
+      EXPECT_TRUE(OtlpExportThreadScope::active());
+      messages.wlock()->push_back(
+          (message.getLevel() == folly::LogLevel::WARN ? "WARN " : "INFO ") + message.getMessage()
+      );
+    }
+    void flush() override {}
+    folly::LogHandlerConfig getConfig() const override {
+      return folly::LogHandlerConfig{"capture"};
+    }
+
+    folly::Synchronized<std::vector<std::string>> messages;
+  };
+
+  folly::LogCategory* root_;
+  std::vector<std::shared_ptr<folly::LogHandler>> saved_;
+  std::shared_ptr<Handler> handler_{std::make_shared<Handler>()};
+};
 
 // Sends on an EventBase thread, as the exporter's users do.
 class OtlpLogExporterTest : public ::testing::Test {
@@ -143,6 +189,131 @@ TEST_F(OtlpLogExporterTest, AnHttpsCollectorIsVerifiedAgainstTheCaFile) {
   close(*untrusted);
   EXPECT_EQ(https.requests().size(), 1u);
   EXPECT_TRUE(https.waitForHandshakeFailure(5s));
+}
+
+TEST_F(OtlpLogExporterTest, ACollectorThatAsksForAClientCertificateGetsIt) {
+  TestPki pki;
+  FakeOtlpCollector https(pki.serverContext(/*requireClientCert=*/true));
+  auto exporter = makeExporter(OtlpExporterOptions{
+      .endpoint = https.endpoint(),
+      .caCert = pki.caFile(),
+      .clientCert = pki.clientCertFile(),
+      .clientKey = pki.clientKeyFile(),
+  });
+  std::deque<std::string> records{"{}"};
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  EXPECT_EQ(https.requests().size(), 1u);
+  EXPECT_THAT(https.clientNames(), ElementsAre("client-1"));
+  close(*exporter);
+}
+
+TEST_F(OtlpLogExporterTest, WithoutAClientCertificateTheRefusalIsLoggedOnce) {
+  TestPki pki;
+  FakeOtlpCollector https(pki.serverContext(/*requireClientCert=*/true));
+  ExportLog log;
+  auto exporter = makeExporter(OtlpExporterOptions{
+      .endpoint = https.endpoint() + "?key=secret",
+      .timeout = 1s,
+      .caCert = pki.caFile(),
+      .warnAfter = 0ms,
+  });
+  std::deque<std::string> records{"{}"};
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Retry);
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Retry);
+  close(*exporter);
+  EXPECT_TRUE(https.requests().empty());
+  EXPECT_TRUE(https.waitForHandshakeFailure(5s));
+  auto messages = log.messages();
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_THAT(messages[0], HasSubstr("WARN OTLP exports to " + https.endpoint() + " have failed"));
+  EXPECT_THAT(messages[0], Not(HasSubstr("secret")));
+}
+
+TEST_F(OtlpLogExporterTest, ARenewedClientCertificateIsUsedOnANewConnection) {
+  TestPki pki;
+  FakeOtlpCollector https(pki.serverContext(/*requireClientCert=*/true));
+  auto exporter = makeExporter(OtlpExporterOptions{
+      .endpoint = https.endpoint(),
+      .caCert = pki.caFile(),
+      .clientCert = pki.clientCertFile(),
+      .clientKey = pki.clientKeyFile(),
+  });
+  std::deque<std::string> records{"{}"};
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  EXPECT_THAT(https.clientNames(), ElementsAre("client-1"));
+
+  pki.issueClientCert("client-2");
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  EXPECT_THAT(https.clientNames(), ElementsAre("client-1", "client-2"));
+
+  // A pair that does not load leaves the connection and its certificate in use.
+  pki.writeClientFile(pki.clientKeyFile(), "not a key");
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  EXPECT_THAT(https.clientNames(), ElementsAre("client-1", "client-2"));
+
+  pki.issueClientCert("client-3");
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  EXPECT_THAT(https.clientNames(), ElementsAre("client-1", "client-2", "client-3"));
+  EXPECT_EQ(https.requests().size(), 5u);
+  close(*exporter);
+}
+
+TEST_F(OtlpLogExporterTest, FailuresAndTheRecoveryAreLoggedOnce) {
+  collector_.script(Reply{.status = 503});
+  collector_.script(Reply{.status = 400});
+  ExportLog log;
+  auto exporter = makeExporter(OtlpExporterOptions{.warnAfter = 0ms});
+  std::deque<std::string> records{"{}"};
+  for (int i = 0; i < 4; ++i) {
+    send(*exporter, records, 1);
+  }
+  close(*exporter);
+  EXPECT_THAT(
+      log.messages(),
+      ElementsAre(
+          HasSubstr(
+              "WARN OTLP exports to " + collector_.endpoint() +
+              " have failed for 0 s: "
+              "HTTP status 503"
+          ),
+          HasSubstr("INFO OTLP exports to " + collector_.endpoint() + " work again")
+      )
+  );
+}
+
+TEST_F(OtlpLogExporterTest, AShortFailureIsNotLogged) {
+  collector_.script(Reply{.status = 503});
+  ExportLog log;
+  auto exporter = makeExporter();
+  std::deque<std::string> records{"{}"};
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Retry);
+  EXPECT_EQ(send(*exporter, records, 1).status, OtlpExportStatus::Ok);
+  close(*exporter);
+  EXPECT_THAT(log.messages(), ElementsAre());
+}
+
+TEST(OtlpLogExporterMakeTest, ABadClientCertificateFails) {
+  TestPki pki;
+  TestPki other;
+  auto error = [](std::string cert, std::string key, std::string endpoint = "https://c:4318/") {
+    auto exporter = OtlpLogExporter::make({
+        .endpoint = std::move(endpoint),
+        .clientCert = std::move(cert),
+        .clientKey = std::move(key),
+    });
+    return exporter.hasError() ? exporter.error() : "";
+  };
+  EXPECT_EQ(error(pki.clientCertFile(), pki.clientKeyFile()), "");
+  EXPECT_THAT(error(pki.clientCertFile(), ""), HasSubstr("must be set together"));
+  EXPECT_THAT(error("", pki.clientKeyFile()), HasSubstr("must be set together"));
+  EXPECT_THAT(
+      error(pki.clientCertFile(), pki.clientKeyFile(), "http://c:4318/"),
+      HasSubstr("client_cert needs an https:// endpoint")
+  );
+  EXPECT_THAT(error("/nonexistent.pem", pki.clientKeyFile()), HasSubstr("/nonexistent.pem"));
+  EXPECT_THAT(error(pki.clientCertFile(), "/nonexistent.pem"), HasSubstr("/nonexistent.pem"));
+  EXPECT_THAT(error(pki.clientCertFile(), other.clientKeyFile()), HasSubstr("does not match"));
 }
 
 TEST(OtlpLogExporterMakeTest, BadOptionsFail) {

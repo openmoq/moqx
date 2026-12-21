@@ -35,8 +35,6 @@ namespace {
 constexpr std::string_view kScope = "moqx.log";
 constexpr std::string_view kCategory = "moqx.logging.otlp";
 
-thread_local bool tExportThread = false;
-
 // The writers that the factory made, and the envelope once the config is loaded.
 struct Registry {
   std::optional<OtlpEnvelope> envelope;
@@ -114,6 +112,10 @@ public:
       exporter_.headers = std::move(*headers);
     } else if (name == "ca_cert") {
       exporter_.caCert = value.str();
+    } else if (name == "client_cert") {
+      exporter_.clientCert = value.str();
+    } else if (name == "client_key") {
+      exporter_.clientKey = value.str();
     } else if (name == "timeout_ms") {
       exporter_.timeout = std::chrono::milliseconds(positive<uint32_t>(name, value));
     } else if (name == "batch_records") {
@@ -278,14 +280,6 @@ void shutdownOtlpLogHandlers() {
   locked->writers.clear();
 }
 
-OtlpExportThreadScope::OtlpExportThreadScope() : previous_(tExportThread) {
-  tExportThread = true;
-}
-
-OtlpExportThreadScope::~OtlpExportThreadScope() {
-  tExportThread = previous_;
-}
-
 OtlpSender::OtlpSender(
     folly::EventBase& evb,
     std::unique_ptr<OtlpLogExporter> exporter,
@@ -407,7 +401,7 @@ OtlpLogWriter::OtlpLogWriter(
     : thread_("moqx-otlp-log") {
   setMaxBufferSize(options.maxBufferSize);
   evb()->runInEventBaseThreadAndWait([&] {
-    tExportThread = true;
+    OtlpExportThreadScope::markThread();
     sender_ = std::make_unique<OtlpSender>(*evb(), std::move(exporter), options);
   });
 }
@@ -418,14 +412,14 @@ OtlpLogWriter::~OtlpLogWriter() {
 }
 
 void OtlpLogWriter::writeMessage(std::string&& buffer, uint32_t flags) {
-  if (!tExportThread) {
+  if (!OtlpExportThreadScope::active()) {
     folly::AsyncLogWriter::writeMessage(std::move(buffer), flags);
   }
 }
 
 void OtlpLogWriter::flush() {
   // Covers the export EventBase and folly's writer thread, which flush() would wait for.
-  if (tExportThread) {
+  if (OtlpExportThreadScope::active()) {
     return;
   }
   bool shutDown = false;
