@@ -10,6 +10,8 @@
 #include <vector>
 
 #include <folly/Expected.h>
+#include <folly/Unit.h>
+#include <folly/portability/OpenSSL.h>
 #include <folly/ssl/OpenSSLPtrTypes.h>
 
 namespace openmoq::moqx::config {
@@ -24,8 +26,12 @@ struct CertKeyPair {
   folly::ssl::EvpPkeyUniquePtr key;
 };
 
-// A PEM certificate chain and its unencrypted private key, or why the files cannot be used. An
-// error never quotes the key.
+// Makes the TLS context present the pair, or returns why OpenSSL refuses it, such as a key that is
+// too short. The context keeps its own references.
+folly::Expected<folly::Unit, std::string> useCertKeyPair(SSL_CTX* ctx, const CertKeyPair& pair);
+
+// A PEM certificate chain and its unencrypted private key that OpenSSL accepts for TLS, or why the
+// files cannot be used. An error never quotes the key.
 folly::Expected<CertKeyPair, std::string>
 loadCertKeyFiles(const std::string& certPath, const std::string& keyPath);
 

@@ -67,27 +67,6 @@ bool retryable(uint16_t status) {
   return status == 429 || status == 502 || status == 503 || status == 504;
 }
 
-folly::SSLContextPtr makeSSLContext() {
-  return proxygen::coro::HTTPCoroConnector::makeSSLContext(
-      proxygen::coro::HTTPCoroConnector::defaultTLSParams()
-  );
-}
-
-// The context keeps its own references to the certificates and key.
-void setClientCert(SSL_CTX* ctx, const config::CertKeyPair& pair) {
-  bool ok = SSL_CTX_use_certificate(ctx, pair.certs.front().get()) == 1 &&
-            SSL_CTX_use_PrivateKey(ctx, pair.key.get()) == 1;
-  for (size_t i = 1; ok && i < pair.certs.size(); ++i) {
-    ok = SSL_CTX_add1_chain_cert(ctx, pair.certs[i].get()) == 1;
-  }
-  if (!ok) {
-    const auto* reason = ERR_reason_error_string(ERR_peek_last_error());
-    auto error = fmt::format("OpenSSL refused the certificate: {}", reason ? reason : "unknown");
-    ERR_clear_error();
-    throw std::runtime_error(error);
-  }
-}
-
 int64_t wholeSeconds(std::chrono::steady_clock::duration time) {
   return std::chrono::duration_cast<std::chrono::seconds>(time).count();
 }
@@ -329,11 +308,15 @@ OtlpLogExporter::FileVersion OtlpLogExporter::fileVersion(const std::string& pat
   if (::stat(path.c_str(), &st) != 0) {
     return {};
   }
-  std::error_code ec;
+#ifdef __APPLE__
+  const auto& changed = st.st_ctimespec;
+#else
+  const auto& changed = st.st_ctim;
+#endif
   return {
       .inode = uint64_t(st.st_ino),
-      .changed = int64_t(st.st_ctime),
-      .modified = std::filesystem::last_write_time(path, ec),
+      .changedSec = int64_t(changed.tv_sec),
+      .changedNsec = int64_t(changed.tv_nsec),
   };
 }
 
@@ -351,12 +334,6 @@ folly::Expected<folly::Unit, std::string> OtlpLogExporter::loadClientCert() {
   auto loaded = config::loadCertKeyFiles(options_.clientCert, options_.clientKey);
   if (loaded.hasError()) {
     return folly::makeUnexpected(std::move(loaded.error()));
-  }
-  // OpenSSL can refuse a pair that parses, such as one with a short key.
-  try {
-    setClientCert(makeSSLContext()->getSSLCtx(), *loaded);
-  } catch (const std::exception& e) {
-    return folly::makeUnexpected(fmt::format("'{}': {}", options_.clientCert, e.what()));
   }
   clientCert_ = std::move(*loaded);
   clientCertVersions_ = versions;
@@ -401,7 +378,9 @@ folly::coro::Task<void> OtlpLogExporter::makePool() {
     // lack. SNI must be a host name, not an IP address.
     connParams.serverName = ip ? std::string() : url_.getHost();
     // Check the collector's certificate against the trust store and its name or IP.
-    auto sslContext = makeSSLContext();
+    auto sslContext = proxygen::coro::HTTPCoroConnector::makeSSLContext(
+        proxygen::coro::HTTPCoroConnector::defaultTLSParams()
+    );
     // Each connection takes the context's verify mode and its expected name or IP.
     if (caCerts_.empty()) {
       SSL_CTX_set_default_verify_paths(sslContext->getSSLCtx());
@@ -412,7 +391,10 @@ folly::coro::Task<void> OtlpLogExporter::makePool() {
       }
     }
     if (clientCert_.key) {
-      setClientCert(sslContext->getSSLCtx(), clientCert_);
+      auto used = config::useCertKeyPair(sslContext->getSSLCtx(), clientCert_);
+      if (used.hasError()) {
+        throw std::runtime_error("OpenSSL refused the client certificate: " + used.error());
+      }
     }
     auto* param = SSL_CTX_get0_param(sslContext->getSSLCtx());
     auto host = hostName(url_);

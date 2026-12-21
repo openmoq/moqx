@@ -7,7 +7,6 @@
 #pragma once
 
 #include <chrono>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -131,9 +130,9 @@ private:
   // Changes when a file is rewritten or replaced. Zero for a missing file.
   struct FileVersion {
     uint64_t inode{0};
-    // The inode change time in seconds. Unlike the modification time, tools cannot set it.
-    int64_t changed{0};
-    std::filesystem::file_time_type modified{};
+    // The inode change time. Unlike the modification time, tools cannot set it.
+    int64_t changedSec{0};
+    int64_t changedNsec{0};
     bool operator==(const FileVersion&) const = default;
   };
   static FileVersion fileVersion(const std::string& path);

@@ -320,7 +320,7 @@ TEST(OtlpLogExporterMakeTest, ABadClientCertificateFails) {
   other.issueClientCert("short-key", test::makeShortKey());
   EXPECT_THAT(
       error(other.clientCertFile(), other.clientKeyFile()),
-      HasSubstr("OpenSSL refused the certificate")
+      HasSubstr("OpenSSL refused the certificate in")
   );
 }
 
