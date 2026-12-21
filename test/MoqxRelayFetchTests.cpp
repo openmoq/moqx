@@ -389,6 +389,58 @@ TEST_P(MoQRelayTest, FetchAtLargestIsServed) {
   driveIfMultiThread();
 }
 
+// A FETCH that reaches an object still arriving from the publisher is served from
+// the cache when the object completes.
+TEST_P(MoQRelayTest, FetchWaitsForArrivingObject) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10});
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+  auto publisher = createMockSession();
+  auto fetchSession = createMockSession();
+
+  auto consumer = doPublish(publisher, kTestTrackName, /*addToState=*/false);
+  auto sg = consumer->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(sg.hasValue()) << sg.error().describe();
+  EXPECT_TRUE(sg.value()->object(0, folly::IOBuf::copyBuffer("abc")).hasValue());
+  EXPECT_TRUE(sg.value()->beginObject(1, 6, folly::IOBuf::copyBuffer("def")).hasValue());
+  driveIfMultiThread();
+
+  EXPECT_CALL(*publisher, fetch(_, _)).Times(0);
+  std::atomic<bool> servedArriving{false};
+  Fetch fetch(RequestID(0), kTestTrackName, AbsoluteLocation{0, 0}, AbsoluteLocation{0, 2});
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  EXPECT_CALL(*fetchConsumer, object(0, _, 0, _, _, _, _))
+      .WillOnce(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  EXPECT_CALL(*fetchConsumer, object(0, _, 1, _, _, _, _))
+      .WillOnce([&servedArriving](auto, auto, auto, const auto& payload, const auto&, auto, auto) {
+        EXPECT_EQ(payload->computeChainDataLength(), 6);
+        servedArriving.store(true);
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      });
+  ON_CALL(*fetchConsumer, endOfFetch())
+      .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  withSessionContext(fetchSession, [&]() {
+    auto task = publisherInterface()->fetch(std::move(fetch), fetchConsumer);
+    auto res = folly::coro::blockingWait(std::move(task), exec_.get());
+    ASSERT_TRUE(res.hasValue());
+  });
+  driveIfMultiThread();
+  EXPECT_FALSE(servedArriving.load());
+
+  EXPECT_TRUE(sg.value()->objectPayload(folly::IOBuf::copyBuffer("ghi"), false).hasValue());
+  ASSERT_TRUE(driveUntil([&] { return servedArriving.load(); }))
+      << "fetch did not get the object once it completed";
+
+  EXPECT_TRUE(sg.value()->endOfSubgroup().hasValue());
+  consumer->publishDone(
+      {RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "publisher ended"}
+  );
+  driveIfMultiThread();
+
+  removeSession(publisher);
+  removeSession(fetchSession);
+  driveIfMultiThread();
+}
+
 // A subscriber resumes the paused PUBLISH, first with SUBSCRIBE and then with
 // REQUEST_UPDATE after a pause. Each OK reports the Largest from the publisher's
 // REQUEST_UPDATE_OK, and a FETCH for the gap goes upstream.
