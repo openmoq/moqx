@@ -51,7 +51,7 @@ def run(h):
             track="date",
             timeout=TIMEOUT,
         )
-        sub.run()
+        sub.run(until_received=True)
         h.expect_received(sub)
         h.expect_no_errors(sub)
 
@@ -91,7 +91,7 @@ def run(h):
         track="date",
         timeout=TIMEOUT,
     )
-    sub_after.run()
+    sub_after.run(until_received=True)
     h.expect_received(sub_after)
     h.expect_no_errors(sub_after)
 

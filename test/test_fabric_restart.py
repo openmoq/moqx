@@ -32,7 +32,7 @@ def run(h):
     sub = h.actor(
         "sub", "subscriber", relay="C", ns=NAMESPACE, track=TRACK, timeout=TIMEOUT
     )
-    sub.run()
+    sub.run(until_received=True)
     h.expect_received(sub)
     h.expect_no_errors(sub)
 
@@ -45,7 +45,7 @@ def run(h):
     sub2 = h.actor(
         "sub2", "subscriber", relay="C", ns=NAMESPACE, track=TRACK, timeout=TIMEOUT
     )
-    sub2.run()
+    sub2.run(until_received=True)
     h.expect_received(sub2)
     h.expect_no_errors(sub2)
 

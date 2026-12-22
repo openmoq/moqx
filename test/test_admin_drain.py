@@ -106,7 +106,7 @@ def run(h):
     other_pub.start()
     h.wait_namespace("A", OTHER_NAMESPACE, service="other")
     other_sub = client("other-sub", "subscriber", "other", OTHER_NAMESPACE, timeout=2)
-    other_sub.run()
+    other_sub.run(until_received=True)
     h.expect_received(other_sub)
     h.expect_no_errors(other_sub)
     h.expect_no_actor_output(other_pub, "goaway")

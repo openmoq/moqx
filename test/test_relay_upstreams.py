@@ -36,7 +36,7 @@ def run(h):
         sub = h.actor(
             f"sub-{ns}", "subscriber", relay="A", ns=ns, track="date", timeout=TIMEOUT
         )
-        sub.run()
+        sub.run(until_received=True)
         h.expect_received(sub)
         h.expect_no_errors(sub)
 

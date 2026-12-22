@@ -19,7 +19,7 @@ def subscribe(h, name):
     sub = h.actor(
         name, "subscriber", relay="A", ns=NAMESPACE, track="date", timeout=TIMEOUT
     )
-    sub.run()
+    sub.run(until_received=True)
     h.expect_received(sub)
     h.expect_no_errors(sub)
 

@@ -43,7 +43,7 @@ def run(h):
 
     pub.start()
     h.wait_sessions_atleast("A", "+1")
-    sub.run()
+    sub.run(until_received=True)
 
     h.expect_received(sub)
     h.expect_no_errors(sub)
@@ -231,7 +231,8 @@ actor connects to, `https://<host>:<port><path>`.
 |---|---|
 | `actor.start()` | Spawn it and stamp its deadline |
 | `actor.wait()` | Block until it exits or hits its deadline, then `SIGTERM` |
-| `actor.run()` | `start()` then `wait()` — the usual call for a subscriber |
+| `actor.run()` | `start()` then `wait()` |
+| `actor.run(until_received=True)` | The same, but ends the actor at its first data line — the usual call for a subscriber. `wait()` takes it too |
 | `actor.stop()` | `SIGTERM` now, for a publisher you are done with |
 
 The deadline is stamped at `start()`, not at `wait()`, so an actor started
@@ -241,7 +242,9 @@ has not logged that it is running when `wait()` starts gets a new window of
 that log line, so budget a failing subscriber that much extra time. Nothing
 signals the child at the deadline itself: it lives until `wait()` runs. An
 actor with a timeout is *expected* to be killed at it, so assert on
-`expect_received`. `expect_exited` is for an actor that should end by itself,
+`expect_received`. Leave `until_received` out for a subscriber that must receive
+nothing, one that must end by itself, and a joining fetch, which fails when it is
+cut short. `expect_exited` is for an actor that should end by itself,
 such as a client the relay rejects.
 
 Output goes to `actor-<name>.out` in the scratch directory, which is what the
