@@ -39,7 +39,25 @@ reviews:
     - "!.scratch/**"
 
   pre_merge_checks:
+    # An author cannot override a failing check on their own PR.
+    override_requested_reviewers_only: true
     custom_checks:
+      - name: "PR size"
+        mode: error
+        instructions: |
+          Count the lines this PR adds under src/, against the PR's own base
+          branch. Do not count deleted lines or files outside src/, such as
+          test/, docs/, cmake/, scripts/, docker/ and changelog.d/.
+          Pass at 1000 lines or fewer.
+          Fail from 1001 to 2000 lines. Strongly suggest splitting the PR into a
+          stack with `gh stack`, and say that a human reviewer can override this
+          check.
+          Fail above 2000 lines. Say that the PR has to be split into a stack with
+          `gh stack` before it can land, and do not suggest an override.
+          In both cases give the line count and propose a split: an ordered list
+          of PRs that each build and pass tests, with the files in each.
+          An explanation in the PR does not change the result.
+
       - name: "Changelog entry"
         mode: warning
         instructions: |

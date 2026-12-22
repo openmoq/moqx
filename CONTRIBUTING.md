@@ -10,6 +10,11 @@ The following describes the general philosophy and approach for handling contrib
 
 This makes reviews more approachable and more likely to occur. Avoid bundling various unrelated changes and ad hoc changes.
 
+**Keep each PR under 1,000 added lines of source.** Only lines added under `src/` count; tests, docs, build files and scripts do not.
+
+- Over 1,000 lines, split the PR into a stack with [`gh stack`](https://github.com/github/gh-stack). A reviewer can accept a larger PR when a split does not make sense.
+- Over 2,000 lines, the PR has to be split before it can land.
+
 The following is a list of ideals for PR content — developer discretion and sound judgement is expected:
 
 - The title should clearly reflect the functional impact of the PR (in most cases this becomes the commit message on the merge commit).
