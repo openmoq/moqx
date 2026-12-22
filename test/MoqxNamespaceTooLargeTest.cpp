@@ -43,8 +43,6 @@ protected:
   }
 
   // Publish `count` distinct tracks under kNs directly via relay_->publish().
-  // In SingleThread mode (relayExec_==nullptr) this registers the track in
-  // namespaceTree_ synchronously, so no driving is needed to make it visible.
   void
   publishTracks(std::shared_ptr<MoQSession> session, int count, const std::string& prefix = "t") {
     withSessionContext(session, [&] {
@@ -55,6 +53,7 @@ protected:
         pub.groupOrder = GroupOrder::OldestFirst;
         auto result = relay_->publish(std::move(pub), makePublishHandle());
         ASSERT_TRUE(result.hasValue());
+        awaitPublishReply(std::move(result->reply));
       }
     });
   }

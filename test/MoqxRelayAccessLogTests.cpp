@@ -6,6 +6,9 @@
 
 #include "MoqxRelayTestFixture.h"
 
+#include <folly/coro/Invoke.h>
+
+#include <atomic>
 #include <mutex>
 
 #include <folly/system/ThreadId.h>
@@ -308,14 +311,24 @@ TEST_P(MoQRelayTest, AForwardedPublishNamesThePublishThatCausedIt) {
   PublishRequest pub;
   pub.fullTrackName = kTestTrackName;
   pub.requestID = RequestID(3);
+  // The publish consumer takes calls, including the cleanup's PUBLISH_DONE, only after the reply.
+  auto replied = std::make_shared<std::atomic<bool>>(false);
   withSessionContext(publisherSession, [&]() {
     auto res = rx->publish(std::move(pub), createMockSubscriptionHandle());
     ASSERT_TRUE(res.hasValue());
     getOrCreateMockState(publisherSession)->publishConsumers.push_back(res->consumer);
-    co_withExecutor(sessionExec(), std::move(res->reply)).start();
+    co_withExecutor(
+        sessionExec(),
+        folly::coro::co_invoke(
+            [reply = std::move(res->reply), replied]() mutable -> folly::coro::Task<void> {
+              co_await std::move(reply);
+              *replied = true;
+            }
+        )
+    ).start();
   });
   ASSERT_TRUE(driveUntil([&] {
-    return !log->lines(AccessLogEvent::PUBLISH, AccessLogDir::Tx).empty();
+    return *replied && !log->lines(AccessLogEvent::PUBLISH, AccessLogDir::Tx).empty();
   }));
 
   auto forwarded = log->lines(AccessLogEvent::PUBLISH, AccessLogDir::Tx);

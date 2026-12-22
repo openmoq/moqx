@@ -186,7 +186,7 @@ protected:
 
   template <typename Func> void verifyOnRelayExec(Func&& func) {
     if (relayEvb_) {
-      relayEvb_->runInEventBaseThreadAndWait(std::forward<Func>(func));
+      relayEvb_->runImmediatelyOrRunInEventBaseThreadAndWait(std::forward<Func>(func));
     } else {
       func();
     }
@@ -307,6 +307,13 @@ protected:
       PublishNamespace ann,
       bool addToState = true
   );
+
+  // Runs reply on exec_ and returns a flag set when it completes. Fails the test if the PUBLISH
+  // is refused.
+  std::shared_ptr<std::atomic<bool>>
+  startPublishReply(folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply);
+  // Starts reply on exec_ and drives until it completes.
+  void awaitPublishReply(folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply);
 
   std::shared_ptr<TrackConsumer> doPublish(
       std::shared_ptr<MoQSession> session,

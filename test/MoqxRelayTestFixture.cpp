@@ -405,6 +405,29 @@ std::shared_ptr<Subscriber::PublishNamespaceHandle> MoQRelayTest::doPublishNames
   });
 }
 
+std::shared_ptr<std::atomic<bool>>
+MoQRelayTest::startPublishReply(folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply) {
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  co_withExecutor(
+      static_cast<folly::DrivableExecutor*>(exec_.get()),
+      folly::coro::co_invoke([reply = std::move(reply), done]() mutable -> folly::coro::Task<void> {
+        auto result = co_await folly::coro::co_awaitTry(std::move(reply));
+        EXPECT_TRUE(result.hasValue() && result->hasValue()) << "PUBLISH refused";
+        *done = true;
+      })
+  ).start();
+  return done;
+}
+
+void MoQRelayTest::awaitPublishReply(
+    folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply
+) {
+  // In LocalForwarder mode the reply takes several executor hops, and a session sends nothing to
+  // the consumer before it.
+  auto done = startPublishReply(std::move(reply));
+  EXPECT_TRUE(driveUntil([&] { return done->load(); })) << "PUBLISH reply did not complete";
+}
+
 std::shared_ptr<TrackConsumer> MoQRelayTest::doPublish(
     std::shared_ptr<MoQSession> session,
     const FullTrackName& trackName,
@@ -419,9 +442,7 @@ std::shared_ptr<TrackConsumer> MoQRelayTest::doPublish(
       if (addToState) {
         getOrCreateMockState(session)->publishConsumers.push_back(res->consumer);
       }
-      co_withExecutor(static_cast<folly::DrivableExecutor*>(exec_.get()), std::move(res->reply))
-          .start();
-      driveIfMultiThread(); // flush reply to relay exec so publish state is ready
+      awaitPublishReply(std::move(res->reply));
       return res->consumer;
     }
     return std::shared_ptr<TrackConsumer>(nullptr);
@@ -487,9 +508,7 @@ std::shared_ptr<TrackConsumer> MoQRelayTest::doPublishWithHandle(
     }
     auto consumer = res->consumer;
     getOrCreateMockState(session)->publishConsumers.push_back(consumer);
-    co_withExecutor(static_cast<folly::DrivableExecutor*>(exec_.get()), std::move(res->reply))
-        .start();
-    driveIfMultiThread(); // flush reply to relay exec so publish state is ready
+    awaitPublishReply(std::move(res->reply));
     return consumer;
   });
 }
