@@ -10,6 +10,7 @@
 #include "relay/NullConsumers.h"
 #include <folly/io/IOBufQueue.h>
 #include <folly/logging/xlog.h>
+#include <limits>
 #include <moxygen/MoQTrackProperties.h>
 
 // Maxmimum cache size / per track? Number of groups
@@ -27,6 +28,12 @@ constexpr uint64_t kMaxGapValidation = 100;
 AbsoluteLocation toExclusiveEnd(AbsoluteLocation wireEnd) {
   if (wireEnd.object != 0) {
     return wireEnd;
+  }
+  // nextGroup() wraps to group 0 here.
+  // TODO: remove when kLocationMax.group goes from 2^62-1 to 2^64-1.
+  constexpr auto kMaxUint64 = std::numeric_limits<uint64_t>::max();
+  if (wireEnd.group == kMaxUint64) {
+    return {kMaxUint64, kMaxUint64};
   }
   auto nextGroup = wireEnd.nextGroup();
   if (!nextGroup) {
