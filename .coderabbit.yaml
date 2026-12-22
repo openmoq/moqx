@@ -54,6 +54,9 @@ reviews:
           check.
           Fail above 2000 lines. Say that the PR has to be split into a stack with
           `gh stack` before it can land, and do not suggest an override.
+          `gh stack` does not work from a fork. If the PR comes from a fork, do not
+          suggest it. Suggest a series of PRs against main, each opened after the
+          one before it lands, or asking a maintainer to push the stack.
           In both cases give the line count and propose a split: an ordered list
           of PRs that each build and pass tests, with the files in each.
           An explanation in the PR does not change the result.
