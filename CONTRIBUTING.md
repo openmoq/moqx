@@ -14,7 +14,6 @@ This makes reviews more approachable and more likely to occur. Avoid bundling va
 
 - Over 1,000 lines, split the PR into a stack with [`gh stack`](https://github.com/github/gh-stack). A reviewer can accept a larger PR when a split does not make sense.
 - Over 2,000 lines, the PR has to be split before it can land.
-- `gh stack` needs push access to this repo. From a fork, open the parts one at a time against `main`, each after the previous one lands, or ask a maintainer to push the stack for you.
 
 The following is a list of ideals for PR content — developer discretion and sound judgement is expected:
 
