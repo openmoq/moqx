@@ -488,6 +488,7 @@ moqx_add_dual_stack_test(admin_connection_logs_endpoint
 )
 moqx_add_dual_stack_test(admin_cache_purge_concurrency_test
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_cache_purge_race.sh $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )
