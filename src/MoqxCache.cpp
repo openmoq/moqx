@@ -2330,10 +2330,8 @@ void MoqxCache::FetchRangeIterator::skipUncached() {
     return;
   }
 
-  if (track->cachedContent.contains(current_)) {
-    return;
-  }
-
+  // cachedContent can contain a miss above kLocationMax.object, which is 2^62-1
+  // now and will go to 2^64-1. Move on from it too.
   if (order != GroupOrder::NewestFirst) {
     // Ascending: find next cached interval after current position
     auto nextInt = track->cachedContent.findNextInterval(current_);

@@ -355,6 +355,12 @@ private:
     // The two sets must stay aligned: cachedContent doubles as the union
     // (real objects + known gaps) used by skipUncached().
     void insertGap(moxygen::AbsoluteLocation start, moxygen::AbsoluteLocation end) {
+      // A gap that crosses kLocationMax.object stops below it, because eviction
+      // drops a group only up to there.
+      // TODO: remove when kLocationMax.object goes from 2^62-1 to 2^64-1.
+      if (end.object > moxygen::kLocationMax.object) {
+        end.object = moxygen::kLocationMax.object - 1;
+      }
       gaps.insert(start, end);
       cachedContent.insert(start, end);
       enforceGapLimit();
