@@ -24,7 +24,7 @@ set(CATAPULT_REV "dd2066d316c920f94a91afe1b3ce930df1a9a4c6")
 set(YAMLCPP_VERSION "yaml-cpp-0.9.0")
 set(REFLECTCPP_VERSION "v0.27.1")
 set(MOQ_FABRIC_REPOSITORY "gmarzot/moq-fabric")
-set(MOQ_FABRIC_REV "8d983330fdafc193b80929cab82e985e4a56ff1b")
+set(MOQ_FABRIC_REV "31f7a0d69f8fc3f2d55a47d5c5719b6b6a78b103")
 
 # Not fetched via CPM: scripts/build-openssl.sh builds it for the optimized Linux
 # release tarballs; other builds use the system's. The hash is the source
