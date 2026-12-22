@@ -9,6 +9,7 @@
 #   test.sh default -R relay_chain                     # only these ctest entries
 #
 # ctest runs the unit tests in shards, so -R does not see their test cases.
+# --gtest_filter and -R cannot be combined, and GTEST_FILTER is ignored.
 #
 # Env: MOQX_TEST_JOBS caps ctest parallelism (default: MOQX_BUILD_JOBS, else all
 # cores). Lower it for sanitizer builds: instrumented binaries are slow enough
@@ -26,14 +27,18 @@ esac
 
 profile="default"
 if (($#)) && [[ "$1" != -* ]]; then profile="$1"; shift; fi
-gtest_filter="" ctest_args=()
+gtest_filter="" tests_regex="" ctest_args=()
 while (($#)); do
   case "$1" in
     --gtest_filter=*) gtest_filter="${1#*=}"; [[ -n "$gtest_filter" ]] || die "--gtest_filter needs a pattern"; shift ;;
     --gtest_filter)   (($# >= 2)) && [[ -n "$2" ]] || die "$1 needs a pattern"; gtest_filter="$2"; shift 2 ;;
+    -R*|--tests-regex*) tests_regex="$1"; ctest_args+=("$1"); shift ;;
     *)                ctest_args+=("$1"); shift ;;
   esac
 done
+
+# ctest keeps only the last -R, and --gtest_filter adds its own.
+[[ -z "$gtest_filter" || -z "$tests_regex" ]] || die "--gtest_filter and $tests_regex cannot be combined"
 
 build_dir="build/$profile"
 [[ -f "$build_dir/CMakeCache.txt" ]] \
@@ -44,6 +49,8 @@ build_dir="build/$profile"
 # scripts. No RAM derate: running tests is not compiling them.
 jobs="$(resolve_jobs "${MOQX_TEST_JOBS:-}")"
 
+# A filter left in the environment would shrink a full run that still passes.
+unset GTEST_FILTER
 if [[ -n "$gtest_filter" ]]; then
   # A shard that matches no test case passes, so check for a match here.
   matched=""

@@ -488,6 +488,7 @@ class Actor:
         """Wait for a started actor.
 
         until_received also ends the wait, and the actor, at its first data line.
+        It needs an actor with a timeout.
         A joining fetch needs the whole window: ending it early fails the fetch.
 
         The status is not an assertion — an actor with a timeout is expected to
@@ -497,6 +498,10 @@ class Actor:
         if self.proc is None:
             raise HarnessError(f"actor_wait: '{self.name}' was never started")
         if self.deadline is None:
+            if until_received:
+                raise HarnessError(
+                    f"actor_wait: until_received needs a timeout on '{self.name}'"
+                )
             self.proc.wait()
             self.exited = True
         else:
