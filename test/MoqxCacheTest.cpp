@@ -1627,6 +1627,49 @@ CO_TEST_F(MoqxCacheTest, TestFetchStartsAfterCachedMaxObject) {
   co_await folly::coro::co_reschedule_on_current_executor;
 }
 
+// The end group is 2^64-1, so it does not have a next group. kLocationMax.group is 2^62-1 now and
+// will go to 2^64-1.
+CO_TEST_F(MoqxCacheTest, TestFetchEndsAtMaxUint64Group) {
+  populateCacheRange({0, 0}, {0, 2});
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+
+  expectFetchObjects({0, 0}, {0, 2}, false);
+  auto res = co_await cache_.fetch(
+      getFetch({0, 0}, {std::numeric_limits<uint64_t>::max(), 0}),
+      trackingConsumer_,
+      upstream_
+  );
+  CO_ASSERT_TRUE(res.hasValue());
+  EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 2}));
+  co_await folly::coro::co_reschedule_on_current_executor;
+}
+
+// Nothing publishes the track here, so the FETCH goes upstream past the cached Objects.
+CO_TEST_F(MoqxCacheTest, TestIdleTrackFetchEndsAtMaxUint64Group) {
+  populateCacheRange({0, 0}, {0, 2});
+  const FetchError refused{0, FetchErrorCode::INVALID_RANGE, "start after Largest"};
+
+  for (auto order : {GroupOrder::OldestFirst, GroupOrder::NewestFirst}) {
+    SCOPED_TRACE(folly::to_underlying(order));
+    EXPECT_CALL(*upstream_, fetch(_, _))
+        .Times(testing::AtLeast(1))
+        .WillRepeatedly([&](Fetch, std::shared_ptr<FetchConsumer>) {
+          return folly::coro::makeTask<Publisher::FetchResult>(folly::makeUnexpected(refused));
+        });
+    expectFetchObjects({0, 0}, {0, 2}, false);
+    EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+    auto res = co_await cache_.fetch(
+        getFetch({0, 0}, {std::numeric_limits<uint64_t>::max(), 0}, order),
+        consumer_,
+        upstream_
+    );
+    CO_ASSERT_TRUE(res.hasValue());
+    EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{0, 2}));
+    testing::Mock::VerifyAndClearExpectations(consumer_.get());
+    testing::Mock::VerifyAndClearExpectations(upstream_.get());
+  }
+}
+
 CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgress) {
   // Test case for fetch waiting for a fetch in progress
   expectUpstreamFetch({0, 0}, {0, 10}, 0, AbsoluteLocation{1, 0})
