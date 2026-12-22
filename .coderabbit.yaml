@@ -14,10 +14,20 @@ inheritance: true
 
 reviews:
   profile: chill
-  # Request changes on actionable findings; approve once they are resolved.
-  request_changes_workflow: true
+  # Request changes on Major and Critical findings only. Minor findings are
+  # posted but do not block.
+  auto_approvals:
+    enabled: true
+    min_blocking_severity: major
   # No "review skipped" notices on bot and draft PRs.
   review_status: false
+
+  auto_review:
+    # Experiments that will not land.
+    ignore_title_keywords:
+      - "do not merge"
+      - "never merged"
+      - "tmp:"
 
   # design/ is a scratchpad of superseded design notes. Excluding it here keeps
   # it out of CodeRabbit's sparse checkout, so stale material never reaches the
@@ -41,6 +51,35 @@ reviews:
           cutting a release.
           Fail if the PR makes a user-visible change and adds no such entry.
           Name the change that needs an entry and suggest the file path and its line.
+
+      - name: "Design"
+        mode: warning
+        instructions: |
+          Read the classes this PR changes, not just the diff. Answer both parts
+          under their own headings, with at most one finding for each.
+
+          Approach: is there a substantially simpler way to reach the PR's goal?
+          - Could existing moqx, moxygen, folly or proxygen code do this job?
+          - Does the goal need each new layer, thread, queue, protocol or config
+            setting?
+          - Does this belong in the relay, or does the platform already do it?
+          Report only an alternative you can describe in a few sentences. Name what
+          it reuses or deletes, and what it gives up.
+
+          Fit: does the change patch around the existing design?
+          - A new member, map or flag that duplicates existing state or can be
+            derived from it.
+          - A new bool or optional that combines with existing ones to encode a
+            lifecycle. List the valid states and suggest one enum.
+          - A guard, retry or cleanup step that handles a symptom. Name the owner
+            or ordering that lets the bad state exist.
+          - Another condition added to logic this PR has already patched. Suggest
+            restructuring it.
+          Report only a concrete case, citing the members or states involved.
+
+          Pass if neither part has a finding, if the gain is small, or if the
+          alternative only moves code around. Treat a choice as settled if the PR
+          description, a nearby code comment or a linked issue explains it.
 
   path_instructions:
     - path: "**"
@@ -86,9 +125,33 @@ reviews:
           forks of MoQRelay and MoQCache. Read it before judging how a change
           uses or diverges from a moxygen interface.
 
-        Per CONTRIBUTING.md, a PR should carry a single cohesive thesis, a title
-        that states the functional impact, and tests or other pass/fail
-        evaluation criteria.
+        Per CONTRIBUTING.md, a PR should carry a single cohesive thesis and a title
+        that states the functional impact.
+
+        Before reporting a finding, check whether the PR description, a nearby code
+        comment, a reply on this PR or a linked issue already addresses it.
+        - A design choice, tradeoff or scope limit that is explained there is
+          settled. Do not report it, even if you would choose differently.
+        - A known bug or gap tracked by a linked issue is settled for this PR, unless
+          the PR introduces it or makes it worse.
+        - If the explanation is factually wrong, say what is wrong with it.
+
+        Documentation, changelog and comment findings are at most Minor. Group them
+        in one comment that starts "Please address before landing". Do not raise them
+        again on later pushes.
+
+        Report a missing changelog entry only through the "Changelog entry" check.
+        A feature that has not been in a release does not need a "breaking" entry.
+        docs/dev/config.md describes the config pipeline, not individual fields.
+
+        Ask for a test when relay behavior changes or a bug in src/ is fixed, and
+        name the regression it would catch. Do not ask for tests of test helpers, the
+        harness, build, CI, deploy or perf scripts, logging text, or refactors that
+        existing tests cover.
+
+        Before reporting an edge case, give the sequence that reaches it. If it needs
+        a full queue, an exact string match or several coincident races, say so and
+        rate it Minor.
 
     - path: "src/**/*.{h,cpp}"
       instructions: |
@@ -124,6 +187,12 @@ reviews:
         utility function, check whether folly has a tested, optimized
         equivalent and suggest it. Flag logic that duplicates existing moqx or
         moxygen code, and suggest a refactor that shares it.
+
+        Flag a coroutine whose only suspension is a final `co_return co_await f(...)`.
+        Suggest a plain `return f(...)`, which saves a frame. Do not flag it if the
+        frame keeps an argument, local or guard alive, if it catches exceptions, or
+        if running the code before the first await would change behavior. Rate it
+        Minor, and report it once per PR.
 
         Flag overcommenting and dense or poorly worded comments. A comment
         should match the local style, document a non-obvious invariant, and
