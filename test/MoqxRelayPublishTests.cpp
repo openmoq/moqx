@@ -141,11 +141,9 @@ TEST_P(MoQRelayTest, PublishExtensionsForwardedToSubscribers) {
     EXPECT_TRUE(res.hasValue());
     if (res.hasValue()) {
       getOrCreateMockState(publisherSession)->publishConsumers.push_back(res->consumer);
-      co_withExecutor(static_cast<folly::DrivableExecutor*>(exec_.get()), std::move(res->reply))
-          .start();
+      awaitPublishReply(std::move(res->reply));
     }
   });
-  exec_->drive();
 
   // Wait until the relay has actually forwarded the publish to the subscriber
   // (the mock sets `published`), rather than reading receivedExtensions after a

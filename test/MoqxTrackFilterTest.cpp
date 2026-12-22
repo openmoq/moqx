@@ -140,6 +140,7 @@ protected:
       auto result = relay_->publish(std::move(pub), handle);
       ASSERT_TRUE(result.hasValue());
       consumer = result->consumer;
+      awaitPublishReply(std::move(result->reply));
     });
     return consumer;
   }
