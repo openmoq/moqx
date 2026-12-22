@@ -772,11 +772,6 @@ void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
   XDCHECK(onRelayExec());
   XLOG(DBG1) << __func__ << " ftn=" << ftn;
 
-  auto upstreamView = registry_.getUpstreamView(ftn);
-  if (upstreamView && upstreamView->isPublish) {
-    namespaceTree_.unpublishTrack(ftn.trackNamespace, ftn.trackName);
-  }
-
   if (mode() == Mode::LocalForwarder) {
     // The publisher forwarder is [Pub]-owned — never inspect it from relayExec_.
     // The entry only indexes a live publisher, so drop it outright.
@@ -1071,26 +1066,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     publishEntry.evicted->topNFilter->retire();
   }
 
-  auto topNFilter = registry_.getTopNView(pub.fullTrackName)->topNFilter;
-
-  namespaceTree_.addPublish(pub.fullTrackName, publisher);
-  // Register the track with every top-N ranking covering it.
-  tracksTree_.forEachRankingOnPath(
-      pub.fullTrackName.trackNamespace,
-      [&](uint64_t propertyType, const std::shared_ptr<PropertyRanking>& ranking) {
-        auto initialPropertyValue = pub.extensions.getIntExtension(propertyType);
-        ranking->registerTrack(pub.fullTrackName, initialPropertyValue, publisherId);
-        topNFilter->registerObserver(
-            propertyType,
-            PropertyObserver{
-                .onValueChanged = [ranking, ftn = pub.fullTrackName](uint64_t value
-                                  ) { ranking->updateSortValue(ftn, value); },
-                .onTrackEnded = [ranking, ftn = pub.fullTrackName]() { ranking->removeTrack(ftn); },
-                .onActivity = [ranking]() { ranking->sweepIdle(); }
-            }
-        );
-      }
-  );
+  registerNamespacePublication(pub.fullTrackName, publisher, pub.extensions);
 
   switch (mode()) {
   case Mode::SingleThread:
@@ -1105,23 +1081,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     break;
   }
 
-  uint64_t nForwardingSubscribers = 0;
-  bool hasTrackFilterSub = false;
-  for (auto& [subscriber, info] :
-       tracksTree_.subscribersCovering(pub.fullTrackName.trackNamespace)) {
-    if (info.trackFilter) {
-      // PropertyRanking selects these through onTrackSelected.
-      hasTrackFilterSub = true;
-      continue;
-    }
-    if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID)) {
-      nForwardingSubscribers += info.forward ? 1 : 0;
-      if (!addSubscriberAndPublish(subscriber, publisherRef, info.forward, /*pinned=*/true)) {
-        XLOG(ERR) << "addSubscriberAndPublish failed for " << pub.fullTrackName;
-        continue;
-      }
-    }
-  }
+  auto fanout = publishToNamespaceSubscribers(pub.fullTrackName, publisher, publisherRef);
 
   // Forward if a direct subscriber is forwarding, or for any TRACK_FILTER subscriber
   // (PropertyRanking needs objects to evaluate property values for ranking).
@@ -1131,9 +1091,10 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   const bool awaitForwarding = active && !pub.forward;
   // Outside LF mode, selections made while registering the track are already on the forwarder,
   // whose callback was not yet installed to report them.
-  const bool forwarding = nForwardingSubscribers > 0 ||
+  const bool forwarding = fanout.forwardingSubscribers > 0 ||
                           (chainForwarder && chainForwarder->numForwardingSubscribers() > 0);
-  bool shouldForward = forwarding || (!awaitForwarding && (hasTrackFilterSub || active));
+  bool shouldForward =
+      forwarding || (!awaitForwarding && (fanout.hasTrackFilterSubscriber || active));
   if (active) {
     logActiveTrack(pub.fullTrackName);
   }
@@ -1154,7 +1115,91 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
   };
 }
 
+void MoqxRelay::registerNamespacePublication(
+    const FullTrackName& ftn,
+    const Participant& publisher,
+    const Extensions& extensions
+) {
+  const auto publisherId = publisher.info->sessionId;
+  auto topNFilter = registry_.getTopNView(ftn)->topNFilter;
+
+  namespaceTree_.addPublish(ftn, publisher);
+  // Register the track with every top-N ranking covering it.
+  tracksTree_.forEachRankingOnPath(
+      ftn.trackNamespace,
+      [&](uint64_t propertyType, const std::shared_ptr<PropertyRanking>& ranking) {
+        auto initialPropertyValue = extensions.getIntExtension(propertyType);
+        ranking->registerTrack(ftn, initialPropertyValue, publisherId);
+        topNFilter->registerObserver(
+            propertyType,
+            PropertyObserver{
+                .onValueChanged = [ranking,
+                                   ftn](uint64_t value) { ranking->updateSortValue(ftn, value); },
+                .onTrackEnded = [ranking, ftn]() { ranking->removeTrack(ftn); },
+                .onActivity = [ranking]() { ranking->sweepIdle(); }
+            }
+        );
+      }
+  );
+}
+
+MoqxRelay::NamespaceFanout MoqxRelay::publishToNamespaceSubscribers(
+    const FullTrackName& ftn,
+    const Participant& publisher,
+    const ForwarderRef& publisherRef
+) {
+  const auto publisherId = publisher.info->sessionId;
+  NamespaceFanout fanout;
+  for (auto& [subscriber, info] : tracksTree_.subscribersCovering(ftn.trackNamespace)) {
+    if (info.trackFilter) {
+      // PropertyRanking selects these through onTrackSelected.
+      fanout.hasTrackFilterSubscriber = true;
+      continue;
+    }
+    if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID) &&
+        !pulledTrackForPeer(ftn, *subscriber.info, info.peerID)) {
+      fanout.forwardingSubscribers += info.forward ? 1 : 0;
+      if (!addSubscriberAndPublish(subscriber, publisherRef, info.forward, /*pinned=*/true)) {
+        XLOG(ERR) << "addSubscriberAndPublish failed for " << ftn;
+        continue;
+      }
+    }
+  }
+  return fanout;
+}
+
+void MoqxRelay::unpublishFromNamespaceSubscribers(
+    const FullTrackName& ftn,
+    const std::shared_ptr<TopNFilter>& topNFilter
+) {
+  if (auto node = namespaceTree_.findNode(ftn.trackNamespace, /*createMissingNodes=*/false);
+      node && node->findPublish(ftn.trackName)) {
+    namespaceTree_.unpublishTrack(ftn.trackNamespace, ftn.trackName);
+  }
+  if (topNFilter) {
+    topNFilter->retire();
+  }
+}
+
 namespace {
+
+// Waits while a setup of ftn on this thread is in flight, also one that starts after a failed
+// setup, and returns the entry's state once it is Ready or Absent.
+folly::coro::Task<LocalForwarderRegistry::State> awaitLocalSetup(
+    LocalForwarderRegistry& localReg,
+    FullTrackName ftn,
+    LocalForwarderRegistry::Pending pending
+) {
+  for (;;) {
+    co_await folly::coro::co_awaitTry(std::move(pending.ready));
+    auto state = localReg.lookup(ftn);
+    auto* next = std::get_if<LocalForwarderRegistry::Pending>(&state);
+    if (!next) {
+      co_return state;
+    }
+    pending = std::move(*next);
+  }
+}
 
 folly::coro::Task<void> awaitPublishReply(
     std::shared_ptr<MoQForwarder> forwarder, // keeps subscriber's raw ref alive
@@ -1256,6 +1301,10 @@ bool MoqxRelay::addSubscriberAndPublish(
   }
   auto forwarder = publisherRef.getIfOwned();
   XCHECK(forwarder) << "addSubscriberAndPublish: remote ref outside LocalForwarder mode";
+  // A session already subscribed to the track receives it through that subscription.
+  if (forwarder->findSubscriber(subscriber.info->sessionId)) {
+    return true;
+  }
   auto p = startPublish(*subscriber.subscriber, subscriber, forwarder, forward, pinned);
   if (!p) {
     return false;
@@ -1553,7 +1602,17 @@ folly::coro::Task<void> MoqxRelay::addSubscriberAndPublishViaLocalForwarder(
 
   // Fast path: local forwarder already exists on this thread.
   if (auto* localReg = tlForwarders_.get()) {
-    if (auto localFwd = localReg->getIfReady(ftn)) {
+    // A SUBSCRIBE on this thread is setting the track up; publish on the forwarder it readies.
+    auto state = localReg->lookup(ftn);
+    if (auto* pending = std::get_if<LocalForwarderRegistry::Pending>(&state)) {
+      state = co_await awaitLocalSetup(*localReg, ftn, std::move(*pending));
+    }
+    if (auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&state)) {
+      auto localFwd = ready->forwarder;
+      // A session already subscribed to the track receives it through that subscription.
+      if (localFwd->findSubscriber(subscriber.info->sessionId)) {
+        co_return;
+      }
       auto p = startPublish(onExecutor.subscriber(), subscriber, localFwd, forward, pinned);
       if (p) {
         co_await awaitPublishReply(localFwd, std::move(p->subscriber), std::move(p->reply));
@@ -1570,9 +1629,16 @@ folly::coro::Task<void> MoqxRelay::addSubscriberAndPublishViaLocalForwarder(
     co_return; // torn down before the hop landed
   }
 
+  // A SUBSCRIBE on this thread can have started setting the track up during the hop.
+  {
+    auto& reg = localRegistry();
+    auto state = reg.lookup(ftn);
+    if (auto* pending = std::get_if<LocalForwarderRegistry::Pending>(&state)) {
+      co_await awaitLocalSetup(reg, ftn, std::move(*pending));
+    }
+  }
   auto [localFwd, isNew, localReg] = acquireLocalForwarder(ftn, publisher->initial);
-  if (!localFwd) {
-    // Setup for this track is in flight on this thread; drop the fanout.
+  if (localFwd->findSubscriber(subscriber.info->sessionId)) {
     co_return;
   }
 
@@ -1672,12 +1738,8 @@ MoqxRelay::acquireLocalForwarder(const FullTrackName& ftn, const InitialTrackSta
     return {std::move(localFwd), /*isNew=*/true, localReg};
   }
   auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&joined);
-  if (!ready) {
-    // A setup on this thread owns the entry and cannot be joined mid-flight. Drop the
-    // fanout rather than publishing over a subscribe that is still claiming the track.
-    XLOG(WARNING) << "local forwarder setup in flight, dropping publish fanout for " << ftn;
-    return {};
-  }
+  // The caller waits out a setup in flight on this thread, without suspending since.
+  XCHECK(ready) << "local forwarder setup in flight for " << ftn;
   return {ready->forwarder, /*isNew=*/false, localReg};
 }
 
@@ -2070,7 +2132,8 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
             }
             const auto publisherId = publisher.info->sessionId;
             if (publisherId == subscriber.sessionId ||
-                publishedByPeer(publisherId, incomingPeerID)) {
+                publishedByPeer(publisherId, incomingPeerID) ||
+                pulledTrackForPeer({prefix, trackName}, subscriber, incomingPeerID)) {
               return;
             }
             if (countTracks) {
@@ -2130,6 +2193,18 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
       subNs.trackNamespacePrefix,
       wantPublishes
   );
+}
+
+bool MoqxRelay::pulledTrackForPeer(
+    const FullTrackName& ftn,
+    const ParticipantInfo& subscriber,
+    const std::string& peerID
+) const {
+  if (!subscriber.routing.fromPeering && peerID.empty()) {
+    return false;
+  }
+  auto upstream = registry_.getUpstreamView(ftn);
+  return upstream && !upstream->isPublish;
 }
 
 bool MoqxRelay::publishedByPeer(SessionId publisher, const std::string& peerID) const {
@@ -2230,7 +2305,8 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
               return;
             }
             const auto publisherId = publisher.info->sessionId;
-            if (publisherId == session || publishedByPeer(publisherId, peerID.value_or(""))) {
+            if (publisherId == session || publishedByPeer(publisherId, peerID.value_or("")) ||
+                pulledTrackForPeer({prefix, trackName}, *requester.info, peerID.value_or(""))) {
               // Don't echo the subscriber's own published tracks.
               return;
             }
@@ -2414,22 +2490,22 @@ MoqxRelay::subscribeUpstreamAndApplyOk(
   };
 }
 
-// Runs on relayExec_: fulfills `pending` and caches the OK's Largest and extensions, returning a
-// SubscribeError on reconnect (pending replaced) or nullopt. Shared by subscribeImpl
-// and the LF path; the caller applies upstreamOk.largest (target differs per path).
+// Runs on relayExec_: fulfills `pending`, caches the OK's Largest and extensions, and publishes
+// the track to namespace subscribers. Returns a SubscribeError on reconnect (pending replaced) or
+// nullopt. Shared by subscribeImpl and the LF path; the caller applies upstreamOk.largest (target
+// differs per path).
 std::optional<SubscribeError> MoqxRelay::completeUpstreamSubscription(
     const FullTrackName& ftn,
     UpstreamOk& upstreamOk,
     SubscriptionRegistry::UpstreamSubscribePending& pending,
-    std::shared_ptr<const ParticipantInfo> upstream,
-    std::shared_ptr<Publisher> upstreamPublisher,
+    const Participant& upstream,
     RequestID clientRequestID
 ) {
   if (!pending.complete(
           std::move(upstreamOk.handle),
           upstreamOk.requestID,
-          std::move(upstream),
-          std::move(upstreamPublisher)
+          upstream.info,
+          upstream.publisher
       )) {
     XLOG(ERR) << "Subscription replaced by reconnecting publisher: " << ftn;
     return SubscribeError{
@@ -2446,6 +2522,8 @@ std::optional<SubscribeError> MoqxRelay::completeUpstreamSubscription(
     upstreamOk.widen->onLargest =
         cacheUpstreamLargestCallback(ftn, registry_.getUpstreamView(ftn)->forwarder.id());
   }
+  registerNamespacePublication(ftn, upstream, upstreamOk.extensions);
+  publishToNamespaceSubscribers(ftn, upstream, registry_.getForwarderRef(ftn));
   return std::nullopt;
 }
 
@@ -2655,8 +2733,7 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
           ftn,
           upstreamOk,
           setup.pending,
-          setup.upstream.info,
-          setup.upstream.publisher,
+          setup.upstream,
           setup.clientRequestID
       )) {
     // Reconnect race: matches prior behavior — no channel-sub teardown here; the tail
@@ -2813,20 +2890,17 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
   // Another setup is running on this thread, so wait for it to complete.  It's possible that
   // the first setup failed and another pending setup has been started, so loop until the entry
   // is ready, or fails.  This loop should terminate assuming the subscription gets established.
-  while (auto* pending = std::get_if<LocalForwarderRegistry::Pending>(&joined)) {
-    co_await folly::coro::co_awaitTry(std::move(pending->ready));
-    auto state = localReg->lookup(ftn);
-    if (auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&state)) {
-      joined = std::move(*ready);
-    } else if (auto* reclaimed = std::get_if<LocalForwarderRegistry::Pending>(&state)) {
-      joined = std::move(*reclaimed);
-    } else {
+  if (auto* pending = std::get_if<LocalForwarderRegistry::Pending>(&joined)) {
+    auto state = co_await awaitLocalSetup(*localReg, ftn, std::move(*pending));
+    auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&state);
+    if (!ready) {
       co_return folly::makeUnexpected(SubscribeError{
           subReq.requestID,
           SubscribeErrorCode::INTERNAL_ERROR,
           "local forwarder setup failed"
       });
     }
+    joined = std::move(*ready);
   }
 
   if (auto* ready = std::get_if<LocalForwarderRegistry::Ready>(&joined)) {
@@ -3066,14 +3140,8 @@ MoqxRelay::subscribeImpl(SubscribeRequest subReq, std::shared_ptr<TrackConsumer>
     }
     auto& ok = okOrErr.value();
     InitialTrackState{ok.largest, ok.extensions}.applyTo(*subscriber);
-    if (auto err = completeUpstreamSubscription(
-            ftn,
-            ok,
-            first->pending,
-            upstream->info,
-            upstreamPublisher,
-            clientRequestID
-        )) {
+    if (auto err =
+            completeUpstreamSubscription(ftn, ok, first->pending, *upstream, clientRequestID)) {
       co_return folly::makeUnexpected(std::move(*err));
     }
     if (ok.widen) {

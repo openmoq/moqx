@@ -95,6 +95,7 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelayTrackStatsTests.cpp
     MoqxRelayStateTests.cpp
     MoqxRelayActiveTrackTests.cpp
+    MoqxRelayPulledTrackTests.cpp
     MoqxRelayRendezvousTests.cpp
     MoqxRelayTestModes.cpp
     fabric/FabricAnnounceTest.cpp

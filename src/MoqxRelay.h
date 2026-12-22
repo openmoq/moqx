@@ -171,6 +171,10 @@ public:
       // folly's global timekeeper thread.
       timekeeper_ = std::make_unique<folly::EventBaseThreadTimekeeper>(*relayEvb_);
     }
+    // registry_ is a member, so it does not outlive this.
+    registry_.setOnEnded([this](const auto& ftn, const auto& topNFilter) {
+      unpublishFromNamespaceSubscribers(ftn, topNFilter);
+    });
     if (cache.maxCachedTracks > 0) {
       cache_ = {
           new MoqxCache(cache.maxCachedTracks, cache.maxCachedGroupsPerTrack),
@@ -578,6 +582,13 @@ private:
   // True when publisher is a session of the peer relay whose ID is peerID. False for an empty
   // peerID.
   bool publishedByPeer(moxygen::SessionId publisher, const std::string& peerID) const;
+  // True when ftn is a pulled track and subscriber is a relay peer: a peering participant, or a
+  // peer relay named by peerID. A relay peer reaches a pulled track through its namespace route.
+  bool pulledTrackForPeer(
+      const moxygen::FullTrackName& ftn,
+      const ParticipantInfo& subscriber,
+      const std::string& peerID
+  ) const;
   // The route to advertise to one SUBSCRIBE_NAMESPACE. Null if none may be.
   const NamespaceNode::Route* advertisableRoute(
       const NamespaceNode& node,
@@ -661,8 +672,7 @@ private:
       const moxygen::FullTrackName& ftn,
       UpstreamOk& upstreamOk,
       SubscriptionRegistry::UpstreamSubscribePending& pending,
-      std::shared_ptr<const ParticipantInfo> upstream,
-      std::shared_ptr<moxygen::Publisher> upstreamPublisher,
+      const Participant& upstream,
       moxygen::RequestID clientRequestID
   );
 
@@ -749,6 +759,29 @@ private:
       std::shared_ptr<moxygen::Publisher::SubscriptionHandle> handle,
       const Participant& publisher,
       ForwarderRef publisherRef
+  );
+
+  struct NamespaceFanout {
+    uint64_t forwardingSubscribers{0};
+    bool hasTrackFilterSubscriber{false};
+  };
+  // Records ftn, a PUBLISHed or a pulled track, in the namespace tree and the top-N rankings
+  // covering it.
+  void registerNamespacePublication(
+      const moxygen::FullTrackName& ftn,
+      const Participant& publisher,
+      const moxygen::Extensions& extensions
+  );
+  // PUBLISHes ftn to each covering namespace subscriber.
+  NamespaceFanout publishToNamespaceSubscribers(
+      const moxygen::FullTrackName& ftn,
+      const Participant& publisher,
+      const ForwarderRef& publisherRef
+  );
+  // Undoes registerNamespacePublication when the registry reports that ftn's entry ended.
+  void unpublishFromNamespaceSubscribers(
+      const moxygen::FullTrackName& ftn,
+      const std::shared_ptr<TopNFilter>& topNFilter
   );
 
   // True when this session must leave the track alone: a subscribe to it is still

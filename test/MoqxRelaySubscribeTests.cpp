@@ -917,8 +917,8 @@ TEST_P(MoQRelayTest, CrossThreadSubsequentSubscriberSeedingRace) {
 // Regression: a PUBLISH that fans out to a thread where a SUBSCRIBE for the same track is
 // parked mid-setup must not join that thread's registry entry while it is Pending. The
 // entry stays Pending for the whole upstream SUBSCRIBE round trip, and acquireLocalForwarder
-// XCHECKed on Pending instead of handling it, aborting the process. The parked subscribe
-// owns the track, so the fanout drops rather than publishing over it.
+// XCHECKed on Pending instead of handling it, aborting the process. The fanout waits for the
+// parked subscribe, and once that loses, the session is sent the PUBLISH.
 TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
   if (relayMode() != RelayMode::LocalForwarderMT) {
     GTEST_SKIP() << "only LF has a per-thread registry that can be mid-setup";
@@ -938,10 +938,11 @@ TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
   auto subSession = createMockSession();
   setupPublishSucceeds(subSession);
   doPublishNamespace(publisherSession, kTestNamespace);
-  doSubscribeNamespace(subSession, kTestNamespace);
+  // Paused, so the PUBLISH that the session gets once the parked subscribe loses carries no
+  // objects.
+  doSubscribeNamespaceWithForward(subSession, kTestNamespace, false);
 
-  // The parked subscribe owns the track; the fanout must drop rather than publish over it.
-  EXPECT_CALL(*subSession, publish(_, _)).Times(0);
+  EXPECT_CALL(*subSession, publish(_, _)).Times(1);
 
   SubscribeOk upstreamOk;
   upstreamOk.requestID = RequestID(1);
@@ -1033,7 +1034,7 @@ TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
         gotSubgroup.store(true);
         return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
       });
-  ASSERT_NE(subscribeToTrack(subSession, kTestTrackName, retryConsumer, RequestID(1)), nullptr);
+  ASSERT_NE(subscribeToTrack(subSession, kTestTrackName, retryConsumer, RequestID(2)), nullptr);
   pubEvb->runInEventBaseThreadAndWait([&]() {
     auto sgRes = pubConsumer->beginSubgroup(0, 0, 0);
     EXPECT_TRUE(sgRes.hasValue());
@@ -1044,6 +1045,8 @@ TEST_P(MoQRelayTest, PublishFanoutDuringParkedSubscribeSetup) {
   EXPECT_TRUE(pump([&] { return gotSubgroup.load(); }))
       << "track unusable after the publish/subscribe race";
 
+  // A closing session ends the PUBLISH it was sent; this mock session does not.
+  peerUnsubscribe(subSession);
   removeSession(publisherSession);
   removeSession(subSession);
   for (int i = 0; i < 4; ++i) {

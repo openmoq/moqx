@@ -125,6 +125,7 @@ void SubscriptionRegistry::failAndRemove(const moxygen::FullTrackName& ftn, Entr
   auto it = subscriptions_.find(ftn);
   if (it != subscriptions_.end() && it->second.epoch == epoch) {
     it->second.promise.setException(std::runtime_error("upstream subscribe failed"));
+    reportEnded(ftn, it->second);
     subscriptions_.erase(it);
   }
 }
@@ -249,6 +250,7 @@ ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrac
     return {};
   }
   auto& rsub = it->second;
+  reportEnded(ftn, rsub);
   rsub.handle.reset();
   rsub.upstream.reset();
   rsub.publisher.reset();
@@ -263,7 +265,11 @@ ForwarderRef SubscriptionRegistry::onPublisherTerminated(const moxygen::FullTrac
 }
 
 void SubscriptionRegistry::remove(const moxygen::FullTrackName& ftn) {
-  subscriptions_.erase(ftn);
+  auto it = subscriptions_.find(ftn);
+  if (it != subscriptions_.end()) {
+    reportEnded(ftn, it->second);
+    subscriptions_.erase(it);
+  }
 }
 
 bool SubscriptionRegistry::isCurrentChain(
@@ -295,6 +301,7 @@ void SubscriptionRegistry::removeIf(folly::FunctionRef<bool(const EntryView&)> p
         it->second.active
     };
     if (predicate(view)) {
+      reportEnded(it->first, it->second);
       it = subscriptions_.erase(it);
     } else {
       ++it;

@@ -224,6 +224,12 @@ public:
   // LF mode: replaces the entry's ref once ownership is anchored elsewhere (the
   // publisher exec's LocalForwarderRegistry), so the relay exec holds no strong ref.
 
+  // Runs when an entry stops being a live track: it is erased, or its publisher ends while its
+  // subscribers drain. Not for an entry that a new PUBLISH replaces.
+  using EndedFn = folly::Function<
+      void(const moxygen::FullTrackName&, const std::shared_ptr<TopNFilter>& topNFilter)>;
+  void setOnEnded(EndedFn fn) { onEnded_ = std::move(fn); }
+
   // Clears handle + upstream. Erases if no subscribers remain (returns empty).
   // If subscribers remain, entry persists; caller must call remove() from onEmpty.
   ForwarderRef onPublisherTerminated(const moxygen::FullTrackName& ftn);
@@ -307,6 +313,12 @@ private:
 
   folly::F14NodeMap<moxygen::FullTrackName, RelaySubscription, moxygen::FullTrackName::hash>
       subscriptions_;
+  EndedFn onEnded_;
+  void reportEnded(const moxygen::FullTrackName& ftn, const RelaySubscription& rsub) {
+    if (onEnded_) {
+      onEnded_(ftn, rsub.topNFilter);
+    }
+  }
   // Confined to the relay executor, so a plain counter.
   uint64_t epochCounter_{0};
 };
