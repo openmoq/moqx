@@ -360,6 +360,23 @@ private:
       enforceGapLimit();
     }
 
+    // Returns the gap that covers loc. A gap that ends at kLocationMax.object
+    // covers the rest of its group.
+    // TODO: use gaps directly when kLocationMax.object goes from 2^62-1 to
+    // 2^64-1.
+    std::optional<std::pair<moxygen::AbsoluteLocation, moxygen::AbsoluteLocation>>
+    findGap(moxygen::AbsoluteLocation loc) const {
+      auto gap = gaps.findInterval(loc);
+      if (!gap && loc.object > moxygen::kLocationMax.object) {
+        const moxygen::AbsoluteLocation groupEnd{loc.group, moxygen::kLocationMax.object};
+        gap = gaps.findInterval(groupEnd);
+        if (gap && gap->second != groupEnd) {
+          gap.reset();
+        }
+      }
+      return gap;
+    }
+
     // A forgotten gap sends a later FETCH of that range upstream.
     void forgetRange(moxygen::AbsoluteLocation start, moxygen::AbsoluteLocation end) {
       gaps.remove(start, end);
