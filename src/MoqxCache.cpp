@@ -1734,7 +1734,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
     // expired entries from cachedContent, avoiding a phantom flush.
     auto* cachedObject =
         flushBeforeWait ? nullptr : getCachedObjectMaybe(*track, current, cachedNow);
-    if (!flushBeforeWait && !cachedObject && !track->gaps.contains(current)) {
+    if (!flushBeforeWait && !cachedObject && !track->findGap(current)) {
       if (!fetchStart) {
         fetchStart = current;
       }
@@ -2269,17 +2269,14 @@ void MoqxCache::FetchRangeIterator::advanceOne() {
 }
 
 void MoqxCache::FetchRangeIterator::skipGaps() {
-  while (isValid_ && track->gaps.contains(current_)) {
+  while (isValid_) {
+    auto gap = track->findGap(current_);
+    if (!gap) {
+      return;
+    }
     XLOG(DBG2) << "skipGaps: current={" << current_.group << "," << current_.object
                << "} is in gap";
-    auto gapInterval = track->gaps.findInterval(current_);
-    if (!gapInterval) {
-      // Shouldn't happen, but fallback to single step
-      advanceOne();
-      continue;
-    }
-
-    auto [gapStart, gapEnd] = *gapInterval;
+    auto [gapStart, gapEnd] = *gap;
     XLOG(DBG2) << "skipGaps: gap=[{" << gapStart.group << "," << gapStart.object << "}, {"
                << gapEnd.group << "," << gapEnd.object << "}]";
     std::optional<AbsoluteLocation> afterGap;

@@ -1385,6 +1385,83 @@ CO_TEST_F(MoqxCacheTest, TestFetchStartsPastLargestEndLocation) {
   co_await folly::coro::co_reschedule_on_current_executor;
 }
 
+// Drafts 17 and later allow Object IDs up to 2^64-1. kLocationMax.object is 2^62-1 now and will go
+// to 2^64-1. Until then, a FETCH can start above it.
+CO_TEST_F(MoqxCacheTest, TestFetchStartsAboveMaxObject) {
+  for (uint64_t group = 0; group < 4; ++group) {
+    cacheLastInGroup(group, 0);
+  }
+  EXPECT_CALL(*upstream_, fetch(_, _)).Times(0);
+
+  const AbsoluteLocation start{1, kLocationMax.object + 1};
+  for (auto order : {GroupOrder::OldestFirst, GroupOrder::NewestFirst}) {
+    SCOPED_TRACE(folly::to_underlying(order));
+    const bool ascending = order == GroupOrder::OldestFirst;
+    const uint64_t firstGroup = ascending ? 2 : 3;
+    const uint64_t lastGroup = ascending ? 3 : 2;
+    {
+      testing::InSequence enforceOrder;
+      EXPECT_CALL(*consumer_, object(firstGroup, _, 0, _, _, false, _))
+          .WillOnce(Return(folly::unit));
+      EXPECT_CALL(*consumer_, object(lastGroup, _, 0, _, _, true, _)).WillOnce(Return(folly::unit));
+    }
+    auto res = co_await cache_.fetch(getFetch(start, {3, 0}, order), trackingConsumer_, upstream_);
+    CO_ASSERT_TRUE(res.hasValue());
+    EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{4, 0}));
+  }
+}
+
+// End Location stays at the requested end when the whole range is past the end of the group.
+CO_TEST_F(MoqxCacheTest, TestFetchRangeAboveMaxObjectIsEmpty) {
+  for (uint64_t group = 0; group < 4; ++group) {
+    cacheLastInGroup(group, 0);
+  }
+  EXPECT_CALL(*upstream_, fetch(_, _)).Times(0);
+
+  const AbsoluteLocation start{1, kLocationMax.object + 1};
+  const AbsoluteLocation midGroupEnd{1, start.object + 5};
+  for (auto order : {GroupOrder::OldestFirst, GroupOrder::NewestFirst}) {
+    SCOPED_TRACE(folly::to_underlying(order));
+    EXPECT_CALL(*consumer_, endOfFetch()).Times(2).WillRepeatedly(Return(folly::unit));
+
+    auto res = co_await cache_.fetch(getFetch(start, midGroupEnd, order), consumer_, upstream_);
+    CO_ASSERT_TRUE(res.hasValue());
+    EXPECT_EQ(res.value()->fetchOk().endLocation, midGroupEnd);
+
+    res = co_await cache_.fetch(getFetch(start, {1, 0}, order), consumer_, upstream_);
+    CO_ASSERT_TRUE(res.hasValue());
+    EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{2, 0}));
+    co_await folly::coro::co_reschedule_on_current_executor;
+    testing::Mock::VerifyAndClearExpectations(consumer_.get());
+  }
+}
+
+// Groups 1 and 2 are absent, so they do not have a CacheGroup.
+CO_TEST_F(MoqxCacheTest, TestFetchStartsAboveMaxObjectInAbsentGroup) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(0, 0, 0, 0, 100), makeBuf(100));
+  writeback->datagram(
+      ObjectHeader(3, 0, 0, 0, ObjectStatus::NORMAL, makeGroupGapExtensions(2), 100),
+      makeBuf(100)
+  );
+  writeback.reset();
+  EXPECT_CALL(*upstream_, fetch(_, _)).Times(0);
+
+  for (auto order : {GroupOrder::OldestFirst, GroupOrder::NewestFirst}) {
+    SCOPED_TRACE(folly::to_underlying(order));
+    EXPECT_CALL(*consumer_, object(3, _, 0, _, _, true, _)).WillOnce(Return(folly::unit));
+    auto res = co_await cache_.fetch(
+        getFetch({2, kLocationMax.object + 1}, {3, 1}, order),
+        trackingConsumer_,
+        upstream_
+    );
+    CO_ASSERT_TRUE(res.hasValue());
+    EXPECT_EQ(res.value()->fetchOk().endLocation, (AbsoluteLocation{3, 1}));
+    co_await folly::coro::co_reschedule_on_current_executor;
+    testing::Mock::VerifyAndClearExpectations(consumer_.get());
+  }
+}
+
 CO_TEST_F(MoqxCacheTest, TestFetchWaitsForFetchInProgress) {
   // Test case for fetch waiting for a fetch in progress
   expectUpstreamFetch({0, 0}, {0, 10}, 0, AbsoluteLocation{1, 0})
