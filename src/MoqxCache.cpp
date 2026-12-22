@@ -159,6 +159,22 @@ bool exists(ObjectStatus status) {
          status == ObjectStatus::END_OF_TRACK;
 }
 
+// Returns the last Location of a gap that ends just before next.
+//
+// A recorded gap that ends at kLocationMax.object means that the rest of the
+// group is absent. When next is the Object after that, the gap ends one lower.
+// Object kLocationMax.object is then a cache miss, even though it is known to be
+// absent, and a FETCH of it goes upstream.
+// TODO: use next.prev() when kLocationMax.object goes from 2^62-1 to 2^64-1.
+AbsoluteLocation gapEndBefore(AbsoluteLocation next) {
+  auto end = next.prev();
+  XCHECK(end) << "a gap cannot end before {0,0}";
+  if (next.object > kLocationMax.object && end->object == kLocationMax.object) {
+    --end->object;
+  }
+  return *end;
+}
+
 // Helper to compute gap ranges for markNonExistentTo.
 // Returns vector of (start, end) intervals to mark as gaps.
 // Handles both ascending and descending iteration orders.
@@ -189,17 +205,13 @@ std::vector<std::pair<AbsoluteLocation, AbsoluteLocation>> getGapRanges(
 
   if (start.group == end.group) {
     // Same group - simple range from start to end-1
-    if (auto prev = end.prevInGroup()) {
-      ranges.emplace_back(start, *prev);
-    }
+    ranges.emplace_back(start, gapEndBefore(end));
     return ranges;
   }
 
   // For ascending: straightforward contiguous range
   if (order != GroupOrder::NewestFirst) {
-    auto gapEnd = end.prev();
-    XCHECK(gapEnd) << "ascending different-group with end={0,0} should be impossible";
-    ranges.emplace_back(start, *gapEnd);
+    ranges.emplace_back(start, gapEndBefore(end));
     return ranges;
   }
 
@@ -210,7 +222,7 @@ std::vector<std::pair<AbsoluteLocation, AbsoluteLocation>> getGapRanges(
   // fetch's top group. start <= startGroupEnd is guaranteed by the
   // same-group early return above and the invariant start <= fetchEnd-1.
   AbsoluteLocation startGroupEnd = (start.group == fetchEnd.group)
-                                       ? *fetchEnd.prevInGroup()
+                                       ? gapEndBefore(fetchEnd)
                                        : AbsoluteLocation{start.group, kLocationMax.object};
   ranges.emplace_back(start, startGroupEnd);
 
@@ -231,7 +243,7 @@ std::vector<std::pair<AbsoluteLocation, AbsoluteLocation>> getGapRanges(
   AbsoluteLocation endGroupStart =
       (end.group == fetchStart.group) ? fetchStart : AbsoluteLocation{end.group, 0};
   if (endGroupStart < end) {
-    ranges.emplace_back(endGroupStart, *end.prevInGroup());
+    ranges.emplace_back(endGroupStart, gapEndBefore(end));
   }
 
   return ranges;
@@ -630,7 +642,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheTrack::processGapE
       }
 
       // Mark objects in the gap as known (non-existent) via LocationIntervalSet
-      insertGap({groupID, objectID - gap}, {groupID, objectID - 1});
+      insertGap({groupID, objectID - gap}, gapEndBefore({groupID, objectID}));
     }
   }
 
@@ -1478,7 +1490,7 @@ private:
   void insertGap(AbsoluteLocation start, AbsoluteLocation end) {
     if (!upstreamEnd_) {
       if (largestReceived_ && start < *largestReceived_) {
-        auto finalEnd = std::min(end, *largestReceived_->prev());
+        auto finalEnd = std::min(end, gapEndBefore(*largestReceived_));
         fetchRangeIt_.track->insertGap(start, finalEnd);
         if (finalEnd == end) {
           return;
@@ -1491,7 +1503,7 @@ private:
     if (start >= *upstreamEnd_) {
       return;
     }
-    fetchRangeIt_.track->insertGap(start, std::min(end, *upstreamEnd_->prev()));
+    fetchRangeIt_.track->insertGap(start, std::min(end, gapEndBefore(*upstreamEnd_)));
   }
 
   folly::Expected<folly::Unit, MoQPublishError> cacheImpl(
@@ -1734,7 +1746,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
     // expired entries from cachedContent, avoiding a phantom flush.
     auto* cachedObject =
         flushBeforeWait ? nullptr : getCachedObjectMaybe(*track, current, cachedNow);
-    if (!flushBeforeWait && !cachedObject && !track->gaps.contains(current)) {
+    if (!flushBeforeWait && !cachedObject && !track->findGap(current)) {
       if (!fetchStart) {
         fetchStart = current;
       }
@@ -2269,17 +2281,14 @@ void MoqxCache::FetchRangeIterator::advanceOne() {
 }
 
 void MoqxCache::FetchRangeIterator::skipGaps() {
-  while (isValid_ && track->gaps.contains(current_)) {
+  while (isValid_) {
+    auto gap = track->findGap(current_);
+    if (!gap) {
+      return;
+    }
     XLOG(DBG2) << "skipGaps: current={" << current_.group << "," << current_.object
                << "} is in gap";
-    auto gapInterval = track->gaps.findInterval(current_);
-    if (!gapInterval) {
-      // Shouldn't happen, but fallback to single step
-      advanceOne();
-      continue;
-    }
-
-    auto [gapStart, gapEnd] = *gapInterval;
+    auto [gapStart, gapEnd] = *gap;
     XLOG(DBG2) << "skipGaps: gap=[{" << gapStart.group << "," << gapStart.object << "}, {"
                << gapEnd.group << "," << gapEnd.object << "}]";
     std::optional<AbsoluteLocation> afterGap;
