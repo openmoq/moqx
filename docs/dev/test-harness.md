@@ -141,6 +141,7 @@ configs and every actor's output to `.scratch/moq_harness_logs/<script name>/`.
 That directory name takes suffixes in ctest's order: `_d<N>` for another
 draft, `_picoquic`, and `_fabric`. A fabric-only test such as `fabric_fanout`
 has the `_fabric` suffix on its log directory but not on its ctest name.
+`MOQ_HARNESS_SAVE_LOGS=1` does what `--save-logs` does, for runs under ctest.
 `--save-logs DIR` uses `DIR` as given, without a suffix, and a later run with
 the same `DIR` overwrites files of the same name. A failed run saves the same
 files to the default directory without `--save-logs`, at the default log level. Otherwise the scratch directory is deleted on exit. A relay

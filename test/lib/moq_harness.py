@@ -1889,6 +1889,9 @@ def main(run, base_port_key, peering=None):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
     args = _parse_args(sys.argv[1:])
+    # For runs under ctest, which cannot pass --save-logs.
+    if args.save_logs is None and os.environ.get("MOQ_HARNESS_SAVE_LOGS"):
+        args.save_logs = True
     script_stem = Path(sys.argv[0]).stem
     # Per-test, per-draft, per-stack and per-peering, like the ctest names: concurrent tests all
     # produce relay-A.log and A.yaml, and would otherwise clobber each other.
