@@ -29,6 +29,8 @@ class MoqxRelay;
 std::shared_ptr<fizz::CertificateVerifier> makeUpstreamVerifier(const config::UpstreamTlsConfig& tls
 );
 
+PeerLink::State toPeerLinkState(UpstreamProvider::State state);
+
 // Relay peering over MoQT sessions: dials the service's configured upstream relays, and
 // reciprocates a peer relay's SUBSCRIBE_NAMESPACE.
 class MoqtRelayBackend : public PeeringBackend, public ReciprocalMoqtPeerHandler {
@@ -55,7 +57,6 @@ public:
   ParticipantRouting routingFor(const ParticipantInfo& info) const override;
 
   folly::coro::Task<void> visitPeers(PeerVisitor& visitor) const override;
-  folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op) override;
 
   std::optional<std::string> authorizePeer(const moxygen::TrackRequestParameters& params
   ) const override;

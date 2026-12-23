@@ -373,12 +373,6 @@ public:
 
   void start(folly::EventBase* evb) override;
   void stop() override;
-
-  // Peer announcements are injected when they arrive. A subscribe does not wait
-  // for the QUIC handshake, so this stays false.
-  bool peersPending() const override { return false; }
-  folly::coro::Task<void> waitForPeers(folly::Function<bool()> routed) override;
-  bool holdsSessionHandles() const override { return false; }
   ParticipantRouting routingFor(const ParticipantInfo& info) const override;
 
   folly::coro::Task<void> visitPeers(PeerVisitor& visitor) const override;
