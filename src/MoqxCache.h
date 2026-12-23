@@ -45,16 +45,12 @@ public:
         clock_([]() { return SteadyClock::now(); }) {}
 
   // Returns a filter for a subscribe that writes objects to the cache and
-  // passes to the next consumer
+  // passes to the next consumer. When the track is malformed, the filter also
+  // calls the next consumer's publishDone with MALFORMED_TRACK.
   std::shared_ptr<moxygen::TrackConsumer> getSubscribeWriteback(
       const moxygen::FullTrackName& ftn,
       std::shared_ptr<moxygen::TrackConsumer> consumer
   );
-
-  // Returns a TrackConsumer suitable for use as a passive forwarder subscriber.
-  // Objects delivered to it are written to the cache; nothing is forwarded
-  // downstream (the inner consumer is a NullTrackConsumer).
-  std::shared_ptr<moxygen::TrackConsumer> makePassiveConsumer(const moxygen::FullTrackName& ftn);
 
   // Serves objects from the cache to the consumer.  If objects in the range are
   // not in cache, issue one-or-more FETCH'es upstream.  Objects fetched from
@@ -143,13 +139,16 @@ public:
   }
 
   // Takes Largest from SUBSCRIBE_OK so a cached track does not keep a stale one.
-  void setTrackState(
+  // Returns false if Largest is past the cached End of Track, which makes the
+  // track malformed.
+  bool setTrackState(
       const moxygen::FullTrackName& ftn,
       std::optional<moxygen::AbsoluteLocation> largest,
       moxygen::Extensions extensions
   );
   // Largest from REQUEST_UPDATE_OK, which does not carry track properties.
-  void updateLargest(const moxygen::FullTrackName& ftn, moxygen::AbsoluteLocation largest);
+  // Returns the same as setTrackState.
+  bool updateLargest(const moxygen::FullTrackName& ftn, moxygen::AbsoluteLocation largest);
 
   TimePoint now() const { return clock_(); }
 

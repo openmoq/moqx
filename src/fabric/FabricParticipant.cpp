@@ -364,7 +364,9 @@ public:
           ftn_,
           this,
           done.reasonPhrase == kPublisherReplacedReason,
-          done.statusCode == moxygen::PublishDoneStatusCode::TRACK_ENDED
+          // The cache can still hold what made a track malformed, so subscribing again fails.
+          done.statusCode == moxygen::PublishDoneStatusCode::TRACK_ENDED ||
+              done.statusCode == moxygen::PublishDoneStatusCode::MALFORMED_TRACK
       );
     }
     return folly::unit;

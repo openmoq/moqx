@@ -255,8 +255,8 @@ private:
       uint64_t subgroup,
       bool reset
   );
-  // trackEnded: PUBLISH_DONE said TRACK_ENDED. Any other end, such as a lost publisher, is not
-  // sent to peers as a track end.
+  // trackEnded: PUBLISH_DONE said TRACK_ENDED or MALFORMED_TRACK. Any other end, such as a lost
+  // publisher, is not sent to peers as a track end.
   void egressDone(
       const moxygen::FullTrackName& ftn,
       const FabricEgressTrack* consumer,

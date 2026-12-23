@@ -356,6 +356,7 @@ private:
   class NamespaceSubscription;
   class TracksSubscription;
   class RelayIngestFilter;
+  class CacheDownstream;
   class LocalSubscribeFilter;
   class LocalPublishFilter;
 
@@ -370,6 +371,12 @@ private:
   void unsubscribeTracks(const moxygen::TrackNamespace& prefix, moxygen::SessionId session);
 
   void onPublishDone(const moxygen::FullTrackName& ftn);
+
+  // Ends the track upstream and for its subscribers. Does nothing once another publication has
+  // replaced the one that counts into ingest.
+  void endMalformedTrack(const moxygen::FullTrackName& ftn, const IngestCounters* ingest);
+  // Queues endMalformedTrack on the relay executor.
+  void deferEndMalformedTrack(moxygen::FullTrackName ftn, std::shared_ptr<IngestCounters> ingest);
 
   // Deletes on the relay EventBase, which outlives the relay. ~MoqxRelay first releases every
   // relay chain on the calling thread, which queues their writeback deletes ahead of this one.
