@@ -17,6 +17,7 @@
 #include <moxygen/MoQFramer.h>
 #include <moxygen/Publisher.h>
 #include <moxygen/util/LocationIntervalSet.h>
+#include <vector>
 
 namespace openmoq::moqx {
 
@@ -216,6 +217,7 @@ public:
     bool complete{false};
     bool forwardingPreferenceIsDatagram{false};
     TimePoint cachedAt;
+    uint32_t receivers{0}; // Subscription subgroups still writing this object
   };
 
 private:
@@ -248,6 +250,16 @@ private:
     // Used by evictForByteLimitIfNeeded().
     folly::Optional<std::list<std::pair<moxygen::FullTrackName, uint64_t>>::iterator>
         globalLruIter_;
+    // Fetches waiting for an object with receivers. notifyArrival() posts them
+    // when such an object completes or loses a receiver.
+    std::vector<folly::coro::Baton*> arrivalWaiters;
+
+    void notifyArrival() {
+      for (auto* waiter : arrivalWaiters) {
+        waiter->post();
+      }
+      arrivalWaiters.clear();
+    }
 
     folly::Expected<folly::Unit, moxygen::MoQPublishError> cacheObject(
         CacheTrack& track,
@@ -334,6 +346,9 @@ private:
 
     // Find the unprocessed FetchWriteback covering a location, or nullptr
     FetchWriteback* findFetchInProgress(moxygen::AbsoluteLocation loc);
+
+    // The group of loc while a subscription is still writing the object there.
+    std::shared_ptr<CacheGroup> findReceivingGroup(moxygen::AbsoluteLocation loc) const;
 
     // Returns true if track can be evicted (not live, no active fetches)
     bool canEvict() const { return liveWritebackCount == 0 && fetchesInProgress.empty(); }
