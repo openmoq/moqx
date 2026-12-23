@@ -34,6 +34,8 @@ struct IngestCounters {
   std::optional<moxygen::AbsoluteLocation> largest;
   uint64_t groups{0};
   uint64_t objects{0};
+  // Set when the track is found malformed, before the queued teardown runs.
+  bool malformed{false};
 
   // Once per incoming object, whatever the delivery mode.
   void record(uint64_t group, uint64_t object) {
@@ -235,6 +237,9 @@ public:
   // True while ftn's entry is the one whose filter chain counts into ingest. A replaced
   // publisher's chain outlives its entry and must not end the one that took its place.
   bool isCurrentChain(const moxygen::FullTrackName& ftn, const IngestCounters* ingest) const;
+
+  // The counters of ftn's current filter chain, or nullptr.
+  std::shared_ptr<IngestCounters> getIngest(const moxygen::FullTrackName& ftn) const;
 
   // === Iteration ===
 

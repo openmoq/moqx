@@ -505,11 +505,15 @@ std::vector<SessionId> MoqxRelay::findNamespacePublishers(const TrackNamespace& 
 }
 
 namespace {
-// Ends a track whose publisher was replaced, for the subscribers it still has.
-void endReplacedTrack(const ForwarderRef& forwarder, std::string reason = "upstream disconnect") {
+// Ends a track for the subscribers it still has.
+void endTrack(
+    const ForwarderRef& forwarder,
+    std::string reason = "upstream disconnect",
+    PublishDoneStatusCode status = PublishDoneStatusCode::SUBSCRIPTION_ENDED
+) {
   PublishDone done{
       RequestID(0),
-      PublishDoneStatusCode::SUBSCRIPTION_ENDED,
+      status,
       0, // filled in by session
       std::move(reason)
   };
@@ -544,7 +548,7 @@ void MoqxRelay::dropSubscriptionsFrom(const TrackNamespace& ns, SessionId sessio
     return false;
   });
   for (const auto& forwarder : pulledActive) {
-    endReplacedTrack(forwarder);
+    endTrack(forwarder);
   }
 }
 
@@ -569,7 +573,7 @@ void MoqxRelay::endSubscriptions(
   registry_.removeIf(matches);
   for (const auto& forwarder : ended) {
     XLOG(DBG1) << "Ending subscription to " << forwarder.track().ftn;
-    endReplacedTrack(forwarder);
+    endTrack(forwarder);
   }
 }
 
@@ -788,6 +792,42 @@ void MoqxRelay::onPublishDone(const FullTrackName& ftn) {
       XLOG(DBG1) << "Publisher terminated with no subscribers, cleaning up " << ftn;
     }
   }
+}
+
+void MoqxRelay::endMalformedTrack(const FullTrackName& ftn, const IngestCounters* ingest) {
+  XDCHECK(onRelayExec());
+  if (!registry_.isCurrentChain(ftn, ingest)) {
+    return;
+  }
+  auto view = registry_.getUpstreamView(ftn);
+  if (view->isReady && !view->upstreamLive) {
+    // The publisher already ended the track.
+    return;
+  }
+  XLOG(ERR) << "Ending malformed track " << ftn;
+  if (view->isPublish) {
+    namespaceTree_.unpublishTrack(ftn.trackNamespace, ftn.trackName);
+  }
+  if (auto topNFilter = registry_.getTopNView(ftn)->topNFilter) {
+    topNFilter->retire();
+  }
+  registry_.postToHandle(ftn, [](const auto& handle) { handle->unsubscribe(); });
+  registry_.remove(ftn);
+  endTrack(view->forwarder, "malformed track", PublishDoneStatusCode::MALFORMED_TRACK);
+}
+
+void MoqxRelay::deferEndMalformedTrack(FullTrackName ftn, std::shared_ptr<IngestCounters> ingest) {
+  XDCHECK(onRelayExec());
+  if (ingest) {
+    ingest->malformed = true;
+  }
+  relayExec()->add(
+      [weakRelay = weak_from_this(), ftn = std::move(ftn), ingest = std::move(ingest)] {
+        if (auto relay = weakRelay.lock()) {
+          relay->endMalformedTrack(ftn, ingest.get());
+        }
+      }
+  );
 }
 
 void MoqxRelay::deferOnRelay(folly::Function<void()> fn) {
@@ -1051,8 +1091,8 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
       [&] { return buildFilterChain(pub.fullTrackName, chainForwarder); },
       active
   );
-  if (cache_) {
-    cache_->setTrackState(pub.fullTrackName, pub.largest, pub.extensions);
+  if (cache_ && !cache_->setTrackState(pub.fullTrackName, pub.largest, pub.extensions)) {
+    deferEndMalformedTrack(pub.fullTrackName, registry_.getIngest(pub.fullTrackName));
   }
 
   if (publishEntry.evicted) {
@@ -1061,7 +1101,7 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
     // Null handle => previous publisher already terminated and onPublishDone() tore it down; skip.
     if (evicted.handle) {
       evicted.handle.post([](const auto& handle) { handle->unsubscribe(); });
-      endReplacedTrack(evicted.forwarder, kPublisherReplacedReason);
+      endTrack(evicted.forwarder, kPublisherReplacedReason);
     }
   }
 
@@ -1881,7 +1921,40 @@ public:
       relay->onPublishDone(ftn_);
     }
     // Change the downstream code to something like "upstream ended"?
+    // With local forwarders, subscribers get the publisher's own status if its PUBLISH_DONE
+    // reaches the forwarder before the relay ends the malformed track.
+    if (ingest_->malformed) {
+      pubDone.statusCode = PublishDoneStatusCode::MALFORMED_TRACK;
+      pubDone.reasonPhrase = "malformed track";
+    }
     return TrackConsumerFilter::publishDone(std::move(pubDone));
+  }
+
+private:
+  std::weak_ptr<MoqxRelay> relay_;
+  FullTrackName ftn_;
+  std::shared_ptr<IngestCounters> ingest_;
+};
+
+// Follows the cache in the ingest path. The cache ends it with MALFORMED_TRACK when it finds the
+// track malformed.
+class MoqxRelay::CacheDownstream : public moxygen::NullTrackConsumer {
+public:
+  CacheDownstream(
+      std::weak_ptr<MoqxRelay> relay,
+      FullTrackName ftn,
+      std::shared_ptr<IngestCounters> ingest
+  )
+      : relay_(std::move(relay)), ftn_(std::move(ftn)), ingest_(std::move(ingest)) {}
+
+  folly::Expected<folly::Unit, MoQPublishError> publishDone(PublishDone pubDone) override {
+    if (pubDone.statusCode == PublishDoneStatusCode::MALFORMED_TRACK) {
+      if (auto relay = relay_.lock()) {
+        // Deferred because the forwarder can be delivering this object to its subscribers.
+        relay->deferEndMalformedTrack(ftn_, ingest_);
+      }
+    }
+    return folly::unit;
   }
 
 private:
@@ -1892,13 +1965,20 @@ private:
 
 SubscriptionRegistry::FilterChainResult
 MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForwarder> forwarder) {
+  auto ingest = std::make_shared<IngestCounters>();
+  std::shared_ptr<TrackConsumer> cacheConsumer;
+  if (cache_) {
+    cacheConsumer = cache_->getSubscribeWriteback(
+        ftn,
+        std::make_shared<CacheDownstream>(weak_from_this(), ftn, ingest)
+    );
+  }
   if (mode() == Mode::LocalForwarder) {
     // Multi-iothread with local forwarders: publisher writes directly to forwarder on
     // publisherExec. relayChainFilter (added by publish()) fans off to
     // topNFilter/termination/cache.
     std::shared_ptr<TrackConsumer> chainEnd =
-        cache_ ? cache_->makePassiveConsumer(ftn) : std::make_shared<moxygen::NullTrackConsumer>();
-    auto ingest = std::make_shared<IngestCounters>();
+        cacheConsumer ? cacheConsumer : std::make_shared<moxygen::NullTrackConsumer>();
     auto ingestFilter =
         std::make_shared<RelayIngestFilter>(shared_from_this(), ftn, ingest, std::move(chainEnd));
     auto topNFilter =
@@ -1919,15 +1999,14 @@ MoqxRelay::buildFilterChain(const FullTrackName& ftn, std::shared_ptr<MoQForward
 
   // Single-threaded: chain wraps forwarder directly (no cross-exec needed).
   // Cache attaches as a passive subscriber of the forwarder.
-  if (cache_) {
+  if (cacheConsumer) {
     forwarder->addSubscriber(
         makeSessionId(),
         /*forward=*/true,
-        cache_->makePassiveConsumer(ftn),
+        std::move(cacheConsumer),
         /*passive=*/true
     );
   }
-  auto ingest = std::make_shared<IngestCounters>();
   auto ingestFilter = std::make_shared<RelayIngestFilter>(
       shared_from_this(),
       ftn,
@@ -2439,8 +2518,8 @@ std::optional<SubscribeError> MoqxRelay::completeUpstreamSubscription(
     };
   }
   // After complete(): the cache does not lower a replaced subscription's Largest.
-  if (cache_) {
-    cache_->setTrackState(ftn, upstreamOk.largest, upstreamOk.extensions);
+  if (cache_ && !cache_->setTrackState(ftn, upstreamOk.largest, upstreamOk.extensions)) {
+    deferEndMalformedTrack(ftn, registry_.getIngest(ftn));
   }
   if (upstreamOk.widen) {
     upstreamOk.widen->onLargest =
@@ -2903,7 +2982,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
         dropRelayChain ? std::optional(relayChannelId_) : std::nullopt
     );
     if (attach.active && attach.error) {
-      endReplacedTrack(attach.publisherRef);
+      endTrack(attach.publisherRef);
     }
     co_return folly::makeUnexpected(SubscribeError{
         subReq.requestID,
@@ -2922,7 +3001,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoqxRelay::subscribeFromSubscriber
     );
     // An active track's forwarder outlives its subscribers, so a failed pull has to end it.
     if (attach.active) {
-      endReplacedTrack(attach.publisherRef);
+      endTrack(attach.publisherRef);
     }
     co_return std::move(*attach.error);
   }
@@ -3548,8 +3627,9 @@ void MoqxRelay::cacheUpstreamLargest(
 ) {
   auto upstreamView = registry_.getUpstreamView(ftn);
   // The track may have ended or moved to another upstream since the update went out.
-  if (cache_ && upstreamView && upstreamView->forwarder.refersTo(source)) {
-    cache_->updateLargest(ftn, value);
+  if (cache_ && upstreamView && upstreamView->forwarder.refersTo(source) &&
+      !cache_->updateLargest(ftn, value)) {
+    deferEndMalformedTrack(ftn, registry_.getIngest(ftn));
   }
 }
 

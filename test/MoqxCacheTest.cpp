@@ -5631,7 +5631,12 @@ TEST_F(MoqxCacheTest, SubgroupWritebackCacheErrorResetsInnerConsumer) {
   //
   // FIX: SubgroupWriteback should call consumer_->reset() before returning
   // the cache error, so the inner SubgroupConsumer properly cleans up.
-  EXPECT_CALL(*innerSg, reset(_)).Times(1);
+  EXPECT_CALL(*innerSg, reset(ResetStreamErrorCode::MALFORMED_TRACK));
+  EXPECT_CALL(
+      *innerConsumer,
+      publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::MALFORMED_TRACK))
+  )
+      .WillOnce(Return(folly::unit));
 
   auto objRes2 = sg2->object(0, makeBuf(100), noExtensions(), false);
   EXPECT_TRUE(objRes2.hasError());
@@ -5663,7 +5668,12 @@ TEST_F(MoqxCacheTest, SubgroupWritebackBeginObjectCacheErrorResetsInner) {
   auto sg2 = std::move(sgRes2.value());
 
   // beginObject into a known gap triggers "Object in known gap"
-  EXPECT_CALL(*innerSg, reset(_)).Times(1);
+  EXPECT_CALL(*innerSg, reset(ResetStreamErrorCode::MALFORMED_TRACK));
+  EXPECT_CALL(
+      *innerConsumer,
+      publishDone(testing::Field(&PublishDone::statusCode, PublishDoneStatusCode::MALFORMED_TRACK))
+  )
+      .WillOnce(Return(folly::unit));
 
   auto beginRes = sg2->beginObject(0, 100, makeBuf(100), Extensions());
   EXPECT_TRUE(beginRes.hasError());

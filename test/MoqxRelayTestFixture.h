@@ -327,7 +327,8 @@ protected:
   std::shared_ptr<TrackConsumer> doPublishWithHandle(
       std::shared_ptr<MoQSession> session,
       const FullTrackName& trackName,
-      std::shared_ptr<Publisher::SubscriptionHandle> handle
+      std::shared_ptr<Publisher::SubscriptionHandle> handle,
+      std::optional<AbsoluteLocation> largest = std::nullopt
   );
 
   std::shared_ptr<Publisher::SubscribeNamespaceHandle> doSubscribeNamespaceWithForward(
