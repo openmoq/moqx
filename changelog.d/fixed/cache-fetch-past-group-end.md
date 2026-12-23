@@ -1,1 +1,0 @@
-- A FETCH that started at Object ID 2^62 or higher, past the end of a cached group, hung a relay thread. A draft 22 client could send one by continuing from the End Location of an earlier FETCH_OK. The relay now serves it from the next group.

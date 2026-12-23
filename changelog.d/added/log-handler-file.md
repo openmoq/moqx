@@ -1,1 +1,0 @@
-- `--log-handler` takes folly's `file` handler type, so the text log can go to a file as well as stderr, for example `--logging=INFO:default:file --log-handler=file=file:path=/var/log/moqx/moqx.log`. See [Handlers](/docs/logging.md#handlers).

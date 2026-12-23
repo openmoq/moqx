@@ -1,1 +1,0 @@
-- [`SIGHUP` and `POST /config/reload`](/docs/config.md#certificate-reload) reload the certificates of mvfst and QMUX listeners and report, per listener, whether the new certificate was applied, with the served certificate's SHA-256 fingerprint and expiry.

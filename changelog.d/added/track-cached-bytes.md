@@ -1,1 +1,0 @@
-- [`/metrics/track`](/docs/metrics.md#per-track-metrics) reports `moqx_track_cached_bytes`, the object payload bytes the cache holds for each track.

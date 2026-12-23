@@ -1,1 +1,0 @@
-- On draft 18 and later, the relay's SETUP to each client carries `SESSION_UID` (provisional option `0xA11C1C`), a random 64-bit integer per session. The new access log variable `session_uid` prints the same ID as hex; built-in templates leave it out, and `otlp` sinks send it only when `fields` lists it. See [Session ID in SETUP](/docs/config.md#session-id-in-setup).

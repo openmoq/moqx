@@ -1,1 +1,0 @@
-- [`listeners.<name>.endpoint`](/docs/config.md#listeners), `moqx-run.sh --endpoint` and the docker image's `MOQX_ENDPOINT` are ignored, and the config warns when `endpoint` is set.
