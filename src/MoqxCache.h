@@ -264,7 +264,7 @@ private:
         bool forwardingPreferenceIsDatagram,
         std::optional<uint8_t> priority,
         TimePoint now,
-        uint64_t offset = 0
+        std::optional<uint64_t> continueAt = std::nullopt
     );
 
     // Ends the group at lastObjectID, so later objects in it are gaps. Fails
@@ -565,8 +565,8 @@ private:
   bool evictForByteLimitIfNeeded();
 
   // Wraps cacheObject() + byte accounting + eviction check + lastWrite update.
-  // offset > 0 continues a chunked object; only bytes past the cached ones are
-  // written. complete means this chunk ends the writer's copy.
+  // continueAt is a later chunk's payload offset. Such a chunk keeps the cached extensions.
+  // Only bytes past the cached ones are written. complete means this chunk ends the copy.
   folly::Expected<folly::Unit, moxygen::MoQPublishError> cacheObjectAndUpdateBytes(
       CacheGroup& group,
       CacheTrack& track,
@@ -580,7 +580,7 @@ private:
       bool forwardingPreferenceIsDatagram,
       std::optional<uint8_t> priority,
       TimePoint now,
-      uint64_t offset = 0
+      std::optional<uint64_t> continueAt = std::nullopt
   );
 };
 

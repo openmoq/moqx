@@ -1,0 +1,1 @@
+- An object whose header reached the relay before any of its payload was cached without its properties, so a FETCH served from the cache returned it without them.
