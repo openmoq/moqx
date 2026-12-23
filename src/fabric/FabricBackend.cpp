@@ -1508,10 +1508,6 @@ void FabricBackend::stop() {
   }
 }
 
-folly::coro::Task<void> FabricBackend::waitForPeers(folly::Function<bool()> /*routed*/) {
-  co_return;
-}
-
 ParticipantRouting FabricBackend::routingFor(const ParticipantInfo& info) const {
   auto routing = plainRouting(info.routing);
   if (info.listener == kFabricChannelListener) {

@@ -145,17 +145,17 @@ public:
 
   // On the relay executor. Returns true while a configured peer is still connecting or
   // reconnecting, so waitForPeers() could still find a route.
-  virtual bool peersPending() const = 0;
+  virtual bool peersPending() const { return false; }
 
   // On the relay executor, after a request misses. Completes when routed() returns true,
   // or once every peer has connected or given up. routed() reads relay state, so the
   // backend calls it on the relay executor.
-  virtual folly::coro::Task<void> waitForPeers(folly::Function<bool()> routed) = 0;
+  virtual folly::coro::Task<void> waitForPeers(folly::Function<bool()> /*routed*/) { co_return; }
 
   // On the relay executor. Returns true while the backend holds a handle that keeps a
   // session alive, such as a peering subscription. Debug builds check that this returns
   // false after stop().
-  virtual bool holdsSessionHandles() const = 0;
+  virtual bool holdsSessionHandles() const { return false; }
 
   // Returns the backend's reciprocal peer handler, or null. The result does not change.
   virtual ReciprocalMoqtPeerHandler* reciprocalMoqtPeerHandler() { return nullptr; }
@@ -167,7 +167,14 @@ public:
 
   // Runs an admin op from the admin API. Any executor may await it. Ops that the backend
   // does not support fail with Error::Unsupported.
-  virtual folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op) = 0;
+  virtual folly::coro::Task<PeerAdminResult> executePeerAdminOp(PeerAdminOp op) {
+    co_return PeerAdminResult{
+        .error = PeerAdminResult::Error::Unsupported,
+        .peer = std::move(op.peer),
+        .metric = op.metric,
+        .message = "the peering backend does not support peer admin"
+    };
+  }
 };
 
 } // namespace openmoq::moqx
