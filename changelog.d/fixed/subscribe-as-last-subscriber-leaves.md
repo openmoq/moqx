@@ -1,0 +1,1 @@
+- A SUBSCRIBE could fail with `publisher forwarder gone` when it arrived as the track's last subscriber left and [`use_local_forwarders`](/docs/config.md#threading) was on. The relay now subscribes to the publisher again.

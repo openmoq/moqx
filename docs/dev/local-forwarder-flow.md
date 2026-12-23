@@ -173,7 +173,9 @@ upstream work, and nests a single sortie to `[Pub]` to wire the channel sub.
 [Relay]                 │     └─ SUBSEQUENT: await the first subscriber, take its publisherExec
 [Relay]                 └─▶ ⇢⇢▶ [Pub]  single sortie (the only strong-ref scope):
 [Pub]                        ├─ if SUBSEQUENT: publisherFwd = tlForwarders_->getIfReady(ftn)
-[Pub]                        │              # gone (publisher left or was displaced) ⇒ INTERNAL_ERROR
+[Pub]                        │              # gone (last subscriber or publisher left, or displaced)
+[Pub]                        │              # ⇒ [Relay] starts over if the registry dropped it too,
+[Pub]                        │              #   else INTERNAL_ERROR
 [Pub]                        ├─ if FIRST: another forwarder already occupies the slot (a PUBLISH
 [Pub]                        │              raced this SUBSCRIBE) ⇒ INTERNAL_ERROR
 [Pub]                        ├─ if FIRST: installPublisherForwarder(InstallKind::FromSubscribe)
