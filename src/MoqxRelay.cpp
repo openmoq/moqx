@@ -2477,13 +2477,14 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
     bool forward,
     SessionId subscriberId,
     std::optional<RouteExclusion> exclusion,
-    std::shared_ptr<TrackConsumer> consumer
+    std::shared_ptr<TrackConsumer> consumer,
+    int attemptsLeft
 ) {
   // Runs on relayExec_.
   const auto& ftn = subReq.fullTrackName;
   PublisherAttachment attach;
 
-  auto sr = co_await joinOrPrepareUpstreamSubscription(subReq, std::move(exclusion));
+  auto sr = co_await joinOrPrepareUpstreamSubscription(subReq, exclusion);
   if (sr.error) {
     attach.error = std::move(*sr.error);
     co_return attach; // pending dtor fires when sr is destroyed, cleaning the registry
@@ -2501,6 +2502,13 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
     relayChainFilter = CrossExecFilter::create(relayExec_, topNView->chainHead);
   }
   std::optional<folly::Expected<UpstreamOk, SubscribeError>> upstreamResult;
+  bool joinedForwarderGone = false;
+  auto fail = [&](const char* reason) {
+    XLOG(ERR) << reason << " during subscribe setup: " << ftn;
+    attach.error = folly::makeUnexpected(
+        SubscribeError{subReq.requestID, SubscribeErrorCode::INTERNAL_ERROR, reason}
+    );
+  };
 
   // One publisherExec sortie to setup the publisher forwarder on its exec.
   // The first subscriber transfers ownership to the local registry, installs the
@@ -2521,14 +2529,12 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
       // Could be displaced by a reconnecting publisher, or the publisher could have gone away
       publisherFwd = localRegistry().getIfReady(ftn);
       if (!publisherFwd) {
-        failure = "publisher forwarder gone";
+        joinedForwarderGone = true;
+        co_return;
       }
     }
     if (failure) {
-      XLOG(ERR) << failure << " during subscribe setup: " << ftn;
-      attach.error = folly::makeUnexpected(
-          SubscribeError{subReq.requestID, SubscribeErrorCode::INTERNAL_ERROR, failure}
-      );
+      fail(failure);
       co_return;
     }
     attach.publisherRef =
@@ -2653,6 +2659,25 @@ folly::coro::Task<MoqxRelay::PublisherAttachment> MoqxRelay::attachNewLocalForwa
   }
   // Back on relayExec_.
 
+  if (joinedForwarderGone) {
+    // A retry joins the same forwarder again until the registry drops it.
+    auto upstreamView = registry_.getUpstreamView(ftn);
+    const bool dropped = !upstreamView || !upstreamView->forwarder.refersTo(sr.joinedForwarder);
+    if (dropped && attemptsLeft > 1) {
+      co_return co_await attachNewLocalForwarderOnRelayExec(
+          subReq,
+          subscriberReg,
+          subscriberExec,
+          std::move(crossExecFilter),
+          forward,
+          subscriberId,
+          std::move(exclusion),
+          std::move(consumer),
+          attemptsLeft - 1
+      );
+    }
+    fail("publisher forwarder gone");
+  }
   if (attach.error) {
     co_return attach; // subsequent resolve failed in the sortie
   }
@@ -2776,7 +2801,9 @@ folly::coro::Task<MoqxRelay::StatefulSubscribeResult> MoqxRelay::joinOrPrepareUp
     auto upstreamView = registry_.getUpstreamView(ftn);
     auto* publisherExec = upstreamView ? upstreamView->publisherExec : nullptr;
     // Return the publisherExec to the subscriber thread to complete setup.
-    co_return StatefulSubscribeResult{publisherExec, std::nullopt, std::nullopt};
+    StatefulSubscribeResult result{publisherExec, std::nullopt, std::nullopt};
+    result.joinedForwarder = sub.forwarder.id();
+    co_return result;
   }
 }
 

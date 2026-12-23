@@ -616,6 +616,8 @@ private:
       bool active{false}; // the track matches activeTracks_
     };
     std::optional<FirstSubscriberSetup> firstSetup;
+    // Set when joining a subscription that already exists.
+    ForwarderId joinedForwarder;
   };
 
   folly::coro::Task<StatefulSubscribeResult> joinOrPrepareUpstreamSubscription(
@@ -685,6 +687,9 @@ private:
     std::optional<SubscribeResult> error; // set => bail
   };
 
+  // Counts the first try. A retry happens when the joined subscription ends during setup.
+  static constexpr int kMaxAttachAttempts = 3;
+
   folly::coro::Task<PublisherAttachment> attachNewLocalForwarderOnRelayExec(
       const moxygen::SubscribeRequest& subReq,
       LocalForwarderRegistry* subscriberReg,
@@ -693,7 +698,8 @@ private:
       bool forward,
       moxygen::SessionId subscriberId,
       std::optional<RouteExclusion> exclusion,
-      std::shared_ptr<moxygen::TrackConsumer> consumer
+      std::shared_ptr<moxygen::TrackConsumer> consumer,
+      int attemptsLeft = kMaxAttachAttempts
   );
 
   folly::coro::Task<SubscribeResult> subscribeFromSubscriberExec(

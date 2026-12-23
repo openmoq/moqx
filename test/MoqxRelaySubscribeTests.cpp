@@ -1518,4 +1518,102 @@ TEST_P(MoQRelayTest, ParkedSubscribeWaitsOutASlotReclaimedWhileItWasWaking) {
   drainExecs(4);
 }
 
+// A SUBSCRIBE from another thread joins the track's subscription while the last subscriber
+// leaves (#1297). The publisher's thread removes its forwarder before the relay thread removes
+// the registry entry. The publisher is still connected, so the SUBSCRIBE succeeds.
+TEST_P(MoQRelayTest, SubscribeJoiningAsTheLastSubscriberLeavesSucceeds) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF keeps the publisher's forwarder off the relay thread";
+  }
+  auto& pubAux = makeAuxExec("pub-iothread");
+  auto& subAux = makeAuxExec("sub2-iothread");
+  auto publisherSession = createMockSessionOn(pubAux.exec);
+  auto leavingSession = createMockSession();
+  auto joiningSession = createMockSessionOn(subAux.exec);
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  // Written and read on the publisher's thread.
+  std::shared_ptr<TrackConsumer> upstreamConsumer;
+  // Shared, not stack: the mock handles outlive this body.
+  auto upstreamCalls = std::make_shared<std::vector<std::string>>();
+  ON_CALL(*publisherSession, subscribe(_, _))
+      .WillByDefault(
+          [&, upstreamCalls](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+            upstreamCalls->push_back("subscribe");
+            upstreamConsumer = std::move(consumer);
+            auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+            ON_CALL(*handle, unsubscribe(_)).WillByDefault([upstreamCalls](ResetStreamErrorCode) {
+              upstreamCalls->push_back("unsubscribe");
+            });
+            return folly::coro::makeTask<Publisher::SubscribeResult>(
+                folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+            );
+          }
+      );
+
+  auto leaving = startSubscribe(
+      sessionExec(),
+      leavingSession,
+      makeSubscribeRequest(RequestID(0)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return leaving.ready(); }));
+  auto leavingHandle = leaving.handle();
+  ASSERT_NE(leavingHandle, nullptr);
+
+  // The joining SUBSCRIBE reaches the relay thread's queue ahead of the last subscriber's
+  // onEmpty.
+  auto relayGate = parkRelayExec();
+  auto joiningConsumer = createMockConsumer();
+  auto subgroup = createMockSubgroupConsumer();
+  std::atomic<bool> gotData{false};
+  ON_CALL(*joiningConsumer, beginSubgroup(_, _, _, _))
+      .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotData.store(true);
+        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(subgroup);
+      });
+  auto joining = launchSubscribeOn(
+      subAux.evb,
+      joiningSession,
+      makeSubscribeRequest(RequestID(0)),
+      joiningConsumer
+  );
+  leavingHandle->unsubscribe();
+  leavingHandle.reset();
+  for (int i = 0; i < 4; ++i) {
+    exec_->driveSessionExecOnly();
+    pubAux.evb->runInEventBaseThreadAndWait([] {});
+  }
+  relayGate.release();
+
+  ASSERT_TRUE(driveUntil([&] { return joining.ready(); }));
+  auto joiningHandle = joining.handle();
+  EXPECT_NE(joiningHandle, nullptr);
+  if (joiningHandle) {
+    pubAux.evb->runInEventBaseThreadAndWait([&] {
+      EXPECT_THAT(*upstreamCalls, ElementsAre("subscribe", "unsubscribe", "subscribe"));
+      auto res = upstreamConsumer->beginSubgroup(0, 0, 0);
+      ASSERT_TRUE(res.hasValue());
+      EXPECT_TRUE(res.value()->endOfSubgroup().hasValue());
+    });
+    EXPECT_TRUE(driveUntil([&] { return gotData.load(); }))
+        << "the joining subscriber is not attached to the live track";
+    subAux.evb->runInEventBaseThreadAndWait([&] {
+      joiningHandle->unsubscribe();
+      joiningHandle.reset();
+    });
+  }
+
+  pubAux.evb->runInEventBaseThreadAndWait([&] { upstreamConsumer.reset(); });
+  removeSession(leavingSession);
+  removeSession(joiningSession);
+  removeSession(publisherSession);
+  drainExecs(4);
+}
+
 } // namespace openmoq::moqx::test
