@@ -298,6 +298,46 @@ TEST_F(SessionParticipantTest, CallFromAnotherThreadRunsOnTheSessionThread) {
   destroyOnSessionThread(session);
 }
 
+TEST_F(SessionParticipantTest, RequestToASessionDropsParametersItDidNotNegotiate) {
+  auto session = makeSession();
+  Participant participant;
+  onSessionThread([&] { participant = SessionParticipant::makeParticipant(session, &relayExec_); });
+  // An extension parameter that the session did not negotiate, one that it did, and one that every
+  // draft knows.
+  constexpr uint64_t kUnnegotiated = 0x30D52;
+  constexpr uint64_t kNegotiated = MoQClusterExtension::kRouteCostParam;
+  ASSERT_TRUE(session->getMessageParameterExtensions().contains(kNegotiated));
+  std::optional<SubscribeRequest> sent;
+  EXPECT_CALL(*session, subscribe(_, _)).WillOnce([&](SubscribeRequest sub, auto) {
+    sent = sub;
+    return folly::coro::makeTask<Publisher::SubscribeResult>(folly::makeUnexpected(
+        SubscribeError{sub.requestID, SubscribeErrorCode::DOES_NOT_EXIST, "test"}
+    ));
+  });
+
+  auto sub = makeSubscribe();
+  ASSERT_TRUE(sub.params.insertParam(Parameter(kUnnegotiated, uint64_t{1})).hasValue());
+  ASSERT_TRUE(sub.params.insertParam(Parameter(kNegotiated, uint64_t{5})).hasValue());
+  ASSERT_TRUE(
+      sub.params
+          .insertParam(
+              Parameter(folly::to_underlying(TrackRequestParamKey::DELIVERY_TIMEOUT), uint64_t{500})
+          )
+          .hasValue()
+  );
+  (void)folly::coro::blockingWait(
+      participant.publisher->subscribe(std::move(sub), std::make_shared<MockTrackConsumer>())
+  );
+  ASSERT_TRUE(sent);
+  EXPECT_EQ(sent->params.getFirstParam(kUnnegotiated), nullptr);
+  EXPECT_NE(sent->params.getFirstParam(kNegotiated), nullptr);
+  EXPECT_NE(
+      sent->params.getFirstParam(folly::to_underlying(TrackRequestParamKey::DELIVERY_TIMEOUT)),
+      nullptr
+  );
+  destroyOnSessionThread(session);
+}
+
 TEST_F(SessionParticipantTest, RunOnExecutorCallsTheSessionWithoutAHop) {
   auto session = makeSession();
   Participant participant;
