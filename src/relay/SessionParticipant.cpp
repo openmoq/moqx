@@ -41,6 +41,26 @@ private:
   folly::Executor* exec_;
 };
 
+// The relay passes a request's parameters on to the next publisher. That session treats an
+// extension parameter that it did not negotiate as a PROTOCOL_VIOLATION.
+void dropUnnegotiatedParams(
+    moxygen::TrackRequestParameters& params,
+    const moxygen::MoQSession& session
+) {
+  const auto major = moxygen::getDraftMajorVersion(session.getNegotiatedVersion());
+  const auto& negotiated = session.getMessageParameterExtensions();
+  std::vector<uint64_t> unknown;
+  for (const auto& param : params) {
+    if (!moxygen::Parameters::isKnownParamKey(param.key, major) &&
+        !negotiated.contains(param.key)) {
+      unknown.push_back(param.key);
+    }
+  }
+  for (auto key : unknown) {
+    params.eraseAllParamsOfType(key);
+  }
+}
+
 // The task owns its WeakSession, so it does not need the proxy that started it.
 template <typename Result, typename Error, typename Fn>
 folly::coro::Task<Result> withSession(WeakSession weak, Error closed, Fn call) {
@@ -67,6 +87,7 @@ public:
         session_,
         std::move(closed),
         [req = std::move(req)](moxygen::MoQSession& session) mutable {
+          dropUnnegotiatedParams(req.params, session);
           return session.trackStatus(std::move(req));
         }
     );
@@ -86,8 +107,11 @@ public:
     auto send = withSession<SubscribeResult>(
         session_,
         std::move(closed),
-        [sub = std::move(sub), consumer = std::move(consumer)](moxygen::MoQSession& session
-        ) mutable { return session.subscribe(std::move(sub), std::move(consumer)); }
+        [sub = std::move(sub),
+         consumer = std::move(consumer)](moxygen::MoQSession& session) mutable {
+          dropUnnegotiatedParams(sub.params, session);
+          return session.subscribe(std::move(sub), std::move(consumer));
+        }
     );
     if (!depTracker_) {
       return send;
@@ -105,8 +129,11 @@ public:
     return withSession<FetchResult>(
         session_,
         std::move(closed),
-        [fetch = std::move(fetch), consumer = std::move(consumer)](moxygen::MoQSession& session
-        ) mutable { return session.fetch(std::move(fetch), std::move(consumer)); }
+        [fetch = std::move(fetch),
+         consumer = std::move(consumer)](moxygen::MoQSession& session) mutable {
+          dropUnnegotiatedParams(fetch.params, session);
+          return session.fetch(std::move(fetch), std::move(consumer));
+        }
     );
   }
 
