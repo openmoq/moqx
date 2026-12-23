@@ -260,7 +260,8 @@ public:
       moxygen::Payload payload,
       moxygen::Extensions extensions,
       bool finFetch,
-      bool forwardingPreferenceIsDatagram
+      bool forwardingPreferenceIsDatagram,
+      std::optional<uint8_t> priority
   ) override {
     return finAfter(finFetch, [&] {
       return downstream_->object(
@@ -270,7 +271,8 @@ public:
           std::move(payload),
           std::move(extensions),
           finFetch,
-          forwardingPreferenceIsDatagram
+          forwardingPreferenceIsDatagram,
+          priority
       );
     });
   }

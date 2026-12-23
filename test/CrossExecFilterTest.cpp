@@ -376,6 +376,16 @@ TEST_F(FetchCrossExecFilterTest, MultipleCallsDeliveredInOrder) {
   exec_.drain();
 }
 
+TEST_F(FetchCrossExecFilterTest, ForwardsPriority) {
+  EXPECT_CALL(*inner_, beginObject(_, _, _, _, _, _)).WillOnce(Return(folly::unit));
+  filter_->object(1, 0, 0, nullptr, noExtensions(), false, false, /*priority=*/5);
+  filter_->beginObject(1, 0, 1, 100, nullptr, noExtensions(), /*priority=*/6);
+  exec_.drain();
+  EXPECT_EQ(inner_->priorities, (std::vector<std::optional<uint8_t>>{5, 6}));
+  filter_->reset(ResetStreamErrorCode::CANCELLED);
+  exec_.drain();
+}
+
 std::unique_ptr<folly::IOBuf> makeHalfWindow() {
   auto buf = folly::IOBuf::create(FetchCrossExecFilter::kWindowBytes / 2);
   buf->append(FetchCrossExecFilter::kWindowBytes / 2);

@@ -276,7 +276,8 @@ folly::Expected<folly::Unit, MoQPublishError> publishObject(
         object.payload ? object.payload->clone() : nullptr,
         object.extensions,
         lastObject,
-        object.forwardingPreferenceIsDatagram
+        object.forwardingPreferenceIsDatagram,
+        object.priority
     );
   case ObjectStatus::END_OF_GROUP:
     return consumer->endOfGroup(current.group, object.subgroup, current.object, lastObject);
@@ -300,6 +301,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
     Payload payload,
     bool complete,
     bool forwardingPreferenceIsDatagram,
+    std::optional<uint8_t> priority,
     TimePoint now,
     uint64_t offset
 ) {
@@ -376,6 +378,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
     if (offset == 0) {
       // The most recent copy's properties win; its bytes only fill what is missing.
       cachedObject->extensions = extensions;
+      cachedObject->priority = priority;
       cachedObject->cachedAt = now;
     }
 
@@ -411,6 +414,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
         newPayloadSize,
         complete,
         forwardingPreferenceIsDatagram,
+        priority,
         now
     );
     totalBytes += newPayloadSize;
@@ -657,6 +661,7 @@ public:
   SubgroupWriteback(
       uint64_t group,
       uint64_t subgroup,
+      Priority priority,
       std::shared_ptr<SubgroupConsumer> consumer,
       std::shared_ptr<CacheTrack> cacheTrackPtr,
       std::shared_ptr<CacheGroup> cacheGroupPtr,
@@ -664,7 +669,7 @@ public:
       FullTrackName ftn,
       bool containsLastInGroup
   )
-      : group_(group), subgroup_(subgroup), consumer_(std::move(consumer)),
+      : group_(group), subgroup_(subgroup), priority_(priority), consumer_(std::move(consumer)),
         cacheTrackPtr_(std::move(cacheTrackPtr)), cacheTrack_(*cacheTrackPtr_),
         cacheGroupPtr_(std::move(cacheGroupPtr)), cacheGroup_(*cacheGroupPtr_), cache_(cache),
         ftn_(std::move(ftn)), containsLastInGroup_(containsLastInGroup) {
@@ -705,6 +710,7 @@ public:
         std::move(cPayload),
         true /* complete */,
         false /* forwardingPreferenceIsDatagram */,
+        priority_,
         cache_.now()
     );
     if (cacheRes.hasError()) {
@@ -749,6 +755,7 @@ public:
         initialPayload ? initialPayload->clone() : nullptr,
         /*complete=*/initBytes == length,
         false,
+        priority_,
         cache_.now()
     );
     if (cacheRes.hasError()) {
@@ -794,6 +801,7 @@ public:
         payload->clone(),
         /*complete=*/currentOffset_ + addedBytes == currentLength_,
         false,
+        priority_,
         cache_.now(),
         currentOffset_
     );
@@ -834,6 +842,7 @@ public:
         nullptr,
         true,
         false,
+        priority_,
         cache_.now()
     );
     if (cacheRes.hasError()) {
@@ -864,6 +873,7 @@ public:
         nullptr,
         true,
         false,
+        priority_,
         cache_.now()
     );
     if (cacheRes.hasError()) {
@@ -898,6 +908,7 @@ private:
 
   uint64_t group_;
   uint64_t subgroup_;
+  Priority priority_;
   std::shared_ptr<SubgroupConsumer> consumer_;
   std::shared_ptr<CacheTrack> cacheTrackPtr_; // Prevent UAF if cache cleared
   CacheTrack& cacheTrack_;
@@ -968,6 +979,7 @@ public:
       return std::make_shared<SubgroupWriteback>(
           groupID,
           subgroupID,
+          priority,
           std::move(res.value()),
           trackPtr_,
           trackPtr_->groups[groupID],
@@ -1005,6 +1017,7 @@ public:
         payload ? payload->clone() : nullptr,
         true,
         false,
+        header.priority,
         cache_.now()
     );
     if (cacheRes.hasError()) {
@@ -1033,6 +1046,7 @@ public:
         payload ? payload->clone() : nullptr,
         true,
         true /* forwardingPreferenceIsDatagram */,
+        header.priority,
         cache_.now()
     );
     if (cacheRes.hasError()) {
@@ -1141,7 +1155,8 @@ public:
       Payload payload,
       Extensions ext,
       bool fin,
-      bool forwardingPreferenceIsDatagram = false
+      bool forwardingPreferenceIsDatagram = false,
+      std::optional<uint8_t> priority = std::nullopt
   ) override {
     if (auto res = checkInRange({gID, objID}); !res) {
       return res;
@@ -1157,7 +1172,8 @@ public:
           std::move(payload),
           std::move(ext),
           fin && proxyFin_,
-          forwardingPreferenceIsDatagram
+          forwardingPreferenceIsDatagram,
+          priority
       );
     }
     constexpr auto kNormal = ObjectStatus::NORMAL;
@@ -1170,7 +1186,8 @@ public:
         payload ? payload->clone() : nullptr,
         true,
         fin,
-        forwardingPreferenceIsDatagram
+        forwardingPreferenceIsDatagram,
+        priority
     );
     if (!res) {
       return res;
@@ -1183,7 +1200,8 @@ public:
         std::move(payload),
         std::move(ext),
         fin && proxyFin_,
-        forwardingPreferenceIsDatagram
+        forwardingPreferenceIsDatagram,
+        priority
     );
   }
 
@@ -1195,7 +1213,8 @@ public:
       uint64_t objID,
       uint64_t len,
       Payload initPayload,
-      Extensions ext
+      Extensions ext,
+      std::optional<uint8_t> priority = std::nullopt
   ) override {
     auto inRange = checkInRange({gID, objID});
     beginObjectAccepted_ = inRange.hasValue();
@@ -1203,21 +1222,34 @@ public:
       return inRange;
     }
     if (skipCaching()) {
-      return consumer_->beginObject(gID, sgID, objID, len, std::move(initPayload), std::move(ext));
+      return consumer_
+          ->beginObject(gID, sgID, objID, len, std::move(initPayload), std::move(ext), priority);
     }
     constexpr auto kNormal = ObjectStatus::NORMAL;
     size_t initBytes = initPayload ? initPayload->computeChainDataLength() : 0;
     XCHECK_LE(initBytes, len);
     auto payload = initPayload ? initPayload->clone() : nullptr;
-    auto res =
-        cacheImpl(gID, sgID, objID, kNormal, ext, std::move(payload), initBytes == len, false);
+    auto res = cacheImpl(
+        gID,
+        sgID,
+        objID,
+        kNormal,
+        ext,
+        std::move(payload),
+        /*complete=*/initBytes == len,
+        /*finFetch=*/false,
+        /*forwardingPreferenceIsDatagram=*/false,
+        priority
+    );
     if (!res) {
       return res;
     }
     currentSubgroup_ = sgID;
+    currentPriority_ = priority;
     currentLength_ = len;
     currentOffset_ = initBytes;
-    return consumer_->beginObject(gID, sgID, objID, len, std::move(initPayload), std::move(ext));
+    return consumer_
+        ->beginObject(gID, sgID, objID, len, std::move(initPayload), std::move(ext), priority);
   }
 
   folly::Expected<ObjectPublishStatus, MoQPublishError>
@@ -1261,6 +1293,7 @@ public:
           payload->clone(),
           objectComplete,
           false,
+          currentPriority_,
           cache_.now(),
           currentOffset_
       );
@@ -1445,6 +1478,7 @@ private:
   folly::coro::Baton inProgress_;
   folly::coro::Baton complete_;
   uint64_t currentSubgroup_{0};
+  std::optional<uint8_t> currentPriority_;
   uint64_t currentLength_{0}; // Total length of the current object
   uint64_t currentOffset_{0}; // Payload length received so far
   bool beginObjectAccepted_{false};
@@ -1518,7 +1552,8 @@ private:
       Payload payload,
       bool complete,
       bool finFetch,
-      bool forwardingPreferenceIsDatagram = false
+      bool forwardingPreferenceIsDatagram = false,
+      std::optional<uint8_t> priority = std::nullopt
   ) {
     auto& group = fetchRangeIt_.track->getOrCreateGroupWithEviction(groupID, cache_, ftn_);
     auto cacheRes = cache_.cacheObjectAndUpdateBytes(
@@ -1532,6 +1567,7 @@ private:
         std::move(payload),
         complete,
         forwardingPreferenceIsDatagram,
+        priority,
         cache_.now()
     );
     AbsoluteLocation loc{groupID, objectID};
@@ -2791,6 +2827,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::cacheObjectAndUpdateByt
     Payload payload,
     bool complete,
     bool forwardingPreferenceIsDatagram,
+    std::optional<uint8_t> priority,
     TimePoint now,
     uint64_t offset
 ) {
@@ -2805,6 +2842,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::cacheObjectAndUpdateByt
       std::move(payload),
       complete,
       forwardingPreferenceIsDatagram,
+      priority,
       now,
       offset
   );

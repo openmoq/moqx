@@ -1,0 +1,1 @@
+- A FETCH through the relay sent every object at one priority. Each object now keeps the publisher priority that it arrived with, whether the relay forwards it or serves it from the cache.

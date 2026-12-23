@@ -1268,7 +1268,7 @@ TEST_F(AuthFiltersTest, ExpiredSessionGrantsAreAPlainUnauthorized) {
 namespace {
 class MarkerData : public folly::RequestData {
 public:
-  bool hasCallback() override { return false; }
+  bool hasCallback() noexcept override { return false; }
 };
 constexpr auto kMarker = "moqx-revalidation-test";
 } // namespace
