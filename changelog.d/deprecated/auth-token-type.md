@@ -1,1 +1,0 @@
-- **Breaking:** [`auth.token_type`](/docs/config.md#authentication-and-authorization) is deprecated and ignored, with a warning. Tokens always use the C4M CAT token type `1`, so a service that set another type now rejects clients that send that type.

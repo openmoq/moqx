@@ -1,1 +1,0 @@
-- A FETCH running past the last cached Object of a track nothing subscribes to, such as an open-ended FETCH of an init segment or catalog track, failed with INVALID_RANGE once the relay had cached the track. It now ends at the publisher's last Object.

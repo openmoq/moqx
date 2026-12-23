@@ -1,1 +1,0 @@
-- An upstream link redialed at once, in a loop, when the upstream relay refused its session at SETUP, for example while draining. A session that ends within a second of connecting is now redialed with the same backoff as a failed connect.

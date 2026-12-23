@@ -1,1 +1,0 @@
-- [`services.<name>.active_tracks`](/docs/config.md#active-tracks) keeps listed tracks unpaused upstream, with or without subscribers, until their publisher ends them, so a standby relay's cache stays warm. A PUBLISH with FORWARD=0 waits for its first forwarding subscriber.

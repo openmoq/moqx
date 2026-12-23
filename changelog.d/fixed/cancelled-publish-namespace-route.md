@@ -1,1 +1,0 @@
-- A namespace whose `PUBLISH_NAMESPACE` was cancelled while the relay handled it, for example because the publisher's session closed, stayed routed to that publisher, and the relay could crash when it later stopped.

@@ -1,1 +1,0 @@
-- When an expiring token authorizes a request, the relay reports the time left in the EXPIRES parameter of the request's OK, in each message where the negotiated draft allows it.

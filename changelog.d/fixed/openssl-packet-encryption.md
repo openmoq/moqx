@@ -1,1 +1,0 @@
-- Packet encryption in the `moqx-linux-*` tarballs and the release image scales with the number of IO threads. They carry OpenSSL 3.5.10 instead of 3.0.2, whose encryption throughput stopped growing at about 8 threads. This affects picoquic listeners, and mvfst listeners on arm64.

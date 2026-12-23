@@ -1,1 +1,0 @@
-- A FETCH could hang a relay thread when a publisher had sent an Object ID of 2^62-1 or higher, or a Prior Object ID Gap that crossed it, in the requested range.

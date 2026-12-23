@@ -1,1 +1,0 @@
-- picoquic listeners in the `moqx-linux-*` tarballs and the release image accept the post-quantum hybrid key exchange X25519MLKEM768, which current Chrome and Firefox offer.

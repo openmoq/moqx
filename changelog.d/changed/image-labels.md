@@ -1,1 +1,0 @@
-- The container image labels now describe the relay and link to its documentation (`org.opencontainers.image.description`, `url`, `documentation`, `vendor`); see `docker inspect`.
