@@ -1,0 +1,1 @@
+- With [authorization](/docs/config.md#authentication-and-authorization) enabled, the relay could read freed memory and crash when a client disconnected while one of its requests was still being set up.
