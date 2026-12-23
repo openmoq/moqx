@@ -1470,6 +1470,76 @@ TEST_P(MoQRelayTest, FabricRelaySubscribeEndsTheTrackAfterEveryRouteIsWithdrawn)
   removeSession(broader);
 }
 
+// The publisher sends an object past its End of Track, and each later SUBSCRIBE_OK has that object
+// as Largest. The participant tells its peers that the track ended and does not subscribe again.
+TEST_P(MoQRelayTest, FabricRelaySubscribeEndsAMalformedTrackForPeers) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto announcer = std::make_shared<RecordingAnnouncer>();
+  auto peering = makeFabricParticipant(relay_, announcer, exec_, teardowns_);
+  ASSERT_TRUE(driveUntil([&] { return peering->ready(); }));
+
+  // Shared because the mocks outlive the test body.
+  struct Upstream {
+    std::atomic<int> subscribes{0};
+    std::shared_ptr<TrackConsumer> consumer;
+  };
+  constexpr int kMaxSubscribes = 20;
+  auto upstream = std::make_shared<Upstream>();
+  auto publisher = createMockSession();
+  ON_CALL(*publisher, subscribe(_, _))
+      .WillByDefault(
+          [upstream](SubscribeRequest sub, std::shared_ptr<TrackConsumer> consumer)
+              -> folly::coro::Task<Publisher::SubscribeResult> {
+            const int previous = upstream->subscribes.load();
+            if (previous == kMaxSubscribes) {
+              co_return folly::makeUnexpected(
+                  SubscribeError{sub.requestID, SubscribeErrorCode::INTERNAL_ERROR, "too many"}
+              );
+            }
+            SubscribeOk ok;
+            ok.requestID = sub.requestID;
+            ok.trackAlias = TrackAlias(0);
+            ok.expires = std::chrono::milliseconds(0);
+            ok.groupOrder = GroupOrder::OldestFirst;
+            if (previous == 0) {
+              upstream->consumer = std::move(consumer);
+            } else {
+              ok.largest = AbsoluteLocation{1, 0};
+            }
+            upstream->subscribes = previous + 1;
+            co_return std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
+          }
+      );
+  doPublishNamespace(publisher, kTestNamespace);
+  peering->onSubscribe(kTestTrackName);
+  ASSERT_TRUE(driveUntil([&] { return upstream->subscribes.load() == 1; }));
+  int turns = 0;
+  driveUntil([&] { return ++turns > 20; });
+
+  ObjectHeader end;
+  end.status = ObjectStatus::END_OF_TRACK;
+  EXPECT_TRUE(upstream->consumer->objectStream(end, nullptr, /*lastInGroup=*/true).hasValue());
+  ObjectHeader pastTheEnd;
+  pastTheEnd.group = 1;
+  pastTheEnd.length = 0;
+  // The relay can refuse this object.
+  (void)upstream->consumer->objectStream(pastTheEnd, nullptr, /*lastInGroup=*/false);
+
+  EXPECT_TRUE(driveUntil([&] {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    return !announcer->endedTracks.empty();
+  }));
+  turns = 0;
+  driveUntil([&] { return ++turns > 50; });
+  {
+    std::lock_guard<std::mutex> lock(announcer->mu);
+    EXPECT_EQ(announcer->endedTracks, std::vector<FullTrackName>{kTestTrackName});
+  }
+  EXPECT_EQ(upstream->subscribes.load(), 1);
+  upstream->consumer.reset();
+  removeSession(publisher);
+}
+
 // A publisher that goes away without ending the track does not end it for peers: the track
 // may come back from a publisher on another node.
 TEST_P(MoQRelayTest, FabricRelaySubscribeLostPublisherDoesNotEndTheTrack) {

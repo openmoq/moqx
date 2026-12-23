@@ -747,6 +747,15 @@ at the service level inherits from `service_defaults`.
 | `max_cache_duration_s` | 86400 (1 day) | Hard cap on how long any track can be cached. Must not be 0. Publisher-set durations are clamped to this value. Also used as the default track duration when `default_max_cache_duration_s` is absent. |
 | `default_max_cache_duration_s` | absent | Default TTL for tracks that don't carry a publisher-set duration. **absent** → use `max_cache_duration_s`. **0** → do not cache unless the publisher explicitly sets a duration (opt-in caching). **N** → cache for N seconds by default. |
 
+A publisher that contradicts the cache, for example by publishing past a cached
+End of Track, has a malformed track: the relay unsubscribes from it and sends
+subscribers PUBLISH_DONE `MALFORMED_TRACK`. The cached track is kept, and its End
+of Track does not expire, so publishing it again fails in the same way until the
+track leaves the cache. To clear one track right away, send the admin server
+`POST /cache/purge` with the body
+`{"service": "...", "namespace": "...", "track": "..."}`. Without a body, it
+purges every track in every service.
+
 ---
 
 ## Upstreams
