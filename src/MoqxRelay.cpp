@@ -246,14 +246,22 @@ public:
       return folly::coro::makeTask<FetchResult>(folly::makeUnexpected(std::move(setup.error())));
     }
     if (!setup->isReady()) {
-      return fetchAfterSetup(std::move(*setup), std::move(fetch), subscriber, std::move(consumer));
+      return fetchAfterSetup(
+          relay_,
+          std::move(*setup),
+          std::move(fetch),
+          subscriber,
+          std::move(consumer)
+      );
     }
     // Base filter wraps + hops to relayExec_.
     return PublisherCrossExecFilter::fetch(std::move(fetch), std::move(consumer));
   }
 
 private:
-  folly::coro::Task<FetchResult> fetchAfterSetup(
+  // Static because the session can drop this filter during the wait.
+  static folly::coro::Task<FetchResult> fetchAfterSetup(
+      std::shared_ptr<MoqxRelay> relay,
       folly::SemiFuture<folly::Unit> setup,
       moxygen::Fetch fetch,
       ParticipantInfo subscriber,
@@ -262,15 +270,23 @@ private:
     // A joining fetch pipelined behind its SUBSCRIBE resolves against the Largest from that
     // setup. The setup can finish before this task runs. Another SUBSCRIBE's setup may replace a
     // failed one.
+    const auto token = co_await folly::coro::co_current_cancellation_token;
     do {
       co_await folly::coro::co_awaitTry(std::move(setup));
-      auto next = relay_->resolveJoiningFetchOnSubscriberExec(fetch, subscriber);
+      // The wait does not end early on FETCH_CANCEL or session close.
+      if (token.isCancellationRequested()) {
+        co_return folly::makeUnexpected(
+            FetchError{fetch.requestID, FetchErrorCode::CANCELLED, "fetch cancelled"}
+        );
+      }
+      auto next = relay->resolveJoiningFetchOnSubscriberExec(fetch, subscriber);
       if (next.hasError()) {
         co_return folly::makeUnexpected(std::move(next.error()));
       }
       setup = std::move(*next);
     } while (!setup.isReady());
-    co_return co_await PublisherCrossExecFilter::fetch(std::move(fetch), std::move(consumer));
+    PublisherCrossExecFilter relayFilter(relay->relayExec_, relay);
+    co_return co_await relayFilter.fetch(std::move(fetch), std::move(consumer));
   }
 
   std::shared_ptr<MoqxRelay> relay_;

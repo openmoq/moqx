@@ -1,0 +1,1 @@
+- The relay could crash when a client disconnected while its joining FETCH waited for its SUBSCRIBE to be set up and [`use_local_forwarders`](/docs/config.md#threading) was on. A joining FETCH cancelled during that wait is no longer sent upstream.

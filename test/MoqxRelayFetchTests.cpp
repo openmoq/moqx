@@ -890,6 +890,92 @@ TEST_P(MoQRelayTest, JoiningFetchFailsWithItsSubscribe) {
   }
 }
 
+// The subscriber's session closes while its joining FETCH waits for the SUBSCRIBE's setup. The
+// close cancels the FETCH and releases the session's publish handler.
+TEST_P(MoQRelayTest, SessionCloseWhileJoiningFetchWaitsForSetup) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF sets up a per-thread forwarder the fetch can race";
+  }
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  SubscribeOk upstreamOk;
+  upstreamOk.requestID = RequestID(1);
+  upstreamOk.trackAlias = TrackAlias(1);
+  upstreamOk.expires = std::chrono::milliseconds(0);
+  upstreamOk.groupOrder = GroupOrder::OldestFirst;
+  upstreamOk.largest = AbsoluteLocation{3, 2};
+
+  folly::coro::Baton upstreamGate;
+  std::atomic<bool> upstreamSubscribeCalled{false};
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce(
+          [&](const SubscribeRequest&,
+              std::shared_ptr<TrackConsumer>) -> folly::coro::Task<Publisher::SubscribeResult> {
+            upstreamSubscribeCalled.store(true);
+            co_await upstreamGate;
+            auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(upstreamOk);
+            co_return folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle);
+          }
+      );
+  auto releaseGate = folly::makeGuard([&]() noexcept { upstreamGate.post(); });
+  std::atomic<bool> upstreamFetched{false};
+  failUpstreamFetches(*publisherSession, upstreamFetched);
+
+  auto subscribe = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return upstreamSubscribeCalled.load(); }))
+      << "subscribe should wait in the gated upstream SUBSCRIBE";
+
+  folly::CancellationSource sessionClosed;
+  auto fetchResult = std::make_shared<std::optional<Publisher::FetchResult>>();
+  std::atomic<bool> fetchDone{false};
+  withSessionContext(subSession, [&]() {
+    Fetch joining(RequestID(2), RequestID(0), /*joiningStart=*/1, FetchType::RELATIVE_JOINING);
+    joining.fullTrackName = kTestTrackName;
+    auto fetchTask = publisherInterface()->fetch(
+        std::move(joining),
+        std::make_shared<NiceMock<MockFetchConsumer>>()
+    );
+    co_withExecutor(
+        sessionExec(),
+        folly::coro::co_invoke(
+            [t = std::move(fetchTask), token = sessionClosed.getToken(), fetchResult, &fetchDone](
+            ) mutable -> folly::coro::Task<void> {
+              *fetchResult =
+                  co_await folly::coro::co_withCancellation(std::move(token), std::move(t));
+              fetchDone.store(true);
+            }
+        )
+    ).start();
+  });
+  exec_->driveFor(10);
+  ASSERT_FALSE(fetchDone.load()) << "the joining fetch should wait for its subscribe";
+
+  sessionClosed.requestCancellation();
+  ASSERT_EQ(publisherInterface_.use_count(), 1) << "the test should hold the only reference";
+  publisherInterface_.reset();
+
+  releaseGate.dismiss();
+  upstreamGate.post();
+  ASSERT_TRUE(driveUntil([&] { return subscribe.ready() && fetchDone.load(); }));
+  ASSERT_TRUE(fetchResult->value().hasError());
+  EXPECT_EQ(fetchResult->value().error().errorCode, FetchErrorCode::CANCELLED);
+  EXPECT_FALSE(upstreamFetched.load()) << "a cancelled joining fetch went upstream";
+
+  if (auto handle = subscribe.handle()) {
+    handle->unsubscribe();
+  }
+  removeSession(publisherSession);
+  removeSession(subSession);
+  driveIfMultiThread();
+}
+
 // A joining FETCH that names a subscription the session does not have gets an error from the
 // relay.
 TEST_P(MoQRelayTest, JoiningFetchWithoutSubscriptionFails) {
