@@ -347,9 +347,6 @@ private:
     // Find the unprocessed FetchWriteback covering a location, or nullptr
     FetchWriteback* findFetchInProgress(moxygen::AbsoluteLocation loc);
 
-    // The group of loc while a subscription is still writing the object there.
-    std::shared_ptr<CacheGroup> findReceivingGroup(moxygen::AbsoluteLocation loc) const;
-
     // Returns true if track can be evicted (not live, no active fetches)
     bool canEvict() const { return liveWritebackCount == 0 && fetchesInProgress.empty(); }
 
@@ -492,6 +489,12 @@ private:
   // Returns valid CacheEntry* on cache hit, nullptr on miss.
   // Caller (fetchImpl) is responsible for gap-skipping via FetchRangeIterator.
   CacheEntry* getCachedObjectMaybe(CacheTrack& track, moxygen::AbsoluteLocation obj, TimePoint now);
+
+  bool isExpired(const CacheTrack& track, const CacheEntry& entry, TimePoint now) const;
+
+  // The group of loc while a subscription is writing an unexpired object there.
+  std::shared_ptr<CacheGroup>
+  findReceivingGroup(const CacheTrack& track, moxygen::AbsoluteLocation loc, TimePoint now) const;
 
   folly::coro::Task<moxygen::Publisher::FetchResult> fetchImpl(
       std::shared_ptr<FetchHandle> fetchHandle,

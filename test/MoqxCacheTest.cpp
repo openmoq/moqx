@@ -403,7 +403,7 @@ protected:
   }
 
   // Lets background fetches run until they wait again.
-  static folly::coro::Task<void> settle() {
+  static folly::coro::Task<void> yieldToFetches() {
     for (int i = 0; i < 3; ++i) {
       co_await folly::coro::co_reschedule_on_current_executor;
     }
@@ -432,11 +432,38 @@ protected:
     expectOpenUpstreamFetch({0, 0}, {0, 1}, {0, 1}, up);
     auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), consumer, upstream_);
     EXPECT_TRUE(res.hasValue());
-    co_await settle();
+    co_await yieldToFetches();
     EXPECT_EQ(up, nullptr);
 
     stop();
-    co_await yieldUntil([&] { return up != nullptr; });
+    co_await yieldToFetches();
+    if (!up) {
+      ADD_FAILURE() << "the fetch is still waiting for the object";
+      res.value()->fetchCancel();
+      co_await yieldToFetches();
+      co_return;
+    }
+    EXPECT_TRUE(up->object(0, 0, 0, makeBuf(200)).hasValue());
+    EXPECT_TRUE(up->endOfFetch().hasValue());
+    co_await done;
+  }
+
+  // Fetches {0,0}, which goes upstream at once and gets the object from there.
+  folly::coro::Task<void> expectUpstreamWithoutWaiting() {
+    folly::coro::Baton done;
+    auto consumer = makeLenientFetchConsumer(done);
+    EXPECT_CALL(*consumer, object(0, 0, 0, HasChainDataLengthOf(200), _, _, _));
+    std::shared_ptr<FetchConsumer> up;
+    expectOpenUpstreamFetch({0, 0}, {0, 1}, {0, 1}, up);
+    auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), consumer, upstream_);
+    EXPECT_TRUE(res.hasValue());
+    co_await yieldToFetches();
+    if (!up) {
+      ADD_FAILURE() << "the fetch did not go upstream";
+      res.value()->fetchCancel();
+      co_await yieldToFetches();
+      co_return;
+    }
     EXPECT_TRUE(up->object(0, 0, 0, makeBuf(200)).hasValue());
     EXPECT_TRUE(up->endOfFetch().hasValue());
     co_await done;
@@ -2442,12 +2469,12 @@ CO_TEST_F(MoqxCacheTest, FetchWaitsForArrivingObject) {
   expectFetchObjects({0, 0}, {0, 2}, false);
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 3}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 
   EXPECT_CALL(*consumer_, object(0, 0, 2, HasChainDataLengthOf(200), _, true, _))
       .WillOnce(Return(folly::unit));
   EXPECT_TRUE(sg->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 }
 
 CO_TEST_F(MoqxCacheTest, TwoFetchesWaitForTheSameArrivingObject) {
@@ -2463,7 +2490,7 @@ CO_TEST_F(MoqxCacheTest, TwoFetchesWaitForTheSameArrivingObject) {
   auto resB = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), consumerB, upstream_);
   EXPECT_TRUE(resA.hasValue());
   EXPECT_TRUE(resB.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 
   EXPECT_TRUE(sg->objectPayload(makeBuf(100), false).hasValue());
   co_await doneA;
@@ -2482,14 +2509,26 @@ CO_TEST_F(MoqxCacheTest, FetchGoesUpstreamWhenArrivingObjectWriterIsDestroyed) {
   co_await expectUpstreamAfterArrivalStops([&] { sg.reset(); });
 }
 
-// The writer finds the track evicted at its next chunk.
+// The writer sends its next chunk only after the FETCH is served.
 CO_TEST_F(MoqxCacheTest, FetchGoesUpstreamWhenArrivingObjectTrackIsPurged) {
   auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
   auto sg = beginArrivingObject(*writeback, {0, 0});
+  co_await expectUpstreamAfterArrivalStops([&] { EXPECT_EQ(cache_.purge(kTestTrackName), 1); });
+  EXPECT_TRUE(sg->objectPayload(makeBuf(50), false).hasValue());
+}
+
+CO_TEST_F(MoqxCacheTest, FetchGoesUpstreamWhenArrivingObjectNamespaceIsPurged) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto sg = beginArrivingObject(*writeback, {0, 0});
   co_await expectUpstreamAfterArrivalStops([&] {
-    cache_.purge(kTestTrackName);
-    EXPECT_TRUE(sg->objectPayload(makeBuf(50), false).hasValue());
+    EXPECT_EQ(cache_.purge(kTestTrackName.trackNamespace), 1);
   });
+}
+
+CO_TEST_F(MoqxCacheTest, FetchGoesUpstreamWhenCacheIsPurgedWhileObjectArrives) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto sg = beginArrivingObject(*writeback, {0, 0});
+  co_await expectUpstreamAfterArrivalStops([&] { EXPECT_EQ(cache_.purge(), 1); });
 }
 
 CO_TEST_F(MoqxCacheTest, FetchWaitsWhileAnotherSubgroupWritesTheArrivingObject) {
@@ -2498,14 +2537,14 @@ CO_TEST_F(MoqxCacheTest, FetchWaitsWhileAnotherSubgroupWritesTheArrivingObject) 
   auto second = beginArrivingObject(*writeback, {0, 0}, /*subgroup=*/1);
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
   first->reset(ResetStreamErrorCode::CANCELLED);
-  co_await settle();
+  co_await yieldToFetches();
 
   EXPECT_CALL(*consumer_, object(0, 0, 0, HasChainDataLengthOf(200), _, true, _))
       .WillOnce(Return(folly::unit));
   EXPECT_TRUE(second->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 }
 
 // A whole copy on another subgroup completes the object while the first is still streaming it.
@@ -2515,12 +2554,12 @@ CO_TEST_F(MoqxCacheTest, FetchServesArrivingObjectWhenAnotherCopyCompletesIt) {
   auto whole = writeback->beginSubgroup(0, 1, 0).value();
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 
   EXPECT_CALL(*consumer_, object(0, 0, 0, HasChainDataLengthOf(200), _, true, _))
       .WillOnce(Return(folly::unit));
   EXPECT_TRUE(whole->object(0, makeBuf(200)).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
   Mock::VerifyAndClearExpectations(consumer_.get());
   EXPECT_TRUE(streaming->objectPayload(makeBuf(100), false).hasValue());
 }
@@ -2532,18 +2571,17 @@ CO_TEST_F(MoqxCacheTest, FetchKeepsWaitingWhenAnotherObjectInTheGroupCompletes) 
   EXPECT_TRUE(second->beginObject(1, 200, makeBuf(100)).hasValue());
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
   EXPECT_TRUE(second->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 
   EXPECT_CALL(*consumer_, object(0, 0, 0, HasChainDataLengthOf(200), _, true, _))
       .WillOnce(Return(folly::unit));
   EXPECT_TRUE(first->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 }
 
-// The TTL passes while the object arrives, and restarts when it completes.
-CO_TEST_F(MoqxCacheTest, ArrivingObjectDoesNotExpireWhileAFetchWaits) {
+CO_TEST_F(MoqxCacheTest, FetchDoesNotWaitForAnArrivingObjectPastItsTtl) {
   auto currentTime = std::make_shared<MoqxCache::TimePoint>(MoqxCache::SteadyClock::now());
   cache_.setClockForTesting([currentTime]() { return *currentTime; });
   cache_.setDefaultMaxCacheDuration(std::chrono::milliseconds(1000));
@@ -2551,14 +2589,48 @@ CO_TEST_F(MoqxCacheTest, ArrivingObjectDoesNotExpireWhileAFetchWaits) {
   auto sg = beginArrivingObject(*writeback, {0, 0});
   *currentTime += std::chrono::milliseconds(2000);
 
+  co_await expectUpstreamWithoutWaiting();
+  EXPECT_TRUE(sg->objectPayload(makeBuf(100), false).hasValue());
+  EXPECT_EQ(cache_.totalCachedBytes(), 200);
+}
+
+// The FETCH that waited gets the object, but completing it does not extend its TTL.
+CO_TEST_F(MoqxCacheTest, WaitingFetchIsServedWhenArrivingObjectCompletesPastItsTtl) {
+  auto currentTime = std::make_shared<MoqxCache::TimePoint>(MoqxCache::SteadyClock::now());
+  cache_.setClockForTesting([currentTime]() { return *currentTime; });
+  cache_.setDefaultMaxCacheDuration(std::chrono::milliseconds(1000));
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto sg = beginArrivingObject(*writeback, {0, 0});
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
+  *currentTime += std::chrono::milliseconds(2000);
 
   EXPECT_CALL(*consumer_, object(0, 0, 0, HasChainDataLengthOf(200), _, true, _))
       .WillOnce(Return(folly::unit));
   EXPECT_TRUE(sg->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
+  Mock::VerifyAndClearExpectations(consumer_.get());
+  EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
+}
+
+// A whole copy completes the object while a slower copy is still streaming it.
+// The object expires on time, and the slower copy leaves its replacement intact.
+CO_TEST_F(MoqxCacheTest, CompletedObjectExpiresWhileAnotherCopyIsStillArriving) {
+  auto currentTime = std::make_shared<MoqxCache::TimePoint>(MoqxCache::SteadyClock::now());
+  cache_.setClockForTesting([currentTime]() { return *currentTime; });
+  cache_.setDefaultMaxCacheDuration(std::chrono::milliseconds(1000));
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto streaming = beginArrivingObject(*writeback, {0, 0}, /*subgroup=*/0);
+  auto whole = writeback->beginSubgroup(0, 1, 0).value();
+  EXPECT_TRUE(whole->object(0, makeBuf(200)).hasValue());
+  EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
+  *currentTime += std::chrono::milliseconds(2000);
+
+  co_await expectUpstreamWithoutWaiting();
+  EXPECT_TRUE(streaming->objectPayload(makeBuf(100), false).hasValue());
+  EXPECT_TRUE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
+  EXPECT_EQ(cache_.totalCachedBytes(), 200);
 }
 
 CO_TEST_F(MoqxCacheTest, CancelledFetchStopsWaitingForTheArrivingObject) {
@@ -2575,14 +2647,14 @@ CO_TEST_F(MoqxCacheTest, CancelledFetchStopsWaitingForTheArrivingObject) {
   });
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), consumer, upstream_);
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
   res.value()->fetchCancel();
   co_await done;
-  co_await settle();
+  co_await yieldToFetches();
   EXPECT_TRUE(finished) << "the cancelled fetch is still waiting for the object";
 
   EXPECT_TRUE(sg->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 }
 
 CO_TEST_F(MoqxCacheTest, FetchContinuesPastArrivingObject) {
@@ -2592,7 +2664,7 @@ CO_TEST_F(MoqxCacheTest, FetchContinuesPastArrivingObject) {
   EXPECT_TRUE(second->object(1, makeBuf(100)).hasValue());
   auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 2}), trackingConsumer_, upstream_);
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 
   {
     InSequence seq;
@@ -2601,7 +2673,7 @@ CO_TEST_F(MoqxCacheTest, FetchContinuesPastArrivingObject) {
     EXPECT_CALL(*consumer_, object(0, 1, 1, _, _, true, _)).WillOnce(Return(folly::unit));
   }
   EXPECT_TRUE(first->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 }
 
 CO_TEST_F(MoqxCacheTest, NewestFirstFetchWaitsForArrivingObject) {
@@ -2614,7 +2686,7 @@ CO_TEST_F(MoqxCacheTest, NewestFirstFetchWaitsForArrivingObject) {
       upstream_
   );
   EXPECT_TRUE(res.hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 
   {
     InSequence seq;
@@ -2623,7 +2695,7 @@ CO_TEST_F(MoqxCacheTest, NewestFirstFetchWaitsForArrivingObject) {
     EXPECT_CALL(*consumer_, object(0, 0, 0, _, _, true, _)).WillOnce(Return(folly::unit));
   }
   EXPECT_TRUE(sg->objectPayload(makeBuf(100), false).hasValue());
-  co_await settle();
+  co_await yieldToFetches();
 }
 
 CO_TEST_F(MoqxCacheTest, TestUpstreamFetchUsingBeginObjectAndObjectPayload) {

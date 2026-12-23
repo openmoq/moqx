@@ -402,8 +402,6 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
       return folly::unit;
     }
     cachedObject->complete = true;
-    // TTL counts from completion, so a fetch that waited for the object can serve it.
-    cachedObject->cachedAt = now;
     if (cachedObject->receivers > 0) {
       notifyArrival();
     }
@@ -1609,13 +1607,14 @@ MoqxCache::FetchWriteback* MoqxCache::CacheTrack::findFetchInProgress(AbsoluteLo
 }
 
 std::shared_ptr<MoqxCache::CacheGroup>
-MoqxCache::CacheTrack::findReceivingGroup(AbsoluteLocation loc) const {
-  auto groupIt = groups.find(loc.group);
-  if (groupIt == groups.end()) {
+MoqxCache::findReceivingGroup(const CacheTrack& track, AbsoluteLocation loc, TimePoint now) const {
+  auto groupIt = track.groups.find(loc.group);
+  if (groupIt == track.groups.end()) {
     return nullptr;
   }
   auto objIt = groupIt->second->objects.find(loc.object);
-  if (objIt == groupIt->second->objects.end() || objIt->second->receivers == 0) {
+  if (objIt == groupIt->second->objects.end() || objIt->second->receivers == 0 ||
+      isExpired(track, *objIt->second, now)) {
     return nullptr;
   }
   return groupIt->second;
@@ -1798,7 +1797,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
     auto* cachedObject =
         flushBeforeWait ? nullptr : getCachedObjectMaybe(*track, current, cachedNow);
     if (!cachedObject && !fetchStart) {
-      if (auto group = track->findReceivingGroup(current)) {
+      if (auto group = findReceivingGroup(*track, current, cachedNow)) {
         XLOG(DBG1) << "waiting for arriving {" << current.group << "," << current.object << "}";
         folly::coro::Baton arrived;
         group->arrivalWaiters.push_back(&arrived);
@@ -1807,7 +1806,7 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
           co_await arrived;
         }
         std::erase(group->arrivalWaiters, &arrived);
-        cachedNow = now();
+        // cachedNow is not updated, so an object that expired during the wait is served.
         continue;
       }
     }
@@ -1971,6 +1970,11 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   co_return nullptr;
 }
 
+bool MoqxCache::isExpired(const CacheTrack& track, const CacheEntry& entry, TimePoint now) const {
+  const auto& duration = track.maxCacheDuration ? track.maxCacheDuration : defaultMaxCacheDuration_;
+  return duration && now - entry.cachedAt > *duration;
+}
+
 // Returns valid CacheEntry* on cache hit, nullptr on miss.
 // Gap-skipping is handled by FetchRangeIterator before this is called.
 MoqxCache::CacheEntry*
@@ -1988,20 +1992,18 @@ MoqxCache::getCachedObjectMaybe(CacheTrack& track, AbsoluteLocation current, Tim
     return nullptr;
   }
 
-  auto effectiveDuration =
-      track.maxCacheDuration ? track.maxCacheDuration : defaultMaxCacheDuration_;
-  if (effectiveDuration && objIt->second->receivers == 0) {
-    auto age = now - objIt->second->cachedAt;
-    if (age > *effectiveDuration) {
-      XLOG(DBG1) << "object expired for {" << current.group << "," << current.object << "}";
-      auto expiredBytes = objIt->second->payloadSize;
-      group->totalBytes -= expiredBytes;
-      track.totalBytes -= expiredBytes;
-      totalCachedBytes_ -= expiredBytes;
-      track.cachedContent.remove(current, current);
-      group->objects.erase(objIt);
+  if (isExpired(track, *objIt->second, now)) {
+    XLOG(DBG1) << "object expired for {" << current.group << "," << current.object << "}";
+    if (objIt->second->receivers > 0) {
       return nullptr;
     }
+    auto expiredBytes = objIt->second->payloadSize;
+    group->totalBytes -= expiredBytes;
+    track.totalBytes -= expiredBytes;
+    totalCachedBytes_ -= expiredBytes;
+    track.cachedContent.remove(current, current);
+    group->objects.erase(objIt);
+    return nullptr;
   }
 
   if (!objIt->second->complete) {
@@ -2783,6 +2785,7 @@ void MoqxCache::evictGroup(CacheTrack& track, uint64_t groupID) {
   track.totalBytes -= group.totalBytes;
   totalCachedBytes_ -= group.totalBytes;
 
+  group.notifyArrival();
   // Remove from groups map
   track.groups.erase(it);
   XLOG(DBG1) << "Evicted group: " << groupID;

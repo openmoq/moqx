@@ -441,6 +441,52 @@ TEST_P(MoQRelayTest, FetchWaitsForArrivingObject) {
   driveIfMultiThread();
 }
 
+// The FETCH uses the cache when it resumes, so it must not outlast the relay.
+TEST_P(MoQRelayTest, CancelledFetchFinishesWhileObjectIsStillArriving) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10});
+  relay_->setAllowedNamespacePrefix(kAllowedPrefix);
+  auto publisher = createMockSession();
+  auto fetchSession = createMockSession();
+
+  auto consumer = doPublish(publisher, kTestTrackName, /*addToState=*/false);
+  auto sg = consumer->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(sg.hasValue()) << sg.error().describe();
+  EXPECT_TRUE(sg.value()->beginObject(0, 6, folly::IOBuf::copyBuffer("abc")).hasValue());
+  driveIfMultiThread();
+
+  EXPECT_CALL(*publisher, fetch(_, _)).Times(0);
+  Fetch fetch(RequestID(0), kTestTrackName, AbsoluteLocation{0, 0}, AbsoluteLocation{0, 1});
+  auto fetchConsumer = std::make_shared<NiceMock<MockFetchConsumer>>();
+  EXPECT_CALL(*fetchConsumer, object(_, _, _, _, _, _, _)).Times(0);
+  ON_CALL(*fetchConsumer, endOfFetch())
+      .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  std::shared_ptr<Publisher::FetchHandle> handle;
+  withSessionContext(fetchSession, [&]() {
+    auto task = publisherInterface()->fetch(std::move(fetch), fetchConsumer);
+    auto res = folly::coro::blockingWait(std::move(task), exec_.get());
+    ASSERT_TRUE(res.hasValue());
+    handle = std::move(res.value());
+  });
+  std::weak_ptr<MockFetchConsumer> fetchRunning = fetchConsumer;
+  fetchConsumer.reset();
+  drainExecs();
+  ASSERT_FALSE(fetchRunning.expired()) << "the fetch did not wait for the object";
+
+  handle->fetchCancel();
+  handle.reset();
+  EXPECT_TRUE(driveUntil([&] { return fetchRunning.expired(); }))
+      << "the cancelled fetch still runs";
+
+  sg.value()->reset(ResetStreamErrorCode::SESSION_CLOSED);
+  consumer->publishDone(
+      {RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, "publisher ended"}
+  );
+  driveIfMultiThread();
+  removeSession(publisher);
+  removeSession(fetchSession);
+  driveIfMultiThread();
+}
+
 // A subscriber resumes the paused PUBLISH, first with SUBSCRIBE and then with
 // REQUEST_UPDATE after a pause. Each OK reports the Largest from the publisher's
 // REQUEST_UPDATE_OK, and a FETCH for the gap goes upstream.
