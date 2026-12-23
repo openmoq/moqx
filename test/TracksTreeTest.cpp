@@ -75,6 +75,25 @@ TEST(TracksTreeTest, CoversExactPrefixAndAncestors) {
   EXPECT_EQ(sessionsOf(tree.subscribersCovering(TrackNamespace{{"other"}})).size(), 1);
 }
 
+TEST(TracksTreeTest, FindsTheSessionsSubscribeTracksCoveringANamespace) {
+  TracksTree tree;
+  auto viewer = makeParticipant();
+  const auto session = viewer.info->sessionId;
+  tree.addSubscriber(TrackNamespace{}, viewer, {.source = kNamespace});
+  tree.addSubscriber(TrackNamespace{{"conf"}}, viewer, {.publish = {.includeProperties = false}});
+
+  for (const auto& ns : {TrackNamespace{{"conf"}}, TrackNamespace{{"conf", "room1"}}}) {
+    const auto* info = tree.subscribeTracksCovering(ns, session);
+    ASSERT_NE(info, nullptr);
+    EXPECT_FALSE(info->publish.includeProperties);
+  }
+  EXPECT_EQ(tree.subscribeTracksCovering(TrackNamespace{{"other"}}, session), nullptr);
+  EXPECT_EQ(
+      tree.subscribeTracksCovering(TrackNamespace{{"conf"}}, makeParticipant().info->sessionId),
+      nullptr
+  );
+}
+
 TEST(TracksTreeTest, RemoveIsPerPrefixAndPrunes) {
   TracksTree tree;
   auto viewer = makeParticipant();

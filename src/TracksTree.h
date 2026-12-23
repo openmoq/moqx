@@ -28,9 +28,16 @@ enum class TrackSubscriptionSource : uint8_t {
   SubscribeTracks,
 };
 
+// What a track subscriber asked for in each PUBLISH it is sent.
+struct PublishSettings {
+  bool forward{true};
+  bool includeProperties{true};
+  moxygen::TrackRequestParameters params{moxygen::FrameType::PUBLISH};
+};
+
 struct TrackSubscriberInfo {
   TrackSubscriptionSource source{TrackSubscriptionSource::SubscribeTracks};
-  bool forward{true};
+  PublishSettings publish;
   // Set for a top-N subscriber, which gets tracks through its node's ranking.
   std::optional<moxygen::TrackFilter> trackFilter;
   std::string peerID; // relay ID of a peer relay subscriber
@@ -85,6 +92,11 @@ public:
 
   // Subscribers at ns and every ancestor of it.
   SubscriberList subscribersCovering(const moxygen::TrackNamespace& ns) const;
+
+  // The session's SUBSCRIBE_TRACKS at ns or an ancestor of it. Null if there is none.
+  // Valid until the tree changes.
+  const TrackSubscriberInfo*
+  subscribeTracksCovering(const moxygen::TrackNamespace& ns, moxygen::SessionId session) const;
 
   // Calls fn(propertyType, ranking) for every ranking at ns and its ancestors.
   template <typename Fn>
