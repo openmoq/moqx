@@ -23,6 +23,9 @@ class ReciprocalMoqtPeerHandler;
 
 // Per-session publisher-side auth gate: authorizes each request against the
 // session's grants, then forwards to the downstream publisher.
+//
+// The session can drop this filter and AuthSubscriberFilter while a call is out, so their
+// coroutines read only locals after an await.
 class AuthPublisherFilter : public moxygen::Publisher {
 public:
   AuthPublisherFilter(

@@ -980,6 +980,90 @@ TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredTracksSubscription) {
   EXPECT_TRUE(ended.waited());
 }
 
+// A session that closes during a call drops its filter before the call returns. Each inner call
+// below drops the filter and then succeeds, so a read of the filter afterwards is a use-after-free.
+namespace {
+template <typename Result, typename Filter, typename Handle>
+folly::coro::Task<Result> dropFilterThenSucceed(Filter& filter, Handle handle) {
+  EXPECT_EQ(filter.use_count(), 1);
+  filter.reset();
+  co_return handle;
+}
+
+template <typename Result> Result runOn(folly::EventBase* evb, folly::coro::Task<Result> call) {
+  return folly::coro::blockingWait(folly::coro::co_withExecutor(evb, std::move(call)));
+}
+} // namespace
+
+TEST_F(AuthFiltersTest, SessionCloseDuringSubscribe) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Subscribe})});
+  auto inner = std::make_shared<NiceMock<MockSubscriptionHandle>>(SubscribeOk{});
+  EXPECT_CALL(*publisherInner_, subscribe(_, _)).WillOnce([&](auto, auto) {
+    return dropFilterThenSucceed<Publisher::SubscribeResult>(filter, inner);
+  });
+  SubscribeRequest sub;
+  sub.fullTrackName = FullTrackName{TrackNamespace{{"live"}}, "video"};
+  auto result = runOn(eventBase_.getEventBase(), filter->subscribe(sub, nullptr));
+  auto release = releaseOnEventBase(eventBase_.getEventBase(), result);
+  EXPECT_TRUE(result.hasValue());
+}
+
+TEST_F(AuthFiltersTest, SessionCloseDuringFetch) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::Fetch})});
+  auto inner = std::make_shared<NiceMock<MockFetchHandle>>(FetchOk{});
+  EXPECT_CALL(*publisherInner_, fetch(_, _)).WillOnce([&](auto, auto) {
+    return dropFilterThenSucceed<Publisher::FetchResult>(filter, inner);
+  });
+  Fetch fetch(
+      RequestID(1),
+      FullTrackName{TrackNamespace{{"live"}}, "video"},
+      AbsoluteLocation{0, 0},
+      AbsoluteLocation{1, 0}
+  );
+  auto result = runOn(eventBase_.getEventBase(), filter->fetch(std::move(fetch), nullptr));
+  auto release = releaseOnEventBase(eventBase_.getEventBase(), result);
+  EXPECT_TRUE(result.hasValue());
+}
+
+TEST_F(AuthFiltersTest, SessionCloseDuringSubscribeNamespace) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::SubscribeNamespace})});
+  auto inner = std::make_shared<NiceMock<MockSubscribeNamespaceHandle>>(SubscribeNamespaceOk{});
+  EXPECT_CALL(*publisherInner_, subscribeNamespace(_, _)).WillOnce([&](auto, auto) {
+    return dropFilterThenSucceed<Publisher::SubscribeNamespaceResult>(filter, inner);
+  });
+  SubscribeNamespace subNs;
+  subNs.trackNamespacePrefix = TrackNamespace{{"live"}};
+  auto result = runOn(eventBase_.getEventBase(), filter->subscribeNamespace(subNs, nullptr));
+  auto release = releaseOnEventBase(eventBase_.getEventBase(), result);
+  EXPECT_TRUE(result.hasValue());
+}
+
+TEST_F(AuthFiltersTest, SessionCloseDuringSubscribeTracks) {
+  auto filter = makePublisherFilter({revalidatedGrants({Action::SubscribeTracks})});
+  auto inner = std::make_shared<NiceMock<MockSubscribeTracksHandle>>(SubscribeTracksOk{});
+  EXPECT_CALL(*publisherInner_, subscribeTracks(_, _)).WillOnce([&](auto, auto) {
+    return dropFilterThenSucceed<Publisher::SubscribeTracksResult>(filter, inner);
+  });
+  SubscribeTracks subTracks;
+  subTracks.trackNamespacePrefix = TrackNamespace{{"live"}};
+  auto result = runOn(eventBase_.getEventBase(), filter->subscribeTracks(subTracks, nullptr));
+  auto release = releaseOnEventBase(eventBase_.getEventBase(), result);
+  EXPECT_TRUE(result.hasValue());
+}
+
+TEST_F(AuthFiltersTest, SessionCloseDuringPublishNamespace) {
+  auto filter = makeSubscriberFilter({revalidatedGrants({Action::PublishNamespace})});
+  auto inner = std::make_shared<NiceMock<MockPublishNamespaceHandle>>(PublishNamespaceOk{});
+  EXPECT_CALL(*subscriberInner_, publishNamespace(_, _)).WillOnce([&](auto, auto) {
+    return dropFilterThenSucceed<Subscriber::PublishNamespaceResult>(filter, inner);
+  });
+  PublishNamespace pubNs;
+  pubNs.trackNamespace = TrackNamespace{{"live"}};
+  auto result = runOn(eventBase_.getEventBase(), filter->publishNamespace(pubNs, nullptr));
+  auto release = releaseOnEventBase(eventBase_.getEventBase(), result);
+  EXPECT_TRUE(result.hasValue());
+}
+
 TEST_F(AuthFiltersTest, RevalidationEndsTheExpiredPublish) {
   auto subscriber = makeSubscriberFilter({revalidatedGrants({Action::Publish})});
   auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();

@@ -445,6 +445,7 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
   };
   const auto requestID = sub.requestID;
   std::weak_ptr<TrackConsumer> weakConsumer = consumer;
+  auto* exec = exec_;
   auto result = co_await downstream_->subscribe(std::move(sub), std::move(consumer));
   const auto& revalidation = authResult.value().revalidation;
   if (result.hasValue() && revalidation &&
@@ -462,7 +463,7 @@ AuthPublisherFilter::subscribe(SubscribeRequest sub, std::shared_ptr<TrackConsum
         std::make_shared<AuthSubscriptionHandle>(std::move(result.value()), std::move(target));
     handle->advertiseExpiry(revalidation);
     handle->expireAt(
-        exec_,
+        exec,
         "subscription",
         authResult.value().revalidation,
         [weakConsumer, requestID](SubscriptionHandle& inner) {
@@ -510,6 +511,8 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
   };
   const auto requestID = fetch.requestID;
   std::weak_ptr<FetchConsumer> weakConsumer = consumer;
+  auto* exec = exec_;
+  const auto draftVersion = draftVersion_;
   auto result = co_await downstream_->fetch(std::move(fetch), std::move(consumer));
   const auto& revalidation = authResult.value().revalidation;
   if (result.hasValue() && revalidation &&
@@ -526,12 +529,12 @@ AuthPublisherFilter::fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer)
     auto handle = std::make_shared<AuthFetchHandle>(std::move(result.value()), std::move(target));
     handle->advertiseExpiry(revalidation);
     handle->expireAt(
-        exec_,
+        exec,
         "fetch",
         authResult.value().revalidation,
         // Before draft 18 there is no reset code for an expired token.
         [weakConsumer,
-         code = getDraftMajorVersion(draftVersion_) >= 18
+         code = getDraftMajorVersion(draftVersion) >= 18
                     ? ResetStreamErrorCode::EXPIRED_AUTH_TOKEN
                     : ResetStreamErrorCode::CANCELLED](Publisher::FetchHandle& inner) {
           auto consumer = weakConsumer.lock();
@@ -587,6 +590,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
     parent = addParentRequest(depTracker_, ChildRequest::Type::Publish, subNs.trackNamespacePrefix);
   }
   auto subscriber = handle;
+  auto* exec = exec_;
   auto result = co_await downstream_->subscribeNamespace(std::move(subNs), std::move(handle));
   if (result.hasValue() && !isPeer) {
     auto wrapped = std::make_shared<AuthSubscribeNamespaceHandle>(
@@ -596,7 +600,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> AuthPublisherFilter::subs
     wrapped->setParentRequest(std::move(parent));
     wrapped->advertiseExpiry(revalidation);
     wrapped->expireAt(
-        exec_,
+        exec,
         "subscribe_namespace",
         revalidation,
         [subscriber = std::move(subscriber)](Publisher::SubscribeNamespaceHandle& inner) {
@@ -652,6 +656,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
       addParentRequest(depTracker_, ChildRequest::Type::Publish, subTracks.trackNamespacePrefix);
   // Held here: neither the relay nor the session keeps it after SUBSCRIBE_TRACKS_OK.
   auto subscriber = tracksPublishHandle;
+  auto* exec = exec_;
   auto result =
       co_await downstream_->subscribeTracks(std::move(subTracks), std::move(tracksPublishHandle));
   if (result.hasValue()) {
@@ -660,7 +665,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> AuthPublisherFilter::subscri
     wrapped->setParentRequest(std::move(parent));
     wrapped->advertiseExpiry(authResult.value().revalidation);
     wrapped->expireAt(
-        exec_,
+        exec,
         "subscribe_tracks",
         authResult.value().revalidation,
         [subscriber = std::move(subscriber)](Publisher::SubscribeTracksHandle& inner) {
@@ -764,6 +769,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
   std::weak_ptr<PublishNamespaceCallback> weakCallback = callback;
   // Added before the call, since the relay can send SUBSCRIBEs under it before replying.
   auto parent = addParentRequest(depTracker_, ChildRequest::Type::Subscribe, pubNs.trackNamespace);
+  auto* exec = exec_;
   auto result = co_await downstream_->publishNamespace(std::move(pubNs), std::move(callback));
   if (result.hasValue()) {
     auto wrapped =
@@ -771,7 +777,7 @@ folly::coro::Task<Subscriber::PublishNamespaceResult> AuthSubscriberFilter::publ
     wrapped->setParentRequest(std::move(parent));
     wrapped->advertiseExpiry(authResult.value().revalidation);
     wrapped->expireAt(
-        exec_,
+        exec,
         "publish_namespace",
         authResult.value().revalidation,
         [weakCallback](Subscriber::PublishNamespaceHandle& inner) {
