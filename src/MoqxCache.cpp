@@ -303,7 +303,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
     bool forwardingPreferenceIsDatagram,
     std::optional<uint8_t> priority,
     TimePoint now,
-    uint64_t offset
+    std::optional<uint64_t> continueAt
 ) {
   XLOG(DBG1) << "caching group=" << groupID << " objID=" << objectID
              << " status=" << (uint32_t)status << " complete=" << uint32_t(complete);
@@ -342,8 +342,9 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
   // Cache the object (including END_OF_GROUP/END_OF_TRACK status)
   // Compute new payload size once before the move
   size_t newPayloadSize = payload ? payload->computeChainDataLength() : 0;
+  const uint64_t offset = continueAt.value_or(0);
   auto it = objects.find(objectID);
-  if (it == objects.end() && offset > 0) {
+  if (it == objects.end() && continueAt) {
     // The entry was dropped mid-object; a copy can't resume at a hole.
     return folly::unit;
   }
@@ -375,7 +376,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
     // could only publish NORMAL objects and let END_OF_GROUP/END_OF_TRACK be
     // implicit from the gap information.
     cachedObject->status = status;
-    if (offset == 0) {
+    if (!continueAt) {
       // The most recent copy's properties win; its bytes only fill what is missing.
       cachedObject->extensions = extensions;
       cachedObject->priority = priority;
@@ -2829,7 +2830,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::cacheObjectAndUpdateByt
     bool forwardingPreferenceIsDatagram,
     std::optional<uint8_t> priority,
     TimePoint now,
-    uint64_t offset
+    std::optional<uint64_t> continueAt
 ) {
   size_t oldGroupBytes = group.totalBytes;
   auto res = group.cacheObject(
@@ -2844,7 +2845,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::cacheObjectAndUpdateByt
       forwardingPreferenceIsDatagram,
       priority,
       now,
-      offset
+      continueAt
   );
   if (res.hasValue()) {
     if (group.totalBytes >= oldGroupBytes) {
