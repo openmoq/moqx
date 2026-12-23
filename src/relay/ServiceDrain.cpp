@@ -48,6 +48,7 @@ ServiceDrain::begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request)
     co_return;
   }
   deadline_ = Clock::now() + request.timeout;
+  redirects_ = request.policy != nullptr;
   ioEvbs_ = std::move(ioEvbs);
   XLOG(INFO) << "Draining service '" << service_ << "' for up to " << request.timeout.count()
              << "ms";

@@ -24,6 +24,7 @@
 #include <moxygen/openmoq/extensions/MoQClusterExtension.h>
 #include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
+#include <folly/container/F14Set.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
 #include <folly/coro/Error.h>
@@ -40,6 +41,8 @@ using namespace moxygen;
 namespace openmoq::moqx {
 
 namespace {
+
+constexpr std::string_view kRelayDraining = "the relay is draining";
 
 ServiceDrain& drainOf(const MoqxRelayContext::ServiceEntry& entry) {
   return *entry.relay->drain();
@@ -154,10 +157,10 @@ MoqxRelayContext::addServicesAsync(folly::F14FastMap<std::string, config::Servic
   XCHECK(workerEvb_) << "initUpstreams must run first";
   XCHECK(!ioEvbs_.empty()) << "installServiceViews must run first";
 
-  if (relayDrain_) {
+  if (relayDraining_) {
     AddResult refused;
     for (const auto& [name, config] : newServices) {
-      refused.errors.push_back({name, "the relay is draining"});
+      refused.errors.push_back({name, std::string(kRelayDraining)});
     }
     co_return refused;
   }
@@ -180,6 +183,9 @@ MoqxRelayContext::addServicesAsync(folly::F14FastMap<std::string, config::Servic
   for (size_t i = 0; i < results.size(); ++i) {
     if (results[i].hasError()) {
       serviceErrors.push_back({std::move(names[i]), std::move(results[i].error())});
+    } else if (relayDraining_) {
+      // The drain started during staging, so it does not cover this service.
+      serviceErrors.push_back({std::move(names[i]), std::string(kRelayDraining)});
     } else {
       staged.push_back(std::move(*results[i]));
     }
@@ -203,24 +209,14 @@ MoqxRelayContext::addServicesAsync(folly::F14FastMap<std::string, config::Servic
   // sees all of it or none of it. Admin can list these services before the I/O threads route
   // to them, since the views are installed below.
   std::vector<std::string> addedServices;
-  std::vector<ServiceEntry*> addedEntries;
   addedServices.reserve(staged.size());
-  addedEntries.reserve(staged.size());
   {
     auto table = services_.wlock();
     for (auto& entry : staged) {
       addedServices.push_back(entry->name);
-      addedEntries.push_back(entry.get());
       auto name = entry->name;
       table->emplace(std::move(name), std::move(entry));
     }
-  }
-
-  // The whole relay may have started draining while the services were staged. Before the views,
-  // so that no session is served.
-  if (relayDrain_) {
-    auto begun = beginDrain(std::move(addedEntries), *relayDrain_);
-    co_await std::move(begun);
   }
 
   // Install new views on every I/O thread, making the services routable.
@@ -399,11 +395,34 @@ MoqxRelayContext::beginDrain(std::vector<ServiceEntry*> services, DrainRequest r
   }
 }
 
+void MoqxRelayContext::setConnectionRefusal(std::string listener, std::function<void()> refuse) {
+  connectionRefusals_.emplace_back(std::move(listener), std::move(refuse));
+}
+
+void MoqxRelayContext::refuseConnections() {
+  folly::F14FastSet<std::string> redirecting;
+  for (const auto* entry : entries()) {
+    if (drainOf(*entry).redirects()) {
+      redirecting.insert(entry->config.listeners.begin(), entry->config.listeners.end());
+    }
+  }
+  std::erase_if(connectionRefusals_, [&](const auto& refusal) {
+    const auto& [listener, refuse] = refusal;
+    if (redirecting.contains(listener)) {
+      return false;
+    }
+    XLOG(INFO) << "Refusing new connections on listener '" << listener << "'";
+    refuse();
+    return true;
+  });
+}
+
 folly::coro::Task<std::optional<std::vector<MoqxRelayContext::DrainStatus>>>
 MoqxRelayContext::drain(std::string serviceName, DrainRequest request) {
   auto selected = entries();
-  if (serviceName.empty()) {
-    relayDrain_ = request;
+  const bool wholeRelay = serviceName.empty();
+  if (wholeRelay) {
+    relayDraining_ = true;
   } else {
     std::erase_if(selected, [&](const auto* entry) { return entry->name != serviceName; });
     if (selected.empty()) {
@@ -412,15 +431,19 @@ MoqxRelayContext::drain(std::string serviceName, DrainRequest request) {
   }
   auto begun = beginDrain(selected, std::move(request));
   co_await std::move(begun);
+  if (wholeRelay) {
+    refuseConnections();
+  }
   auto read = statusOf(std::move(selected), stopping_.getToken());
   co_return co_await std::move(read);
 }
 
 folly::coro::Task<void> MoqxRelayContext::drainForShutdown(DrainRequest request) {
-  relayDrain_ = request;
+  relayDraining_ = true;
   auto all = entries();
   auto begun = beginDrain(all, std::move(request));
   co_await std::move(begun);
+  refuseConnections();
   std::vector<folly::SemiFuture<folly::Unit>> drained;
   drained.reserve(all.size());
   for (auto* entry : all) {

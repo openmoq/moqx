@@ -60,6 +60,9 @@ public:
   // that accepts sessions.
   folly::coro::Task<void> begin(std::vector<folly::EventBase*> ioEvbs, DrainRequest request);
 
+  // On main. Whether the drain can send new sessions to a destination instead of refusing them.
+  bool redirects() const { return redirects_; }
+
   // On main, once begin() has completed. Completes when the last session open at the start has
   // ended, and fails if an I/O thread exits first. Call once.
   folly::SemiFuture<folly::Unit> drained();
@@ -103,6 +106,7 @@ private:
   folly::ThreadLocal<ThreadState> threads_;
   // On main only.
   std::optional<Clock::time_point> deadline_;
+  bool redirects_{false};
   std::vector<folly::EventBase*> ioEvbs_;
   std::vector<folly::SemiFuture<folly::Unit>> threadsDrained_;
   folly::coro::Baton started_;

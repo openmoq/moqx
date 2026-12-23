@@ -1267,8 +1267,13 @@ when the signal arrives keeps sending new clients there until the relay stops.
 | | With a destination | Without a destination |
 |---|---|---|
 | Session open when the drain starts | GOAWAY with the new URI | GOAWAY without a URI, so the client reconnects to the URI it used |
-| New session | SETUP completes, then GOAWAY with the new URI. No request is served. | Closed with `NO_ERROR` at SETUP. No GOAWAY. |
+| New session | SETUP completes, then GOAWAY with the new URI. No request is served. | Refused, without GOAWAY. See **New connections** below. |
 
+- **New connections:** once the whole relay drains, a listener refuses new QUIC connections with
+  `CONNECTION_REFUSED` (0x02), which some clients report as "server busy". These clients do not
+  appear in the access log. A listener instead accepts the connection and closes the session with
+  `NO_ERROR` at SETUP when only one service drains, when another service on the listener redirects
+  its clients, or when its `quic_stack` is `proxygen_qmux`, which runs over TCP.
 - **Open sessions:** accepted subscriptions, publications and fetches continue. The session closes
   when the last one ends. A session that has none, for example a publisher that has only announced a
   namespace, closes as soon as the GOAWAY is delivered.
