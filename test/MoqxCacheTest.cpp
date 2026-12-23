@@ -3214,6 +3214,171 @@ CO_TEST_F(MoqxCacheTest, TestSkipUncachedDescThreeGroupSpan) {
   EXPECT_TRUE(res.hasValue());
 }
 
+namespace {
+
+// A publisher that has every Object in `objects`. It records the Locations that the cache asks for
+// and serves the Objects among them.
+struct RecordingPublisher {
+  std::vector<AbsoluteLocation> objects;
+  LocationIntervalSet requested;
+
+  folly::coro::Task<Publisher::FetchResult>
+  fetch(Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+    auto [standalone, joining] = fetchType(fetch);
+    const auto start = standalone->start;
+    // On the wire, end object 0 asks for all of the end group.
+    const auto end = standalone->end.object == 0 ? *standalone->end.nextGroup() : standalone->end;
+    requested.insert(start, *end.prev());
+    for (const auto& loc : objects) {
+      if (loc >= start && loc < end) {
+        EXPECT_TRUE(consumer->object(loc.group, 0, loc.object, makeBuf(100)).hasValue());
+      }
+    }
+    consumer->endOfFetch();
+    co_return std::make_shared<moxygen::MockFetchHandle>(
+        FetchOk{0, GroupOrder::NewestFirst, false, end, {}}
+    );
+  }
+};
+
+} // namespace
+
+// The cached Object is at the exclusive end of the FETCH, so only {1,3} and {1,4} are missing.
+CO_TEST_F(MoqxCacheTest, TestFetchDescTailStopsAtEndInSameGroup) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(1, 0, 5, 0, 100), makeBuf(100));
+  writeback.reset();
+
+  RecordingPublisher publisher{{{1, 3}, {1, 4}, {1, 6}}, {}};
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillRepeatedly([&](Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+        return publisher.fetch(std::move(fetch), std::move(consumer));
+      });
+  EXPECT_CALL(*consumer_, object(1, _, 3, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(1, _, 4, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(1, _, 6, _, _, _, _)).Times(0);
+  EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+
+  auto res = co_await cache_
+                 .fetch(getFetch({1, 3}, {1, 5}, GroupOrder::NewestFirst), consumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+  EXPECT_EQ(publisher.requested.size(), 1);
+  EXPECT_EQ(publisher.requested.findIntervalEnd({1, 3}), (AbsoluteLocation{1, 4}));
+}
+
+// The FETCH covers part of group 3, so the groups below it are not requested.
+CO_TEST_F(MoqxCacheTest, TestFetchDescTailStopsAtStartGroup) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(5, 0, 0, 0, 100), makeBuf(100));
+  writeback.reset();
+
+  RecordingPublisher publisher{{{1, 0}, {2, 0}, {3, 7}}, {}};
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillRepeatedly([&](Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+        return publisher.fetch(std::move(fetch), std::move(consumer));
+      });
+  EXPECT_CALL(*consumer_, object(3, _, 7, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(testing::Lt(3), _, _, _, _, _, _)).Times(0);
+  EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+
+  auto res = co_await cache_
+                 .fetch(getFetch({3, 7}, {3, 10}, GroupOrder::NewestFirst), consumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+  EXPECT_EQ(publisher.requested.size(), 1);
+  EXPECT_EQ(publisher.requested.findIntervalEnd({3, 7}), (AbsoluteLocation{3, 9}));
+}
+
+// The next cached Object in the group is past the end of the FETCH.
+CO_TEST_F(MoqxCacheTest, TestFetchDescIgnoresCachedObjectPastEnd) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(1, 0, 6, 0, 100), makeBuf(100));
+  writeback.reset();
+
+  RecordingPublisher publisher{{{1, 3}, {1, 4}, {1, 5}}, {}};
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillRepeatedly([&](Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+        return publisher.fetch(std::move(fetch), std::move(consumer));
+      });
+  EXPECT_CALL(*consumer_, object(_, _, _, _, _, _, _)).Times(0);
+  EXPECT_CALL(*consumer_, object(1, _, 3, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(1, _, 4, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+
+  auto res = co_await cache_
+                 .fetch(getFetch({1, 3}, {1, 5}, GroupOrder::NewestFirst), consumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+  EXPECT_EQ(publisher.requested.size(), 1);
+  EXPECT_EQ(publisher.requested.findIntervalEnd({1, 3}), (AbsoluteLocation{1, 4}));
+}
+
+// Cached content runs from group 0 through {1,3}, the start of the FETCH.
+CO_TEST_F(MoqxCacheTest, TestFetchDescServesStartObjectOnce) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  // The Prior Group and Object ID Gaps mark everything below {1,3} as absent.
+  writeback->datagram(
+      ObjectHeader(
+          1,
+          0,
+          3,
+          0,
+          100,
+          Extensions({}, {{kPriorGroupIdGapExtensionType, 1}, {kPriorObjectIdGapExtensionType, 3}})
+      ),
+      makeBuf(100)
+  );
+  writeback.reset();
+
+  RecordingPublisher publisher{{{1, 4}}, {}};
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillRepeatedly([&](Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+        return publisher.fetch(std::move(fetch), std::move(consumer));
+      });
+  EXPECT_CALL(*consumer_, object(_, _, _, _, _, _, _)).Times(0);
+  EXPECT_CALL(*consumer_, object(1, _, 3, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, object(1, _, 4, _, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+
+  auto res = co_await cache_
+                 .fetch(getFetch({1, 3}, {1, 5}, GroupOrder::NewestFirst), consumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+  EXPECT_EQ(publisher.requested.size(), 1);
+  EXPECT_EQ(publisher.requested.findIntervalEnd({1, 4}), (AbsoluteLocation{1, 4}));
+}
+
+// The track has a cached Object above the FETCH and none inside it.
+CO_TEST_F(MoqxCacheTest, TestFetchDescTailReachesGroupZero) {
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  writeback->datagram(ObjectHeader(5, 0, 0, 0, 100), makeBuf(100));
+  writeback.reset();
+
+  RecordingPublisher publisher{{{2, 0}, {1, 0}, {0, 0}}, {}};
+  EXPECT_CALL(*upstream_, fetch(_, _))
+      .WillRepeatedly([&](Fetch fetch, std::shared_ptr<FetchConsumer> consumer) {
+        return publisher.fetch(std::move(fetch), std::move(consumer));
+      });
+  {
+    testing::InSequence newestFirst;
+    for (uint64_t group : {2, 1, 0}) {
+      EXPECT_CALL(*consumer_, object(group, _, 0, _, _, _, _)).WillOnce(Return(folly::unit));
+    }
+    EXPECT_CALL(*consumer_, endOfFetch()).WillOnce(Return(folly::unit));
+  }
+
+  auto res = co_await cache_
+                 .fetch(getFetch({0, 0}, {2, 0}, GroupOrder::NewestFirst), consumer_, upstream_);
+  CO_ASSERT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+  EXPECT_EQ(publisher.requested.size(), 1);
+  EXPECT_EQ(
+      publisher.requested.findIntervalEnd({0, 0}),
+      (AbsoluteLocation{2, kLocationMax.object})
+  );
+}
+
 CO_TEST_F(MoqxCacheTest, TestSkipUncachedDescMinLocationMidGroup) {
   // Regression test for findPrevGroupCachedPosition: minLocation has a
   // non-zero object and the only cached content in minLocation.group lies
