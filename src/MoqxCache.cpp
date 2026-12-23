@@ -95,15 +95,26 @@ std::vector<std::pair<AbsoluteLocation, AbsoluteLocation>> getFetchIntervals(
   }
 
   // Desc cases
-  // If we are within the same group, we only need to see if tail or not
-  // The interval is straightforward
-  if (missLocation.group == hitLocation.group) {
-    // same group, just return the one interval
-    if (!isTail) {
-      intervals.emplace_back(missLocation, hitLocation);
+  // The end of the fetch if it is in the miss group, else the end of the group
+  const auto missGroupEnd =
+      missLocation.group == end.group ? end : missLocation.nextGroup().value_or(end);
+
+  // A tail has no hit. Everything from the miss down to start is missing.
+  if (isTail) {
+    if (missLocation.group == start.group) {
+      intervals.emplace_back(missLocation, missGroupEnd);
+    } else if (missLocation.object == 0) {
+      intervals.emplace_back(start, missGroupEnd);
     } else {
-      intervals.emplace_back(missLocation, missLocation.nextGroup().value_or(end));
+      intervals.emplace_back(missLocation, missGroupEnd);
+      intervals.emplace_back(start, AbsoluteLocation{missLocation.group, 0});
     }
+    return intervals;
+  }
+
+  // Within the same group the interval is straightforward
+  if (missLocation.group == hitLocation.group) {
+    intervals.emplace_back(missLocation, hitLocation);
     return intervals;
   }
 
@@ -111,32 +122,17 @@ std::vector<std::pair<AbsoluteLocation, AbsoluteLocation>> getFetchIntervals(
   // We will start finding the last interval first
   // and then evaulate intermediate if any
   // and then find the start interval
-  AbsoluteLocation intervalEnd = missLocation;
-  // For missLocation, end is either full group or where fetch ends
-  intervalEnd = missLocation.nextGroup().value_or(end);
-  if (missLocation.group == end.group) {
-    // If we are in the end group, fetch till end and not whole group
-    intervalEnd = end;
-  }
-  intervals.emplace_back(missLocation, intervalEnd);
+  intervals.emplace_back(missLocation, missGroupEnd);
 
   uint64_t numIntermediateGroups = missLocation.group - hitLocation.group - 1;
   if (numIntermediateGroups > 0) {
+    const AbsoluteLocation intStart = {hitLocation.group + 1, 0};
     if (missLocation.object == 0) {
-      // Coalesce with existing intervals, clamping to `start` so the
-      // sentinel hitLocation={0,0} (used by skipUncached when no prior
-      // cached content exists) doesn't extend the interval below
-      // minLocation.
-      intervals.back().first =
-          std::max(start, AbsoluteLocation{missLocation.group - numIntermediateGroups, 0});
+      // Coalesce with existing intervals
+      intervals.back().first = intStart;
     } else {
       // create a new interval with intermediate groups
-      AbsoluteLocation intEnd = {missLocation.group, 0};
-      AbsoluteLocation intStart = {hitLocation.group + 1, 0};
-      if (start.group == intStart.group) {
-        intStart.object = start.object;
-      }
-      intervals.emplace_back(intStart, intEnd);
+      intervals.emplace_back(intStart, AbsoluteLocation{missLocation.group, 0});
     }
   }
 
@@ -2350,14 +2346,18 @@ void MoqxCache::FetchRangeIterator::skipUncached() {
   } else {
     // Descending: groups iterate high-to-low, objects within groups
     // low-to-high. First check if there's more cached content later in
-    // the current group.
+    // the current group, before the end of the fetch.
     auto nextInGroup = track->cachedContent.findNextInterval(current_);
-    if (nextInGroup && nextInGroup->first.group == current_.group) {
+    if (nextInGroup && nextInGroup->first.group == current_.group &&
+        nextInGroup->first < maxLocation) {
       current_ = nextInGroup->first;
       return;
     }
     // Otherwise jump to a lower group with cached content.
-    auto target = findPrevGroupCachedPosition();
+    std::optional<AbsoluteLocation> target;
+    if (current_.group > minLocation.group) {
+      target = findPrevGroupCachedPosition();
+    }
     if (!target) {
       current_ = {0, 0};
       isValid_ = false;

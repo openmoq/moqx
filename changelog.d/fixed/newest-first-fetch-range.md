@@ -1,0 +1,1 @@
+- A FETCH in descending group order of a partly cached track could return Objects outside the requested range, return an Object twice, or leave out group 0.
