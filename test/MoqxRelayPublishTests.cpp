@@ -1362,4 +1362,58 @@ TEST_P(MoQRelayTest, AnUpstreamSubscribeWithoutAParentIsRefused) {
   driveIfMultiThread();
 }
 
+// A second PUBLISH replaces a track's publisher, and the first one's teardown finishes late
+// (#1070). A subscriber on another thread, which finds the track through the relay's registry,
+// is attached to the replacement.
+TEST_P(MoQRelayTest, CrossThreadSubscriberReachesAReplacementAfterLateTeardown) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF keeps a publisher forwarder apart from the registry";
+  }
+  auto& subAux = makeAuxExec("sub-iothread");
+  auto oldPublisher = createMockSession();
+  auto newPublisher = createMockSession();
+  auto subSession = createMockSessionOn(subAux.exec);
+  auto oldConsumer = doPublish(oldPublisher, kTestTrackName);
+  auto newConsumer = doPublish(newPublisher, kTestTrackName);
+  ASSERT_NE(oldConsumer, nullptr);
+  ASSERT_NE(newConsumer, nullptr);
+  drainExecs(4);
+  oldConsumer->publishDone(PublishDone{RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "late"}
+  );
+  drainExecs(4);
+
+  auto consumer = createMockConsumer();
+  auto subgroup = createMockSubgroupConsumer();
+  std::atomic<bool> gotData{false};
+  ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+      .WillByDefault([&](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        gotData.store(true);
+        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(subgroup);
+      });
+  auto sub =
+      launchSubscribeOn(subAux.evb, subSession, makeSubscribeRequest(RequestID(0)), consumer);
+  ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
+  auto handle = sub.handle();
+  EXPECT_NE(handle, nullptr);
+
+  auto res = newConsumer->beginSubgroup(0, 0, 0);
+  EXPECT_TRUE(res.hasValue());
+  if (res.hasValue()) {
+    EXPECT_TRUE(res.value()->endOfSubgroup().hasValue());
+  }
+  EXPECT_TRUE(driveUntil([&] { return gotData.load(); }))
+      << "the subscriber does not receive the replacement's objects";
+
+  subAux.evb->runInEventBaseThreadAndWait([&] {
+    if (handle) {
+      handle->unsubscribe();
+      handle.reset();
+    }
+  });
+  removeSession(subSession);
+  removeSession(oldPublisher);
+  removeSession(newPublisher);
+  drainExecs(4);
+}
+
 } // namespace openmoq::moqx::test
