@@ -32,10 +32,16 @@ namespace {
 using State = ServiceDrain::State;
 using Admission = ServiceDrain::Admission;
 
-TEST(DrainDestinationTest, AcceptsMoqtUris) {
-  for (const auto* uri :
-       {"moqt://b", "moqt://[::1]:4433", "moqt://b:4433/live?x=1", "moqt://b/a%20b?u=x@y"}) {
-    EXPECT_EQ(drainDestinationError(uri), std::nullopt) << uri;
+TEST(DrainDestinationTest, AcceptsMoqtAndHttpsUris) {
+  for (const std::string rest : {"b", "[::1]:4433", "b:4433/live?x=1", "b/a%20b?u=https://c"}) {
+    const auto moqt = "moqt://" + rest;
+    const auto https = "https://" + rest;
+    EXPECT_EQ(drainDestinationError(moqt), std::nullopt) << moqt;
+    EXPECT_EQ(drainDestinationError(https), std::nullopt) << https;
+    EXPECT_EQ(drainDestinationUri(moqt, /*webTransport=*/true), moqt);
+    EXPECT_EQ(drainDestinationUri(moqt, /*webTransport=*/false), moqt);
+    EXPECT_EQ(drainDestinationUri(https, /*webTransport=*/true), https);
+    EXPECT_EQ(drainDestinationUri(https, /*webTransport=*/false), moqt);
   }
 }
 
@@ -43,7 +49,10 @@ TEST(DrainDestinationTest, RejectsWhatGoawayShouldNotCarry) {
   for (const auto* uri :
        {"",
         "relay-b:4433",
-        "https://b",
+        "http://b",
+        "https://",
+        "https://user@b",
+        "https://b/live#x",
         "moqt://",
         "moqt:///live",
         "moqt://b:99999",
@@ -101,8 +110,10 @@ protected:
     io.evb->runInEventBaseThreadAndWait([&] { fn(); });
   }
 
-  std::pair<std::shared_ptr<FakeSession>, Admission> arrive(IoThread& io) {
+  std::pair<std::shared_ptr<FakeSession>, Admission>
+  arrive(IoThread& io, bool webTransport = false) {
     auto session = std::make_shared<FakeSession>(io.exec, kVersionDraft18);
+    session->setWebTransport(webTransport);
     session->setAuthority("live.example.com");
     session->setPath("/live");
     auto admission = Admission::Serve;
@@ -279,6 +290,24 @@ TEST_F(ServiceDrainTest, PolicyChoosesPerSession) {
   auto later = arrive(io1_).first;
   ASSERT_EQ(later->goaways.size(), 1u);
   EXPECT_GE(later->goaways[0].timeout, 1000u);
+}
+
+TEST_F(ServiceDrainTest, OnlyWebTransportGetsHttps) {
+  auto openWebTransport = arrive(io1_, /*webTransport=*/true).first;
+  auto openDirect = arrive(io1_).first;
+  begin(60s, std::make_shared<StaticDrainPolicy>("https://b:4433/live"));
+  auto lateWebTransport = arrive(io1_, /*webTransport=*/true).first;
+  auto lateDirect = arrive(io1_).first;
+  for (const auto& session : {openWebTransport, lateWebTransport}) {
+    ASSERT_EQ(session->goaways.size(), 1u);
+    EXPECT_EQ(session->goaways[0].newSessionUri, "https://b:4433/live");
+  }
+  for (const auto& session : {openDirect, lateDirect}) {
+    ASSERT_EQ(session->goaways.size(), 1u);
+    EXPECT_EQ(session->goaways[0].newSessionUri, "moqt://b:4433/live");
+  }
+  end(io1_, openWebTransport);
+  end(io1_, openDirect);
 }
 
 // An open session is told to reconnect where it was; a new one is refused.

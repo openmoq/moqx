@@ -15,6 +15,7 @@
 
 #include <folly/Random.h>
 #include <folly/logging/xlog.h>
+#include <proxygen/lib/http/webtransport/QuicWtSession.h>
 #include <quic/QuicConstants.h>
 #include <quic/logging/FileQLogger.h>
 
@@ -232,13 +233,17 @@ std::shared_ptr<MoQSession> MoqxRelayServer::createSession(
     uint64_t negotiatedVersion,
     std::shared_ptr<MoQExecutor> executor
 ) {
-  return MoqxRelaySession::make(
+  // Any other transport is an HTTP/3 session's.
+  const bool isWebTransport = dynamic_cast<proxygen::QuicWtSession*>(wt.get()) == nullptr;
+  auto session = MoqxRelaySession::make(
       listenerMatcher_.name(),
       folly::MaybeManagedPtr<proxygen::WebTransport>(std::move(wt)),
       negotiatedVersion,
       *this,
       std::move(executor)
   );
+  session->setWebTransport(isWebTransport);
+  return session;
 }
 
 std::shared_ptr<quic::QLogger> MoqxRelayServer::makeQLogger(quic::VantagePoint vantagePoint) {

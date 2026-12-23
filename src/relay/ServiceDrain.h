@@ -95,7 +95,7 @@ private:
   // The calling I/O thread's open sessions and forced closes.
   folly::coro::Task<std::pair<size_t, size_t>> countsOnThread() const;
   std::optional<std::string>
-  destination(MoqxRelaySession& session, const ThreadState& local, bool isNew) const;
+  newSessionUri(MoqxRelaySession& session, const ThreadState& local, bool isNew) const;
   std::vector<std::shared_ptr<MoqxRelaySession>> sessionsOnThread() const;
   static void maybeDrained(ThreadState& local);
 
