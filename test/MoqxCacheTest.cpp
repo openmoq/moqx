@@ -740,6 +740,58 @@ CO_TEST_F(MoqxCacheTest, LastInGroupDatagramEndsGroup) {
   EXPECT_TRUE(res.hasValue());
 }
 
+CO_TEST_F(MoqxCacheTest, SubscribedObjectWithEmptyFirstChunkKeepsProperties) {
+  Extensions ext;
+  ext.insertMutableExtension(Extension{0x40, 7});
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto subgroup = writeback->beginSubgroup(0, 0, 0);
+  CO_ASSERT_TRUE(subgroup.hasValue());
+  (*subgroup)->beginObject(0, 100, nullptr, ext);
+  (*subgroup)->objectPayload(makeBuf(100), /*finSubgroup=*/true);
+
+  EXPECT_CALL(*consumer_, object(0, 0, 0, HasChainDataLengthOf(100), ext, _, _))
+      .WillOnce(Return(folly::unit));
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+}
+
+TEST_F(MoqxCacheTest, ObjectExpiredAfterEmptyFirstChunkStaysUncached) {
+  auto currentTime = MoqxCache::SteadyClock::now();
+  cache_.setClockForTesting([&currentTime]() { return currentTime; });
+  cache_.setDefaultMaxCacheDuration(std::chrono::milliseconds(1000));
+  auto writeback = cache_.getSubscribeWriteback(kTestTrackName, trackConsumer_);
+  auto subgroup = writeback->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(subgroup.hasValue());
+  (*subgroup)->beginObject(0, 100, nullptr, noExtensions());
+
+  currentTime += std::chrono::milliseconds(1001);
+  EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
+  (*subgroup)->objectPayload(makeBuf(100), /*finSubgroup=*/true);
+  EXPECT_FALSE(cache_.hasCachedObject(kTestTrackName, {0, 0}));
+}
+
+CO_TEST_F(MoqxCacheTest, FetchedObjectWithEmptyFirstChunkKeepsProperties) {
+  Extensions ext;
+  ext.insertMutableExtension(Extension{0x40, 7});
+  EXPECT_CALL(*consumer_, beginObject(0, 0, 0, 100, _, ext)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer_, objectPayload(_, _)).WillOnce(Return(ObjectPublishStatus::DONE));
+  EXPECT_CALL(*consumer_, endOfFetch()).WillRepeatedly(Return(folly::unit));
+  expectUpstreamFetch({0, 0}, {0, 1}, false, AbsoluteLocation{1, 0});
+  auto res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  upstreamFetchConsumer_->beginObject(0, 0, 0, 100, nullptr, ext);
+  upstreamFetchConsumer_->objectPayload(makeBuf(100), false);
+  upstreamFetchConsumer_->endOfFetch();
+  co_await folly::coro::co_reschedule_on_current_executor;
+
+  EXPECT_CALL(*consumer_, object(0, 0, 0, HasChainDataLengthOf(100), ext, _, _))
+      .WillOnce(Return(folly::unit));
+  res = co_await cache_.fetch(getFetch({0, 0}, {0, 1}), trackingConsumer_, upstream_);
+  EXPECT_TRUE(res.hasValue());
+  co_await folly::coro::co_reschedule_on_current_executor;
+}
+
 // A flagged subgroup that ends below a cached object is malformed. Downstream gets a reset
 // instead of the FIN, and the cache keeps the earlier end.
 CO_TEST_F(MoqxCacheTest, LastInGroupBeforeCachedObjectResets) {
