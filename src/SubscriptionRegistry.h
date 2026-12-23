@@ -236,6 +236,9 @@ public:
   // publisher's chain outlives its entry and must not end the one that took its place.
   bool isCurrentChain(const moxygen::FullTrackName& ftn, const IngestCounters* ingest) const;
 
+  // The counters of ftn's current filter chain, or nullptr.
+  std::shared_ptr<IngestCounters> getIngest(const moxygen::FullTrackName& ftn) const;
+
   // === Iteration ===
 
   struct EntryView {

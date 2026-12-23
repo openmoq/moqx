@@ -260,6 +260,13 @@ bool isGroupNonExistent(const LocationIntervalSet& gaps, uint64_t groupID) {
          (end->group > groupID || (end->group == groupID && end->object == kLocationMax.object));
 }
 
+// Tells the subscription's consumer that the track is malformed, and returns the error.
+folly::Unexpected<MoQPublishError> endMalformedTrack(TrackConsumer& consumer, MoQPublishError err) {
+  consumer.publishDone(PublishDone{RequestID(0), PublishDoneStatusCode::MALFORMED_TRACK, 0, err.msg}
+  );
+  return folly::makeUnexpected(std::move(err));
+}
+
 folly::Expected<folly::Unit, MoQPublishError> publishObject(
     ObjectStatus status,
     std::shared_ptr<FetchConsumer> consumer,
@@ -658,6 +665,7 @@ public:
       uint64_t group,
       uint64_t subgroup,
       std::shared_ptr<SubgroupConsumer> consumer,
+      std::shared_ptr<TrackConsumer> trackConsumer,
       std::shared_ptr<CacheTrack> cacheTrackPtr,
       std::shared_ptr<CacheGroup> cacheGroupPtr,
       MoqxCache& cache,
@@ -665,9 +673,10 @@ public:
       bool containsLastInGroup
   )
       : group_(group), subgroup_(subgroup), consumer_(std::move(consumer)),
-        cacheTrackPtr_(std::move(cacheTrackPtr)), cacheTrack_(*cacheTrackPtr_),
-        cacheGroupPtr_(std::move(cacheGroupPtr)), cacheGroup_(*cacheGroupPtr_), cache_(cache),
-        ftn_(std::move(ftn)), containsLastInGroup_(containsLastInGroup) {
+        trackConsumer_(std::move(trackConsumer)), cacheTrackPtr_(std::move(cacheTrackPtr)),
+        cacheTrack_(*cacheTrackPtr_), cacheGroupPtr_(std::move(cacheGroupPtr)),
+        cacheGroup_(*cacheGroupPtr_), cache_(cache), ftn_(std::move(ftn)),
+        containsLastInGroup_(containsLastInGroup) {
     cache_.pinGroup(cacheGroup_, cacheTrack_);
   }
   SubgroupWriteback() = delete;
@@ -690,8 +699,7 @@ public:
     }
     auto res = cacheTrack_.updateLargest({group_, objID});
     if (!res) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return res;
+      return malformed(res.error());
     }
     auto cPayload = payload ? payload->clone() : nullptr;
     auto cacheRes = cache_.cacheObjectAndUpdateBytes(
@@ -708,8 +716,7 @@ public:
         cache_.now()
     );
     if (cacheRes.hasError()) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return cacheRes;
+      return malformed(cacheRes.error());
     }
     if (finSub) {
       auto endRes = endGroupIfLastInGroup();
@@ -733,8 +740,7 @@ public:
     }
     auto res = cacheTrack_.updateLargest({group_, objectID});
     if (!res) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return res;
+      return malformed(res.error());
     }
     size_t initBytes = initialPayload ? initialPayload->computeChainDataLength() : 0;
     XCHECK_LE(initBytes, length);
@@ -752,8 +758,7 @@ public:
         cache_.now()
     );
     if (cacheRes.hasError()) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return cacheRes;
+      return malformed(cacheRes.error());
     }
     currentObject_ = objectID;
     currentLength_ = length;
@@ -778,10 +783,7 @@ public:
     if (currentOffset_ + addedBytes > currentLength_) {
       XLOG(ERR) << "Payload past cached object length; group=" << group_
                 << " objID=" << currentObject_;
-      reset(ResetStreamErrorCode::MALFORMED_TRACK);
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::MALFORMED_TRACK, "Payload past object length")
-      );
+      return malformed({MoQPublishError::MALFORMED_TRACK, "Payload past object length"});
     }
     auto cacheRes = cache_.cacheObjectAndUpdateBytes(
         cacheGroup_,
@@ -798,8 +800,7 @@ public:
         currentOffset_
     );
     if (cacheRes.hasError()) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return folly::makeUnexpected(cacheRes.error());
+      return malformed(cacheRes.error());
     }
     currentOffset_ += addedBytes;
     if (finSubgroup) {
@@ -817,8 +818,7 @@ public:
     }
     auto res = cacheTrack_.updateLargest({group_, endOfGroupObjectID});
     if (!res) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return res;
+      return malformed(res.error());
     }
     // TODO: END_OF_GROUP doesn't need to be cached as an object — just insert
     // the gap. Requires removing status from CacheEntry and inferring
@@ -837,8 +837,7 @@ public:
         cache_.now()
     );
     if (cacheRes.hasError()) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return cacheRes;
+      return malformed(cacheRes.error());
     }
     return consumer_->endOfGroup(endOfGroupObjectID);
   }
@@ -850,8 +849,7 @@ public:
     }
     auto res = cacheTrack_.updateLargest({group_, endOfTrackObjectID}, true);
     if (!res) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return res;
+      return malformed(res.error());
     }
     auto cacheRes = cache_.cacheObjectAndUpdateBytes(
         cacheGroup_,
@@ -867,8 +865,7 @@ public:
         cache_.now()
     );
     if (cacheRes.hasError()) {
-      consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      return cacheRes;
+      return malformed(cacheRes.error());
     }
     return consumer_->endOfTrackAndGroup(endOfTrackObjectID);
   }
@@ -884,6 +881,11 @@ public:
   void reset(ResetStreamErrorCode error) override { return consumer_->reset(error); }
 
 private:
+  folly::Unexpected<MoQPublishError> malformed(MoQPublishError err) {
+    consumer_->reset(ResetStreamErrorCode::MALFORMED_TRACK);
+    return endMalformedTrack(*trackConsumer_, std::move(err));
+  }
+
   // Only a FIN proves the end of the group, so a malformed end resets the subgroup.
   folly::Expected<folly::Unit, MoQPublishError> endGroupIfLastInGroup() {
     if (!containsLastInGroup_ || !lastObject_ || cacheTrack_.shouldSkipCaching()) {
@@ -891,7 +893,7 @@ private:
     }
     auto res = cacheGroup_.markEndOfGroup(cacheTrack_, group_, *lastObject_);
     if (res.hasError()) {
-      consumer_->reset(ResetStreamErrorCode::MALFORMED_TRACK);
+      return malformed(res.error());
     }
     return res;
   }
@@ -899,6 +901,7 @@ private:
   uint64_t group_;
   uint64_t subgroup_;
   std::shared_ptr<SubgroupConsumer> consumer_;
+  std::shared_ptr<TrackConsumer> trackConsumer_;
   std::shared_ptr<CacheTrack> cacheTrackPtr_; // Prevent UAF if cache cleared
   CacheTrack& cacheTrack_;
   std::shared_ptr<CacheGroup> cacheGroupPtr_; // Prevent UAF if cache cleared
@@ -954,12 +957,13 @@ public:
   ) override {
     // TODO: Handle BeginSubgroupOptions::beginsWithFirstObject when caching
     // Check if the group is known to not exist
-    if (isGroupNonExistent(track_.gaps, groupID)) {
+    if (!track_.shouldSkipCaching() && isGroupNonExistent(track_.gaps, groupID)) {
       XLOG(ERR) << "Attempting to begin subgroup in group already marked as "
                    "not existing; group="
                 << groupID;
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::MALFORMED_TRACK, "Invalid status change")
+      return endMalformedTrack(
+          *consumer_,
+          {MoQPublishError::MALFORMED_TRACK, "Invalid status change"}
       );
     }
     auto res = consumer_->beginSubgroup(groupID, subgroupID, priority, options);
@@ -969,6 +973,7 @@ public:
           groupID,
           subgroupID,
           std::move(res.value()),
+          consumer_,
           trackPtr_,
           trackPtr_->groups[groupID],
           cache_,
@@ -992,7 +997,7 @@ public:
     // TODO: Handle lastInGroup parameter when caching
     auto res = track_.updateLargest({header.group, header.id}, isEndOfTrack(header.status));
     if (!res) {
-      return res;
+      return endMalformedTrack(*consumer_, res.error());
     }
     auto cacheRes = cache_.cacheObjectAndUpdateBytes(
         track_.getOrCreateGroupWithEviction(header.group, cache_, ftn_),
@@ -1008,7 +1013,7 @@ public:
         cache_.now()
     );
     if (cacheRes.hasError()) {
-      return cacheRes;
+      return endMalformedTrack(*consumer_, cacheRes.error());
     }
     return consumer_->objectStream(header, std::move(payload));
   }
@@ -1020,7 +1025,7 @@ public:
     }
     auto res = track_.updateLargest({header.group, header.id}, isEndOfTrack(header.status));
     if (!res) {
-      return res;
+      return endMalformedTrack(*consumer_, res.error());
     }
     auto cacheRes = cache_.cacheObjectAndUpdateBytes(
         track_.getOrCreateGroupWithEviction(header.group, cache_, ftn_),
@@ -1036,7 +1041,7 @@ public:
         cache_.now()
     );
     if (cacheRes.hasError()) {
-      return cacheRes;
+      return endMalformedTrack(*consumer_, cacheRes.error());
     }
     if (lastInGroup) {
       // The byte limit can evict the group once the object is cached.
@@ -1044,7 +1049,7 @@ public:
       if (groupIt != track_.groups.end()) {
         auto endRes = groupIt->second->markEndOfGroup(track_, header.group, header.id);
         if (endRes.hasError()) {
-          return endRes;
+          return endMalformedTrack(*consumer_, endRes.error());
         }
       }
     }
@@ -1571,10 +1576,6 @@ MoqxCache::FetchWriteback* MoqxCache::CacheTrack::findFetchInProgress(AbsoluteLo
     }
   }
   return nullptr;
-}
-
-std::shared_ptr<TrackConsumer> MoqxCache::makePassiveConsumer(const FullTrackName& ftn) {
-  return getSubscribeWriteback(ftn, std::make_shared<moxygen::NullTrackConsumer>());
 }
 
 std::shared_ptr<TrackConsumer> MoqxCache::getSubscribeWriteback(
@@ -2117,7 +2118,7 @@ MoqxCache::CacheTrack& MoqxCache::getOrCreateTrack(const FullTrackName& ftn) {
   return *it->second;
 }
 
-void MoqxCache::setTrackState(
+bool MoqxCache::setTrackState(
     const FullTrackName& ftn,
     std::optional<AbsoluteLocation> largest,
     Extensions extensions
@@ -2128,17 +2129,16 @@ void MoqxCache::setTrackState(
     clearMaxCacheDuration(ftn);
   }
   getOrCreateTrack(ftn).extensions = std::move(extensions);
-  if (largest) {
-    updateLargest(ftn, *largest);
-  }
+  return !largest || updateLargest(ftn, *largest);
 }
 
-void MoqxCache::updateLargest(const FullTrackName& ftn, AbsoluteLocation largest) {
+bool MoqxCache::updateLargest(const FullTrackName& ftn, AbsoluteLocation largest) {
   auto res = getOrCreateTrack(ftn).updateLargest(largest);
   if (res.hasError()) {
     // Upstream's Largest is past the cached end of track.
     XLOG(ERR) << "updateLargest ftn=" << ftn << " err=" << res.error().msg;
   }
+  return res.hasValue();
 }
 
 MoqxCache::FetchRangeIterator::FetchRangeIterator(

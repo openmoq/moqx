@@ -110,6 +110,7 @@ bool SubscriptionRegistry::completeSubscription(
 ) {
   auto it = subscriptions_.find(ftn);
   if (it == subscriptions_.end() || it->second.epoch != epoch) {
+    handle.post([](const auto& lateHandle) { lateHandle->unsubscribe(); });
     return false;
   }
   auto& rsub = it->second;
@@ -272,6 +273,12 @@ bool SubscriptionRegistry::isCurrentChain(
 ) const {
   auto it = subscriptions_.find(ftn);
   return it != subscriptions_.end() && it->second.ingest.get() == ingest;
+}
+
+std::shared_ptr<IngestCounters> SubscriptionRegistry::getIngest(const moxygen::FullTrackName& ftn
+) const {
+  auto it = subscriptions_.find(ftn);
+  return it == subscriptions_.end() ? nullptr : it->second.ingest;
 }
 
 namespace {

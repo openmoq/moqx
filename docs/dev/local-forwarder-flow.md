@@ -276,8 +276,9 @@ This chain is built in the LF branch of `buildFilterChain`:
 - `relayChainFilter` is a `CrossExecFilter` targeting `relayExec_`; its downstream is set to
   `topNFilter` once the registry entry exists (in `registerPublishOnRelayExec` for the publish
   path, or `attachNewLocalForwarderOnRelayExec` for a relay-sourced track's first subscriber).
-- The chain ends at `cache_->makePassiveConsumer(ftn)` (or a `NullTrackConsumer` when the
-  cache is disabled).
+- The chain ends at the cache's subscribe writeback (or a `NullTrackConsumer` when the cache is
+  disabled). The consumer after the writeback ends the track in the relay when the cache reports
+  it as malformed.
 
 It is added with `forward=true, passive=true`: the chain observes **every** object, but does
 not count as a forwarding subscriber and is excluded from the `onEmpty` quorum — so the

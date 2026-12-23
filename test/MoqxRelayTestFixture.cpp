@@ -475,11 +475,13 @@ std::shared_ptr<MockSubgroupConsumer> MoQRelayTest::createMockSubgroupConsumer()
 std::shared_ptr<TrackConsumer> MoQRelayTest::doPublishWithHandle(
     std::shared_ptr<MoQSession> session,
     const FullTrackName& trackName,
-    std::shared_ptr<Publisher::SubscriptionHandle> handle
+    std::shared_ptr<Publisher::SubscriptionHandle> handle,
+    std::optional<AbsoluteLocation> largest
 ) {
   return withSessionContext(session, [&]() -> std::shared_ptr<TrackConsumer> {
     PublishRequest pub;
     pub.fullTrackName = trackName;
+    pub.largest = largest;
     auto res = subscriberInterface()->publish(std::move(pub), std::move(handle));
     EXPECT_TRUE(res.hasValue());
     if (!res.hasValue()) {
