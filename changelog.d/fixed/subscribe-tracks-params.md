@@ -1,0 +1,1 @@
+- On draft 22, the subscriber priority, group order, Location Filter, delivery timeouts and INCLUDE_PROPERTIES of a SUBSCRIBE_TRACKS were dropped. The relay now copies them to each PUBLISH that it sends for the subscription and applies the filter to the objects it forwards.
