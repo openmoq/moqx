@@ -26,6 +26,7 @@
 #include <folly/container/F14Set.h>
 #include <moxygen/FillFetch.h>
 #include <moxygen/MoQFilters.h>
+#include <moxygen/MoQLocation.h>
 #include <moxygen/MoQTrackProperties.h>
 #include <moxygen/MoQVersions.h>
 
@@ -1115,8 +1116,8 @@ MoqxRelay::PublishSetupResult MoqxRelay::publishWithParticipant(
       continue;
     }
     if (subscriber.info->sessionId != publisherId && !publishedByPeer(publisherId, info.peerID)) {
-      nForwardingSubscribers += info.forward ? 1 : 0;
-      if (!addSubscriberAndPublish(subscriber, publisherRef, info.forward, /*pinned=*/true)) {
+      nForwardingSubscribers += info.publish.forward ? 1 : 0;
+      if (!addSubscriberAndPublish(subscriber, publisherRef, info.publish, /*pinned=*/true)) {
         XLOG(ERR) << "addSubscriberAndPublish failed for " << pub.fullTrackName;
         continue;
       }
@@ -1186,6 +1187,38 @@ folly::coro::Task<void> awaitPublishReply(
   subscriber->onPublishOk(result.value().value());
 }
 
+// Before draft 22, PUBLISH cannot carry the subscriber's parameters.
+PublishSettings makePublishSettings(const SubscribeTracks& subTracks, uint64_t version) {
+  PublishSettings settings{.forward = subTracks.forward};
+  if (getDraftMajorVersion(version) < 22) {
+    return settings;
+  }
+  settings.includeProperties = subTracks.includeProperties;
+  // TODO: from draft 23, copy FILL_PARAMETERS and have startPublish request the fill.
+  for (const auto& param : subTracks.params) {
+    if (isPublishSubscriptionParameter(static_cast<TrackRequestParamKey>(param.key))) {
+      auto inserted = settings.params.insertParam(param);
+      XCHECK(inserted.hasValue());
+    }
+  }
+  return settings;
+}
+
+// Sets what the forwarder reads to select objects and serve fills.
+void applySubscriptionParams(
+    MoQForwarder::Subscriber& subscriber,
+    const TrackRequestParameters& params
+) {
+  if (const auto* filter =
+          params.getFirstParam(folly::to_underlying(TrackRequestParamKey::LOCATION_FILTER))) {
+    subscriber.filter = filter->asLocationFilter;
+    subscriber.range = toSubscribeRange(subscriber.filter, subscriber.forwarder->largest());
+  }
+  if (auto priority = getFirstIntParam(params, TrackRequestParamKey::SUBSCRIBER_PRIORITY)) {
+    subscriber.priority = static_cast<uint8_t>(*priority);
+  }
+}
+
 } // namespace
 
 // Sync setup: addSubscriber → set pinned → publish to subscriber → set trackConsumer.
@@ -1194,15 +1227,21 @@ std::optional<MoqxRelay::PreparedPublish> MoqxRelay::startPublish(
     moxygen::Subscriber& publishTo,
     const Participant& subscriber,
     std::shared_ptr<MoQForwarder> forwarder,
-    bool forward,
+    const PublishSettings& settings,
     bool pinned
 ) {
-  auto fwdSubscriber = forwarder->addSubscriber(subscriber.info->sessionId, forward);
+  auto fwdSubscriber = forwarder->addSubscriber(subscriber.info->sessionId, settings.forward);
   if (!fwdSubscriber) {
     XLOG(ERR) << "startPublish: addSubscriber null for " << forwarder->fullTrackName();
     return std::nullopt;
   }
   fwdSubscriber->pinned = pinned;
+  applySubscriptionParams(*fwdSubscriber, settings.params);
+  auto request = fwdSubscriber->getPublishRequest();
+  request.params = settings.params;
+  if (!settings.includeProperties) {
+    request.extensions = {};
+  }
   std::shared_ptr<Publisher::SubscriptionHandle> peerHandle =
       std::make_shared<ParticipantSubscriptionHandle>(fwdSubscriber, subscriber);
   // relayExec_ owns the forwarder, but the session calls unsubscribe() on its own io
@@ -1210,7 +1249,7 @@ std::optional<MoqxRelay::PreparedPublish> MoqxRelay::startPublish(
   if (mode() == Mode::RelayExec) {
     peerHandle = std::make_shared<CrossExecSubscriptionHandle>(std::move(peerHandle), relayExec_);
   }
-  auto pub = publishTo.publish(fwdSubscriber->getPublishRequest(), std::move(peerHandle));
+  auto pub = publishTo.publish(std::move(request), std::move(peerHandle));
   if (pub.hasError()) {
     XLOG(ERR) << "startPublish: publish failed: " << pub.error().reasonPhrase;
     fwdSubscriber->unsubscribe();
@@ -1231,7 +1270,7 @@ std::optional<MoqxRelay::PreparedPublish> MoqxRelay::startPublish(
 bool MoqxRelay::addSubscriberAndPublish(
     const Participant& subscriber,
     const ForwarderRef& publisherRef,
-    bool forward,
+    const PublishSettings& settings,
     bool pinned
 ) {
   XCHECK(publisherRef) << "addSubscriberAndPublish: empty forwarder ref";
@@ -1240,14 +1279,14 @@ bool MoqxRelay::addSubscriberAndPublish(
     // publish and attached the consumer for every SUB_NS subscriber.  So .start()
     // is not correct in LF mode.
     subscriber
-        .runOnExecutor([this, subscriber, track = publisherRef.track(), forward, pinned](
+        .runOnExecutor([this, subscriber, track = publisherRef.track(), settings, pinned](
                            Participant::OnExecutor onExecutor
                        ) mutable {
           return addSubscriberAndPublishViaLocalForwarder(
               std::move(onExecutor),
               std::move(subscriber),
               std::move(track),
-              forward,
+              std::move(settings),
               pinned
           );
         })
@@ -1256,7 +1295,7 @@ bool MoqxRelay::addSubscriberAndPublish(
   }
   auto forwarder = publisherRef.getIfOwned();
   XCHECK(forwarder) << "addSubscriberAndPublish: remote ref outside LocalForwarder mode";
-  auto p = startPublish(*subscriber.subscriber, subscriber, forwarder, forward, pinned);
+  auto p = startPublish(*subscriber.subscriber, subscriber, forwarder, settings, pinned);
   if (!p) {
     return false;
   }
@@ -1544,7 +1583,7 @@ folly::coro::Task<void> MoqxRelay::addSubscriberAndPublishViaLocalForwarder(
     Participant::OnExecutor onExecutor,
     Participant subscriber,
     TrackRef track,
-    bool forward,
+    PublishSettings settings,
     bool pinned
 ) {
   auto* subscriberExec = subscriber.info->executor;
@@ -1554,7 +1593,7 @@ folly::coro::Task<void> MoqxRelay::addSubscriberAndPublishViaLocalForwarder(
   // Fast path: local forwarder already exists on this thread.
   if (auto* localReg = tlForwarders_.get()) {
     if (auto localFwd = localReg->getIfReady(ftn)) {
-      auto p = startPublish(onExecutor.subscriber(), subscriber, localFwd, forward, pinned);
+      auto p = startPublish(onExecutor.subscriber(), subscriber, localFwd, settings, pinned);
       if (p) {
         co_await awaitPublishReply(localFwd, std::move(p->subscriber), std::move(p->reply));
       }
@@ -1576,7 +1615,7 @@ folly::coro::Task<void> MoqxRelay::addSubscriberAndPublishViaLocalForwarder(
     co_return;
   }
 
-  auto p = startPublish(onExecutor.subscriber(), subscriber, localFwd, forward, pinned);
+  auto p = startPublish(onExecutor.subscriber(), subscriber, localFwd, settings, pinned);
   if (!p) {
     if (isNew) {
       localReg->remove(ftn, localFwd.get());
@@ -2100,13 +2139,14 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
   if (wantNamespaces) {
     namespaceTree_.addNamespaceSubscriber(subNs.trackNamespacePrefix, requester, info);
   }
+  const PublishSettings publishSettings{.forward = subNs.forward};
   if (wantPublishes) {
     addTrackSubscriber(
         subNs.trackNamespacePrefix,
         requester,
         TrackSubscriberInfo{
             TrackSubscriptionSource::SubscribeNamespace,
-            subNs.forward,
+            publishSettings,
             trackFilter,
             incomingPeerID
         }
@@ -2119,7 +2159,7 @@ folly::coro::Task<Publisher::SubscribeNamespaceResult> MoqxRelay::subscribeNames
   }
   // Empty for TRACK_FILTER subscribers: PropertyRanking drives selection via onTrackSelected.
   for (auto& match : trackMatches) {
-    if (!addSubscriberAndPublish(requester, match.forwarder, subNs.forward, /*pinned=*/true)) {
+    if (!addSubscriberAndPublish(requester, match.forwarder, publishSettings, /*pinned=*/true)) {
       XLOG(ERR) << "addSubscriberAndPublish failed for " << match.ftn;
     }
   }
@@ -2258,12 +2298,13 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
     });
   }
 
+  const auto publishSettings = makePublishSettings(subTracks, requester.info->version);
   addTrackSubscriber(
       subTracks.trackNamespacePrefix,
       requester,
       TrackSubscriberInfo{
           TrackSubscriptionSource::SubscribeTracks,
-          subTracks.forward,
+          publishSettings,
           trackFilter,
           peerID.value_or("")
       }
@@ -2271,7 +2312,7 @@ folly::coro::Task<Publisher::SubscribeTracksResult> MoqxRelay::subscribeTracks(
 
   // emit PUBLISH for each matching already-published track (backfill for new subscriber).
   for (auto& match : trackMatches) {
-    if (!addSubscriberAndPublish(requester, match.forwarder, subTracks.forward, /*pinned=*/true)) {
+    if (!addSubscriberAndPublish(requester, match.forwarder, publishSettings, /*pinned=*/true)) {
       XLOG(ERR) << "addSubscriberAndPublish failed for " << match.ftn;
     }
   }
@@ -3671,7 +3712,7 @@ void MoqxRelay::addTrackSubscriber(
     TrackSubscriberInfo info
 ) {
   const auto filter = info.trackFilter;
-  const bool forward = info.forward;
+  const bool forward = info.publish.forward;
   auto* node = tracksTree_.addSubscriber(prefix, subscriber, std::move(info));
   if (!node) {
     // The first subscription stays, filter included, so a repeat must not join a ranking.
@@ -3699,8 +3740,14 @@ void MoqxRelay::onTrackSelected(
     return;
   }
 
+  PublishSettings settings;
+  if (const auto* info =
+          tracksTree_.subscribeTracksCovering(ftn.trackNamespace, subscriber.info->sessionId)) {
+    settings = info->publish;
+  }
+  settings.forward = forward;
   // TRACK_FILTER subscribers are unpinned so onTrackEvicted can remove them.
-  addSubscriberAndPublish(subscriber, trackForwarder, forward, /*pinned=*/false);
+  addSubscriberAndPublish(subscriber, trackForwarder, settings, /*pinned=*/false);
 }
 
 void MoqxRelay::onTrackEvicted(const FullTrackName& ftn, const Participant& subscriber) {

@@ -70,6 +70,27 @@ TracksTree::SubscriberList TracksTree::subscribersCovering(const moxygen::TrackN
   }
 }
 
+const TrackSubscriberInfo* TracksTree::subscribeTracksCovering(
+    const moxygen::TrackNamespace& ns,
+    moxygen::SessionId session
+) const {
+  const Node::Key key{session, TrackSubscriptionSource::SubscribeTracks};
+  const Node* node = &root_;
+  for (size_t i = 0;; i++) {
+    if (auto it = node->subscribers_.find(key); it != node->subscribers_.end()) {
+      return &it->second.info;
+    }
+    if (i == ns.size()) {
+      return nullptr;
+    }
+    auto it = node->children_.find(ns[i]);
+    if (it == node->children_.end()) {
+      return nullptr;
+    }
+    node = it->second.get();
+  }
+}
+
 bool TracksTree::hasOverlap(const moxygen::TrackNamespace& prefix, moxygen::SessionId session)
     const {
   const Node::Key key{session, TrackSubscriptionSource::SubscribeTracks};
