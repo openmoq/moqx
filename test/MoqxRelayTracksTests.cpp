@@ -12,7 +12,9 @@
 #include "MoqxRelayTestFixture.h"
 
 #include <folly/CancellationToken.h>
+#include <folly/Synchronized.h>
 #include <folly/coro/WithCancellation.h>
+#include <moxygen/openmoq/extensions/TopTracksExtension.h>
 
 namespace openmoq::moqx::test {
 
@@ -38,6 +40,11 @@ protected:
     SubscribeTracks subTracks;
     subTracks.trackNamespacePrefix = nsPrefix;
     subTracks.forward = forward;
+    return subscribeTracks(std::move(session), std::move(subTracks));
+  }
+
+  Publisher::SubscribeTracksResult
+  subscribeTracks(std::shared_ptr<MoQSession> session, SubscribeTracks subTracks) {
     return withSessionContext(session, [&]() {
       auto task = publisherInterface()->subscribeTracks(std::move(subTracks));
       return folly::coro::blockingWait(std::move(task), exec_.get());
@@ -49,7 +56,14 @@ protected:
   // the relay is torn down.
   std::shared_ptr<Publisher::SubscribeTracksHandle>
   doSubscribeTracks(std::shared_ptr<MoQSession> session, const TrackNamespace& nsPrefix) {
-    auto res = subscribeTracks(session, nsPrefix);
+    SubscribeTracks subTracks;
+    subTracks.trackNamespacePrefix = nsPrefix;
+    return doSubscribeTracks(std::move(session), std::move(subTracks));
+  }
+
+  std::shared_ptr<Publisher::SubscribeTracksHandle>
+  doSubscribeTracks(std::shared_ptr<MoQSession> session, SubscribeTracks subTracks) {
+    auto res = subscribeTracks(std::move(session), std::move(subTracks));
     EXPECT_TRUE(res.hasValue());
     if (!res.hasValue()) {
       return nullptr;
@@ -57,6 +71,21 @@ protected:
     auto handle = *res;
     cleanupHandles_.push_back(handle);
     return handle;
+  }
+
+  std::shared_ptr<TrackConsumer>
+  publishTrack(std::shared_ptr<MoQSession> session, PublishRequest pub) {
+    return withSessionContext(session, [&]() -> std::shared_ptr<TrackConsumer> {
+      auto res = subscriberInterface()->publish(std::move(pub), createMockSubscriptionHandle());
+      EXPECT_TRUE(res.hasValue());
+      if (!res.hasValue()) {
+        return nullptr;
+      }
+      getOrCreateMockState(session)->publishConsumers.push_back(res->consumer);
+      co_withExecutor(sessionExec(), std::move(res->reply)).start();
+      driveIfMultiThread();
+      return res->consumer;
+    });
   }
 
   void TearDown() override {
@@ -335,6 +364,197 @@ TEST_P(MoqxRelayTracksTest, APublishWithoutAParentIsNotSent) {
 
   removeSession(publisher);
   removeSession(subscriber);
+  driveIfMultiThread();
+}
+
+namespace {
+constexpr uint64_t kTestProperty = 0x100;
+constexpr uint8_t kTestPriority = 7;
+constexpr uint64_t kTestTimeoutMs = 1500;
+
+SubscribeTracks subscribeTracksWithParams(uint64_t version) {
+  SubscribeTracks subTracks;
+  subTracks.trackNamespacePrefix = kTestNamespace;
+  subTracks.includeProperties = false;
+  subTracks.params.setMajorVersion(getDraftMajorVersion(version));
+  auto add = [&](TrackRequestParamKey key, auto value) {
+    auto inserted = subTracks.params.insertParam(Parameter(folly::to_underlying(key), value));
+    EXPECT_TRUE(inserted.hasValue()) << folly::to_underlying(key);
+  };
+  add(TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT, kTestTimeoutMs);
+  add(TrackRequestParamKey::SUBSCRIBER_PRIORITY, uint64_t{kTestPriority});
+  add(TrackRequestParamKey::GROUP_ORDER, uint64_t{folly::to_underlying(GroupOrder::NewestFirst)});
+  add(TrackRequestParamKey::LOCATION_FILTER, LocationFilter::absoluteStart({2, 0}));
+  add(TrackRequestParamKey::AUTHORIZATION_TOKEN, AuthToken{.tokenValue = "secret"});
+  return subTracks;
+}
+
+void expectCarriesTestParams(const PublishRequest& pub) {
+  const auto& params = pub.params;
+  EXPECT_EQ(params.size(), 4);
+  EXPECT_EQ(
+      getFirstIntParam(params, TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT),
+      kTestTimeoutMs
+  );
+  EXPECT_EQ(getFirstIntParam(params, TrackRequestParamKey::SUBSCRIBER_PRIORITY), kTestPriority);
+  EXPECT_EQ(getGroupOrderParam(params), GroupOrder::NewestFirst);
+  const auto* filter =
+      params.getFirstParam(folly::to_underlying(TrackRequestParamKey::LOCATION_FILTER));
+  ASSERT_NE(filter, nullptr);
+  EXPECT_EQ(filter->asLocationFilter, LocationFilter::absoluteStart({2, 0}));
+}
+
+PublishRequest publishWithProperty(uint64_t value) {
+  PublishRequest pub;
+  pub.fullTrackName = kTestTrackName;
+  pub.extensions.insertMutableExtension(Extension{kTestProperty, value});
+  return pub;
+}
+
+// What a subscriber's session was sent.
+struct Received {
+  folly::Synchronized<std::vector<PublishRequest>> publishes;
+  folly::Synchronized<std::vector<uint64_t>> groups;
+
+  bool published() const { return !publishes.rlock()->empty(); }
+  bool hasGroup(uint64_t group) const {
+    auto locked = groups.rlock();
+    return std::find(locked->begin(), locked->end(), group) != locked->end();
+  }
+};
+
+void recordReceived(
+    MockMoQSession& session,
+    std::shared_ptr<MockTrackConsumer> consumer,
+    Received& received
+) {
+  ON_CALL(*consumer, objectStream(_, _, _))
+      .WillByDefault([&received](const ObjectHeader& header, auto&&...) {
+        received.groups.wlock()->push_back(header.group);
+        return folly::makeExpected<MoQPublishError>(folly::unit);
+      });
+  const uint64_t version = session.getNegotiatedVersion();
+  ON_CALL(session, publish(_, _))
+      .WillByDefault([consumer, version, &received](PublishRequest pub, auto) {
+        PublishOk ok{pub.requestID, pub.forward, 128, std::nullopt, LocationFilter::none()};
+        ok.params.setMajorVersion(getDraftMajorVersion(version));
+        received.publishes.wlock()->push_back(std::move(pub));
+        return Subscriber::PublishResult(Subscriber::PublishConsumerAndReplyTask{
+            consumer,
+            folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(std::move(ok))
+        });
+      });
+}
+} // namespace
+
+// Covers a track published after the SUBSCRIBE_TRACKS and one published before it.
+TEST_P(MoqxRelayTracksTest, SubscribeTracksParametersAreCopiedToPublish) {
+  Received early;
+  Received late;
+  auto publisher = createMockSession();
+  auto earlySubscriber = createMockSession(kVersionDraft22);
+  auto lateSubscriber = createMockSession(kVersionDraft22);
+  recordReceived(*earlySubscriber, createMockConsumer(), early);
+  recordReceived(*lateSubscriber, createMockConsumer(), late);
+
+  doSubscribeTracks(earlySubscriber, subscribeTracksWithParams(kVersionDraft22));
+  publishTrack(publisher, publishWithProperty(1));
+  ASSERT_TRUE(driveUntil([&] { return early.published(); }));
+  driveUntil([] { return false; }, 20);
+  doSubscribeTracks(lateSubscriber, subscribeTracksWithParams(kVersionDraft22));
+  ASSERT_TRUE(driveUntil([&] { return late.published(); }));
+
+  for (auto* received : {&early, &late}) {
+    const auto publishes = received->publishes.copy();
+    ASSERT_EQ(publishes.size(), 1);
+    expectCarriesTestParams(publishes[0]);
+    EXPECT_FALSE(publishes[0].extensions.getIntExtension(kTestProperty).has_value());
+  }
+
+  removeSession(publisher);
+  removeSession(earlySubscriber);
+  removeSession(lateSubscriber);
+  driveIfMultiThread();
+}
+
+// PUBLISH cannot carry the subscriber's parameters before draft 22.
+TEST_P(MoqxRelayTracksTest, SubscribeTracksParametersStayOutOfOlderPublish) {
+  Received received;
+  auto publisher = createMockSession();
+  auto subscriber = createV18Session();
+  recordReceived(*subscriber, createMockConsumer(), received);
+
+  doSubscribeTracks(subscriber, subscribeTracksWithParams(kVersionDraft18));
+  publishTrack(publisher, publishWithProperty(1));
+  ASSERT_TRUE(driveUntil([&] { return received.published(); }));
+
+  const auto publishes = received.publishes.copy();
+  EXPECT_EQ(publishes[0].params.size(), 0);
+  EXPECT_EQ(publishes[0].extensions.getIntExtension(kTestProperty), 1);
+
+  removeSession(publisher);
+  removeSession(subscriber);
+  driveIfMultiThread();
+}
+
+TEST_P(MoqxRelayTracksTest, TopTracksPublishCarriesSubscribeTracksParameters) {
+  Received received;
+  auto publisher = createMockSession();
+  auto subscriber = createMockSession(kVersionDraft22);
+  recordReceived(*subscriber, createMockConsumer(), received);
+
+  auto subTracks = subscribeTracksWithParams(kVersionDraft22);
+  auto inserted = subTracks.params.insertParam(
+      TopTracksExtension::encode(TrackFilter{kTestProperty, /*maxSelected=*/1}, kVersionDraft22)
+  );
+  ASSERT_TRUE(inserted.hasValue());
+  doSubscribeTracks(subscriber, std::move(subTracks));
+  publishTrack(publisher, publishWithProperty(1));
+  ASSERT_TRUE(driveUntil([&] { return received.published(); }));
+
+  expectCarriesTestParams(received.publishes.copy()[0]);
+
+  removeSession(publisher);
+  removeSession(subscriber);
+  driveIfMultiThread();
+}
+
+// One subscriber's filter starts at group 2. Another on the same thread has no filter.
+TEST_P(MoqxRelayTracksTest, SubscribeTracksFilterLimitsDeliveredGroups) {
+  Received filtered;
+  Received whole;
+  auto publisher = createMockSession();
+  auto filteredSubscriber = createMockSession(kVersionDraft22);
+  auto wholeSubscriber = createMockSession(kVersionDraft22);
+  recordReceived(*filteredSubscriber, createMockConsumer(), filtered);
+  recordReceived(*wholeSubscriber, createMockConsumer(), whole);
+
+  // A subscriber that joins while a local forwarder is being set up is dropped.
+  auto consumer = publishTrack(publisher, publishWithProperty(1));
+  doSubscribeTracks(filteredSubscriber, subscribeTracksWithParams(kVersionDraft22));
+  ASSERT_TRUE(driveUntil([&] { return filtered.published(); }));
+  driveUntil([] { return false; }, 20);
+  doSubscribeTracks(wholeSubscriber, kTestNamespace);
+  ASSERT_TRUE(driveUntil([&] { return whole.published(); }));
+  driveUntil([] { return false; }, 20);
+
+  for (uint64_t group = 0; group < 4; ++group) {
+    ObjectHeader header;
+    header.group = group;
+    header.length = 0;
+    withSessionContext(publisher, [&] {
+      EXPECT_TRUE(consumer->objectStream(header, nullptr, /*lastInGroup=*/false).hasValue());
+    });
+  }
+  ASSERT_TRUE(driveUntil([&] { return whole.hasGroup(3) && filtered.hasGroup(3); }));
+
+  EXPECT_EQ(whole.groups.copy(), (std::vector<uint64_t>{0, 1, 2, 3}));
+  EXPECT_EQ(filtered.groups.copy(), (std::vector<uint64_t>{2, 3}));
+
+  consumer.reset();
+  removeSession(publisher);
+  removeSession(filteredSubscriber);
+  removeSession(wholeSubscriber);
   driveIfMultiThread();
 }
 
