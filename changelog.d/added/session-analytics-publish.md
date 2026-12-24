@@ -1,0 +1,1 @@
+- [`analytics.collect`](/docs/config.md#collecting-clients-reports) takes two more modes, `publish` and `publish-then-subscribe`: the relay's reports ask the client for the sets of `analytics.client_sets`, and the relay accepts the client's PUBLISH of `.session/analytics`, with a rate cap. The relay also follows a longer `reportInterval` in the client's own `reportRequest`.

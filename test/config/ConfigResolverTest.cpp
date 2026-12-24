@@ -3721,8 +3721,45 @@ TEST(ResolveConfig, AnalyticsCollectNeedsAnOtlpEndpoint) {
   EXPECT_THAT(result.error(), HasSubstr("analytics.collect needs analytics.otlp"));
 }
 
-TEST(ResolveConfig, AnalyticsRejectsAnUnknownCollectMode) {
+TEST(ResolveConfig, AnalyticsPublishModesNeedServe) {
+  for (const char* mode : {"publish", "publish-then-subscribe"}) {
+    auto parsed = withAnalytics(std::string(mode), /*otlp=*/true);
+    auto result = resolveConfig(parsed);
+    ASSERT_TRUE(result.hasError()) << mode;
+    EXPECT_THAT(result.error(), HasSubstr("needs analytics.serve"));
+
+    parsed.analytics.value()->serve = std::optional<bool>{true};
+    result = resolveConfig(parsed);
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_EQ(result.value().config.analytics->clientSets, AnalyticsConfig::kClientSets);
+  }
   auto result = resolveConfig(withAnalytics(std::string("publish"), /*otlp=*/true));
+  ASSERT_TRUE(result.hasError());
+}
+
+TEST(ResolveConfig, AnalyticsClientSetsAreChecked) {
+  auto parsed = withAnalytics(std::string("subscribe"), /*otlp=*/true);
+  parsed.analytics.value()->client_sets =
+      std::optional<std::vector<std::string>>{std::vector<std::string>{"session", "playback"}};
+  auto result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().config.analytics->clientSets, ElementsAre("session", "playback"));
+
+  parsed.analytics.value()->client_sets =
+      std::optional<std::vector<std::string>>{std::vector<std::string>{"sesion"}};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("unknown set 'sesion'"));
+
+  parsed.analytics.value()->client_sets =
+      std::optional<std::vector<std::string>>{std::vector<std::string>{}};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.client_sets must name a set"));
+}
+
+TEST(ResolveConfig, AnalyticsRejectsAnUnknownCollectMode) {
+  auto result = resolveConfig(withAnalytics(std::string("push"), /*otlp=*/true));
   ASSERT_TRUE(result.hasError());
   EXPECT_THAT(result.error(), HasSubstr("analytics.collect must be"));
 }

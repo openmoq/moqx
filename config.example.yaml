@@ -168,7 +168,9 @@ logging:                    # Logging configuration (optional)
 # analytics:                  # Analytics the relay collects and exports itself (optional)
 #   serve: true               # Serve the relay's reports about each session on .session/analytics (default: false)
 #   report_interval_ms: 2000  # Time between two reports to a client (default: 2000; at least 1000)
-#   collect: subscribe        # Ask each draft 18+ client for .session/analytics reports (default: off)
+#   collect: publish          # Collect draft 18+ clients' .session/analytics reports: publish, subscribe
+#                             # or publish-then-subscribe (default: off); the publish modes need serve
+#   client_sets: [session, transport, playback]   # Sets asked of clients (default: every client set)
 #   session_uid: false        # Send each report's session UID; for a private collector only (default: false)
 #   otlp:                     # Where the reports go; required by collect
 #     endpoint: http://otel-collector:4318/v1/logs

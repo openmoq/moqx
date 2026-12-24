@@ -452,6 +452,7 @@ add_library(moqx_core STATIC
   src/SessionUidExtension.cpp
   src/analytics/AnalyticsCollector.cpp
   src/analytics/ClientReportCollection.cpp
+  src/analytics/ReportRequest.cpp
   src/analytics/SessionReports.cpp
   src/analytics/SessionTrackFilter.cpp
   src/tls/FizzContextBuilder.cpp

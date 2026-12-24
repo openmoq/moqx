@@ -309,7 +309,25 @@ serializeAccessLogService(ConfigSink& s, std::string_view key, const AccessLogSe
 
 inline void serializeAnalytics(ConfigSink& s, const AnalyticsConfig& a) {
   s.beginObject("analytics");
-  s.stringField("collect", a.collect == AnalyticsConfig::Collect::Subscribe ? "subscribe" : "off");
+  switch (a.collect) {
+  case AnalyticsConfig::Collect::Off:
+    s.stringField("collect", "off");
+    break;
+  case AnalyticsConfig::Collect::Publish:
+    s.stringField("collect", "publish");
+    break;
+  case AnalyticsConfig::Collect::Subscribe:
+    s.stringField("collect", "subscribe");
+    break;
+  case AnalyticsConfig::Collect::PublishThenSubscribe:
+    s.stringField("collect", "publish-then-subscribe");
+    break;
+  }
+  s.beginArray("client_sets");
+  for (const auto& set : a.clientSets) {
+    s.stringField("", set);
+  }
+  s.endArray();
   if (a.otlp) {
     s.beginObject("otlp");
     s.stringField("endpoint", a.otlp->endpoint);

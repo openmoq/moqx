@@ -107,7 +107,12 @@ private:
     sendReport("established");
     // The second report comes within one interval, which spreads the sessions that subscribed
     // together; the rest are one interval apart.
-    const auto interval = uint32_t(settings_.interval.count());
+    // A client may ask for a longer interval, never a shorter one.
+    auto asked = settings_.interval;
+    if (collection_) {
+      asked = std::max(asked, collection_->clientInterval().value_or(asked));
+    }
+    const auto interval = uint32_t(asked.count());
     const auto delay = std::exchange(spread_, false) ? folly::Random::rand32(interval) : interval;
     exec_->scheduleTimeout(this, std::chrono::milliseconds(delay));
   }
@@ -125,9 +130,10 @@ private:
     }
     const uint64_t now = nowMs();
     std::string request;
-    if (collection_ && collection_->active()) {
-      request =
-          fmt::format(R"(,"reportRequest":{{"reportInterval":{}}})", settings_.interval.count());
+    if (collection_) {
+      if (const auto asked = collection_->relayRequest(); !asked.empty()) {
+        request = fmt::format(R"(,"reportRequest":{})", asked);
+      }
     }
     auto body = fmt::format(
         R"({{"version":"draft-00","reporter":{{"id":"{}","relay":true}},"generatedAt":{},)"

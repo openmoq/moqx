@@ -416,8 +416,22 @@ struct AnalyticsOtlpConfig {
 };
 
 struct AnalyticsConfig {
-  enum class Collect { Off, Subscribe };
+  enum class Collect { Off, Publish, Subscribe, PublishThenSubscribe };
+  // The sets a client can report.
+  static inline const std::vector<std::string> kClientSets{
+      "session",
+      "requests",
+      "transport",
+      "outbound-track",
+      "inbound-track",
+      "subscription",
+      "media-source",
+      "inbound-media",
+      "playback",
+      "environment"
+  };
   Collect collect{Collect::Off};
+  std::vector<std::string> clientSets{kClientSets}; // asked of clients in the publish modes
   bool serve{false};
   uint32_t reportIntervalMs{2000};
   std::optional<AnalyticsOtlpConfig> otlp;

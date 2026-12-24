@@ -595,10 +595,24 @@
             "type": "object",
             "properties": {
                 "collect": {
-                    "description": "How the relay collects each client's reports from the session-level track .session/analytics: \"off\" or \"subscribe\" (default: off). Needs otlp.",
+                    "description": "How the relay collects each client's reports from the session-level track .session/analytics: \"off\", \"publish\", \"subscribe\" or \"publish-then-subscribe\" (default: off). Needs otlp; the publish modes also need serve.",
                     "anyOf": [
                         {
                             "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "client_sets": {
+                    "description": "The sets the relay asks clients to report in the publish modes (default: every client set)",
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
                         },
                         {
                             "type": "null"

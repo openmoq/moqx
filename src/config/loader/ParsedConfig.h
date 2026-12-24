@@ -895,9 +895,14 @@ struct ParsedAnalyticsOtlpConfig {
 struct ParsedAnalyticsConfig {
   rfl::Description<
       "How the relay collects each client's reports from the session-level track "
-      ".session/analytics: \"off\" or \"subscribe\" (default: off). Needs otlp.",
+      ".session/analytics: \"off\", \"publish\", \"subscribe\" or \"publish-then-subscribe\" "
+      "(default: off). Needs otlp; the publish modes also need serve.",
       std::optional<std::string>>
       collect;
+  rfl::Description<
+      "The sets the relay asks clients to report in the publish modes (default: every client set)",
+      std::optional<std::vector<std::string>>>
+      client_sets;
   rfl::Description<
       "Serve the relay's own reports about each session on .session/analytics, to a client "
       "that subscribes to it (default: false)",
