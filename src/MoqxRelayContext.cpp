@@ -602,6 +602,7 @@ void MoqxRelayContext::onSessionEnd(std::shared_ptr<MoQSession> session) {
   }
   XDCHECK(onExecutor(session->getExecutor())) << "teardown off the session's executor";
   MoqxRelaySession::stopClientReports(*session);
+  MoqxRelaySession::stopSessionReports(*session);
   // The relay chosen at SETUP, not a fresh match: a service added since may match now.
   if (auto relay = MoqxRelaySession::takeRelay(*session)) {
     // Only a MoqxRelaySession has a relay.
@@ -696,10 +697,33 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   }
   // Wrap the relay's handlers in auth filters when grants are present (auth on);
   // a null grants pointer means auth is disabled, so install the relay directly.
+  // Session-level tracks need request streams, and a relay peer is not a client.
+  const bool analyticsClient = accepted && admission == ServiceDrain::Admission::Serve &&
+                               getDraftMajorVersion(session->getNegotiatedVersion()) >= 18 &&
+                               accessLogPeerClass(clientSetup) != logging::kAccessLogRelayPeer;
+  std::shared_ptr<analytics::ClientReportCollection> clientReports;
+  analytics::SessionReports* sessionReports = nullptr;
+  if (analyticsClient && clientReportSink_) {
+    clientReports = std::make_shared<analytics::ClientReportCollection>(
+        *clientReportSink_,
+        session->sessionId().value,
+        session->mlogSessionId()
+    );
+  }
+  if (analyticsClient && sessionReports_) {
+    sessionReports = accepted->setSessionReports(std::make_unique<analytics::SessionReports>(
+        *sessionReports_,
+        session->getExecutor(),
+        session->sessionId().value,
+        session->mlogSessionId(),
+        clientReports
+    ));
+  }
   // Session-level tracks stop here, after authorization and before the relay.
-  std::shared_ptr<Publisher> pub =
-      std::make_shared<analytics::SessionTrackPublisherFilter>(entry.relay->createPublisherFilter()
-      );
+  std::shared_ptr<Publisher> pub = std::make_shared<analytics::SessionTrackPublisherFilter>(
+      entry.relay->createPublisherFilter(),
+      sessionReports
+  );
   std::shared_ptr<Subscriber> sub = std::make_shared<analytics::SessionTrackSubscriberFilter>(
       entry.relay->createSubscriberFilter()
   );
@@ -741,17 +765,10 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   // A redirected session is not served, so it has no service to record.
   if (accepted && admission == ServiceDrain::Admission::Serve) {
     accepted->bindRelay(entry.relay);
-    // Session-level tracks need request streams, and a relay peer is not a client.
-    if (clientReportSink_ && getDraftMajorVersion(session->getNegotiatedVersion()) >= 18 &&
-        accessLogPeerClass(clientSetup) != logging::kAccessLogRelayPeer) {
-      auto reports = std::make_shared<analytics::ClientReportCollection>(
-          *clientReportSink_,
-          session->sessionId().value,
-          session->mlogSessionId()
-      );
-      accepted->setClientReports(reports);
-      reports->start(session);
-    }
+  }
+  if (clientReports) {
+    accepted->setClientReports(clientReports);
+    clientReports->start(session);
   }
   return folly::unit;
 }

@@ -2172,6 +2172,12 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       errors.push_back("analytics.collect must be \"off\" or \"subscribe\"");
     }
     analytics.sessionUid = parsedAnalytics->session_uid.value().value_or(false);
+    analytics.serve = parsedAnalytics->serve.value().value_or(false);
+    analytics.reportIntervalMs =
+        parsedAnalytics->report_interval_ms.value().value_or(analytics.reportIntervalMs);
+    if (analytics.reportIntervalMs < 1000) {
+      errors.push_back("analytics.report_interval_ms must be >= 1000");
+    }
     if (const auto& otlp = parsedAnalytics->otlp.value()) {
       const std::string label = "analytics";
       proxygen::URL url(otlp->endpoint.value());

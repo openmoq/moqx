@@ -39,6 +39,9 @@ public:
   // Ends the subscription, so that it does not hold a draining session open.
   void stop();
 
+  // The client accepted the SUBSCRIBE and has not ended it.
+  bool active() const { return handle_ != nullptr; }
+
   uint64_t dropped() const { return dropped_; }
 
   // One whole object.

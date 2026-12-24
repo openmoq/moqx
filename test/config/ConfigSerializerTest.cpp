@@ -127,7 +127,7 @@ static_assert(rfl::num_fields<MLogConfig> == 2, "MLogConfig changed — update s
 static_assert(rfl::num_fields<QLogConfig> == 2, "QLogConfig changed — update serializeLogging()");
 static_assert(rfl::num_fields<DrainConfig> == 1, "DrainConfig changed — update serializeConfig()");
 static_assert(
-    rfl::num_fields<AnalyticsConfig> == 3,
+    rfl::num_fields<AnalyticsConfig> == 5,
     "AnalyticsConfig changed — update serializeAnalytics()"
 );
 static_assert(
@@ -474,6 +474,8 @@ TEST(ConfigSerializerTest, AnalyticsOtlpHeaderValuesAreRedacted) {
   EXPECT_EQ(sink.scalars["analytics.otlp.headers.authorization"], "<redacted>");
   EXPECT_EQ(sink.scalars["analytics.otlp.ca_cert"], "/etc/moqx/collector-ca.pem");
   EXPECT_EQ(sink.scalars["analytics.session_uid"], "true");
+  EXPECT_EQ(sink.scalars["analytics.serve"], "false");
+  EXPECT_EQ(sink.scalars["analytics.report_interval_ms"], "2000");
   for (const auto& [path, value] : sink.scalars) {
     EXPECT_EQ(value.find("otlp-token-value"), std::string::npos) << "header leaked at " << path;
   }

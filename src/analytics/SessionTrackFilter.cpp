@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "analytics/SessionReports.h"
+
 namespace openmoq::moqx::analytics {
 
 namespace {
@@ -37,6 +39,11 @@ folly::coro::Task<moxygen::Publisher::SubscribeResult> SessionTrackPublisherFilt
     std::shared_ptr<moxygen::TrackConsumer> consumer
 ) {
   if (inSessionNamespace(sub.fullTrackName.trackNamespace)) {
+    if (reports_ && sub.fullTrackName == sessionAnalyticsTrack()) {
+      return folly::coro::makeTask<SubscribeResult>(
+          reports_->subscribe(std::move(sub), std::move(consumer))
+      );
+    }
     return folly::coro::makeTask<SubscribeResult>(folly::makeUnexpected(doesNotExist(sub.requestID))
     );
   }

@@ -1184,12 +1184,15 @@ $latency_ms $bytes_in $bytes_out $error_class`, with the sink's prefix up to `$e
 
 ## Analytics
 
-The relay can collect the analytics reports that clients send on the session-level track
-`.session/analytics`, and export them itself to an OpenTelemetry collector. Everything here is
-off unless configured.
+The session-level track `.session/analytics` carries analytics reports in both directions. The
+relay can serve its own reports about a session to that session's client, and it can collect the
+reports that clients send and export them itself to an OpenTelemetry collector. Everything here
+is off unless configured.
 
 ```yaml
 analytics:
+  serve: true
+  report_interval_ms: 2000
   collect: subscribe
   session_uid: false
   otlp:
@@ -1199,6 +1202,8 @@ analytics:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
+| `analytics.serve` | `bool` | `false` | Serve the relay's reports about each session to a client that subscribes to `.session/analytics`. See [Reports to clients](#reports-to-clients). |
+| `analytics.report_interval_ms` | `uint` | `2000` | Time between two reports to a client. At least 1000. |
 | `analytics.collect` | `string` | `off` | `subscribe`: the relay sends each client a SUBSCRIBE for `.session/analytics`. Needs `analytics.otlp`. |
 | `analytics.session_uid` | `bool` | `false` | Send each report's [`session_uid`](#session-id) as an attribute. Whoever has it can report in the session's name, so turn it on only for a private collector. |
 | `analytics.otlp.endpoint` | `string` | required | An OTLP/HTTP logs endpoint, `http://` or `https://`. |
@@ -1213,7 +1218,8 @@ A change to `analytics` requires a restart.
 Tracks in a namespace whose first element is `.session` belong to one session. The relay does not
 route, cache or list them, whether or not `analytics` is configured:
 
-- A client's SUBSCRIBE, FETCH or TRACK_STATUS for one is answered with `DOES_NOT_EXIST`.
+- A client's SUBSCRIBE, FETCH or TRACK_STATUS for one is answered with `DOES_NOT_EXIST`. The one
+  exception is a SUBSCRIBE to `.session/analytics` when the relay [serves it](#reports-to-clients).
 - A client's SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS for a prefix in such a namespace is answered
   with `DOES_NOT_EXIST`.
 - A client's PUBLISH or PUBLISH_NAMESPACE of one is refused with `UNINTERESTED`.
@@ -1221,6 +1227,47 @@ route, cache or list them, whether or not `analytics` is configured:
 This applies to client sessions. Upstream and moq-fabric links are not filtered.
 
 The session goes on after either.
+
+### Reports to clients
+
+With `serve: true`, a client on draft 18 or later can subscribe to `.session/analytics`, and gets
+one report about its own session per `report_interval_ms`. With authorization on, the client's
+token must permit the SUBSCRIBE, as for any track. On draft 16 the track does not exist.
+
+A report is a JSON object:
+
+```json
+{"version":"draft-00","reporter":{"id":"edge-1.3f9a2b7c","relay":true},
+ "generatedAt":1797800000000,"sequence":4,
+ "sets":[{"type":"session","id":"session:812","timestamp":1797800000000,
+          "state":"established","sessionUid":"0123456789abcdef"}],
+ "reportRequest":{"reportInterval":2000}}
+```
+
+| Member | Value |
+|---|---|
+| `reporter.id` | [`relay_id`](#top-level-structure), with every character other than letters, digits, `.`, `_` and `-` as `_`, then `.` and 8 hex digits that are random at each start. |
+| `generatedAt`, `timestamp` | Milliseconds since the epoch. |
+| `sequence` | Counts the reports of one subscription from 0. |
+| `sets[].id` | `session:N`, where N is the access log's `session`. |
+| `state` | `established`, or `draining` in the last report before the relay's GOAWAY. |
+| `sessionUid` | The session's [`session_uid`](#session-id). |
+| `reportRequest` | Present while the relay [collects](#collecting-clients-reports) this client's reports: the interval it asks the client to report at. |
+
+How the reports are delivered:
+
+- The reports of a subscription are the objects of one group on one stream, with Object IDs
+  counting up from 0. The Group ID is the `generatedAt` of the group's first report.
+- A subscription that is paused (Forward State 0) gets no reports. Its group ends, and the first
+  report after it resumes starts a new group on a new stream. A failed write also starts a new
+  group. Nothing is sent again.
+- The first report follows the SUBSCRIBE at once, and the second comes within one interval, so
+  that sessions that subscribed together do not report together.
+- Reports have publisher priority 255, the lowest. While a report is still waiting to be written
+  to the stream, the next one is skipped.
+- A session has one subscription to the track at a time; a second gets `DUPLICATE_SUBSCRIPTION`.
+- When the relay sends GOAWAY, it sends a last report with `state` `draining` and ends the track
+  with PUBLISH_DONE (`GOING_AWAY`), so the subscription does not hold the session open.
 
 ### Collecting clients' reports
 

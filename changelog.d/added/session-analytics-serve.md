@@ -1,0 +1,1 @@
+- With [`analytics.serve`](/docs/config.md#reports-to-clients), a client on draft 18 or later can subscribe to the session-level track `.session/analytics` and get the relay's reports about its own session: one JSON report per `analytics.report_interval_ms` with the session's state and `sessionUid`.

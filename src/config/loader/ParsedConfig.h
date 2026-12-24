@@ -899,6 +899,15 @@ struct ParsedAnalyticsConfig {
       std::optional<std::string>>
       collect;
   rfl::Description<
+      "Serve the relay's own reports about each session on .session/analytics, to a client "
+      "that subscribes to it (default: false)",
+      std::optional<bool>>
+      serve;
+  rfl::Description<
+      "Time between two reports to a client, in ms (default: 2000; at least 1000)",
+      std::optional<uint32_t>>
+      report_interval_ms;
+  rfl::Description<
       "Where the relay sends what it collects",
       std::optional<ParsedAnalyticsOtlpConfig>>
       otlp;

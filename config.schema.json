@@ -605,6 +605,28 @@
                         }
                     ]
                 },
+                "serve": {
+                    "description": "Serve the relay's own reports about each session on .session/analytics, to a client that subscribes to it (default: false)",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "report_interval_ms": {
+                    "description": "Time between two reports to a client, in ms (default: 2000; at least 1000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "otlp": {
                     "description": "Where the relay sends what it collects",
                     "anyOf": [

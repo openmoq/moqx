@@ -3695,6 +3695,26 @@ TEST(ResolveConfig, AnalyticsCollectBySubscribe) {
   EXPECT_TRUE(result.value().config.analytics->sessionUid);
 }
 
+TEST(ResolveConfig, AnalyticsServeNeedsNoOtlpEndpoint) {
+  auto parsed = withAnalytics(std::nullopt, /*otlp=*/false);
+  auto result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.analytics->serve);
+  EXPECT_EQ(result.value().config.analytics->reportIntervalMs, 2000u);
+
+  parsed.analytics.value()->serve = std::optional<bool>{true};
+  parsed.analytics.value()->report_interval_ms = std::optional<uint32_t>{5000};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.analytics->serve);
+  EXPECT_EQ(result.value().config.analytics->reportIntervalMs, 5000u);
+
+  parsed.analytics.value()->report_interval_ms = std::optional<uint32_t>{999};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.report_interval_ms must be >= 1000"));
+}
+
 TEST(ResolveConfig, AnalyticsCollectNeedsAnOtlpEndpoint) {
   auto result = resolveConfig(withAnalytics(std::string("subscribe"), /*otlp=*/false));
   ASSERT_TRUE(result.hasError());
