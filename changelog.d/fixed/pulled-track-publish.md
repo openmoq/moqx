@@ -1,0 +1,1 @@
+- A track the relay pulled from an upstream with its own SUBSCRIBE was not sent to sessions with a covering SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS. The relay now PUBLISHes it to them, as it does a track that arrived by PUBLISH.
