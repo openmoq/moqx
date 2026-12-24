@@ -58,6 +58,11 @@ SessionTrackPublisherFilter::subscribeNamespace(
     moxygen::SubscribeNamespace subNs,
     std::shared_ptr<NamespacePublishHandle> handle
 ) {
+  if (inSessionNamespace(subNs.trackNamespacePrefix)) {
+    return folly::coro::makeTask<SubscribeNamespaceResult>(
+        folly::makeUnexpected(doesNotExist(subNs.requestID))
+    );
+  }
   return downstream_->subscribeNamespace(std::move(subNs), std::move(handle));
 }
 
@@ -66,6 +71,11 @@ SessionTrackPublisherFilter::subscribeTracks(
     moxygen::SubscribeTracks subTracks,
     std::shared_ptr<TracksPublishHandle> handle
 ) {
+  if (inSessionNamespace(subTracks.trackNamespacePrefix)) {
+    return folly::coro::makeTask<SubscribeTracksResult>(
+        folly::makeUnexpected(doesNotExist(subTracks.requestID))
+    );
+  }
   return downstream_->subscribeTracks(std::move(subTracks), std::move(handle));
 }
 

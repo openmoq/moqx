@@ -124,6 +124,39 @@ TEST_F(ClientReportCollectionTest, AnObjectOverTheSizeCapIsDroppedAndCounted) {
   EXPECT_EQ(sink_.reports[0].body.size(), atCap.size());
 }
 
+TEST_F(ClientReportCollectionTest, UnfinishedObjectsShareOneBudgetAcrossStreams) {
+  const size_t part = ClientReportCollection::kMaxReportBytes - 1;
+  const std::string most(part, 'x');
+  std::vector<std::shared_ptr<moxygen::SubgroupConsumer>> streams;
+  // Each stream holds an object that lacks its last byte.
+  for (size_t held = 0; held + part <= ClientReportCollection::kMaxPartialBytes; held += part) {
+    streams.push_back(subgroup());
+    EXPECT_TRUE(streams.back()->beginObject(0, part + 1, payload(most), {}).hasValue());
+  }
+  EXPECT_EQ(collection_->dropped(), 0u);
+
+  // One more is over the budget: dropped, and its stream goes on.
+  auto extra = subgroup();
+  EXPECT_TRUE(extra->beginObject(0, part + 1, payload(most), {}).hasValue());
+  EXPECT_EQ(collection_->dropped(), 1u);
+  auto status = extra->objectPayload(payload("x"), false);
+  ASSERT_TRUE(status.hasValue());
+  EXPECT_EQ(*status, ObjectPublishStatus::DONE);
+  EXPECT_TRUE(sink_.reports.empty());
+
+  // A stream that ends gives its share back.
+  streams.back()->reset(moxygen::ResetStreamErrorCode::CANCELLED);
+  EXPECT_TRUE(extra->beginObject(1, part + 1, payload(most), {}).hasValue());
+  EXPECT_TRUE(extra->objectPayload(payload("x"), false).hasValue());
+  EXPECT_EQ(collection_->dropped(), 1u);
+  ASSERT_EQ(sink_.reports.size(), 1u);
+  EXPECT_EQ(sink_.reports[0].body.size(), part + 1);
+
+  // So does one whose object completes.
+  EXPECT_TRUE(streams.front()->objectPayload(payload("x"), false).hasValue());
+  EXPECT_EQ(sink_.reports.size(), 2u);
+}
+
 TEST_F(ClientReportCollectionTest, AResetStreamLosesOnlyItsUnfinishedObject) {
   auto stream = subgroup();
   EXPECT_TRUE(stream->beginObject(0, 6, payload("abc"), {}).hasValue());

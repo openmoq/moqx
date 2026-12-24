@@ -310,6 +310,24 @@ public:
         PublishNamespaceError{pubNs.requestID, PublishNamespaceErrorCode::INTERNAL_ERROR, "counted"}
     );
   }
+  folly::coro::Task<SubscribeNamespaceResult>
+  subscribeNamespace(SubscribeNamespace subNs, std::shared_ptr<NamespacePublishHandle>) override {
+    ++requests;
+    co_return folly::makeUnexpected(SubscribeNamespaceError{
+        subNs.requestID,
+        SubscribeNamespaceErrorCode::INTERNAL_ERROR,
+        "counted"
+    });
+  }
+  folly::coro::Task<SubscribeTracksResult>
+  subscribeTracks(SubscribeTracks subTracks, std::shared_ptr<TracksPublishHandle>) override {
+    ++requests;
+    co_return folly::makeUnexpected(SubscribeTracksError{
+        subTracks.requestID,
+        SubscribeTracksErrorCode::INTERNAL_ERROR,
+        "counted"
+    });
+  }
   void goaway(Goaway) override {}
 
   int requests{0};
@@ -375,6 +393,31 @@ TEST_F(SessionTrackFilterTest, AFetchOfASessionTrackStopsAtTheFilter) {
   auto passed = folly::coro::blockingWait(publisher_.fetch(fetch, nullptr));
   ASSERT_TRUE(passed.hasError());
   EXPECT_EQ(relay_->requests, 1);
+}
+
+TEST_F(SessionTrackFilterTest, ANamespaceOrTracksSubscriptionUnderSessionStopsAtTheFilter) {
+  SubscribeNamespace subNs;
+  subNs.trackNamespacePrefix = ns({".session", "x"});
+  auto refusedNs = folly::coro::blockingWait(publisher_.subscribeNamespace(subNs, nullptr));
+  ASSERT_TRUE(refusedNs.hasError());
+  EXPECT_EQ(refusedNs.error().errorCode, SubscribeNamespaceErrorCode::DOES_NOT_EXIST);
+  SubscribeTracks subTracks;
+  subTracks.trackNamespacePrefix = ns({".session"});
+  auto refusedTracks = folly::coro::blockingWait(publisher_.subscribeTracks(subTracks, nullptr));
+  ASSERT_TRUE(refusedTracks.hasError());
+  EXPECT_EQ(refusedTracks.error().errorCode, SubscribeTracksErrorCode::DOES_NOT_EXIST);
+  EXPECT_EQ(relay_->requests, 0);
+
+  // The empty prefix and other prefixes pass.
+  for (auto prefix : {ns({}), ns({"live"})}) {
+    subNs.trackNamespacePrefix = prefix;
+    subTracks.trackNamespacePrefix = prefix;
+    EXPECT_TRUE(folly::coro::blockingWait(publisher_.subscribeNamespace(subNs, nullptr)).hasError()
+    );
+    EXPECT_TRUE(folly::coro::blockingWait(publisher_.subscribeTracks(subTracks, nullptr)).hasError()
+    );
+  }
+  EXPECT_EQ(relay_->requests, 4);
 }
 
 } // namespace

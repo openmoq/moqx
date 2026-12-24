@@ -8,6 +8,7 @@
 
 #include "MoqxRelay.h"
 #include "MoqxRelayContext.h"
+#include "analytics/SessionTrackFilter.h"
 #include "relay/ExecutorCheck.h"
 #include "relay/MoqClusterRouteCodec.h"
 #include "relay/PlainRouteCodec.h"
@@ -148,8 +149,11 @@ void MoqtRelayBackend::startUpstream(
   };
   // Mode-aware filters (as inbound sessions): LF mode needs LocalPublishFilter for upstream
   // PUBLISH.
-  std::shared_ptr<moxygen::Publisher> pubHandler = relay->createPublisherFilter();
-  std::shared_ptr<moxygen::Subscriber> subHandler = relay->createSubscriberFilter();
+  // An upstream cannot use session-level tracks either.
+  std::shared_ptr<moxygen::Publisher> pubHandler =
+      std::make_shared<analytics::SessionTrackPublisherFilter>(relay->createPublisherFilter());
+  std::shared_ptr<moxygen::Subscriber> subHandler =
+      std::make_shared<analytics::SessionTrackSubscriberFilter>(relay->createSubscriberFilter());
   auto provider = std::make_shared<UpstreamProvider>(
       workerExec,
       proxygen::URL(cfg.url),

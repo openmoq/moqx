@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -68,7 +69,7 @@ public:
   folly::coro::Task<void> shutdown(std::chrono::milliseconds limit);
 
   // Records lost so far: pushed out of a full queue, refused, or given up on.
-  uint64_t lost() const { return lostTotal_; }
+  uint64_t lost() const { return lostTotal_ + postedDropped_.load(std::memory_order_relaxed); }
 
 private:
   AnalyticsCollector(
@@ -111,6 +112,14 @@ private:
   folly::coro::Baton idle_;
   // Cancelled by shutdown(), to cut pauses short.
   folly::CancellationSource wake_;
+  // Cancelled when sendLoop() ends, to end shutdown()'s wait for it.
+  folly::CancellationSource loopEnded_;
+  // Cancelled at the shutdown deadline, to end a POST that began before the shutdown.
+  folly::CancellationSource sendCancel_;
+  // Atomic because the I/O threads update them: the bytes of the reports posted to the EventBase
+  // and not yet queued, which count against queueBytes, and the reports refused over that limit.
+  std::atomic<size_t> postedBytes_{0};
+  std::atomic<uint64_t> postedDropped_{0};
   bool shuttingDown_{false};
   std::chrono::steady_clock::time_point shutdownDeadline_;
   bool closed_{false};

@@ -100,7 +100,16 @@ AnalyticsCollector::~AnalyticsCollector() {
 }
 
 void AnalyticsCollector::clientReport(ClientReport report) {
-  evb_.runInEventBaseThread([this, report = std::move(report)] { enqueue(encode(report)); });
+  const size_t size = report.body.size();
+  if (postedBytes_.load(std::memory_order_relaxed) + size > options_.queueBytes) {
+    postedDropped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  postedBytes_.fetch_add(size, std::memory_order_relaxed);
+  evb_.runInEventBaseThread([this, size, report = std::move(report)] {
+    postedBytes_.fetch_sub(size, std::memory_order_relaxed);
+    enqueue(encode(report));
+  });
 }
 
 std::string AnalyticsCollector::encode(const ClientReport& report) const {
@@ -134,6 +143,7 @@ void AnalyticsCollector::lose(uint64_t count) {
 }
 
 void AnalyticsCollector::enqueue(std::string record) {
+  lose(postedDropped_.exchange(0, std::memory_order_relaxed));
   if (closed_ || shuttingDown_) {
     lose(1);
     return;
@@ -148,6 +158,7 @@ void AnalyticsCollector::enqueue(std::string record) {
   if (!sending_ && !queue_.empty()) {
     sending_ = true;
     idle_.reset();
+    loopEnded_ = folly::CancellationSource();
     folly::coro::co_withExecutor(&evb_, sendLoop()).start();
   }
 }
@@ -161,6 +172,7 @@ folly::coro::Task<void> AnalyticsCollector::sendLoop() {
   SCOPE_EXIT {
     sending_ = false;
     idle_.post();
+    loopEnded_.requestCancellation();
   };
   co_await pause(options_.flushInterval);
   while (!queue_.empty()) {
@@ -214,7 +226,10 @@ AnalyticsCollector::sendBatch(std::vector<std::string> batch) {
       auto send = folly::coro::timeout(exporter_->send(batch, batch.size()), remaining);
       result = co_await folly::coro::co_awaitTry(std::move(send));
     } else {
-      auto send = exporter_->send(batch, batch.size());
+      auto send = folly::coro::co_withCancellation(
+          sendCancel_.getToken(),
+          exporter_->send(batch, batch.size())
+      );
       result = co_await folly::coro::co_awaitTry(std::move(send));
     }
     std::chrono::milliseconds retryAfter{0};
@@ -231,10 +246,11 @@ AnalyticsCollector::sendBatch(std::vector<std::string> batch) {
     if (shuttingDown_) {
       co_return SendResult{SendOutcome::Abandoned};
     }
-    if (std::chrono::steady_clock::now() >= giveUp) {
+    const auto delay = backoff_.next(retryAfter);
+    if (std::chrono::steady_clock::now() + delay >= giveUp) {
       co_return SendResult{SendOutcome::Lost};
     }
-    co_await pause(backoff_.next(retryAfter));
+    co_await pause(delay);
   }
 }
 
@@ -243,10 +259,17 @@ folly::coro::Task<void> AnalyticsCollector::shutdown(std::chrono::milliseconds l
   shutdownDeadline_ = std::chrono::steady_clock::now() + limit;
   wake_.requestCancellation();
   if (sending_) {
-    co_await idle_;
+    auto wait = folly::coro::co_withCancellation(loopEnded_.getToken(), folly::coro::sleep(limit));
+    co_await folly::coro::co_awaitTry(std::move(wait));
+    if (sending_) {
+      // A POST that began before the shutdown is still running.
+      sendCancel_.requestCancellation();
+      co_await idle_;
+    }
   }
   closed_ = true;
   exporter_->close();
+  lose(postedDropped_.exchange(0, std::memory_order_relaxed));
   if (lostUnreported_) {
     XLOG(WARN) << "dropped " << lostUnreported_ << " analytics records";
   }

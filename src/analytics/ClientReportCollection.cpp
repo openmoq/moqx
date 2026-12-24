@@ -18,12 +18,13 @@ namespace openmoq::moqx::analytics {
 
 namespace {
 
-// Reassembles the objects of one stream. An object whose declared length is over the cap is
-// skipped without being buffered.
+// Reassembles the objects of one stream. An object whose declared length is over the cap, or
+// that would take the session over its budget for unfinished objects, is skipped unbuffered.
 class ReportSubgroup : public moxygen::SubgroupConsumer {
 public:
   explicit ReportSubgroup(std::shared_ptr<ClientReportCollection> collection)
       : collection_(std::move(collection)) {}
+  ~ReportSubgroup() override { discard(); }
 
   folly::Expected<folly::Unit, moxygen::MoQPublishError>
   object(uint64_t, moxygen::Payload payload, moxygen::Extensions, bool) override {
@@ -33,7 +34,7 @@ public:
 
   folly::Expected<folly::Unit, moxygen::MoQPublishError>
   beginObject(uint64_t, uint64_t length, moxygen::Payload initial, moxygen::Extensions) override {
-    partial_.reset();
+    discard();
     remaining_ = length;
     skipping_ = length > ClientReportCollection::kMaxReportBytes;
     if (skipping_) {
@@ -59,7 +60,7 @@ public:
   folly::Expected<folly::Unit, moxygen::MoQPublishError> endOfSubgroup() override {
     return folly::unit;
   }
-  void reset(moxygen::ResetStreamErrorCode) override { partial_.reset(); }
+  void reset(moxygen::ResetStreamErrorCode) override { discard(); }
 
 private:
   void append(moxygen::Payload payload) {
@@ -68,16 +69,31 @@ private:
     if (skipping_) {
       return;
     }
+    if (size && !collection_->holdPartial(size)) {
+      discard();
+      skipping_ = true;
+      collection_->oversized();
+      return;
+    }
+    held_ += size;
     if (payload) {
       partial_.append(std::move(payload));
     }
     if (remaining_ == 0) {
+      collection_->releasePartial(std::exchange(held_, 0));
       collection_->report(partial_.move());
     }
   }
 
+  void discard() {
+    collection_->releasePartial(std::exchange(held_, 0));
+    partial_.reset();
+  }
+
   std::shared_ptr<ClientReportCollection> collection_;
   folly::IOBufQueue partial_{folly::IOBufQueue::cacheChainLength()};
+  // Of partial_, counted against the session's budget.
+  size_t held_{0};
   uint64_t remaining_{0};
   bool skipping_{false};
 };
@@ -141,10 +157,18 @@ void ClientReportCollection::report(moxygen::Payload payload) {
   });
 }
 
+bool ClientReportCollection::holdPartial(size_t bytes) {
+  if (partialBytes_ + bytes > kMaxPartialBytes) {
+    return false;
+  }
+  partialBytes_ += bytes;
+  return true;
+}
+
 void ClientReportCollection::oversized() {
   if (dropped_++ == 0) {
     XLOG(WARN) << "session " << sessionId_ << " sent an analytics report over " << kMaxReportBytes
-               << " bytes; such reports are dropped";
+               << " bytes, or held too many unfinished ones; such reports are dropped";
   }
 }
 

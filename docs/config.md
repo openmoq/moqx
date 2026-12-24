@@ -1214,7 +1214,11 @@ Tracks in a namespace whose first element is `.session` belong to one session. T
 route, cache or list them, whether or not `analytics` is configured:
 
 - A client's SUBSCRIBE, FETCH or TRACK_STATUS for one is answered with `DOES_NOT_EXIST`.
+- A client's SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS for a prefix in such a namespace is answered
+  with `DOES_NOT_EXIST`.
 - A client's PUBLISH or PUBLISH_NAMESPACE of one is refused with `UNINTERESTED`.
+
+The same holds for an upstream or a peer relay.
 
 The session goes on after either.
 
@@ -1227,7 +1231,8 @@ ask draft 16 sessions.
 - A client that refuses the SUBSCRIBE, or ends it, is not asked again on that session.
 - The relay ends the subscription when it sends GOAWAY, so it does not hold a draining session
   open.
-- An object over 256 KiB is dropped and counted; the first one on a session is logged.
+- An object over 256 KiB is dropped and counted; the first one on a session is logged. So is an
+  object that would take the session's unfinished objects, over all its streams, past 1 MiB.
 - The relay does not read or change a report.
 
 ### Exported records

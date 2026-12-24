@@ -45,6 +45,12 @@ public:
   void report(moxygen::Payload payload);
   void oversized();
 
+  // The most bytes of unfinished objects that the session's streams hold together.
+  static constexpr size_t kMaxPartialBytes = 4 * kMaxReportBytes;
+  // Counts bytes of an unfinished object. False when the session is over kMaxPartialBytes.
+  bool holdPartial(size_t bytes);
+  void releasePartial(size_t bytes) { partialBytes_ -= bytes; }
+
   folly::Expected<folly::Unit, moxygen::MoQPublishError> setTrackAlias(moxygen::TrackAlias
   ) override {
     return folly::unit;
@@ -71,6 +77,7 @@ private:
   std::shared_ptr<moxygen::SubscriptionHandle> handle_;
   bool stopped_{false};
   uint64_t dropped_{0};
+  size_t partialBytes_{0};
 };
 
 } // namespace openmoq::moqx::analytics

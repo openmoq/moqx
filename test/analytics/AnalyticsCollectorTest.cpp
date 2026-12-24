@@ -11,6 +11,7 @@
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
 
 #include "logging/otlp/FakeOtlpCollector.h"
@@ -209,6 +210,41 @@ TEST_F(AnalyticsCollectorTest, ShutdownGivesUpOnACollectorThatDoesNotAnswer) {
 
   EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
   EXPECT_EQ(collector->lost(), 2u);
+}
+
+TEST_F(AnalyticsCollectorTest, ShutdownEndsAPostThatBeganBeforeIt) {
+  otlp_.script(Reply{.hang = true});
+  AnalyticsCollectorOptions options{.flushInterval = 10ms};
+  options.exporter.timeout = 60s;
+  auto collector = makeCollector(std::move(options));
+  collector->clientReport(report("{}"));
+  // Long enough for the POST to start.
+  std::this_thread::sleep_for(300ms);
+  const auto start = std::chrono::steady_clock::now();
+  shutdown(*collector, 200ms);
+
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+  EXPECT_EQ(collector->lost(), 1u);
+}
+
+TEST_F(AnalyticsCollectorTest, ReportsWaitingForTheEventBaseCountAgainstTheQueue) {
+  auto collector = makeCollector({.queueBytes = 2700});
+  folly::Baton<> release;
+  evb_.getEventBase()->runInEventBaseThread([&] { release.wait(); });
+  const std::string body(1000, 'x');
+  for (uint64_t i = 0; i < 5; ++i) {
+    collector->clientReport(report(body, i));
+  }
+  // Two fit in the limit; the rest never reach the EventBase.
+  EXPECT_EQ(collector->lost(), 3u);
+  release.post();
+  shutdown(*collector);
+
+  EXPECT_EQ(collector->lost(), 3u);
+  auto requests = otlp_.requests();
+  ASSERT_EQ(requests.size(), 1u);
+  // The loss report and the two that fit.
+  EXPECT_EQ(records(requests[0]).size(), 3u);
 }
 
 TEST_F(AnalyticsCollectorTest, AReportAfterShutdownIsDropped) {

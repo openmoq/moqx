@@ -172,7 +172,7 @@ logging:                    # Logging configuration (optional)
 #     endpoint: http://otel-collector:4318/v1/logs
 #     timeout_ms: 5000        # Time limit for one POST (default: 5000)
 #     headers: { authorization: "Bearer <token>" }
-#     ca_cert: /etc/moqx/collector-ca.pem   # Verifies an https:// endpoint (default: system trust store)
+#     # ca_cert: /etc/moqx/collector-ca.pem   # For an https:// endpoint only (default: system trust store)
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 
