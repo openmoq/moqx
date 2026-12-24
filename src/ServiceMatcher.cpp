@@ -6,6 +6,8 @@
 
 #include "ServiceMatcher.h"
 
+#include "config/Authority.h"
+
 #include <algorithm>
 
 #include <folly/logging/xlog.h>
@@ -98,9 +100,10 @@ ServiceMatcher::match(std::string_view authority, std::string_view path) const {
                << "', normalizing to '/'";
     effectivePath = "/";
   }
+  auto host = config::withoutPort(authority);
 
   // 1. Exact authority match (O(1) hash lookup)
-  auto it = exactAuthorityRules_.find(authority);
+  auto it = exactAuthorityRules_.find(host);
   if (it != exactAuthorityRules_.end()) {
     auto result = it->second.match(effectivePath);
     if (result.has_value()) {
@@ -111,9 +114,9 @@ ServiceMatcher::match(std::string_view authority, std::string_view path) const {
   // 2. Wildcard match (O(1) hash lookup on suffix)
   // For "foo.example.com", find first '.' → extract ".example.com" → hash lookup.
   // Single-label constraint is automatically satisfied by this approach.
-  auto dot = authority.find('.');
+  auto dot = host.find('.');
   if (dot != std::string_view::npos) {
-    auto suffix = authority.substr(dot); // ".example.com"
+    auto suffix = host.substr(dot); // ".example.com"
     auto wit = wildcardAuthorityRules_.find(suffix);
     if (wit != wildcardAuthorityRules_.end()) {
       auto result = wit->second.match(effectivePath);

@@ -14,6 +14,7 @@
 
 #include <folly/String.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -1346,6 +1347,126 @@ TEST(ResolveConfig, ResolveWildcardAuthority) {
       std::get<ServiceConfig::MatchEntry::WildcardAuthority>(entries[0].authority).pattern,
       "*.example.com"
   );
+}
+
+size_t countContaining(const std::vector<std::string>& messages, std::string_view needle) {
+  return std::ranges::count_if(messages, [&](const auto& m) {
+    return m.find(needle) != std::string::npos;
+  });
+}
+
+TEST(ResolveConfig, RuleAuthorityPortIsDroppedWithAWarning) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  cfg.services.value().emplace(
+      "svc",
+      makeAuthorityService(
+          {makeExactAuthorityMatch("live.example.com:4433"),
+           makeExactAuthorityMatch("[::1]:443"),
+           makeWildcardAuthorityMatch("*.example.com:443")}
+      )
+  );
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  using ME = ServiceConfig::MatchEntry;
+  const auto& entries = result.value().config.services.at("svc").match;
+  ASSERT_EQ(entries.size(), 3);
+  EXPECT_EQ(std::get<ME::ExactAuthority>(entries[0].authority).value, "live.example.com");
+  EXPECT_EQ(std::get<ME::ExactAuthority>(entries[1].authority).value, "[::1]");
+  EXPECT_EQ(std::get<ME::WildcardAuthority>(entries[2].authority).pattern, "*.example.com");
+  EXPECT_EQ(countContaining(result.value().warnings, "is ignored"), 3u);
+}
+
+TEST(ResolveConfig, RuleAuthorityWithOnlyAPortRejected) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  cfg.services.value().emplace("svc", makeAuthorityService({makeExactAuthorityMatch(":4433")}));
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("':4433' must name a host"));
+}
+
+TEST(ResolveConfig, RuleAuthorityThatIsNotHostAndPortRejected) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  cfg.services.value().emplace(
+      "svc",
+      makeAuthorityService(
+          {makeExactAuthorityMatch("::1"),
+           makeExactAuthorityMatch("[::1"),
+           makeExactAuthorityMatch("live.example.com:foo"),
+           makeWildcardAuthorityMatch("*.example.com:x")}
+      )
+  );
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(
+      result.error(),
+      HasSubstr("match[0].authority: '::1': an IPv6 address needs brackets")
+  );
+  EXPECT_THAT(result.error(), HasSubstr("match[1].authority: '[::1': an IPv6 address needs a"));
+  EXPECT_THAT(result.error(), HasSubstr("the port in 'live.example.com:foo' is not a number"));
+  EXPECT_THAT(result.error(), HasSubstr("the port in '*.example.com:x' is not a number"));
+}
+
+TEST(ResolveConfig, RuleRepeatingASpellingWithAPortRejected) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  cfg.services.value().emplace(
+      "svc",
+      makeAuthorityService(
+          {makeExactAuthorityMatch("live.example.com"),
+           makeExactAuthorityMatch("live.example.com:443"),
+           makeExactAuthorityMatch("live.example.com:443")}
+      )
+  );
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("Duplicate (authority, path) combination in service"));
+}
+
+TEST(ResolveConfig, RulesDifferingByPortInOneServiceLoadAsOneRule) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  cfg.services.value().emplace(
+      "svc",
+      makeAuthorityService(
+          {makeExactAuthorityMatch("live.example.com"),
+           makeExactAuthorityMatch("live.example.com:443"),
+           makeWildcardAuthorityMatch("*.example.com:443"),
+           makeWildcardAuthorityMatch("*.example.com")}
+      )
+  );
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  using ME = ServiceConfig::MatchEntry;
+  const auto& entries = result.value().config.services.at("svc").match;
+  ASSERT_EQ(entries.size(), 2);
+  EXPECT_EQ(std::get<ME::ExactAuthority>(entries[0].authority).value, "live.example.com");
+  EXPECT_EQ(std::get<ME::WildcardAuthority>(entries[1].authority).pattern, "*.example.com");
+}
+
+TEST(ResolveConfig, RulesDifferingByPortCollideOnSharedListener) {
+  auto cfg = makeMinimalInsecureConfig();
+  cfg.services.value().clear();
+  cfg.services.value().emplace(
+      "public",
+      makeAuthorityService({makeExactAuthorityMatch("relay.example.com")})
+  );
+  cfg.services.value().emplace(
+      "internal",
+      makeAuthorityService({makeExactAuthorityMatch("relay.example.com:4433")})
+  );
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("Duplicate (authority, path) combination on listener"));
+  EXPECT_THAT(result.error(), HasSubstr("differ only by port"));
 }
 
 TEST(ResolveConfig, ResolveAnyAuthority) {
@@ -3125,6 +3246,21 @@ TEST(ResolveConfig, DuplicateRuleOnDisjointListenersAccepted) {
   addInsecureListener(cfg, "internal", 9670);
   cfg.services.value().at("default") = makeServiceOn({"public"});
   cfg.services.value().emplace("internal-svc", makeServiceOn({"internal"}));
+
+  auto result = resolveConfig(cfg);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+}
+
+TEST(ResolveConfig, RulesDifferingByPortOnSeparateListenersLoad) {
+  auto cfg = makeMinimalInsecureConfig("public");
+  addInsecureListener(cfg, "internal", 9670);
+  cfg.services.value().clear();
+  auto publicSvc = makeAuthorityService({makeExactAuthorityMatch("relay.example.com")});
+  publicSvc.listeners = std::optional<std::vector<std::string>>{{"public"}};
+  auto internalSvc = makeAuthorityService({makeExactAuthorityMatch("relay.example.com:4433")});
+  internalSvc.listeners = std::optional<std::vector<std::string>>{{"internal"}};
+  cfg.services.value().emplace("public", std::move(publicSvc));
+  cfg.services.value().emplace("internal", std::move(internalSvc));
 
   auto result = resolveConfig(cfg);
   ASSERT_TRUE(result.hasValue()) << result.error();
