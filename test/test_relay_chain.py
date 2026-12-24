@@ -37,7 +37,7 @@ def run(h):
 
     pub.start()
     h.wait_sessions_atleast("A", "+1")
-    sub.run()
+    sub.run(until_received=True)
 
     h.expect_received(sub)
     h.expect_no_errors(sub)
@@ -67,7 +67,7 @@ def run(h):
 
     pub2.start()
     h.wait_sessions_atleast("B", "+1")
-    sub2.run()
+    sub2.run(until_received=True)
 
     h.expect_received(sub2)
     h.expect_no_errors(sub2)
@@ -124,7 +124,7 @@ def run(h):
     sub4.start()
     h.wait_sessions_atleast("B", "+2")
     pub4.start()
-    sub4.wait()
+    sub4.wait(until_received=True)
 
     h.expect_received(sub4)
 

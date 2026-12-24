@@ -50,10 +50,6 @@ TEST_CONFIG_RELOAD_QMUX=9674
 # test_relay_chain.sh and test_relay_hops_cycle.sh, which now allocate from the
 # harness bases at the end of this file. Claim them before extending the range.
 
-# test_admin_cache_purge_race.sh
-TEST_CACHE_PURGE_RACE_RELAY=19678
-TEST_CACHE_PURGE_RACE_ADMIN=19679
-
 # test_qmux_relay.sh  (relay listener + admin, a throwaway dateserver listener,
 # and a relay listener no service is bound to)
 TEST_QMUX_RELAY_LISTEN=19680
@@ -105,3 +101,6 @@ TEST_HARNESS_FABRIC_PUBLISHER_MOVES_BASE=22000
 TEST_HARNESS_FABRIC_FANOUT_BASE=22200
 TEST_HARNESS_GOAWAY_BASE=22400
 TEST_HARNESS_ADMIN_DRAIN_BASE=22600
+
+# test_admin_cache_purge_race.sh, with the same slots as the harness tests
+TEST_CACHE_PURGE_RACE_BASE=22800

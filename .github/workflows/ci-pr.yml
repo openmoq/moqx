@@ -49,6 +49,8 @@ jobs:
             # so nothing else builds those TUs before merge.
             extra_cmake: -DMOQX_BUILD_BENCHMARKS=ON
             runner: ubuntu-22.04
+            # Twice the runner's 4 cores: the topology tests mostly wait on timers.
+            test_jobs: 8
           # arm64 is validated by the publish-side docker build (ci-main publish
           # arm64 entry); skipped here to avoid the ubuntu-runner ↔ bookworm-tarball
           # glog ABI mismatch. arm64 regressions surface at main-push time.
@@ -106,6 +108,7 @@ jobs:
       - name: Test
         env:
           ASAN_OPTIONS: ${{ matrix.leak_check && 'detect_leaks=1:abort_on_error=1' || '' }}
+          MOQX_TEST_JOBS: ${{ matrix.test_jobs || '' }}
         run: scripts/test.sh ${{ matrix.preset }} --output-junit test-results.xml
 
       - name: Upload harness logs

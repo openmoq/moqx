@@ -41,7 +41,7 @@ def run(h):
     sub.start()
     h.wait_subscription("C", NAMESPACE, TRACK)
     h.expect_no_subscription("B", NAMESPACE, TRACK)
-    sub.wait()
+    sub.wait(until_received=True)
     h.expect_received(sub)
     h.expect_no_errors(sub)
 
@@ -54,7 +54,7 @@ def run(h):
     )
     sub2.start()
     h.wait_subscription("B", NAMESPACE, TRACK)
-    sub2.wait()
+    sub2.wait(until_received=True)
     h.expect_received(sub2)
     h.expect_no_errors(sub2)
 

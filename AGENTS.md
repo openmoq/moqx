@@ -48,7 +48,8 @@ scripts/install-system-deps.sh                         # once: toolchain and sys
 scripts/configure.sh --moxygen prebuilt-with-fallback  # prebuilt moxygen; compiles it only if none fits
 scripts/build.sh                                       # binary at build/default/moqx
 scripts/test.sh                                        # all tests through ctest
-scripts/test.sh default -R Cache                       # tests matching a pattern
+scripts/test.sh default --gtest_filter='*Cache*'       # unit test cases matching a pattern
+scripts/test.sh default -R relay_chain                 # topology and shell tests matching a pattern
 ```
 
 `--moxygen` picks where moxygen comes from: `prebuilt` downloads it and never
