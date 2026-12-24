@@ -109,8 +109,10 @@ TEST_F(AnalyticsCollectorTest, TheSessionUidIsSentWhenEnabled) {
   auto requests = otlp_.requests();
   ASSERT_EQ(requests.size(), 1u);
   EXPECT_EQ(
-      logging::test::requireOtlpAttribute(records(requests[0])[0]["attributes"], "session_uid")
-          ["stringValue"],
+      logging::test::requireOtlpAttribute(
+          records(requests[0])[0]["attributes"],
+          "session_uid"
+      )["stringValue"],
       "000000000000001f"
   );
 }
@@ -165,7 +167,10 @@ TEST_F(AnalyticsCollectorTest, ARefusedBatchIsLostAndTheNextOneIsSent) {
   auto second = records(requests[1]);
   ASSERT_EQ(second.size(), 2u);
   EXPECT_EQ(second[0]["eventName"], "LOG_DROPPED");
-  EXPECT_EQ(logging::test::requireOtlpAttribute(second[0]["attributes"], "dropped")["intValue"], "1");
+  EXPECT_EQ(
+      logging::test::requireOtlpAttribute(second[0]["attributes"], "dropped")["intValue"],
+      "1"
+  );
   EXPECT_EQ(collector->lost(), 1u);
 }
 

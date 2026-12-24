@@ -59,8 +59,7 @@ public:
   objectStream(const moxygen::ObjectHeader& header, moxygen::Payload payload, bool) override;
   folly::Expected<folly::Unit, moxygen::MoQPublishError>
   datagram(const moxygen::ObjectHeader& header, moxygen::Payload payload, bool) override;
-  folly::Expected<folly::Unit, moxygen::MoQPublishError> publishDone(moxygen::PublishDone
-  ) override;
+  folly::Expected<folly::Unit, moxygen::MoQPublishError> publishDone(moxygen::PublishDone) override;
 
 private:
   folly::coro::Task<void> subscribe(std::shared_ptr<moxygen::MoQSession> session);

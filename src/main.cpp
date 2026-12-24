@@ -44,8 +44,8 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/init/Init.h>
-#include <folly/io/async/EventBaseManager.h>
 #include <folly/io/async/AsyncSignalHandler.h>
+#include <folly/io/async/EventBaseManager.h>
 #include <folly/logging/Init.h>
 #include <folly/logging/xlog.h>
 

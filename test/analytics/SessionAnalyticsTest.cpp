@@ -99,11 +99,9 @@ public:
     );
     return folly::Try<Setup>(std::move(setup));
   }
-  folly::Expected<folly::Unit, SessionCloseErrorCode> validateAuthority(
-      const Setup& setup,
-      uint64_t version,
-      std::shared_ptr<MoQSession> session
-  ) override {
+  folly::Expected<folly::Unit, SessionCloseErrorCode>
+  validateAuthority(const Setup& setup, uint64_t version, std::shared_ptr<MoQSession> session)
+      override {
     return context_.validateAuthority(context_.listenerMatcher(kListener), setup, version, session);
   }
 
@@ -213,9 +211,11 @@ TEST_P(SessionAnalyticsTest, TheRelayCollectsAClientsReports) {
 
   auto stream = reporter_->consumer->beginSubgroup(1797800000000, 0, kDefaultPriority, {});
   ASSERT_TRUE(stream.hasValue());
-  EXPECT_TRUE((*stream)->object(0, folly::IOBuf::copyBuffer("{\"sequence\":0}"), {}, false).hasValue()
+  EXPECT_TRUE(
+      (*stream)->object(0, folly::IOBuf::copyBuffer("{\"sequence\":0}"), {}, false).hasValue()
   );
-  EXPECT_TRUE((*stream)->object(1, folly::IOBuf::copyBuffer("{\"sequence\":1}"), {}, false).hasValue()
+  EXPECT_TRUE(
+      (*stream)->object(1, folly::IOBuf::copyBuffer("{\"sequence\":1}"), {}, false).hasValue()
   );
   ASSERT_TRUE(loopUntil([&] { return sink_.reports.size() == 2; }));
 

@@ -697,9 +697,9 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   // Wrap the relay's handlers in auth filters when grants are present (auth on);
   // a null grants pointer means auth is disabled, so install the relay directly.
   // Session-level tracks stop here, after authorization and before the relay.
-  std::shared_ptr<Publisher> pub = std::make_shared<analytics::SessionTrackPublisherFilter>(
-      entry.relay->createPublisherFilter()
-  );
+  std::shared_ptr<Publisher> pub =
+      std::make_shared<analytics::SessionTrackPublisherFilter>(entry.relay->createPublisherFilter()
+      );
   std::shared_ptr<Subscriber> sub = std::make_shared<analytics::SessionTrackSubscriberFilter>(
       entry.relay->createSubscriberFilter()
   );

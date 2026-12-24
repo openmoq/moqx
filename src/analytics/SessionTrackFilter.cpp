@@ -102,13 +102,13 @@ SessionTrackSubscriberFilter::publishNamespace(
     std::shared_ptr<PublishNamespaceCallback> callback
 ) {
   if (inSessionNamespace(pubNs.trackNamespace)) {
-    return folly::coro::makeTask<PublishNamespaceResult>(folly::makeUnexpected(
-        moxygen::PublishNamespaceError{
+    return folly::coro::makeTask<PublishNamespaceResult>(
+        folly::makeUnexpected(moxygen::PublishNamespaceError{
             .requestID = pubNs.requestID,
             .errorCode = moxygen::PublishNamespaceErrorCode::UNINTERESTED,
             .reasonPhrase = "session namespaces are not accepted",
-        }
-    ));
+        })
+    );
   }
   return downstream_->publishNamespace(std::move(pubNs), std::move(callback));
 }
