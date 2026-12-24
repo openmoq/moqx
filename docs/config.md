@@ -64,6 +64,9 @@ admin:                     # optional; omit to disable the admin server
 
 drain:                     # optional; see Draining
   { ... }
+
+analytics:                 # optional; see Analytics
+  { ... }
 ```
 
 **Duplicate keys** in any YAML mapping (two map-form listeners or two services
@@ -1176,6 +1179,81 @@ $latency_ms $bytes_in $bytes_out $error_class`, with the sink's prefix up to `$e
 | Field | Lifecycle |
 |---|---|
 | `logging.access_log`, `access_log`, `admin.access_log` | Static — requires restart |
+
+---
+
+## Analytics
+
+The relay can collect the analytics reports that clients send on the session-level track
+`.session/analytics`, and export them itself to an OpenTelemetry collector. Everything here is
+off unless configured.
+
+```yaml
+analytics:
+  collect: subscribe
+  session_uid: false
+  otlp:
+    endpoint: http://otel-collector:4318/v1/logs
+    headers: { authorization: "Bearer <token>" }
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `analytics.collect` | `string` | `off` | `subscribe`: the relay sends each client a SUBSCRIBE for `.session/analytics`. Needs `analytics.otlp`. |
+| `analytics.session_uid` | `bool` | `false` | Send each report's [`session_uid`](#session-id) as an attribute. Whoever has it can report in the session's name, so turn it on only for a private collector. |
+| `analytics.otlp.endpoint` | `string` | required | An OTLP/HTTP logs endpoint, `http://` or `https://`. |
+| `analytics.otlp.timeout_ms` | `uint` | `5000` | Time limit for one POST, including the connection. |
+| `analytics.otlp.headers` | `map` | none | HTTP headers sent with every POST. `/config` prints their values as `<redacted>`. |
+| `analytics.otlp.ca_cert` | `string` | system trust store | A PEM CA bundle that verifies an `https://` endpoint. |
+
+A change to `analytics` requires a restart.
+
+### Session-level tracks
+
+Tracks in a namespace whose first element is `.session` belong to one session. The relay does not
+route, cache or list them, whether or not `analytics` is configured:
+
+- A client's SUBSCRIBE, FETCH or TRACK_STATUS for one is answered with `DOES_NOT_EXIST`.
+- A client's PUBLISH or PUBLISH_NAMESPACE of one is refused with `UNINTERESTED`.
+
+The session goes on after either.
+
+### Collecting clients' reports
+
+With `collect: subscribe`, the relay subscribes to `.session/analytics` on each client session of
+draft 18 or later, once SETUP completes. It does not ask relay peers or upstreams, and it does not
+ask draft 16 sessions.
+
+- A client that refuses the SUBSCRIBE, or ends it, is not asked again on that session.
+- The relay ends the subscription when it sends GOAWAY, so it does not hold a draining session
+  open.
+- An object over 256 KiB is dropped and counted; the first one on a session is logged.
+- The relay does not read or change a report.
+
+### Exported records
+
+Each report object is one OTLP log record. The records carry the same resource attributes as the
+access log's [OTLP sinks](#otlp-sinks), so a collector finds the relay in `service.instance.id`.
+
+| Record field | Value |
+|---|---|
+| Scope | `moq.analytics` |
+| Event name | `moq.metric_report` |
+| Time | When the report arrived. |
+| Body | The report as received. A byte that is not valid UTF-8 is written as `\xHH`. |
+| `report.relay` | `false` |
+| `relay.session.id` | The relay's number for the session, the access log's `session`. |
+| `session_uid` | With `analytics.session_uid`, 16 lowercase hex digits. |
+
+The export runs on the relay's main thread, not on the threads that carry media. While the
+collector is slow or down, the relay holds up to 16,384 records or 32 MiB, then drops the oldest.
+
+- Records go in batches of up to 256, one second after the first is queued.
+- A batch is sent again after a timeout, a connection error or a 429, 502, 503 or 504, for up to
+  5 minutes. Any other error drops it.
+- Lost records are counted in a `LOG_DROPPED` record with a `dropped` attribute, and in a warning
+  in the relay's log, at most once a minute.
+- On exit the relay sends what it holds for up to 2 seconds. Nothing is kept on disk.
 
 ---
 

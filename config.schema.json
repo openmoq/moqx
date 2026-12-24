@@ -591,6 +591,93 @@
             },
             "required": []
         },
+        "openmoq__moqx__config__ParsedAnalyticsConfig": {
+            "type": "object",
+            "properties": {
+                "collect": {
+                    "description": "How the relay collects each client's reports from the session-level track .session/analytics: \"off\" or \"subscribe\" (default: off). Needs otlp.",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "otlp": {
+                    "description": "Where the relay sends what it collects",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedAnalyticsOtlpConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "session_uid": {
+                    "description": "Send each session's SESSION_UID with its reports, as the session_uid attribute (default: false)",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": []
+        },
+        "openmoq__moqx__config__ParsedAnalyticsOtlpConfig": {
+            "type": "object",
+            "properties": {
+                "endpoint": {
+                    "type": "string",
+                    "description": "OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs"
+                },
+                "timeout_ms": {
+                    "description": "Request timeout in ms (default 5000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "headers": {
+                    "description": "HTTP headers sent with every POST, such as authorization, keyed by name",
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "ca_cert": {
+                    "description": "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "endpoint"
+            ]
+        },
         "openmoq__moqx__config__ParsedAuthConfig": {
             "type": "object",
             "properties": {
@@ -1195,6 +1282,17 @@
                     "anyOf": [
                         {
                             "$ref": "#/$defs/openmoq__moqx__config__ParsedDrainConfig"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "analytics": {
+                    "description": "Analytics that the relay collects and exports itself",
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/openmoq__moqx__config__ParsedAnalyticsConfig"
                         },
                         {
                             "type": "null"

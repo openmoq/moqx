@@ -1,0 +1,83 @@
+/*
+ * Copyright (c) OpenMOQ contributors.
+ * This source code is licensed under the Apache 2.0 license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#pragma once
+
+#include <memory>
+#include <string_view>
+
+#include <moxygen/MoQTypes.h>
+#include <moxygen/Publisher.h>
+#include <moxygen/Subscriber.h>
+
+namespace openmoq::moqx::analytics {
+
+// The first element of every session-level track's namespace.
+inline constexpr std::string_view kSessionNamespace = ".session";
+inline constexpr std::string_view kAnalyticsTrack = "analytics";
+
+// Session-level tracks belong to one session: the relay never routes, caches or lists them.
+inline bool inSessionNamespace(const moxygen::TrackNamespace& ns) {
+  return !ns.trackNamespace.empty() && ns.trackNamespace.front() == kSessionNamespace;
+}
+
+moxygen::FullTrackName sessionAnalyticsTrack();
+
+// Answers a client's requests for session-level tracks before they reach the relay, and passes
+// every other request on.
+class SessionTrackPublisherFilter : public moxygen::Publisher {
+public:
+  explicit SessionTrackPublisherFilter(std::shared_ptr<moxygen::Publisher> downstream)
+      : downstream_(std::move(downstream)) {}
+
+  folly::coro::Task<SubscribeResult> subscribe(
+      moxygen::SubscribeRequest sub,
+      std::shared_ptr<moxygen::TrackConsumer> consumer
+  ) override;
+
+  folly::coro::Task<FetchResult>
+  fetch(moxygen::Fetch fetch, std::shared_ptr<moxygen::FetchConsumer> consumer) override;
+
+  folly::coro::Task<SubscribeNamespaceResult> subscribeNamespace(
+      moxygen::SubscribeNamespace subNs,
+      std::shared_ptr<NamespacePublishHandle> handle
+  ) override;
+
+  folly::coro::Task<SubscribeTracksResult> subscribeTracks(
+      moxygen::SubscribeTracks subTracks,
+      std::shared_ptr<TracksPublishHandle> handle = nullptr
+  ) override;
+
+  folly::coro::Task<TrackStatusResult> trackStatus(const moxygen::TrackStatus req) override;
+
+  void goaway(moxygen::Goaway goaway) override;
+
+private:
+  std::shared_ptr<moxygen::Publisher> downstream_;
+};
+
+class SessionTrackSubscriberFilter : public moxygen::Subscriber {
+public:
+  explicit SessionTrackSubscriberFilter(std::shared_ptr<moxygen::Subscriber> downstream)
+      : downstream_(std::move(downstream)) {}
+
+  PublishResult publish(
+      moxygen::PublishRequest pub,
+      std::shared_ptr<moxygen::SubscriptionHandle> handle
+  ) override;
+
+  folly::coro::Task<PublishNamespaceResult> publishNamespace(
+      moxygen::PublishNamespace pubNs,
+      std::shared_ptr<PublishNamespaceCallback> callback
+  ) override;
+
+  void goaway(moxygen::Goaway goaway) override;
+
+private:
+  std::shared_ptr<moxygen::Subscriber> downstream_;
+};
+
+} // namespace openmoq::moqx::analytics

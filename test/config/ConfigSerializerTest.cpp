@@ -23,7 +23,7 @@
 namespace {
 using namespace openmoq::moqx::config;
 
-static_assert(rfl::num_fields<Config> == 12, "Config changed — update serializeConfig()");
+static_assert(rfl::num_fields<Config> == 13, "Config changed — update serializeConfig()");
 static_assert(
     rfl::num_fields<ClusterConfig> == 1,
     "ClusterConfig changed — update serializeConfig()"
@@ -126,6 +126,14 @@ static_assert(
 static_assert(rfl::num_fields<MLogConfig> == 2, "MLogConfig changed — update serializeLogging()");
 static_assert(rfl::num_fields<QLogConfig> == 2, "QLogConfig changed — update serializeLogging()");
 static_assert(rfl::num_fields<DrainConfig> == 1, "DrainConfig changed — update serializeConfig()");
+static_assert(
+    rfl::num_fields<AnalyticsConfig> == 3,
+    "AnalyticsConfig changed — update serializeAnalytics()"
+);
+static_assert(
+    rfl::num_fields<AnalyticsOtlpConfig> == 4,
+    "AnalyticsOtlpConfig changed — update serializeAnalytics()"
+);
 
 // Sink that records every emitted scalar leaf as a flat path -> value map, so
 // tests can assert on both structure (paths visited) and values.
@@ -431,6 +439,41 @@ TEST(ConfigSerializerTest, OtlpHeaderValuesAreRedacted) {
 
   EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.otlp.headers.authorization"], "<redacted>");
   EXPECT_EQ(sink.scalars["logging.access_log.sinks.*.otlp.ca_cert"], "/etc/moqx/collector-ca.pem");
+  for (const auto& [path, value] : sink.scalars) {
+    EXPECT_EQ(value.find("otlp-token-value"), std::string::npos) << "header leaked at " << path;
+  }
+}
+
+TEST(ConfigSerializerTest, AnalyticsIsNullUntilConfigured) {
+  Config cfg = makeFullConfig();
+  cfg.analytics.reset();
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+
+  EXPECT_EQ(sink.scalars["analytics"], "null");
+}
+
+TEST(ConfigSerializerTest, AnalyticsOtlpHeaderValuesAreRedacted) {
+  Config cfg = makeFullConfig();
+  cfg.analytics = AnalyticsConfig{
+      .collect = AnalyticsConfig::Collect::Subscribe,
+      .otlp =
+          AnalyticsOtlpConfig{
+              .endpoint = "https://collector.example:4318/v1/logs",
+              .headers = {{"authorization", "Bearer otlp-token-value"}},
+              .caCertFile = "/etc/moqx/collector-ca.pem",
+          },
+      .sessionUid = true,
+  };
+  RecordingSink sink;
+  serializeConfig(cfg, sink);
+
+  EXPECT_EQ(sink.scalars["analytics.collect"], "subscribe");
+  EXPECT_EQ(sink.scalars["analytics.otlp.endpoint"], "https://collector.example:4318/v1/logs");
+  EXPECT_EQ(sink.scalars["analytics.otlp.timeout_ms"], "5000");
+  EXPECT_EQ(sink.scalars["analytics.otlp.headers.authorization"], "<redacted>");
+  EXPECT_EQ(sink.scalars["analytics.otlp.ca_cert"], "/etc/moqx/collector-ca.pem");
+  EXPECT_EQ(sink.scalars["analytics.session_uid"], "true");
   for (const auto& [path, value] : sink.scalars) {
     EXPECT_EQ(value.find("otlp-token-value"), std::string::npos) << "header leaked at " << path;
   }
