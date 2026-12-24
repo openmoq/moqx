@@ -1416,4 +1416,436 @@ TEST_P(MoQRelayTest, CrossThreadSubscriberReachesAReplacementAfterLateTeardown) 
   drainExecs(4);
 }
 
+// The cache finds a malformed track while its publisher is still sending (#1069). The relay ends
+// the track for its subscribers and upstream, and a later subscriber on another thread is
+// served by a new subscription.
+TEST_P(MoQRelayTest, MalformedTrackInTheCacheEndsTheTrackEverywhere) {
+  if (relayMode() != RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "only LF attaches the cache behind a relay-thread hop";
+  }
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto& subAux = makeAuxExec("sub-iothread");
+  auto& lateAux = makeAuxExec("late-sub-iothread");
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSessionOn(subAux.exec);
+  auto lateSession = createMockSessionOn(lateAux.exec);
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  // Shared, not stack: the mocks outlive this body.
+  auto unsubscribed = std::make_shared<std::atomic<bool>>(false);
+  auto publishHandle = makePublishHandle();
+  ON_CALL(*publishHandle, unsubscribe(_)).WillByDefault([unsubscribed](ResetStreamErrorCode) {
+    unsubscribed->store(true);
+  });
+  auto publisher = doPublishWithHandle(publisherSession, kTestTrackName, publishHandle);
+  ASSERT_NE(publisher, nullptr);
+  ON_CALL(*publisherSession, subscribe(_, _))
+      .WillByDefault([](const SubscribeRequest&, std::shared_ptr<TrackConsumer>) {
+        SubscribeOk ok;
+        ok.requestID = RequestID(1);
+        ok.trackAlias = TrackAlias(1);
+        ok.expires = std::chrono::milliseconds(0);
+        ok.groupOrder = GroupOrder::OldestFirst;
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(
+                std::make_shared<NiceMock<MockSubscriptionHandle>>(ok)
+            )
+        );
+      });
+
+  auto consumer = createMockConsumer();
+  ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+      .WillByDefault([this](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        auto sg = createMockSubgroupConsumer();
+        ON_CALL(*sg, object(_, _, _, _))
+            .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+      });
+  auto doneStatus = std::make_shared<std::atomic<int>>(-1);
+  ON_CALL(*consumer, publishDone(_)).WillByDefault([doneStatus](const PublishDone& done) {
+    doneStatus->store(static_cast<int>(folly::to_underlying(done.statusCode)));
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  auto sub =
+      launchSubscribeOn(subAux.evb, subSession, makeSubscribeRequest(RequestID(0)), consumer);
+  ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
+  auto subHandle = sub.handle();
+  ASSERT_NE(subHandle, nullptr);
+
+  // End of Track at {0, 1}, then objects in group 1.
+  auto lastSubgroup = publisher->beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(lastSubgroup.hasValue());
+  EXPECT_TRUE((*lastSubgroup)->object(0, folly::IOBuf::copyBuffer("abc")).hasValue());
+  EXPECT_TRUE((*lastSubgroup)->endOfTrackAndGroup(1).hasValue());
+  drainExecs(4);
+  auto pastTheEnd = publisher->beginSubgroup(1, 0, 0);
+  ASSERT_TRUE(pastTheEnd.hasValue());
+  // The cache's error comes back through the relay thread, so a later object reports it. The
+  // relay can refuse these objects.
+  for (uint64_t id = 0; id < 4; ++id) {
+    (void)(*pastTheEnd)->object(id, folly::IOBuf::copyBuffer("abc"));
+    drainExecs(4);
+  }
+
+  EXPECT_EQ(
+      doneStatus->load(),
+      static_cast<int>(folly::to_underlying(PublishDoneStatusCode::MALFORMED_TRACK))
+  ) << "-1 means that the subscriber did not get a PUBLISH_DONE";
+  EXPECT_TRUE(unsubscribed->load()) << "the relay kept its subscription to a malformed track";
+
+  auto late = launchSubscribeOn(
+      lateAux.evb,
+      lateSession,
+      makeSubscribeRequest(RequestID(0)),
+      createMockConsumer()
+  );
+  ASSERT_TRUE(driveUntil([&] { return late.ready(); }));
+  auto lateHandle = late.handle();
+  EXPECT_NE(lateHandle, nullptr);
+
+  subAux.evb->runInEventBaseThreadAndWait([&] {
+    subHandle->unsubscribe();
+    subHandle.reset();
+  });
+  lateAux.evb->runInEventBaseThreadAndWait([&] {
+    if (lateHandle) {
+      lateHandle->unsubscribe();
+      lateHandle.reset();
+    }
+  });
+  (*pastTheEnd)->reset(ResetStreamErrorCode::CANCELLED);
+  removeSession(subSession);
+  removeSession(lateSession);
+  removeSession(publisherSession);
+  drainExecs(4);
+}
+
+namespace {
+// What a track's subscriber and publisher observe. Shared because the mocks outlive the test body.
+struct TrackEvents {
+  std::atomic<int> doneStatus{-1};
+  std::atomic<int> subgroups{0};
+  std::atomic<bool> unsubscribed{false};
+};
+
+constexpr int kMalformed =
+    static_cast<int>(folly::to_underlying(PublishDoneStatusCode::MALFORMED_TRACK));
+
+std::shared_ptr<TrackConsumer> consumerRecording(std::shared_ptr<TrackEvents> events) {
+  auto consumer = std::make_shared<NiceMock<MockTrackConsumer>>();
+  ON_CALL(*consumer, setTrackAlias(_))
+      .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+  ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+      .WillByDefault([events](uint64_t, uint64_t, uint8_t, moxygen::BeginSubgroupOptions) {
+        events->subgroups++;
+        auto sg = std::make_shared<NiceMock<MockSubgroupConsumer>>();
+        ON_CALL(*sg, object(_, _, _, _))
+            .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+        ON_CALL(*sg, endOfTrackAndGroup(_))
+            .WillByDefault(Return(folly::makeExpected<MoQPublishError>(folly::unit)));
+        return folly::makeExpected<MoQPublishError, std::shared_ptr<SubgroupConsumer>>(sg);
+      });
+  ON_CALL(*consumer, publishDone(_)).WillByDefault([events](const PublishDone& done) {
+    events->doneStatus = static_cast<int>(folly::to_underlying(done.statusCode));
+    return folly::makeExpected<MoQPublishError>(folly::unit);
+  });
+  return consumer;
+}
+
+void recordUnsubscribe(MockSubscriptionHandle& handle, std::shared_ptr<TrackEvents> events) {
+  ON_CALL(handle, unsubscribe(_)).WillByDefault([events](ResetStreamErrorCode) {
+    events->unsubscribed = true;
+  });
+}
+
+// Object {0, 0}, then End of Track at {0, 1}.
+void sendWholeTrack(TrackConsumer& publisher) {
+  auto subgroup = publisher.beginSubgroup(0, 0, 0);
+  ASSERT_TRUE(subgroup.hasValue());
+  EXPECT_TRUE((*subgroup)->object(0, folly::IOBuf::copyBuffer("abc")).hasValue());
+  EXPECT_TRUE((*subgroup)->endOfTrackAndGroup(1).hasValue());
+}
+
+// An object in group 1. The relay can refuse it.
+void sendPastTheEnd(TrackConsumer& publisher) {
+  if (auto subgroup = publisher.beginSubgroup(1, 0, 0)) {
+    (void)(*subgroup)->object(0, folly::IOBuf::copyBuffer("abc"));
+    (*subgroup)->reset(ResetStreamErrorCode::CANCELLED);
+  }
+}
+} // namespace
+
+// The publisher sends past its End of Track, which ends the track for its subscriber and upstream.
+// The cached End of Track is kept, so a second publication that sends past it ends too.
+TEST_P(MoQRelayTest, ObjectsPastACachedEndOfTrackEndEachPublication) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto firstPublisher = createMockSession();
+  auto secondPublisher = createMockSession();
+  auto subSession = createMockSession();
+
+  auto first = std::make_shared<TrackEvents>();
+  auto firstHandle = makePublishHandle();
+  recordUnsubscribe(*firstHandle, first);
+  auto publisher = doPublishWithHandle(firstPublisher, kTestTrackName, firstHandle);
+  ASSERT_NE(publisher, nullptr);
+  auto sub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      consumerRecording(first)
+  );
+  ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
+  ASSERT_NE(sub.handle(), nullptr);
+
+  sendWholeTrack(*publisher);
+  exec_->driveFor(10);
+  EXPECT_EQ(first->doneStatus, -1);
+  sendPastTheEnd(*publisher);
+  EXPECT_TRUE(driveUntil([&] { return first->doneStatus != -1 && first->unsubscribed; }));
+  EXPECT_EQ(first->doneStatus, kMalformed);
+
+  auto second = std::make_shared<TrackEvents>();
+  auto secondHandle = makePublishHandle();
+  recordUnsubscribe(*secondHandle, second);
+  auto republisher = doPublishWithHandle(secondPublisher, kTestTrackName, secondHandle);
+  ASSERT_NE(republisher, nullptr);
+  auto resub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(2)),
+      consumerRecording(second)
+  );
+  ASSERT_TRUE(driveUntil([&] { return resub.ready(); }));
+  ASSERT_NE(resub.handle(), nullptr);
+  sendPastTheEnd(*republisher);
+  EXPECT_TRUE(driveUntil([&] { return second->doneStatus != -1 && second->unsubscribed; }));
+  EXPECT_EQ(second->doneStatus, kMalformed);
+
+  removeSession(subSession);
+  removeSession(firstPublisher);
+  removeSession(secondPublisher);
+  driveIfMultiThread();
+}
+
+// A PUBLISH whose Largest is past the cached End of Track (#1176). The relay unsubscribes before
+// the publisher sends an object.
+TEST_P(MoQRelayTest, PublishPastACachedEndOfTrackIsMalformed) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto firstPublisher = createMockSession();
+  auto secondPublisher = createMockSession();
+
+  auto publisher = doPublish(firstPublisher, kTestTrackName);
+  ASSERT_NE(publisher, nullptr);
+  sendWholeTrack(*publisher);
+  publisher->publishDone({RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"});
+  exec_->driveFor(10);
+
+  auto events = std::make_shared<TrackEvents>();
+  auto handle = makePublishHandle();
+  recordUnsubscribe(*handle, events);
+  auto republisher =
+      doPublishWithHandle(secondPublisher, kTestTrackName, handle, AbsoluteLocation{5, 0});
+  ASSERT_NE(republisher, nullptr);
+  EXPECT_TRUE(driveUntil([&] { return events->unsubscribed.load(); }));
+
+  removeSession(firstPublisher);
+  removeSession(secondPublisher);
+  driveIfMultiThread();
+}
+
+// A subscriber resumes a paused PUBLISH, and the REQUEST_UPDATE_OK reports a Largest past the
+// cached End of Track.
+TEST_P(MoQRelayTest, RequestUpdateOkPastACachedEndOfTrackIsMalformed) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+
+  auto events = std::make_shared<TrackEvents>();
+  auto handle = makePublishHandle();
+  recordUnsubscribe(*handle, events);
+  ON_CALL(*handle, requestUpdateResult()).WillByDefault([] {
+    RequestOk ok;
+    ok.requestSpecificParams.emplace_back(
+        folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT),
+        AbsoluteLocation{5, 0}
+    );
+    return folly::makeExpected<RequestError>(std::move(ok));
+  });
+  auto publisher = doPublishWithHandle(publisherSession, kTestTrackName, handle);
+  ASSERT_NE(publisher, nullptr);
+  sendWholeTrack(*publisher);
+  exec_->driveFor(10);
+  EXPECT_FALSE(events->unsubscribed);
+
+  auto sub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      consumerRecording(events)
+  );
+  EXPECT_TRUE(driveUntil([&] {
+    return sub.ready() && events->doneStatus != -1 && events->unsubscribed;
+  }));
+  EXPECT_EQ(events->doneStatus, kMalformed);
+
+  removeSession(subSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+// SUBSCRIBE_OK reports a Largest past the cached End of Track. The subscriber gets PUBLISH_DONE
+// before the publisher sends an object.
+TEST_P(MoQRelayTest, SubscribeOkPastACachedEndOfTrackIsMalformed) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto firstPublisher = createMockSession();
+  auto secondPublisher = createMockSession();
+  auto subSession = createMockSession();
+
+  auto publisher = doPublish(firstPublisher, kTestTrackName);
+  ASSERT_NE(publisher, nullptr);
+  sendWholeTrack(*publisher);
+  publisher->publishDone({RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"});
+  exec_->driveFor(10);
+
+  doPublishNamespace(secondPublisher, kTestNamespace);
+  auto events = std::make_shared<TrackEvents>();
+  std::shared_ptr<TrackConsumer> upstreamConsumer;
+  EXPECT_CALL(*secondPublisher, subscribe(_, _))
+      .WillOnce([&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer) {
+        upstreamConsumer = std::move(consumer);
+        SubscribeOk ok;
+        ok.requestID = RequestID(1);
+        ok.trackAlias = TrackAlias(1);
+        ok.expires = std::chrono::milliseconds(0);
+        ok.groupOrder = GroupOrder::OldestFirst;
+        ok.largest = AbsoluteLocation{5, 0};
+        auto handle = std::make_shared<NiceMock<MockSubscriptionHandle>>(std::move(ok));
+        recordUnsubscribe(*handle, events);
+        return folly::coro::makeTask<Publisher::SubscribeResult>(
+            folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle)
+        );
+      });
+  auto sub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      consumerRecording(events)
+  );
+  EXPECT_TRUE(driveUntil([&] {
+    return sub.ready() && events->doneStatus != -1 && events->unsubscribed;
+  }));
+  EXPECT_EQ(events->doneStatus, kMalformed);
+
+  upstreamConsumer.reset();
+  removeSession(subSession);
+  removeSession(firstPublisher);
+  removeSession(secondPublisher);
+  driveIfMultiThread();
+}
+
+// The upstream sends a malformed track before its SUBSCRIBE_OK. The relay unsubscribes once the
+// SUBSCRIBE_OK arrives.
+TEST_P(MoQRelayTest, MalformedTrackBeforeSubscribeOkIsUnsubscribed) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  doPublishNamespace(publisherSession, kTestNamespace);
+
+  auto events = std::make_shared<TrackEvents>();
+  folly::coro::Baton upstreamGate;
+  std::shared_ptr<TrackConsumer> upstreamConsumer;
+  EXPECT_CALL(*publisherSession, subscribe(_, _))
+      .WillOnce(
+          [&](const SubscribeRequest&, std::shared_ptr<TrackConsumer> consumer
+          ) -> folly::coro::Task<Publisher::SubscribeResult> {
+            upstreamConsumer = std::move(consumer);
+            co_await upstreamGate;
+            auto handle = makePublishHandle();
+            recordUnsubscribe(*handle, events);
+            co_return folly::Expected<std::shared_ptr<SubscriptionHandle>, SubscribeError>(handle);
+          }
+      );
+  auto releaseGate = folly::makeGuard([&]() noexcept { upstreamGate.post(); });
+  auto sub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      consumerRecording(events)
+  );
+  ASSERT_TRUE(driveUntil([&] { return upstreamConsumer != nullptr; }));
+
+  sendWholeTrack(*upstreamConsumer);
+  exec_->driveFor(10);
+  sendPastTheEnd(*upstreamConsumer);
+  exec_->driveFor(10);
+  EXPECT_FALSE(events->unsubscribed);
+
+  releaseGate.dismiss();
+  upstreamGate.post();
+  EXPECT_TRUE(driveUntil([&] { return sub.ready() && events->unsubscribed; }));
+
+  upstreamConsumer.reset();
+  removeSession(subSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+// The publisher ends the track before the relay acts on the malformed object. SingleThread forces
+// this order.
+TEST_P(MoQRelayTest, PublishDoneRightAfterAMalformedObjectReportsMalformed) {
+  if (relayMode() == RelayMode::LocalForwarderMT) {
+    GTEST_SKIP() << "LF delivers PUBLISH_DONE before the relay thread sees the malformed object";
+  }
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto publisherSession = createMockSession();
+  auto subSession = createMockSession();
+  auto publisher = doPublish(publisherSession, kTestTrackName);
+  ASSERT_NE(publisher, nullptr);
+  auto events = std::make_shared<TrackEvents>();
+  auto sub = startSubscribe(
+      sessionExec(),
+      subSession,
+      makeSubscribeRequest(RequestID(0)),
+      consumerRecording(events)
+  );
+  ASSERT_TRUE(driveUntil([&] { return sub.ready(); }));
+  ASSERT_NE(sub.handle(), nullptr);
+
+  sendWholeTrack(*publisher);
+  sendPastTheEnd(*publisher);
+  publisher->publishDone({RequestID(0), PublishDoneStatusCode::TRACK_ENDED, 0, "ended"});
+  EXPECT_TRUE(driveUntil([&] { return events->doneStatus != -1; }));
+  EXPECT_EQ(events->doneStatus, kMalformed);
+
+  removeSession(subSession);
+  removeSession(publisherSession);
+  driveIfMultiThread();
+}
+
+// A second PUBLISH arrives before the relay acts on the first one's malformed track. SingleThread
+// forces this order.
+TEST_P(MoQRelayTest, AReplacedPublishersMalformedTrackDoesNotEndTheReplacement) {
+  resetRelay(config::CacheConfig{.maxCachedTracks = 10, .maxCachedGroupsPerTrack = 10});
+  auto firstPublisher = createMockSession();
+  auto secondPublisher = createMockSession();
+  auto publisher = doPublish(firstPublisher, kTestTrackName);
+  ASSERT_NE(publisher, nullptr);
+  sendWholeTrack(*publisher);
+  driveIfMultiThread();
+  sendPastTheEnd(*publisher);
+
+  auto events = std::make_shared<TrackEvents>();
+  auto handle = makePublishHandle();
+  recordUnsubscribe(*handle, events);
+  auto republisher = doPublishWithHandle(secondPublisher, kTestTrackName, handle);
+  ASSERT_NE(republisher, nullptr);
+  exec_->driveFor(10);
+  EXPECT_FALSE(events->unsubscribed);
+  verifyOnRelayExec([&] { EXPECT_TRUE(relay_->findPublishState(kTestTrackName).nodeExists); });
+
+  removeSession(firstPublisher);
+  removeSession(secondPublisher);
+  driveIfMultiThread();
+}
+
 } // namespace openmoq::moqx::test
