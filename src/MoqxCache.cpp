@@ -405,6 +405,9 @@ folly::Expected<folly::Unit, MoQPublishError> MoqxCache::CacheGroup::cacheObject
       return folly::unit;
     }
     cachedObject->complete = true;
+    if (cachedObject->receivers > 0) {
+      notifyArrival();
+    }
   } else {
     auto entry = std::make_unique<CacheEntry>(
         subgroup,
@@ -684,11 +687,13 @@ public:
   ~SubgroupWriteback() override {
     // TODO: If the publisher writes many groups concurrently, all are pinned
     // and none can be evicted, potentially using a lot of memory.
+    stopReceiving();
     cache_.unpinGroup(ftn_, group_, cacheGroup_, cacheTrack_);
   }
 
   folly::Expected<folly::Unit, MoQPublishError>
   object(uint64_t objID, Payload payload, Extensions ext, bool finSub) override {
+    stopReceiving();
     lastObject_ = objID;
     if (cacheTrack_.shouldSkipCaching()) {
       return consumer_->object(objID, std::move(payload), std::move(ext), finSub);
@@ -731,6 +736,7 @@ public:
   folly::Expected<folly::Unit, MoQPublishError>
   beginObject(uint64_t objectID, uint64_t length, Payload initialPayload, Extensions extensions)
       override {
+    stopReceiving();
     lastObject_ = objectID;
     cachingCurrentObject_ = !cacheTrack_.shouldSkipCaching();
     if (!cachingCurrentObject_) {
@@ -762,6 +768,11 @@ public:
       consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
       return cacheRes;
     }
+    auto& entry = cacheGroup_.objects.at(objectID);
+    if (!entry->complete) {
+      receiving_ = entry.get();
+      receiving_->receivers++;
+    }
     currentObject_ = objectID;
     currentLength_ = length;
     currentOffset_ = initBytes;
@@ -773,6 +784,7 @@ public:
   objectPayload(Payload payload, bool finSubgroup) override {
     // Duration changes apply from the next object; eviction stops caching immediately.
     if (!cachingCurrentObject_ || cacheTrack_.evicted) {
+      stopReceiving();
       if (finSubgroup) {
         auto endRes = endGroupIfLastInGroup();
         if (endRes.hasError()) {
@@ -790,6 +802,7 @@ public:
           MoQPublishError(MoQPublishError::MALFORMED_TRACK, "Payload past object length")
       );
     }
+    const bool complete = currentOffset_ + addedBytes == currentLength_;
     auto cacheRes = cache_.cacheObjectAndUpdateBytes(
         cacheGroup_,
         cacheTrack_,
@@ -799,12 +812,15 @@ public:
         ObjectStatus::NORMAL,
         noExtensions(),
         payload->clone(),
-        /*complete=*/currentOffset_ + addedBytes == currentLength_,
+        complete,
         false,
         priority_,
         cache_.now(),
         currentOffset_
     );
+    if (complete || cacheRes.hasError()) {
+      stopReceiving();
+    }
     if (cacheRes.hasError()) {
       consumer_->reset(ResetStreamErrorCode::INTERNAL_ERROR);
       return folly::makeUnexpected(cacheRes.error());
@@ -891,9 +907,23 @@ public:
     return consumer_->endOfSubgroup();
   }
 
-  void reset(ResetStreamErrorCode error) override { return consumer_->reset(error); }
+  void reset(ResetStreamErrorCode error) override {
+    stopReceiving();
+    return consumer_->reset(error);
+  }
 
 private:
+  // Wakes fetches waiting in this group so they look at the object again.
+  void stopReceiving() {
+    if (!receiving_) {
+      return;
+    }
+    XCHECK_GT(receiving_->receivers, 0u);
+    receiving_->receivers--;
+    receiving_ = nullptr;
+    cacheGroup_.notifyArrival();
+  }
+
   // Only a FIN proves the end of the group, so a malformed end resets the subgroup.
   folly::Expected<folly::Unit, MoQPublishError> endGroupIfLastInGroup() {
     if (!containsLastInGroup_ || !lastObject_ || cacheTrack_.shouldSkipCaching()) {
@@ -922,6 +952,9 @@ private:
   uint64_t currentLength_{0};        // Total length of the current object
   uint64_t currentOffset_{0};        // Payload length received so far
   bool cachingCurrentObject_{false}; // Snapshot taken at beginObject()
+  // Incomplete entry that this subgroup is writing. TTL expiry is the only
+  // erase from a group, and it skips entries with receivers.
+  CacheEntry* receiving_{nullptr};
 };
 
 // Caches incoming objects from a subscription and forwards to the consumer.
@@ -1609,6 +1642,20 @@ MoqxCache::FetchWriteback* MoqxCache::CacheTrack::findFetchInProgress(AbsoluteLo
   return nullptr;
 }
 
+std::shared_ptr<MoqxCache::CacheGroup>
+MoqxCache::findReceivingGroup(const CacheTrack& track, AbsoluteLocation loc, TimePoint now) const {
+  auto groupIt = track.groups.find(loc.group);
+  if (groupIt == track.groups.end()) {
+    return nullptr;
+  }
+  auto objIt = groupIt->second->objects.find(loc.object);
+  if (objIt == groupIt->second->objects.end() || objIt->second->receivers == 0 ||
+      isExpired(track, *objIt->second, now)) {
+    return nullptr;
+  }
+  return groupIt->second;
+}
+
 std::shared_ptr<TrackConsumer> MoqxCache::makePassiveConsumer(const FullTrackName& ftn) {
   return getSubscribeWriteback(ftn, std::make_shared<moxygen::NullTrackConsumer>());
 }
@@ -1785,6 +1832,20 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
     // expired entries from cachedContent, avoiding a phantom flush.
     auto* cachedObject =
         flushBeforeWait ? nullptr : getCachedObjectMaybe(*track, current, cachedNow);
+    if (!cachedObject && !fetchStart) {
+      if (auto group = findReceivingGroup(*track, current, cachedNow)) {
+        XLOG(DBG1) << "waiting for arriving {" << current.group << "," << current.object << "}";
+        folly::coro::Baton arrived;
+        group->arrivalWaiters.push_back(&arrived);
+        {
+          folly::CancellationCallback onCancel(token, [&arrived] { arrived.post(); });
+          co_await arrived;
+        }
+        std::erase(group->arrivalWaiters, &arrived);
+        // cachedNow is not updated, so an object that expired during the wait is served.
+        continue;
+      }
+    }
     if (!flushBeforeWait && !cachedObject && !track->findGap(current)) {
       if (!fetchStart) {
         fetchStart = current;
@@ -1945,6 +2006,11 @@ folly::coro::Task<Publisher::FetchResult> MoqxCache::fetchImpl(
   co_return nullptr;
 }
 
+bool MoqxCache::isExpired(const CacheTrack& track, const CacheEntry& entry, TimePoint now) const {
+  const auto& duration = track.maxCacheDuration ? track.maxCacheDuration : defaultMaxCacheDuration_;
+  return duration && now - entry.cachedAt > *duration;
+}
+
 // Returns valid CacheEntry* on cache hit, nullptr on miss.
 // Gap-skipping is handled by FetchRangeIterator before this is called.
 MoqxCache::CacheEntry*
@@ -1962,20 +2028,18 @@ MoqxCache::getCachedObjectMaybe(CacheTrack& track, AbsoluteLocation current, Tim
     return nullptr;
   }
 
-  auto effectiveDuration =
-      track.maxCacheDuration ? track.maxCacheDuration : defaultMaxCacheDuration_;
-  if (effectiveDuration) {
-    auto age = now - objIt->second->cachedAt;
-    if (age > *effectiveDuration) {
-      XLOG(DBG1) << "object expired for {" << current.group << "," << current.object << "}";
-      auto expiredBytes = objIt->second->payloadSize;
-      group->totalBytes -= expiredBytes;
-      track.totalBytes -= expiredBytes;
-      totalCachedBytes_ -= expiredBytes;
-      track.cachedContent.remove(current, current);
-      group->objects.erase(objIt);
+  if (isExpired(track, *objIt->second, now)) {
+    XLOG(DBG1) << "object expired for {" << current.group << "," << current.object << "}";
+    if (objIt->second->receivers > 0) {
       return nullptr;
     }
+    auto expiredBytes = objIt->second->payloadSize;
+    group->totalBytes -= expiredBytes;
+    track.totalBytes -= expiredBytes;
+    totalCachedBytes_ -= expiredBytes;
+    track.cachedContent.remove(current, current);
+    group->objects.erase(objIt);
+    return nullptr;
   }
 
   if (!objIt->second->complete) {
@@ -2757,6 +2821,7 @@ void MoqxCache::evictGroup(CacheTrack& track, uint64_t groupID) {
   track.totalBytes -= group.totalBytes;
   totalCachedBytes_ -= group.totalBytes;
 
+  group.notifyArrival();
   // Remove from groups map
   track.groups.erase(it);
   XLOG(DBG1) << "Evicted group: " << groupID;
