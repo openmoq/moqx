@@ -330,6 +330,7 @@ moxygen::MoQCodec::ParseResult FabricStreamReader::onObjectBegin(
     uint64_t,
     uint64_t,
     uint64_t objectID,
+    std::optional<uint8_t>,
     moxygen::Extensions extensions,
     uint64_t length,
     moxygen::Payload initialPayload,

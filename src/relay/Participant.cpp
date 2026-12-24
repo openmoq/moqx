@@ -15,7 +15,7 @@ namespace {
 
 struct ParticipantRequestData : public folly::RequestData {
   explicit ParticipantRequestData(Participant p) : participant(std::move(p)) {}
-  bool hasCallback() override { return false; }
+  bool hasCallback() noexcept override { return false; }
   Participant participant;
 };
 

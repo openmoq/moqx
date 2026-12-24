@@ -314,7 +314,8 @@ public:
       moxygen::Payload payload,
       moxygen::Extensions extensions = moxygen::noExtensions(),
       bool finFetch = false,
-      bool forwardingPreferenceIsDatagram = false
+      bool forwardingPreferenceIsDatagram = false,
+      std::optional<uint8_t> priority = std::nullopt
   ) override;
 
   folly::Expected<folly::Unit, moxygen::MoQPublishError> beginObject(
@@ -323,7 +324,8 @@ public:
       uint64_t objectID,
       uint64_t length,
       moxygen::Payload initialPayload,
-      moxygen::Extensions extensions = moxygen::noExtensions()
+      moxygen::Extensions extensions = moxygen::noExtensions(),
+      std::optional<uint8_t> priority = std::nullopt
   ) override;
 
   folly::Expected<moxygen::ObjectPublishStatus, moxygen::MoQPublishError>

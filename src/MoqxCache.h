@@ -202,11 +202,13 @@ public:
         size_t inPayloadSize,
         bool inComplete,
         bool inForwardingPreferenceIsDatagram = false,
+        std::optional<uint8_t> inPriority = std::nullopt,
         TimePoint inCachedAt = TimePoint::min()
     )
         : subgroup(inSubgroup), status(inStatus), extensions(std::move(inExtensions)),
           payload(std::move(inPayload)), payloadSize(inPayloadSize), complete(inComplete),
-          forwardingPreferenceIsDatagram(inForwardingPreferenceIsDatagram), cachedAt(inCachedAt) {}
+          forwardingPreferenceIsDatagram(inForwardingPreferenceIsDatagram), priority(inPriority),
+          cachedAt(inCachedAt) {}
 
     uint64_t subgroup{0};
     moxygen::ObjectStatus status;
@@ -215,6 +217,7 @@ public:
     size_t payloadSize; // Cached byte count — avoids recomputing chain length
     bool complete{false};
     bool forwardingPreferenceIsDatagram{false};
+    std::optional<uint8_t> priority; // Unset if the publisher did not set one
     TimePoint cachedAt;
   };
 
@@ -259,6 +262,7 @@ private:
         moxygen::Payload payload,
         bool complete,
         bool forwardingPreferenceIsDatagram,
+        std::optional<uint8_t> priority,
         TimePoint now,
         uint64_t offset = 0
     );
@@ -574,6 +578,7 @@ private:
       moxygen::Payload payload,
       bool complete,
       bool forwardingPreferenceIsDatagram,
+      std::optional<uint8_t> priority,
       TimePoint now,
       uint64_t offset = 0
   );

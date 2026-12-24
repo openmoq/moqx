@@ -359,7 +359,8 @@ folly::Expected<folly::Unit, moxygen::MoQPublishError> FetchCrossExecFilter::obj
     moxygen::Payload payload,
     moxygen::Extensions extensions,
     bool finFetch,
-    bool forwardingPreferenceIsDatagram
+    bool forwardingPreferenceIsDatagram,
+    std::optional<uint8_t> priority
 ) {
   if (auto err = loadDeferredError()) {
     enqueueDeactivate();
@@ -374,7 +375,8 @@ folly::Expected<folly::Unit, moxygen::MoQPublishError> FetchCrossExecFilter::obj
                     payload = std::move(capturedPayload),
                     extensions = std::move(extensions),
                     finFetch,
-                    forwardingPreferenceIsDatagram]() mutable {
+                    forwardingPreferenceIsDatagram,
+                    priority]() mutable {
     if (downstream_) {
       auto result = downstream_->object(
           groupID,
@@ -383,7 +385,8 @@ folly::Expected<folly::Unit, moxygen::MoQPublishError> FetchCrossExecFilter::obj
           std::move(payload),
           std::move(extensions),
           finFetch,
-          forwardingPreferenceIsDatagram
+          forwardingPreferenceIsDatagram,
+          priority
       );
       if (closesFetch(result)) {
         closeWithError(result.error(), std::move(downstream_));
@@ -405,7 +408,8 @@ folly::Expected<folly::Unit, moxygen::MoQPublishError> FetchCrossExecFilter::beg
     uint64_t objectID,
     uint64_t length,
     moxygen::Payload initialPayload,
-    moxygen::Extensions extensions
+    moxygen::Extensions extensions,
+    std::optional<uint8_t> priority
 ) {
   if (auto err = loadDeferredError()) {
     enqueueDeactivate();
@@ -420,7 +424,8 @@ folly::Expected<folly::Unit, moxygen::MoQPublishError> FetchCrossExecFilter::beg
                     objectID,
                     length,
                     payload = std::move(capturedPayload),
-                    extensions = std::move(extensions)]() mutable {
+                    extensions = std::move(extensions),
+                    priority]() mutable {
     if (!downstream_) {
       return;
     }
@@ -430,7 +435,8 @@ folly::Expected<folly::Unit, moxygen::MoQPublishError> FetchCrossExecFilter::beg
         objectID,
         length,
         std::move(payload),
-        std::move(extensions)
+        std::move(extensions),
+        priority
     );
     if (closesFetch(result)) {
       closeWithError(result.error(), std::move(downstream_));

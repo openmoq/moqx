@@ -24,7 +24,7 @@ namespace {
 struct ParentRequest : public folly::RequestData {
   ParentRequest(std::optional<uint64_t> session, uint64_t requestID)
       : session(session), requestID(requestID) {}
-  bool hasCallback() override { return false; }
+  bool hasCallback() noexcept override { return false; }
   std::optional<uint64_t> session;
   uint64_t requestID;
 };
