@@ -8,7 +8,6 @@
 
 #include "MoqxRelay.h"
 #include "MoqxRelaySession.h"
-#include "analytics/SessionTrackFilter.h"
 #include "relay/SessionParticipant.h"
 
 #include <folly/coro/Invoke.h>
@@ -53,8 +52,8 @@ public:
       return folly::makeUnexpected(moxygen::SessionCloseErrorCode::INTERNAL_ERROR);
     }
     auto participant = std::make_shared<SessionParticipant>(
-        std::make_shared<analytics::SessionTrackPublisherFilter>(relay->createPublisherFilter()),
-        std::make_shared<analytics::SessionTrackSubscriberFilter>(relay->createSubscriberFilter()),
+        relay->createPublisherFilter(),
+        relay->createSubscriberFilter(),
         relay->getRelayExec(),
         relay->peering()
     );

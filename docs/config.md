@@ -1218,7 +1218,7 @@ route, cache or list them, whether or not `analytics` is configured:
   with `DOES_NOT_EXIST`.
 - A client's PUBLISH or PUBLISH_NAMESPACE of one is refused with `UNINTERESTED`.
 
-The same holds for an upstream or a peer relay.
+This applies to client sessions. Upstream and moq-fabric links are not filtered.
 
 The session goes on after either.
 
