@@ -26,6 +26,7 @@
 #include <fmt/format.h>
 #include <folly/String.h>
 #include <folly/json/json.h>
+#include <folly/ssl/OpenSSLCertUtils.h>
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -51,6 +52,11 @@ using CertPtr = std::unique_ptr<X509, decltype(&X509_free)>;
 
 inline KeyPtr makeKey() {
   return KeyPtr(EVP_EC_gen("P-256"), EVP_PKEY_free);
+}
+
+// Too short for OpenSSL to use in TLS.
+inline KeyPtr makeShortKey() {
+  return KeyPtr(EVP_RSA_gen(512), EVP_PKEY_free);
 }
 
 // A certificate for `cn`, signed by issuer or self-signed. A CA certificate can sign others,
@@ -103,9 +109,10 @@ inline CertPtr makeCert(
   return cert;
 }
 
-inline std::string pem(X509* cert) {
+// What `write` puts in a memory BIO.
+template <typename Write> std::string bioText(Write write) {
   BIO* bio = BIO_new(BIO_s_mem());
-  PEM_write_bio_X509(bio, cert);
+  write(bio);
   char* data = nullptr;
   long len = BIO_get_mem_data(bio, &data);
   std::string out(data, len);
@@ -113,7 +120,18 @@ inline std::string pem(X509* cert) {
   return out;
 }
 
-// A CA, a server certificate for 127.0.0.1 that it signed, and the CA's PEM in a file.
+inline std::string pem(X509* cert) {
+  return bioText([&](BIO* bio) { PEM_write_bio_X509(bio, cert); });
+}
+
+inline std::string pem(EVP_PKEY* key) {
+  return bioText([&](BIO* bio) {
+    PEM_write_bio_PrivateKey(bio, key, nullptr, nullptr, 0, nullptr, nullptr);
+  });
+}
+
+// A CA and what it signed: a server certificate for 127.0.0.1, and a client certificate. The
+// CA's and client's PEM are in files.
 class TestPki {
 public:
   TestPki()
@@ -121,22 +139,47 @@ public:
         serverKey_(makeKey()),
         serverCert_(makeCert(serverKey_.get(), "127.0.0.1", false, caCert_.get(), caKey_.get())) {
     static std::atomic<int> counter{0};
-    caFile_ = std::filesystem::temp_directory_path() /
-              fmt::format("moqx_otlp_ca_{}_{}.pem", ::getpid(), counter++);
-    std::ofstream(caFile_) << pem(caCert_.get());
+    dir_ = std::filesystem::temp_directory_path() /
+           fmt::format("moqx_otlp_pki_{}_{}", ::getpid(), counter++);
+    std::filesystem::create_directory(dir_);
+    std::ofstream(caFile()) << pem(caCert_.get());
+    issueClientCert("client-1");
   }
   ~TestPki() {
     std::error_code ec;
-    std::filesystem::remove(caFile_, ec);
+    std::filesystem::remove_all(dir_, ec);
   }
 
-  std::string caFile() const { return caFile_.string(); }
+  std::string caFile() const { return dir_ / "ca.pem"; }
+  std::string clientCertFile() const { return dir_ / "client.pem"; }
+  std::string clientKeyFile() const { return dir_ / "client-key.pem"; }
 
-  // Owned by the caller.
-  SSL_CTX* serverContext() const {
+  // Replaces the client's files with a key and a certificate for `cn`. The new files have a later
+  // modification time, unless keepTime is set.
+  void issueClientCert(std::string_view cn, KeyPtr key = makeKey(), bool keepTime = false) {
+    auto cert = makeCert(key.get(), cn, false, caCert_.get(), caKey_.get());
+    writeClientFile(clientCertFile(), pem(cert.get()), keepTime);
+    writeClientFile(clientKeyFile(), pem(key.get()), keepTime);
+  }
+  void writeClientFile(const std::string& path, const std::string& text, bool keepTime = false) {
+    const auto next = path + ".new";
+    std::ofstream(next) << text;
+    if (!keepTime) {
+      fileTime_ += std::chrono::seconds(1);
+    }
+    std::filesystem::last_write_time(next, fileTime_);
+    std::filesystem::rename(next, path);
+  }
+
+  // Owned by the caller. With requireClientCert, a client needs a certificate that the CA signed.
+  SSL_CTX* serverContext(bool requireClientCert = false) const {
     SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
     EXPECT_EQ(SSL_CTX_use_certificate(ctx, serverCert_.get()), 1);
     EXPECT_EQ(SSL_CTX_use_PrivateKey(ctx, serverKey_.get()), 1);
+    if (requireClientCert) {
+      X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), caCert_.get());
+      SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    }
     return ctx;
   }
 
@@ -145,7 +188,8 @@ private:
   CertPtr caCert_;
   KeyPtr serverKey_;
   CertPtr serverCert_;
-  std::filesystem::path caFile_;
+  std::filesystem::path dir_;
+  std::filesystem::file_time_type fileTime_{std::filesystem::file_time_type::clock::now()};
 };
 
 // An HTTP/1.1 server on 127.0.0.1 that records each request body and headers and answers
@@ -201,6 +245,12 @@ public:
     return requests_;
   }
 
+  // The client certificate's CN on each TLS connection, or empty without one.
+  std::vector<std::string> clientNames() {
+    std::lock_guard g(mutex_);
+    return clientNames_;
+  }
+
   // Each request's headers, keyed by the lowercase name.
   std::vector<std::map<std::string, std::string>> requestHeaders() {
     std::lock_guard g(mutex_);
@@ -234,6 +284,8 @@ private:
           ::close(fd);
           continue;
         }
+        std::lock_guard g(mutex_);
+        clientNames_.push_back(clientName(conn.ssl));
       }
       while (handleRequest(conn)) {
       }
@@ -243,6 +295,11 @@ private:
       }
       ::close(fd);
     }
+  }
+
+  static std::string clientName(SSL* ssl) {
+    CertPtr cert(SSL_get1_peer_certificate(ssl), X509_free);
+    return cert ? folly::ssl::OpenSSLCertUtils::getCommonName(*cert).value_or("") : "";
   }
 
   // Returns false when the connection should close.
@@ -324,6 +381,7 @@ private:
   size_t handshakeFailures_{0};
   std::deque<Reply> script_;
   std::vector<folly::dynamic> requests_;
+  std::vector<std::string> clientNames_;
   std::vector<std::map<std::string, std::string>> requestHeaders_;
   std::thread thread_;
 };

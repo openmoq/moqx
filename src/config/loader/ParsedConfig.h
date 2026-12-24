@@ -834,6 +834,12 @@ struct ParsedAccessLogOtlpConfig {
       "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
       std::optional<std::string>>
       ca_cert;
+  rfl::Description<
+      "PEM client certificate chain for an https:// endpoint that asks for one; needs client_key",
+      std::optional<std::string>>
+      client_cert;
+  rfl::Description<"PEM private key of client_cert, not encrypted", std::optional<std::string>>
+      client_key;
 };
 
 struct ParsedAccessLogSinkConfig {

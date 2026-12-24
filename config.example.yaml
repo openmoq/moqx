@@ -161,6 +161,8 @@ logging:                    # Logging configuration (optional)
   #         headers:           # Sent with every POST; GET /config shows only the names
   #           authorization: "Bearer <token>"
   #         # ca_cert: "/etc/moqx/collector-ca.pem"  # https:// only; replaces the system trust store
+  #         # client_cert: "/etc/moqx/otlp-client.pem"     # https:// only; for a collector that asks for one
+  #         # client_key: "/etc/moqx/otlp-client-key.pem"  # Required with client_cert
 
 # drain:                      # Moving clients elsewhere on SIGTERM, SIGINT or POST /drain (optional)
 #   timeout_ms: 5000          # How long open sessions may stay after GOAWAY (max 86400000; 0 = a signal stops the relay at once)
