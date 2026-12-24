@@ -166,6 +166,8 @@ logging:                    # Logging configuration (optional)
 #   timeout_ms: 5000          # How long open sessions may stay after GOAWAY (max 86400000; 0 = a signal stops the relay at once)
 
 # analytics:                  # Analytics the relay collects and exports itself (optional)
+#   serve: true               # Serve the relay's reports about each session on .session/analytics (default: false)
+#   report_interval_ms: 2000  # Time between two reports to a client (default: 2000; at least 1000)
 #   collect: subscribe        # Ask each draft 18+ client for .session/analytics reports (default: off)
 #   session_uid: false        # Send each report's session UID; for a private collector only (default: false)
 #   otlp:                     # Where the reports go; required by collect

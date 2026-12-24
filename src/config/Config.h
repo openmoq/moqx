@@ -418,6 +418,8 @@ struct AnalyticsOtlpConfig {
 struct AnalyticsConfig {
   enum class Collect { Off, Subscribe };
   Collect collect{Collect::Off};
+  bool serve{false};
+  uint32_t reportIntervalMs{2000};
   std::optional<AnalyticsOtlpConfig> otlp;
   bool sessionUid{false};
   bool operator==(const AnalyticsConfig&) const = default;

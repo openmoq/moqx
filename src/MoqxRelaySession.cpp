@@ -21,6 +21,19 @@ void MoqxRelaySession::stopClientReports(moxygen::MoQSession& session) {
   }
 }
 
+analytics::SessionReports*
+MoqxRelaySession::setSessionReports(std::unique_ptr<analytics::SessionReports> reports) {
+  sessionReports_ = std::move(reports);
+  return sessionReports_.get();
+}
+
+void MoqxRelaySession::stopSessionReports(moxygen::MoQSession& session) {
+  auto* accepted = dynamic_cast<MoqxRelaySession*>(&session);
+  if (accepted && accepted->sessionReports_) {
+    accepted->sessionReports_->stop();
+  }
+}
+
 void MoqxRelaySession::goaway(moxygen::Goaway goaway) {
   if (accessLogContext_) {
     accessLogContext_
@@ -30,6 +43,9 @@ void MoqxRelaySession::goaway(moxygen::Goaway goaway) {
         });
   }
   stopClientReports(*this);
+  if (sessionReports_) {
+    sessionReports_->goaway();
+  }
   moxygen::MoQRelaySession::goaway(std::move(goaway));
 }
 

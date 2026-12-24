@@ -26,12 +26,19 @@ inline bool inSessionNamespace(const moxygen::TrackNamespace& ns) {
 
 moxygen::FullTrackName sessionAnalyticsTrack();
 
+class SessionReports;
+
 // Answers a client's requests for session-level tracks before they reach the relay, and passes
 // every other request on.
 class SessionTrackPublisherFilter : public moxygen::Publisher {
 public:
-  explicit SessionTrackPublisherFilter(std::shared_ptr<moxygen::Publisher> downstream)
-      : downstream_(std::move(downstream)) {}
+  // reports serves the session's `.session/analytics`; null when the relay does not serve it to
+  // this session. The session owns it and outlives its own requests.
+  explicit SessionTrackPublisherFilter(
+      std::shared_ptr<moxygen::Publisher> downstream,
+      SessionReports* reports = nullptr
+  )
+      : downstream_(std::move(downstream)), reports_(reports) {}
 
   folly::coro::Task<SubscribeResult> subscribe(
       moxygen::SubscribeRequest sub,
@@ -57,6 +64,7 @@ public:
 
 private:
   std::shared_ptr<moxygen::Publisher> downstream_;
+  SessionReports* reports_;
 };
 
 class SessionTrackSubscriberFilter : public moxygen::Subscriber {

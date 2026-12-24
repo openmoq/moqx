@@ -15,6 +15,8 @@
 #include <folly/logging/xlog.h>
 #include <moxygen/MoQRelaySession.h>
 
+#include "analytics/SessionReports.h"
+
 namespace openmoq::moqx {
 
 class MoqxRelay;
@@ -96,8 +98,12 @@ public:
   // Ends the collection of the client's reports, if there is one. Call on the session's executor.
   static void stopClientReports(moxygen::MoQSession& session);
 
-  // Writes the GOAWAY to the access log, ends the relay's own subscription, which would hold the
-  // session open, then sends the GOAWAY.
+  // Serves the session's `.session/analytics`. Call on the session's executor.
+  analytics::SessionReports* setSessionReports(std::unique_ptr<analytics::SessionReports> reports);
+  static void stopSessionReports(moxygen::MoQSession& session);
+
+  // Writes the GOAWAY to the access log and ends the analytics track in both directions, which
+  // would hold the session open, then sends the GOAWAY.
   void goaway(moxygen::Goaway goaway) override;
 
 private:
@@ -107,6 +113,7 @@ private:
   std::shared_ptr<MoqxRelay> relay_;
   // Shared with the session's subscription state, which holds it as the track's consumer.
   std::shared_ptr<analytics::ClientReportCollection> clientReports_;
+  std::unique_ptr<analytics::SessionReports> sessionReports_;
 };
 
 } // namespace openmoq::moqx

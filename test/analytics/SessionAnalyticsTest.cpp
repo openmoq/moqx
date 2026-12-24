@@ -6,7 +6,9 @@
 
 #include "MoqxRelayContext.h"
 #include "MoqxRelaySession.h"
+#include "SessionUidExtension.h"
 #include "analytics/AnalyticsSink.h"
+#include "analytics/SessionReports.h"
 #include "analytics/SessionTrackFilter.h"
 #include "relay/NullConsumers.h"
 
@@ -16,6 +18,7 @@
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/EventBase.h>
+#include <folly/json.h>
 #include <folly/portability/GTest.h>
 #include <moxygen/MoQRelaySession.h>
 #include <moxygen/MoQVersions.h>
@@ -84,6 +87,103 @@ public:
 
 private:
   bool serve_;
+};
+
+// What a client receives on the relay's `.session/analytics`.
+struct ReceivedReports {
+  struct Object {
+    uint64_t group;
+    uint64_t id;
+    folly::dynamic report;
+  };
+  std::vector<Object> objects;
+  std::vector<uint64_t> endedGroups;
+  std::optional<PublishDone> done;
+};
+
+class ReceivingSubgroup : public SubgroupConsumer {
+public:
+  ReceivingSubgroup(std::shared_ptr<ReceivedReports> received, uint64_t group)
+      : received_(std::move(received)), group_(group) {}
+
+  folly::Expected<folly::Unit, MoQPublishError>
+  object(uint64_t id, Payload payload, Extensions, bool) override {
+    add(id, payload ? payload->to<std::string>() : std::string());
+    return folly::unit;
+  }
+  folly::Expected<folly::Unit, MoQPublishError>
+  beginObject(uint64_t id, uint64_t length, Payload initial, Extensions) override {
+    id_ = id;
+    remaining_ = length;
+    partial_.clear();
+    append(std::move(initial));
+    return folly::unit;
+  }
+  folly::Expected<ObjectPublishStatus, MoQPublishError>
+  objectPayload(Payload payload, bool) override {
+    append(std::move(payload));
+    return remaining_ ? ObjectPublishStatus::IN_PROGRESS : ObjectPublishStatus::DONE;
+  }
+  folly::Expected<folly::Unit, MoQPublishError> endOfGroup(uint64_t) override {
+    received_->endedGroups.push_back(group_);
+    return folly::unit;
+  }
+  folly::Expected<folly::Unit, MoQPublishError> endOfTrackAndGroup(uint64_t) override {
+    return folly::unit;
+  }
+  folly::Expected<folly::Unit, MoQPublishError> endOfSubgroup() override { return folly::unit; }
+  void reset(ResetStreamErrorCode) override {}
+
+private:
+  void append(Payload payload) {
+    if (payload) {
+      auto text = payload->to<std::string>();
+      remaining_ -= std::min<uint64_t>(remaining_, text.size());
+      partial_ += text;
+    }
+    if (remaining_ == 0) {
+      add(id_, std::move(partial_));
+    }
+  }
+  void add(uint64_t id, std::string body) {
+    received_->objects.push_back({group_, id, folly::parseJson(body)});
+  }
+
+  std::shared_ptr<ReceivedReports> received_;
+  uint64_t group_;
+  uint64_t id_{0};
+  uint64_t remaining_{0};
+  std::string partial_;
+};
+
+class ReceivingConsumer : public TrackConsumer {
+public:
+  folly::Expected<folly::Unit, MoQPublishError> setTrackAlias(TrackAlias) override {
+    return folly::unit;
+  }
+  folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError>
+  beginSubgroup(uint64_t group, uint64_t, Priority priority, BeginSubgroupOptions) override {
+    priorities.push_back(priority);
+    return std::make_shared<ReceivingSubgroup>(received, group);
+  }
+  folly::Expected<folly::SemiFuture<folly::Unit>, MoQPublishError> awaitStreamCredit() override {
+    return folly::makeSemiFuture();
+  }
+  folly::Expected<folly::Unit, MoQPublishError>
+  objectStream(const ObjectHeader&, Payload, bool) override {
+    return folly::unit;
+  }
+  folly::Expected<folly::Unit, MoQPublishError>
+  datagram(const ObjectHeader&, Payload, bool) override {
+    return folly::unit;
+  }
+  folly::Expected<folly::Unit, MoQPublishError> publishDone(PublishDone done) override {
+    received->done = std::move(done);
+    return folly::unit;
+  }
+
+  std::shared_ptr<ReceivedReports> received{std::make_shared<ReceivedReports>()};
+  std::vector<Priority> priorities;
 };
 
 // Runs SETUP through the context, as a moqx listener does.
@@ -186,6 +286,22 @@ protected:
 
   bool requestStreams() const { return getDraftMajorVersion(GetParam()) >= 18; }
 
+  void serveReports() {
+    context_.setSessionReports({.reporterId = "edge-1.0a1b2c3d", .interval = kReportInterval});
+  }
+
+  Publisher::SubscribeResult subscribeToReports(std::shared_ptr<TrackConsumer> consumer) {
+    return folly::coro::blockingWait(
+        client_->subscribe(
+            SubscribeRequest::make(analytics::sessionAnalyticsTrack()),
+            std::move(consumer)
+        ),
+        &evb_
+    );
+  }
+
+  static constexpr std::chrono::milliseconds kReportInterval{40};
+
   folly::EventBase evb_;
   MoqxRelayContext context_;
   ContextSetupCallback callback_;
@@ -279,6 +395,145 @@ TEST_P(SessionAnalyticsTest, AClientsRequestsForSessionTracksAreRefused) {
     ASSERT_TRUE(status.hasError()) << name;
     EXPECT_EQ(status.error().errorCode, TrackStatusErrorCode::DOES_NOT_EXIST) << name;
   }
+}
+
+TEST_P(SessionAnalyticsTest, TheRelayServesReportsAboutTheSession) {
+  serveReports();
+  connect(/*clientServes=*/false);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  auto subscribed = subscribeToReports(consumer);
+  if (!requestStreams()) {
+    ASSERT_TRUE(subscribed.hasError());
+    EXPECT_EQ(subscribed.error().errorCode, SubscribeErrorCode::DOES_NOT_EXIST);
+    return;
+  }
+  ASSERT_TRUE(subscribed.hasValue()) << subscribed.error().reasonPhrase;
+  const auto& objects = consumer->received->objects;
+  ASSERT_TRUE(loopUntil([&] { return objects.size() >= 3; }));
+
+  for (uint64_t i = 0; i < 3; ++i) {
+    // One open group on one stream, Object IDs counting up.
+    EXPECT_EQ(objects[i].group, objects[0].group);
+    EXPECT_EQ(objects[i].id, i);
+    const auto& report = objects[i].report;
+    EXPECT_EQ(report["version"], "draft-00");
+    EXPECT_EQ(report["reporter"]["id"], "edge-1.0a1b2c3d");
+    EXPECT_EQ(report["reporter"]["relay"], true);
+    EXPECT_EQ(report["sequence"], i);
+    EXPECT_EQ(report.count("reportRequest"), 0u);
+    ASSERT_EQ(report["sets"].size(), 1u);
+    const auto& set = report["sets"][0];
+    EXPECT_EQ(set["type"], "session");
+    EXPECT_EQ(set["id"], "session:" + std::to_string(server_->sessionId().value));
+    EXPECT_EQ(set["state"], "established");
+    EXPECT_EQ(set["sessionUid"], sessionUidText(server_->mlogSessionId()));
+    EXPECT_EQ(set["timestamp"], report["generatedAt"]);
+  }
+  // The group is named after its first report.
+  EXPECT_EQ(objects[0].group, objects[0].report["generatedAt"].asInt());
+  EXPECT_EQ(consumer->priorities, std::vector<Priority>{255});
+}
+
+TEST_P(SessionAnalyticsTest, WithoutServingTheTrackDoesNotExist) {
+  connect(/*clientServes=*/false);
+  auto subscribed = subscribeToReports(std::make_shared<ReceivingConsumer>());
+  ASSERT_TRUE(subscribed.hasError());
+  EXPECT_EQ(subscribed.error().errorCode, SubscribeErrorCode::DOES_NOT_EXIST);
+}
+
+TEST_P(SessionAnalyticsTest, OnlyTheAnalyticsTrackIsServed) {
+  serveReports();
+  connect(/*clientServes=*/false);
+  FullTrackName other{TrackNamespace(std::vector<std::string>{".session"}), "other"};
+  auto subscribed = folly::coro::blockingWait(
+      client_->subscribe(SubscribeRequest::make(other), std::make_shared<ReceivingConsumer>()),
+      &evb_
+  );
+  ASSERT_TRUE(subscribed.hasError());
+  EXPECT_EQ(subscribed.error().errorCode, SubscribeErrorCode::DOES_NOT_EXIST);
+}
+
+TEST_P(SessionAnalyticsTest, AReportCarriesTheRelaysRequestOnceItCollects) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  context_.setClientReportSink(&sink_);
+  connect(/*clientServes=*/true);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  ASSERT_TRUE(subscribeToReports(consumer).hasValue());
+  const auto& objects = consumer->received->objects;
+
+  ASSERT_TRUE(loopUntil([&] {
+    return !objects.empty() && objects.back().report.count("reportRequest");
+  }));
+  const auto& request = objects.back().report["reportRequest"];
+  EXPECT_EQ(request.size(), 1u);
+  EXPECT_EQ(request["reportInterval"].asInt(), kReportInterval.count());
+}
+
+TEST_P(SessionAnalyticsTest, APausedSubscriptionGetsNoReportsAndResumesInANewGroup) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  connect(/*clientServes=*/false);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  auto subscribed = subscribeToReports(consumer);
+  ASSERT_TRUE(subscribed.hasValue());
+  const auto& received = *consumer->received;
+  ASSERT_TRUE(loopUntil([&] { return !received.objects.empty(); }));
+  const auto firstGroup = received.objects[0].group;
+
+  RequestUpdate pause;
+  pause.forward = false;
+  ASSERT_TRUE(folly::coro::blockingWait((*subscribed)->requestUpdate(pause), &evb_).hasValue());
+  ASSERT_TRUE(loopUntil([&] { return !received.endedGroups.empty(); }));
+  EXPECT_EQ(received.endedGroups[0], firstGroup);
+  const auto whilePaused = received.objects.size();
+  for (int i = 0; i < 4; ++i) {
+    settle();
+  }
+  EXPECT_EQ(received.objects.size(), whilePaused);
+
+  RequestUpdate resume;
+  resume.forward = true;
+  ASSERT_TRUE(folly::coro::blockingWait((*subscribed)->requestUpdate(resume), &evb_).hasValue());
+  ASSERT_TRUE(loopUntil([&] { return received.objects.size() > whilePaused; }));
+  EXPECT_GT(received.objects.back().group, firstGroup);
+  EXPECT_EQ(received.objects.back().id, 0u);
+  // The sequence counts reports, not objects of a group.
+  EXPECT_EQ(received.objects.back().report["sequence"], whilePaused);
+}
+
+TEST_P(SessionAnalyticsTest, AGoawaySendsADrainingReportAndEndsTheTrack) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  connect(/*clientServes=*/false);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  ASSERT_TRUE(subscribeToReports(consumer).hasValue());
+  const auto& received = *consumer->received;
+  ASSERT_TRUE(loopUntil([&] { return !received.objects.empty(); }));
+
+  server_->goaway(Goaway{});
+  ASSERT_TRUE(loopUntil([&] { return received.done.has_value(); }));
+  EXPECT_EQ(received.done->statusCode, PublishDoneStatusCode::GOING_AWAY);
+  EXPECT_EQ(received.objects.back().report["sets"][0]["state"], "draining");
+  const auto count = received.objects.size();
+  for (int i = 0; i < 4; ++i) {
+    settle();
+  }
+  EXPECT_EQ(received.objects.size(), count);
+}
+
+TEST(ReporterIdTest, TheRelayNameIsSanitizedAndGetsARandomSuffix) {
+  auto id = analytics::makeReporterId("edge 1/us-east.example_com");
+  ASSERT_EQ(id.size(), std::string("edge_1_us-east.example_com.").size() + 8);
+  EXPECT_EQ(id.substr(0, id.size() - 8), "edge_1_us-east.example_com.");
+  EXPECT_EQ(id.substr(id.size() - 8).find_first_not_of("0123456789abcdef"), std::string::npos);
+  EXPECT_NE(id, analytics::makeReporterId("edge 1/us-east.example_com"));
 }
 
 INSTANTIATE_TEST_SUITE_P(

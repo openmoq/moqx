@@ -326,6 +326,8 @@ inline void serializeAnalytics(ConfigSink& s, const AnalyticsConfig& a) {
     s.nullField("otlp");
   }
   s.boolField("session_uid", a.sessionUid);
+  s.boolField("serve", a.serve);
+  s.uintField("report_interval_ms", a.reportIntervalMs);
   s.endObject();
 }
 

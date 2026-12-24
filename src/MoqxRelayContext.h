@@ -12,6 +12,7 @@
 #include "MoqxRelay.h"
 #include "ServiceMatcher.h"
 #include "UpstreamProvider.h"
+#include "analytics/SessionReports.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
 #include "fabric/FabricStatus.h"
@@ -254,6 +255,12 @@ public:
   // session. Must run before any listener accepts sessions.
   void setClientReportSink(analytics::AnalyticsSink* sink) { clientReportSink_ = sink; }
 
+  // Serves `.session/analytics` to each client on draft 18 or later. Must run before any listener
+  // accepts sessions.
+  void setSessionReports(analytics::SessionReportSettings settings) {
+    sessionReports_ = std::move(settings);
+  }
+
   // Must run after setStatsRegistry and before any listener accepts sessions.
   // initTrackStats=false skips per-track counting entirely, leaving the
   // data-path filters uninstalled rather than installed-and-ignored.
@@ -384,6 +391,8 @@ private:
   std::shared_ptr<logging::AccessLog> accessLog_;
   // Null when the relay does not collect clients' reports.
   analytics::AnalyticsSink* clientReportSink_{nullptr};
+  // Unset when the relay does not serve `.session/analytics`.
+  std::optional<analytics::SessionReportSettings> sessionReports_;
 };
 
 } // namespace openmoq::moqx

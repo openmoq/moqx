@@ -20,6 +20,7 @@
 #include "admin/StateHandler.h"
 #include "admin/TrackMetricsHandler.h"
 #include "analytics/AnalyticsCollector.h"
+#include "analytics/SessionReports.h"
 #include "bpf/QuicReuseportSteering.h"
 #include "config/loader/ConfigInit.h"
 #include "fabric/FabricBackend.h"
@@ -275,6 +276,13 @@ int main(int argc, char* argv[]) {
     return 1;
   }
   context->setAccessLog(accessLog);
+
+  if (config.analytics && config.analytics->serve) {
+    context->setSessionReports({
+        .reporterId = analytics::makeReporterId(config.relayID),
+        .interval = std::chrono::milliseconds(config.analytics->reportIntervalMs),
+    });
+  }
 
   // Runs on the main EventBase, off the I/O threads. Destroyed before the EventBase and after
   // the sessions, which hold a pointer to it.
