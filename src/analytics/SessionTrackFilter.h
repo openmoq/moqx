@@ -26,6 +26,7 @@ inline bool inSessionNamespace(const moxygen::TrackNamespace& ns) {
 
 moxygen::FullTrackName sessionAnalyticsTrack();
 
+class ClientReportCollection;
 class SessionReports;
 
 // Answers a client's requests for session-level tracks before they reach the relay, and passes
@@ -69,8 +70,13 @@ private:
 
 class SessionTrackSubscriberFilter : public moxygen::Subscriber {
 public:
-  explicit SessionTrackSubscriberFilter(std::shared_ptr<moxygen::Subscriber> downstream)
-      : downstream_(std::move(downstream)) {}
+  // collection takes the client's PUBLISH of `.session/analytics`; null when the relay does not
+  // collect this session's reports. The session owns it and outlives its own requests.
+  explicit SessionTrackSubscriberFilter(
+      std::shared_ptr<moxygen::Subscriber> downstream,
+      ClientReportCollection* collection = nullptr
+  )
+      : downstream_(std::move(downstream)), collection_(collection) {}
 
   PublishResult publish(
       moxygen::PublishRequest pub,
@@ -86,6 +92,7 @@ public:
 
 private:
   std::shared_ptr<moxygen::Subscriber> downstream_;
+  ClientReportCollection* collection_;
 };
 
 } // namespace openmoq::moqx::analytics

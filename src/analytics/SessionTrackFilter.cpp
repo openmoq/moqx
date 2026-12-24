@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "analytics/ClientReportCollection.h"
 #include "analytics/SessionReports.h"
 
 namespace openmoq::moqx::analytics {
@@ -104,6 +105,9 @@ moxygen::Subscriber::PublishResult SessionTrackSubscriberFilter::publish(
     std::shared_ptr<moxygen::SubscriptionHandle> handle
 ) {
   if (inSessionNamespace(pub.fullTrackName.trackNamespace)) {
+    if (collection_ && pub.fullTrackName == sessionAnalyticsTrack()) {
+      return collection_->published(std::move(pub), std::move(handle));
+    }
     return folly::makeUnexpected(moxygen::PublishError{
         .requestID = pub.requestID,
         .errorCode = moxygen::PublishErrorCode::UNINTERESTED,

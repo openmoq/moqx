@@ -44,6 +44,7 @@ public:
 
 class RecordingHandle : public SubscriptionHandle {
 public:
+  RecordingHandle() = default;
   explicit RecordingHandle(SubscribeOk ok) : SubscriptionHandle(std::move(ok)) {}
 
   void unsubscribe(ResetStreamErrorCode) override { unsubscribed = true; }
@@ -300,6 +301,43 @@ protected:
     );
   }
 
+  using Mode = analytics::ClientReportSettings::Mode;
+
+  void collect(Mode mode) {
+    context_.setClientReportSink(
+        &sink_,
+        {.mode = mode, .interval = kReportInterval, .sets = {"session", "playback"}}
+    );
+  }
+
+  // The client's PUBLISH of its reports, and the relay's answer.
+  struct Published {
+    std::shared_ptr<TrackConsumer> consumer;
+    std::shared_ptr<RecordingHandle> handle{std::make_shared<RecordingHandle>()};
+    folly::Expected<PublishOk, PublishError> reply{folly::makeUnexpected(PublishError{})};
+  };
+
+  Published publishReports(bool forward = true) {
+    Published published;
+    PublishRequest pub;
+    pub.fullTrackName = analytics::sessionAnalyticsTrack();
+    pub.forward = forward;
+    auto result = client_->publish(pub, published.handle);
+    if (result.hasError()) {
+      published.reply = folly::makeUnexpected(result.error());
+      return published;
+    }
+    published.consumer = result->consumer;
+    published.reply = folly::coro::blockingWait(std::move(result->reply), &evb_);
+    return published;
+  }
+
+  static bool sendReport(Published& published, uint64_t group, std::string_view body) {
+    auto stream = published.consumer->beginSubgroup(group, 0, kDefaultPriority, {});
+    return stream.hasValue() &&
+           (*stream)->object(0, folly::IOBuf::copyBuffer(body), {}, true).hasValue();
+  }
+
   static constexpr std::chrono::milliseconds kReportInterval{40};
 
   folly::EventBase evb_;
@@ -458,7 +496,7 @@ TEST_P(SessionAnalyticsTest, AReportCarriesTheRelaysRequestOnceItCollects) {
     GTEST_SKIP() << "draft 16 has no session-level tracks";
   }
   serveReports();
-  context_.setClientReportSink(&sink_);
+  collect(Mode::Subscribe);
   connect(/*clientServes=*/true);
   auto consumer = std::make_shared<ReceivingConsumer>();
   ASSERT_TRUE(subscribeToReports(consumer).hasValue());
@@ -526,6 +564,143 @@ TEST_P(SessionAnalyticsTest, AGoawaySendsADrainingReportAndEndsTheTrack) {
     settle();
   }
   EXPECT_EQ(received.objects.size(), count);
+}
+
+TEST_P(SessionAnalyticsTest, InPublishModeTheRelayAsksAndTakesTheClientsPublish) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  collect(Mode::Publish);
+  connect(/*clientServes=*/true);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  ASSERT_TRUE(subscribeToReports(consumer).hasValue());
+  const auto& objects = consumer->received->objects;
+  ASSERT_TRUE(loopUntil([&] { return !objects.empty(); }));
+
+  // The request rides the first report, and the relay does not SUBSCRIBE.
+  const auto& request = objects[0].report["reportRequest"];
+  EXPECT_EQ(request["reportInterval"].asInt(), kReportInterval.count());
+  EXPECT_EQ(request["metricSets"], folly::dynamic::array("session", "playback"));
+
+  auto published = publishReports();
+  ASSERT_TRUE(published.reply.hasValue()) << published.reply.error().reasonPhrase;
+  EXPECT_TRUE(published.reply->forward);
+  ASSERT_TRUE(sendReport(published, 1, "{\"sequence\":0}"));
+  ASSERT_TRUE(sendReport(published, 2, "{\"sequence\":1}"));
+  ASSERT_TRUE(loopUntil([&] { return sink_.reports.size() == 2; }));
+  EXPECT_EQ(sink_.reports[1].body, "{\"sequence\":1}");
+  EXPECT_EQ(sink_.reports[0].sessionId, server_->sessionId().value);
+  EXPECT_EQ(reporter_->subscribes, 0);
+
+  // One PUBLISH of the track at a time.
+  auto second = publishReports();
+  ASSERT_TRUE(second.reply.hasError());
+}
+
+TEST_P(SessionAnalyticsTest, InSubscribeModeAClientsPublishIsRefused) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  collect(Mode::Subscribe);
+  connect(/*clientServes=*/false);
+  ASSERT_TRUE(loopUntil([&] { return reporter_->subscribes == 1; }));
+  settle();
+
+  auto published = publishReports();
+  ASSERT_TRUE(published.reply.hasError());
+  EXPECT_EQ(published.reply.error().errorCode, PublishErrorCode::UNINTERESTED);
+}
+
+TEST_P(
+    SessionAnalyticsTest,
+    WithoutAPublishTheRelaySubscribesAfterTwoIntervalsAndAPublishTakesOver
+) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  collect(Mode::PublishThenSubscribe);
+  connect(/*clientServes=*/true);
+  EXPECT_EQ(reporter_->subscribes, 0);
+  ASSERT_TRUE(loopUntil([&] { return reporter_->handle != nullptr; }));
+  EXPECT_FALSE(reporter_->handle->unsubscribed);
+
+  auto published = publishReports();
+  ASSERT_TRUE(published.reply.hasValue()) << published.reply.error().reasonPhrase;
+  EXPECT_TRUE(loopUntil([&] { return reporter_->handle->unsubscribed; }));
+  ASSERT_TRUE(sendReport(published, 1, "{}"));
+  ASSERT_TRUE(loopUntil([&] { return sink_.reports.size() == 1; }));
+  for (int i = 0; i < 4; ++i) {
+    settle();
+  }
+  EXPECT_EQ(reporter_->subscribes, 1);
+}
+
+TEST_P(SessionAnalyticsTest, AGoawayWithdrawsTheRequestAndEndsAPublishTheClientLeavesOpen) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  collect(Mode::Publish);
+  connect(/*clientServes=*/true);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  ASSERT_TRUE(subscribeToReports(consumer).hasValue());
+  auto published = publishReports();
+  ASSERT_TRUE(published.reply.hasValue());
+  const auto& received = *consumer->received;
+  ASSERT_TRUE(loopUntil([&] { return !received.objects.empty(); }));
+
+  server_->goaway(Goaway{});
+  ASSERT_TRUE(loopUntil([&] { return received.done.has_value(); }));
+  const auto& last = received.objects.back().report;
+  EXPECT_EQ(last["sets"][0]["state"], "draining");
+  ASSERT_EQ(last.count("reportRequest"), 1u);
+  EXPECT_TRUE(last["reportRequest"].empty());
+  // The client has one interval to end its PUBLISH. Then the relay ends it, and with no request
+  // left open the draining session closes.
+  EXPECT_FALSE(server_->isClosed());
+  EXPECT_TRUE(loopUntil([&] { return server_->isClosed(); }));
+}
+
+TEST_P(SessionAnalyticsTest, APublishSentWithForwardZeroIsStarted) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  collect(Mode::Publish);
+  connect(/*clientServes=*/true);
+  auto published = publishReports(/*forward=*/false);
+  ASSERT_TRUE(published.reply.hasValue()) << published.reply.error().reasonPhrase;
+
+  // Until the client may send, its objects go nowhere.
+  uint64_t group = 0;
+  EXPECT_TRUE(loopUntil([&] {
+    sendReport(published, ++group, "{}");
+    return !sink_.reports.empty();
+  }));
+}
+
+TEST_P(SessionAnalyticsTest, TheRelayReportsNoFasterThanTheClientAsks) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  serveReports();
+  collect(Mode::Publish);
+  connect(/*clientServes=*/true);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  ASSERT_TRUE(subscribeToReports(consumer).hasValue());
+  auto published = publishReports();
+  ASSERT_TRUE(published.reply.hasValue());
+  ASSERT_TRUE(sendReport(published, 1, R"({"sets":[],"reportRequest":{"reportInterval":60000}})"));
+  ASSERT_TRUE(loopUntil([&] { return sink_.reports.size() == 1; }));
+
+  // Over the next ten intervals: the report that was already due, and one that was on its way.
+  const auto count = consumer->received->objects.size();
+  for (int i = 0; i < 10; ++i) {
+    settle();
+  }
+  EXPECT_LE(consumer->received->objects.size(), count + 2);
 }
 
 TEST(ReporterIdTest, TheRelayNameIsSanitizedAndGetsARandomSuffix) {

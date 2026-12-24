@@ -5,6 +5,7 @@
  */
 
 #include "analytics/ClientReportCollection.h"
+#include "analytics/ReportRequest.h"
 
 #include <string>
 #include <vector>
@@ -25,6 +26,18 @@ public:
   std::vector<ClientReport> reports;
 };
 
+class RecordingHandle : public moxygen::SubscriptionHandle {
+public:
+  void unsubscribe(moxygen::ResetStreamErrorCode) override { unsubscribed = true; }
+  folly::coro::Task<RequestUpdateResult> requestUpdate(moxygen::RequestUpdate update) override {
+    moxygen::RequestOk ok;
+    ok.requestID = update.requestID;
+    co_return ok;
+  }
+
+  bool unsubscribed{false};
+};
+
 moxygen::Payload payload(std::string_view text) {
   return folly::IOBuf::copyBuffer(text);
 }
@@ -37,9 +50,21 @@ protected:
     return *subgroup;
   }
 
+  // As a client's PUBLISH would.
+  void publish() {
+    moxygen::PublishRequest pub;
+    pub.requestID = moxygen::RequestID(4);
+    EXPECT_TRUE(collection_->published(pub, std::make_shared<RecordingHandle>()).hasValue());
+  }
+
   RecordingSink sink_;
+  ClientReportSettings settings_{
+      .mode = ClientReportSettings::Mode::Publish,
+      .interval = std::chrono::milliseconds(2000),
+      .sets = {"session", "playback"},
+  };
   std::shared_ptr<ClientReportCollection> collection_{
-      std::make_shared<ClientReportCollection>(sink_, 42, 0x1f)
+      std::make_shared<ClientReportCollection>(sink_, settings_, 42, 0x1f)
   };
 };
 
@@ -166,6 +191,112 @@ TEST_F(ClientReportCollectionTest, AResetStreamLosesOnlyItsUnfinishedObject) {
 
   ASSERT_EQ(sink_.reports.size(), 1u);
   EXPECT_EQ(sink_.reports[0].body, "{}");
+}
+
+TEST_F(ClientReportCollectionTest, APublishIsTakenOnceAtATime) {
+  moxygen::PublishRequest pub;
+  pub.requestID = moxygen::RequestID(4);
+  auto handle = std::make_shared<RecordingHandle>();
+  auto first = collection_->published(pub, handle);
+  ASSERT_TRUE(first.hasValue());
+  EXPECT_EQ(first->consumer, collection_);
+
+  pub.requestID = moxygen::RequestID(6);
+  auto second = collection_->published(pub, std::make_shared<RecordingHandle>());
+  ASSERT_TRUE(second.hasError());
+  EXPECT_EQ(second.error().errorCode, moxygen::PublishErrorCode::DUPLICATE_SUBSCRIPTION);
+
+  // After the client ends it, it may PUBLISH again.
+  moxygen::PublishDone done;
+  done.requestID = moxygen::RequestID(4);
+  EXPECT_TRUE(collection_->publishDone(done).hasValue());
+  EXPECT_TRUE(collection_->published(pub, std::make_shared<RecordingHandle>()).hasValue());
+
+  collection_->stop();
+  EXPECT_FALSE(handle->unsubscribed);
+}
+
+TEST_F(ClientReportCollectionTest, InSubscribeModeAPublishIsRefused) {
+  settings_.mode = ClientReportSettings::Mode::Subscribe;
+  moxygen::PublishRequest pub;
+  auto refused = collection_->published(pub, std::make_shared<RecordingHandle>());
+  ASSERT_TRUE(refused.hasError());
+  EXPECT_EQ(refused.error().errorCode, moxygen::PublishErrorCode::UNINTERESTED);
+}
+
+TEST_F(ClientReportCollectionTest, APublishIsRateCappedAfterABurst) {
+  publish();
+  auto stream = subgroup();
+  for (uint64_t i = 0; i < 6; ++i) {
+    EXPECT_TRUE(stream->object(i, payload("{}"), {}, false).hasValue());
+  }
+
+  EXPECT_EQ(sink_.reports.size(), 4u);
+  EXPECT_EQ(collection_->rateDropped(), 2u);
+  EXPECT_EQ(collection_->dropped(), 0u);
+}
+
+TEST_F(ClientReportCollectionTest, ADroppedReportsRequestStillApplies) {
+  publish();
+  auto stream = subgroup();
+  for (uint64_t i = 0; i < 4; ++i) {
+    EXPECT_TRUE(stream->object(i, payload("{}"), {}, false).hasValue());
+  }
+  EXPECT_FALSE(collection_->clientInterval().has_value());
+  EXPECT_TRUE(
+      stream
+          ->object(4, payload(R"({"sets":[],"reportRequest":{"reportInterval":5000}})"), {}, false)
+          .hasValue()
+  );
+
+  EXPECT_EQ(collection_->rateDropped(), 1u);
+  EXPECT_EQ(collection_->clientInterval(), std::chrono::milliseconds(5000));
+}
+
+TEST_F(ClientReportCollectionTest, TheClientsRequestStaysUntilWithdrawn) {
+  auto stream = subgroup();
+  EXPECT_TRUE(stream->object(0, payload(R"({"reportRequest":{"reportInterval":5000}})"), {}, false)
+                  .hasValue());
+  EXPECT_EQ(collection_->clientInterval(), std::chrono::milliseconds(5000));
+  // A report without one keeps it, and so does a value that is not a map.
+  EXPECT_TRUE(stream->object(1, payload(R"({"sets":[]})"), {}, false).hasValue());
+  EXPECT_TRUE(stream->object(2, payload(R"({"reportRequest":7})"), {}, false).hasValue());
+  EXPECT_EQ(collection_->clientInterval(), std::chrono::milliseconds(5000));
+
+  EXPECT_TRUE(stream->object(3, payload(R"({"reportRequest":{}})"), {}, false).hasValue());
+  EXPECT_FALSE(collection_->clientInterval().has_value());
+}
+
+TEST_F(ClientReportCollectionTest, TheRelaysRequestNamesTheSetsAndTheInterval) {
+  EXPECT_EQ(
+      publishRequestJson(settings_),
+      R"({"metricSets":["session","playback"],"reportInterval":2000})"
+  );
+}
+
+TEST(ReportRequestTest, OnlyTheRequestIsDecoded) {
+  using Kind = ReportRequest::Kind;
+  EXPECT_EQ(findReportRequest(R"({"sets":[{"type":"session"}]})").kind, Kind::Absent);
+  EXPECT_EQ(findReportRequest("not json at all").kind, Kind::Absent);
+  EXPECT_EQ(findReportRequest(R"({"reportRequest" : {} })").kind, Kind::Withdrawn);
+  EXPECT_EQ(findReportRequest(R"({"reportRequest":[1]})").kind, Kind::Invalid);
+  EXPECT_EQ(findReportRequest(R"({"reportRequest":null})").kind, Kind::Invalid);
+  EXPECT_EQ(findReportRequest(R"({"reportRequest":{"metricSets":["a")").kind, Kind::Invalid);
+
+  // The rest of the report need not parse.
+  auto request = findReportRequest(
+      R"({"sets":[broken,"reportRequest":{"metricSets":["session","}"],"reportInterval":3000},)"
+  );
+  EXPECT_EQ(request.kind, Kind::Present);
+  EXPECT_EQ(request.interval, std::chrono::milliseconds(3000));
+
+  request = findReportRequest(R"({"reportRequest":{"metricSets":["session"]}})");
+  EXPECT_EQ(request.kind, Kind::Present);
+  EXPECT_FALSE(request.interval.has_value());
+
+  request = findReportRequest(R"({"reportRequest":{"reportInterval":"soon"}})");
+  EXPECT_EQ(request.kind, Kind::Present);
+  EXPECT_FALSE(request.interval.has_value());
 }
 
 } // namespace

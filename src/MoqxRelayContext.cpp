@@ -706,6 +706,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   if (analyticsClient && clientReportSink_) {
     clientReports = std::make_shared<analytics::ClientReportCollection>(
         *clientReportSink_,
+        clientReportSettings_,
         session->sessionId().value,
         session->mlogSessionId()
     );
@@ -725,7 +726,8 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
       sessionReports
   );
   std::shared_ptr<Subscriber> sub = std::make_shared<analytics::SessionTrackSubscriberFilter>(
-      entry.relay->createSubscriberFilter()
+      entry.relay->createSubscriberFilter(),
+      clientReports.get()
   );
   std::shared_ptr<DependentRequestTracker> depTracker;
   if (grants.value()) {
@@ -768,7 +770,7 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   }
   if (clientReports) {
     accepted->setClientReports(clientReports);
-    clientReports->start(session);
+    clientReports->start(*session);
   }
   return folly::unit;
 }

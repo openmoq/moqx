@@ -12,6 +12,7 @@
 #include "MoqxRelay.h"
 #include "ServiceMatcher.h"
 #include "UpstreamProvider.h"
+#include "analytics/ClientReportCollection.h"
 #include "analytics/SessionReports.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
@@ -253,7 +254,13 @@ public:
 
   // Collects the reports of each client on draft 18 or later into sink, which must outlive every
   // session. Must run before any listener accepts sessions.
-  void setClientReportSink(analytics::AnalyticsSink* sink) { clientReportSink_ = sink; }
+  void setClientReportSink(
+      analytics::AnalyticsSink* sink,
+      analytics::ClientReportSettings settings = {}
+  ) {
+    clientReportSink_ = sink;
+    clientReportSettings_ = std::move(settings);
+  }
 
   // Serves `.session/analytics` to each client on draft 18 or later. Must run before any listener
   // accepts sessions.
@@ -391,6 +398,7 @@ private:
   std::shared_ptr<logging::AccessLog> accessLog_;
   // Null when the relay does not collect clients' reports.
   analytics::AnalyticsSink* clientReportSink_{nullptr};
+  analytics::ClientReportSettings clientReportSettings_;
   // Unset when the relay does not serve `.session/analytics`.
   std::optional<analytics::SessionReportSettings> sessionReports_;
 };

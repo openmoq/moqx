@@ -13,11 +13,8 @@ namespace openmoq::moqx {
 
 void MoqxRelaySession::stopClientReports(moxygen::MoQSession& session) {
   auto* accepted = dynamic_cast<MoqxRelaySession*>(&session);
-  if (!accepted) {
-    return;
-  }
-  if (auto reports = std::move(accepted->clientReports_)) {
-    reports->stop();
+  if (accepted && accepted->clientReports_) {
+    accepted->clientReports_->stop();
   }
 }
 
@@ -42,7 +39,10 @@ void MoqxRelaySession::goaway(moxygen::Goaway goaway) {
           record.goawayUri = goaway.newSessionUri;
         });
   }
-  stopClientReports(*this);
+  // First, so that the last report withdraws the relay's request.
+  if (clientReports_) {
+    clientReports_->drain();
+  }
   if (sessionReports_) {
     sessionReports_->goaway();
   }

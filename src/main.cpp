@@ -325,8 +325,20 @@ int main(int argc, char* argv[]) {
       return 1;
     }
     analyticsCollector = std::move(*made);
-    if (config.analytics->collect == cfg::AnalyticsConfig::Collect::Subscribe) {
-      context->setClientReportSink(analyticsCollector.get());
+    using Collect = cfg::AnalyticsConfig::Collect;
+    using Mode = analytics::ClientReportSettings::Mode;
+    if (config.analytics->collect != Collect::Off) {
+      context->setClientReportSink(
+          analyticsCollector.get(),
+          analytics::ClientReportSettings{
+              .mode = config.analytics->collect == Collect::Publish ? Mode::Publish
+                      : config.analytics->collect == Collect::Subscribe
+                          ? Mode::Subscribe
+                          : Mode::PublishThenSubscribe,
+              .interval = std::chrono::milliseconds(config.analytics->reportIntervalMs),
+              .sets = config.analytics->clientSets,
+          }
+      );
     }
   }
 
