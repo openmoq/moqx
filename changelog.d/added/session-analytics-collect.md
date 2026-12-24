@@ -1,0 +1,1 @@
+- The relay can collect the analytics reports that clients send on the session-level track `.session/analytics` and export them to an OpenTelemetry collector, with no sidecar: with [`analytics.collect: subscribe`](/docs/config.md#analytics) it subscribes to the track on each client session of draft 18 or later and sends each report as an OTLP log record in scope `moq.analytics`.

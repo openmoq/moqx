@@ -19,6 +19,7 @@
 #include "admin/ReopenLogsHandler.h"
 #include "admin/StateHandler.h"
 #include "admin/TrackMetricsHandler.h"
+#include "analytics/AnalyticsCollector.h"
 #include "bpf/QuicReuseportSteering.h"
 #include "config/loader/ConfigInit.h"
 #include "fabric/FabricBackend.h"
@@ -44,6 +45,7 @@
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/init/Init.h>
 #include <folly/io/async/AsyncSignalHandler.h>
+#include <folly/io/async/EventBaseManager.h>
 #include <folly/logging/Init.h>
 #include <folly/logging/xlog.h>
 
@@ -274,6 +276,52 @@ int main(int argc, char* argv[]) {
   }
   context->setAccessLog(accessLog);
 
+  // Runs on the main EventBase, off the I/O threads. Destroyed before the EventBase and after
+  // the sessions, which hold a pointer to it.
+  std::unique_ptr<analytics::AnalyticsCollector> analyticsCollector;
+  if (config.analytics && config.analytics->otlp) {
+    // The exporter's HTTP client takes the thread's EventBase from the manager.
+    auto* evbManager = folly::EventBaseManager::get();
+    if (!evbManager->getExistingEventBase()) {
+      evbManager->setEventBase(&evb, /*takeOwnership=*/false);
+    }
+    XCHECK(evbManager->getExistingEventBase() == &evb);
+    const auto& otlp = *config.analytics->otlp;
+    logging::OtlpEnvelope envelope{
+        .relayId = config.relayID,
+        .bootId = logging::bootId(),
+        .host = logging::hostName(),
+        .version = std::string(kVersion),
+    };
+    if (config.logging && config.logging->access) {
+      for (const auto& [name, value] : config.logging->access->vars) {
+        envelope.attributes.emplace_back(name, value);
+      }
+    }
+    auto made = analytics::AnalyticsCollector::make(
+        evb,
+        analytics::AnalyticsCollectorOptions{
+            .exporter =
+                {
+                    .endpoint = otlp.endpoint,
+                    .timeout = std::chrono::milliseconds(otlp.timeoutMs),
+                    .headers = otlp.headers,
+                    .caCert = otlp.caCertFile,
+                },
+            .envelope = std::move(envelope),
+            .sessionUid = config.analytics->sessionUid,
+        }
+    );
+    if (made.hasError()) {
+      std::cerr << "Error: failed to set up the analytics export: " << made.error() << "\n";
+      return 1;
+    }
+    analyticsCollector = std::move(*made);
+    if (config.analytics->collect == cfg::AnalyticsConfig::Collect::Subscribe) {
+      context->setClientReportSink(analyticsCollector.get());
+    }
+  }
+
   // === 6a. Stats registry ===
   auto statsRegistry = std::make_shared<stats::StatsRegistry>();
 
@@ -478,6 +526,14 @@ int main(int argc, char* argv[]) {
   context->join();
   servers.clear();
   ioExecutor.reset();
+
+  // No I/O thread is left to post reports, so the collector can send what it holds.
+  if (analyticsCollector) {
+    folly::coro::co_withExecutor(&evb, analyticsCollector->shutdown(std::chrono::seconds(2)))
+        .start()
+        .via(&evb)
+        .getVia(&evb);
+  }
 
   // The IO EventBases that submitted records are gone, so the log can stop.
   accessLog->stop(std::chrono::steady_clock::now() + std::chrono::seconds(2));

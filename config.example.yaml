@@ -165,6 +165,15 @@ logging:                    # Logging configuration (optional)
 # drain:                      # Moving clients elsewhere on SIGTERM, SIGINT or POST /drain (optional)
 #   timeout_ms: 5000          # How long open sessions may stay after GOAWAY (max 86400000; 0 = a signal stops the relay at once)
 
+# analytics:                  # Analytics the relay collects and exports itself (optional)
+#   collect: subscribe        # Ask each draft 18+ client for .session/analytics reports (default: off)
+#   session_uid: false        # Send each report's session UID; for a private collector only (default: false)
+#   otlp:                     # Where the reports go; required by collect
+#     endpoint: http://otel-collector:4318/v1/logs
+#     timeout_ms: 5000        # Time limit for one POST (default: 5000)
+#     headers: { authorization: "Bearer <token>" }
+#     # ca_cert: /etc/moqx/collector-ca.pem   # For an https:// endpoint only (default: system trust store)
+
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)
 
 # Define cluster or fabric, not both. The one you define is the one the relay uses;

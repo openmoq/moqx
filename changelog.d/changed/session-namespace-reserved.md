@@ -1,0 +1,1 @@
+- **Breaking:** track namespaces whose first element is `.session` are now reserved for [session-level tracks](/docs/config.md#session-level-tracks). The relay no longer routes or caches them: a client's SUBSCRIBE, FETCH or TRACK_STATUS for one gets `DOES_NOT_EXIST`, and a PUBLISH or PUBLISH_NAMESPACE of one is refused.
