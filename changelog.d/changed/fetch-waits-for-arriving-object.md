@@ -1,0 +1,1 @@
+- A FETCH that reaches an object the relay is still receiving on a subscription waits for the object to complete and serves it from the cache. Before, the relay sent an upstream FETCH for that object.
