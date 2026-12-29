@@ -493,7 +493,7 @@ target_link_libraries(track_filter_load_test PRIVATE
   moxygen::moxygen_moqclient
   moxygen::moxygen_moq_webtransport_client
   moxygen::moxygen_relay_moq_relay_client
-  moxygen::moxygen_relay_moq_forwarder
+  moxygen::moxygen_relay_moq_subscription_forwarder
   moxygen::moxygen_moq_relay_session
   moxygen::moxygen_util_insecure_verifier_dangerous_do_not_use_in_production
 )
