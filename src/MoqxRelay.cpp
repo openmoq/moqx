@@ -3532,6 +3532,7 @@ std::function<void(std::shared_ptr<TrackConsumer>, Fetch)> MoqxRelay::makeFillHa
 
 void MoqxRelay::serveFill(std::shared_ptr<TrackConsumer> consumer, Fetch fetch) {
   serveFillFromFetch(
+      requestParticipant().info->executor,
       maybeCrossExec(relayExec_, std::shared_ptr<Publisher>(shared_from_this())),
       std::move(consumer),
       std::move(fetch)
