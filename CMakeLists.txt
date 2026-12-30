@@ -529,7 +529,7 @@ target_link_libraries(moqx_core PUBLIC
   moqx_auth_keys
   moq::fabric
   moqx_config
-  moxygen::moxygen_relay_moq_forwarder
+  moxygen::moxygen_relay_moq_subscription_forwarder
   moxygen::moxygen_moq_relay_session
   moxygen::moxygen_moq_server
   moxygen::moxygen_moq_qmux_server
