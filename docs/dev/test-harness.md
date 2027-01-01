@@ -164,6 +164,7 @@ h.relay(
     extra_services=None,
     service_matches=None,
     drain=None,
+    upstream_idle_timeout_ms=60000,
 )
 ```
 
@@ -173,7 +174,8 @@ declared *later*, so cycles work: `start()` brings every relay up before
 waiting for any of them to peer, and a relay whose upstream is not listening
 yet just reconnects with backoff. `upstreams` takes a list of such names.
 `relay_id` defaults to `<name>-test` and is the operational identity reported
-by `/state`. `drain` is the config's `drain` section; every relay gets
+by `/state`. `upstream_idle_timeout_ms` is the `idle_timeout_ms` of each
+upstream the relay dials. `drain` is the config's `drain` section; every relay gets
 `timeout_ms: 1000` unless it sets its own, so the `SIGTERM` at teardown
 does not sit out the relay's 5 s default drain. On picoquic the default is
 `0`, the immediate stop, because picoquic leaks a raw QUIC session that the
@@ -358,7 +360,8 @@ exit status is not checked and the relay is exempt from the end-of-run
 clean-exit check. It asserts nothing at all — **assert on the survivors**. The
 reason is what a kill does *not* do: a peer does not notice a `SIGKILL`ed relay
 until `idle_timeout_ms` (60s in the generated config), well past the end of any
-test. Even the survivor's `downstream_peers` is vacuous right after a kill.
+test. A relay that dials the killed one as an upstream notices after its
+`upstream_idle_timeout_ms`, which a test can set short. Even the survivor's `downstream_peers` is vacuous right after a kill.
 Assert on behavior — that a new subscriber on the surviving branch still gets
 data, which is what `test_relay_pyramid.py` does.
 

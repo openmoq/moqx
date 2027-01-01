@@ -447,6 +447,10 @@ folly::coro::Task<void> UpstreamProvider::doConnect() {
 
   quic::TransportSettings ts;
   ts.orderedReadCallbacks = true;
+  // Pings keep a quiet upstream open, so the idle timeout closes only one whose peer stopped
+  // answering.
+  ts.idleTimeout = idleTimeout_;
+  ts.enableKeepalive = true;
   // Deep datagram queue dropping oldest-first: a write stall sheds stale frames
   // rather than rejecting new ones.
   ts.datagramConfig.writeBufSize = 1000;

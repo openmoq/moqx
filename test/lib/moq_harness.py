@@ -330,7 +330,7 @@ _CONFIG_UPSTREAM = Template(
       url: "moqt://localhost:$port/moq-relay"
       tls:
         insecure: true
-      idle_timeout_ms: 60000
+      idle_timeout_ms: $idle
 """
 )
 
@@ -339,7 +339,7 @@ _CONFIG_UPSTREAMS_ENTRY = Template(
       - url: "moqt://localhost:$port/moq-relay"
         tls:
           insecure: true
-        idle_timeout_ms: 60000
+        idle_timeout_ms: $idle
         relay_cost: $relay_cost
 """
 )
@@ -416,6 +416,8 @@ class Relay:
     service_matches: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     # The config's drain section; timeout_ms defaults to DEFAULT_DRAIN_TIMEOUT_MS.
     drain: dict = field(default_factory=dict)
+    # idle_timeout_ms of each upstream this relay dials.
+    upstream_idle_timeout_ms: int = 60000
     proc: subprocess.Popen | None = None
     config_path: Path | None = None
     log_path: Path | None = None
@@ -625,6 +627,7 @@ class Harness:
         extra_services=None,
         service_matches=None,
         drain=None,
+        upstream_idle_timeout_ms=60000,
     ):
         """Declare a relay.
 
@@ -643,6 +646,7 @@ class Harness:
           "{port}" becomes the relay's first listener port.
         - drain: the config's drain section. timeout_ms defaults to
           DEFAULT_DRAIN_TIMEOUT_MS.
+        - upstream_idle_timeout_ms: idle_timeout_ms of each upstream it dials.
         """
         if self.started:
             raise HarnessError(f"relay {name}: declared after start()")
@@ -710,6 +714,7 @@ class Harness:
             extra_services=extra,
             service_matches=matches,
             drain={"timeout_ms": DEFAULT_DRAIN_TIMEOUT_MS, **(drain or {})},
+            upstream_idle_timeout_ms=upstream_idle_timeout_ms,
         )
         self.relays[name] = entry
         return entry
@@ -803,7 +808,11 @@ class Harness:
         parts.append(service("default", relay.service_listeners))
         if relay.upstream and not self.fabric:
             upstream = self.relay_of(f"relay {relay.name}", relay.upstream)
-            parts.append(_CONFIG_UPSTREAM.substitute(port=upstream.listen))
+            parts.append(
+                _CONFIG_UPSTREAM.substitute(
+                    port=upstream.listen, idle=relay.upstream_idle_timeout_ms
+                )
+            )
         elif relay.upstreams and not self.fabric:
             parts.append("    upstreams:\n")
             for link in relay.upstreams:
@@ -811,7 +820,9 @@ class Harness:
                 upstream = self.relay_of(f"relay {relay.name}", name)
                 parts.append(
                     _CONFIG_UPSTREAMS_ENTRY.substitute(
-                        port=upstream.listen, relay_cost=cost
+                        port=upstream.listen,
+                        relay_cost=cost,
+                        idle=relay.upstream_idle_timeout_ms,
                     )
                 )
         for name, listeners in relay.extra_services.items():
@@ -1168,9 +1179,10 @@ class Harness:
         Death by signal is expected and not checked, so this asserts nothing —
         assert on the survivors instead.
 
-        Peers do not observe this until idle_timeout_ms, so nothing downstream
-        of it is assertable within a test. Use relay_stop when the test needs
-        the peers to react.
+        Peers do not observe this until their idle timeout: 60 s, or
+        upstream_idle_timeout_ms on a relay that dials it as an upstream. Use
+        relay_stop, or a short upstream_idle_timeout_ms on the dialers, when
+        the test needs the peers to react.
         """
         relay = self.relay_of("relay_kill", name)
         if relay.proc is None or relay.killed or relay.stopped:
@@ -1666,13 +1678,17 @@ class Harness:
             self._fail(f"[{name} /state] {label}.state={got}, want {want}")
 
     def wait_upstream_state(self, name, want, index=None):
-        """expect_upstream_state, polling: a peer can see the link before it is connected."""
+        """expect_upstream_state, polling: a peer can see the link before it is connected.
+
+        `want` is a state, or a tuple of states that each pass.
+        """
         self.relay_of("wait_upstream_state", name)
+        accepted = want if isinstance(want, tuple) else (want,)
         label, got = "upstream", "none"
         for _ in _until(READY_TIMEOUT):
             service = _dig(self._state(name), "services", "default")
             label, got = self._upstream_state(service, index)
-            if got == want:
+            if got in accepted:
                 self._pass(f"[{name} /state] {label}.state={got}")
                 return
         self._fail(f"[{name} /state] {label}.state={got}, want {want}")

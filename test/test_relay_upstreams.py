@@ -2,7 +2,8 @@
 """test_relay_upstreams.py — one service peers with several upstreams.
 
 A lists B and C under `upstreams`. Each of B and C carries its own publisher,
-and subscribers on A must reach both through their own links.
+and subscribers on A must reach both through their own links. When B is
+killed, A notices within its upstream idle timeout and keeps C.
 
 Usage: python3 test/test_relay_upstreams.py [path/to/moqx] [--save-logs [DIR]]
 """
@@ -15,7 +16,8 @@ TIMEOUT = 2  # seconds to wait for data
 
 
 def run(h):
-    h.relay("A", upstreams=["B", "C"])
+    # A short idle timeout, so A notices a killed upstream within the test.
+    h.relay("A", upstreams=["B", "C"], upstream_idle_timeout_ms=2000)
     h.relay("B")
     h.relay("C")
     h.start()
@@ -42,6 +44,11 @@ def run(h):
 
     pub_b.stop()
     pub_c.stop()
+
+    h.case("A notices an upstream that stopped answering within its idle timeout")
+    h.relay_kill("B")
+    h.wait_upstream_state("A", ("connecting", "disconnected"), index=0)
+    h.wait_upstream_state("A", "connected", index=1)
 
 
 main(run, base_port_key="upstreams")
