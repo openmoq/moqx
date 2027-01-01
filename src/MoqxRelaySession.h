@@ -22,6 +22,9 @@ class MoqxRelay;
 namespace logging {
 class AccessLogSessionContext;
 }
+namespace analytics {
+class ClientReportCollection;
+}
 
 // A session accepted on one of the relay's listeners. Carries the listener's name and, once SETUP
 // succeeds, the relay of the service it was bound to.
@@ -85,7 +88,16 @@ public:
     return accepted ? std::move(accepted->relay_) : nullptr;
   }
 
-  // Writes the GOAWAY to the access log, then sends it.
+  // Call on the session's executor.
+  void setClientReports(std::shared_ptr<analytics::ClientReportCollection> reports) {
+    clientReports_ = std::move(reports);
+  }
+
+  // Ends the collection of the client's reports, if there is one. Call on the session's executor.
+  static void stopClientReports(moxygen::MoQSession& session);
+
+  // Writes the GOAWAY to the access log, ends the relay's own subscription, which would hold the
+  // session open, then sends the GOAWAY.
   void goaway(moxygen::Goaway goaway) override;
 
 private:
@@ -93,6 +105,8 @@ private:
   std::shared_ptr<logging::AccessLogSessionContext> accessLogContext_;
   folly::SocketAddress localAddress_;
   std::shared_ptr<MoqxRelay> relay_;
+  // Shared with the session's subscription state, which holds it as the track's consumer.
+  std::shared_ptr<analytics::ClientReportCollection> clientReports_;
 };
 
 } // namespace openmoq::moqx

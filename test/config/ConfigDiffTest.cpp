@@ -548,3 +548,14 @@ TEST(PlanReload, SkippedSinkServiceDoesNotBlockLaterServiceOnSameRoute) {
   EXPECT_THAT(plan.addedServices, ElementsAre("b-new"));
   EXPECT_THAT(paths(plan), ElementsAre("logging", "services.a-new"));
 }
+
+TEST(PlanReload, AnAnalyticsChangeRequiresRestart) {
+  auto candidate = baseConfig();
+  candidate.analytics = AnalyticsConfig{
+      .otlp = AnalyticsOtlpConfig{.endpoint = "http://collector:4318/v1/logs"},
+  };
+
+  auto plan = planReload(makeCandidate(baseConfig()), makeCandidate(std::move(candidate)));
+
+  EXPECT_THAT(paths(plan), ElementsAre("analytics"));
+}

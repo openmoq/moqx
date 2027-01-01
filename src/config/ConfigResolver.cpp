@@ -2161,6 +2161,47 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     }
   }
 
+  // === Validate analytics ===
+  std::optional<AnalyticsConfig> analyticsConfig;
+  if (const auto& parsedAnalytics = config.analytics.value()) {
+    AnalyticsConfig analytics;
+    const auto collect = parsedAnalytics->collect.value().value_or("off");
+    if (collect == "subscribe") {
+      analytics.collect = AnalyticsConfig::Collect::Subscribe;
+    } else if (collect != "off") {
+      errors.push_back("analytics.collect must be \"off\" or \"subscribe\"");
+    }
+    analytics.sessionUid = parsedAnalytics->session_uid.value().value_or(false);
+    if (const auto& otlp = parsedAnalytics->otlp.value()) {
+      const std::string label = "analytics";
+      proxygen::URL url(otlp->endpoint.value());
+      if (!url.isValid() || !url.hasHost() ||
+          (url.getScheme() != "http" && url.getScheme() != "https")) {
+        errors.push_back(label + ": otlp.endpoint must be an http:// or https:// URL with a host");
+      }
+      if (otlp->timeout_ms.value().value_or(1) == 0) {
+        errors.push_back(label + ": otlp.timeout_ms must be >= 1");
+      }
+      if (const auto& headers = otlp->headers.value()) {
+        for (const auto& error : logging::otlpHeaderErrors(*headers)) {
+          errors.push_back(label + ": otlp.headers: " + error);
+        }
+      }
+      if (const auto& caCert = otlp->ca_cert.value()) {
+        validateOtlpCaCert(*caCert, url, label, errors);
+      }
+      AnalyticsOtlpConfig output;
+      output.endpoint = otlp->endpoint.value();
+      output.timeoutMs = otlp->timeout_ms.value().value_or(output.timeoutMs);
+      output.headers = otlp->headers.value().value_or(std::map<std::string, std::string>{});
+      output.caCertFile = otlp->ca_cert.value().value_or("");
+      analytics.otlp = std::move(output);
+    } else if (analytics.collect != AnalyticsConfig::Collect::Off) {
+      errors.push_back("analytics.collect needs analytics.otlp: the reports have nowhere to go");
+    }
+    analyticsConfig = std::move(analytics);
+  }
+
   validatePeeringSelection(config, errors, warnings);
 
   if (!errors.empty()) {
@@ -2347,6 +2388,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
               .cluster = cluster,
               .fabric = std::move(fabric),
               .drain = std::move(drainConfig),
+              .analytics = std::move(analyticsConfig),
           },
       .warnings = std::move(warnings),
       .relayIdGenerated = relayIdGenerated,

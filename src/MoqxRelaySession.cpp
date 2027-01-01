@@ -6,9 +6,20 @@
 
 #include "MoqxRelaySession.h"
 
+#include "analytics/ClientReportCollection.h"
 #include "logging/access/AccessLogSessionContext.h"
 
 namespace openmoq::moqx {
+
+void MoqxRelaySession::stopClientReports(moxygen::MoQSession& session) {
+  auto* accepted = dynamic_cast<MoqxRelaySession*>(&session);
+  if (!accepted) {
+    return;
+  }
+  if (auto reports = std::move(accepted->clientReports_)) {
+    reports->stop();
+  }
+}
 
 void MoqxRelaySession::goaway(moxygen::Goaway goaway) {
   if (accessLogContext_) {
@@ -18,6 +29,7 @@ void MoqxRelaySession::goaway(moxygen::Goaway goaway) {
           record.goawayUri = goaway.newSessionUri;
         });
   }
+  stopClientReports(*this);
   moxygen::MoQRelaySession::goaway(std::move(goaway));
 }
 

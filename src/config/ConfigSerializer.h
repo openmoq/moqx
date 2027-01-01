@@ -307,6 +307,28 @@ serializeAccessLogService(ConfigSink& s, std::string_view key, const AccessLogSe
   s.endObject();
 }
 
+inline void serializeAnalytics(ConfigSink& s, const AnalyticsConfig& a) {
+  s.beginObject("analytics");
+  s.stringField("collect", a.collect == AnalyticsConfig::Collect::Subscribe ? "subscribe" : "off");
+  if (a.otlp) {
+    s.beginObject("otlp");
+    s.stringField("endpoint", a.otlp->endpoint);
+    s.uintField("timeout_ms", a.otlp->timeoutMs);
+    // Header values carry credentials.
+    s.beginObject("headers");
+    for (const auto& [name, value] : a.otlp->headers) {
+      s.stringField(name, "<redacted>");
+    }
+    s.endObject();
+    s.stringField("ca_cert", a.otlp->caCertFile);
+    s.endObject();
+  } else {
+    s.nullField("otlp");
+  }
+  s.boolField("session_uid", a.sessionUid);
+  s.endObject();
+}
+
 inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
   s.beginObject("logging");
   if (l.mlog) {
@@ -562,6 +584,12 @@ inline void serializeConfig(const Config& cfg, ConfigSink& s) {
   s.beginObject("drain");
   s.intField("timeout_ms", cfg.drain.timeout.count());
   s.endObject();
+
+  if (cfg.analytics) {
+    serializeAnalytics(s, *cfg.analytics);
+  } else {
+    s.nullField("analytics");
+  }
 
   s.endObject();
 }

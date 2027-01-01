@@ -450,6 +450,9 @@ add_library(moqx_core STATIC
   src/MoqxQmuxRelayServer.cpp
   src/ServiceMatcher.cpp
   src/SessionUidExtension.cpp
+  src/analytics/AnalyticsCollector.cpp
+  src/analytics/ClientReportCollection.cpp
+  src/analytics/SessionTrackFilter.cpp
   src/tls/FizzContextBuilder.cpp
   src/tls/ReloadableCertManager.cpp
   src/admin/AdminRequestLog.cpp

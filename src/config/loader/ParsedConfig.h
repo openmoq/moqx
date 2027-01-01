@@ -878,6 +878,37 @@ struct ParsedDrainConfig {
       timeout_ms;
 };
 
+struct ParsedAnalyticsOtlpConfig {
+  rfl::Description<"OTLP/HTTP logs endpoint, such as http://collector:4318/v1/logs", std::string>
+      endpoint;
+  rfl::Description<"Request timeout in ms (default 5000)", std::optional<uint32_t>> timeout_ms;
+  rfl::Description<
+      "HTTP headers sent with every POST, such as authorization, keyed by name",
+      std::optional<std::map<std::string, std::string>>>
+      headers;
+  rfl::Description<
+      "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
+      std::optional<std::string>>
+      ca_cert;
+};
+
+struct ParsedAnalyticsConfig {
+  rfl::Description<
+      "How the relay collects each client's reports from the session-level track "
+      ".session/analytics: \"off\" or \"subscribe\" (default: off). Needs otlp.",
+      std::optional<std::string>>
+      collect;
+  rfl::Description<
+      "Where the relay sends what it collects",
+      std::optional<ParsedAnalyticsOtlpConfig>>
+      otlp;
+  rfl::Description<
+      "Send each session's SESSION_UID with its reports, as the session_uid attribute "
+      "(default: false)",
+      std::optional<bool>>
+      session_uid;
+};
+
 struct ParsedConfig {
   rfl::Description<"Listener definitions, keyed by listener name", ParsedListeners> listeners;
   rfl::Description<
@@ -927,6 +958,10 @@ struct ParsedConfig {
       "How the relay moves its clients elsewhere before it stops",
       std::optional<ParsedDrainConfig>>
       drain;
+  rfl::Description<
+      "Analytics that the relay collects and exports itself",
+      std::optional<ParsedAnalyticsConfig>>
+      analytics;
 };
 
 } // namespace openmoq::moqx::config

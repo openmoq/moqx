@@ -103,6 +103,8 @@ moqx_add_gtest(moqx_relay_test
     MoqxRelayContextTest.cpp
     SessionUidTest.cpp
     ConfigReloaderTest.cpp
+    analytics/ClientReportCollectionTest.cpp
+    analytics/SessionAnalyticsTest.cpp
   LIBS moqx_test_fixture moqx_config_loader moqx_test_main
 )
 
@@ -235,6 +237,7 @@ moqx_add_gtest(moqx_logging_test
     logging/access/AccessLogRequestTest.cpp
     logging/otlp/OtlpLogExporterTest.cpp
     logging/otlp/OtlpLogHandlerTest.cpp
+    analytics/AnalyticsCollectorTest.cpp
   LIBS moqx_core moqx_test_main GTest::gmock Folly::folly_executors_manual_executor
 )
 # For logging/otlp/FakeOtlpCollector.h.
