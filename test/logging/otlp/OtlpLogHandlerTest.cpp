@@ -164,6 +164,17 @@ TEST(OtlpLogHandlerFactoryTest, OptionsAreChecked) {
   EXPECT_THAT(error({{"endpoint", endpoint}, {"level", "LOUD"}}), HasSubstr("level"));
   EXPECT_THAT(error({{"endpoint", endpoint}, {"sync_level", "WARN"}}), HasSubstr("sync_level"));
   EXPECT_THAT(error({{"endpoint", endpoint}, {"formatter", "glog"}}), HasSubstr("formatter"));
+  EXPECT_THAT(
+      error({{"endpoint", endpoint}, {"client_cert", "/client.pem"}}),
+      HasSubstr("client_cert and client_key must be set together")
+  );
+  EXPECT_THAT(
+      error(
+          {{"endpoint", endpoint}, {"client_cert", "/client.pem"}, {"client_key", "/client-key.pem"}
+          }
+      ),
+      HasSubstr("client_cert needs an https:// endpoint")
+  );
   ::unsetenv("MOQX_TEST_OTLP_UNSET");
   EXPECT_THAT(
       error({{"endpoint", endpoint}, {"headers_env", "MOQX_TEST_OTLP_UNSET"}}),
@@ -411,6 +422,28 @@ TEST_F(OtlpLogWriterTest, ALoggingConfigStringAddsAnOtlpHandler) {
   auto requests = collector_.requests();
   const auto& resource = requests[0]["resourceLogs"][0]["resource"]["attributes"];
   EXPECT_EQ(test::requireOtlpAttribute(resource, "service.instance.id")["stringValue"], "edge-2");
+}
+
+TEST(OtlpLogHandlerTlsTest, TheOptionsSetTheClientCertificate) {
+  test::TestPki pki;
+  test::FakeOtlpCollector https(pki.serverContext(/*requireClientCert=*/true));
+  registerLogHandlerFactories();
+  folly::LoggerDB::get().updateConfig(folly::parseLogConfig(fmt::format(
+      "moqx_otlp_mtls=INFO:otel;"
+      "otel=otlp:endpoint={},ca_cert={},client_cert={},client_key={},flush_ms=20",
+      https.endpoint(),
+      pki.caFile(),
+      pki.clientCertFile(),
+      pki.clientKeyFile()
+  )));
+  setOtlpLogResource({.relayId = "edge-3"});
+  folly::Logger logger("moqx_otlp_mtls");
+  FB_LOG(logger, INFO) << "over mutual TLS";
+  folly::LoggerDB::get().flushAllHandlers();
+  folly::LoggerDB::get().updateConfig(folly::parseLogConfig("moqx_otlp_mtls=INFO:"));
+  shutdownOtlpLogHandlers();
+  EXPECT_EQ(https.requests().size(), 1u);
+  EXPECT_THAT(https.clientNames(), ::testing::ElementsAre("client-1"));
 }
 
 TEST(FileLogHandlerTest, ALoggingConfigStringWritesToAFile) {

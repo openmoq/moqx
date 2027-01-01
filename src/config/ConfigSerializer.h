@@ -356,6 +356,8 @@ inline void serializeLogging(ConfigSink& s, const LoggingConfig& l) {
                 }
                 s.endObject();
                 s.stringField("ca_cert", otlp.caCertFile);
+                s.stringField("client_cert", otlp.clientCertFile);
+                s.stringField("client_key", otlp.clientKeyFile);
                 s.endObject();
               }
           ),

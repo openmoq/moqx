@@ -130,6 +130,8 @@ makeAccessLog(const config::Config& config) {
               .fields = otlp->fields,
               .headers = otlp->headers,
               .caCert = otlp->caCertFile,
+              .clientCert = otlp->clientCertFile,
+              .clientKey = otlp->clientKeyFile,
           }
       );
       if (sink.hasError()) {

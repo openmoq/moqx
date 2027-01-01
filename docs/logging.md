@@ -222,14 +222,15 @@ own export thread, and that thread sends, one POST at a time.
 | `endpoint` | required | OTLP/HTTP logs URL, `http://` or `https://`, such as `http://collector:4318/v1/logs`. |
 | `headers_env` | none | The name of an environment variable that holds the request headers as `name=value,name2=value2`, the format of `OTEL_EXPORTER_OTLP_HEADERS`. Names and values are percent-decoded. The headers are not an option themselves, since command-line flags show in `ps`. |
 | `ca_cert` | system trust store | PEM CA bundle that verifies an `https://` collector instead of the system trust store, as for the access log's [`otlp.ca_cert`](config.md#sinks). |
+| `client_cert`, `client_key` | none | PEM files with the certificate chain and its unencrypted private key for an `https://` collector that asks for a client certificate. Set both. As for the access log's [`otlp.client_cert`](config.md#otlp-sinks), a renewed pair takes effect without a restart. |
 | `timeout_ms` | `5000` | Time limit for one POST, including the connection. |
 | `batch_records` | `512` | Most messages in one POST. A drop report, when there is one, goes in the same POST as one more record. |
 | `flush_ms` | `1000` | After a POST that sent fewer than `batch_records` messages, how long the handler waits for more before the next. |
 | `max_buffer_size` | `67108864` (64 MB) | Bytes of records waiting to be sent, as for folly's `file` handler. |
 | `level` | none | folly's handler option: the least severe level this handler sends, such as `WARN`. The category levels still apply. |
 
-An unknown option, a missing `endpoint`, an unset `headers_env` variable or a CA file that does
-not load stops the relay at startup with an error. The handler refuses `sync_level`, which on
+An unknown option, a missing `endpoint`, an unset `headers_env` variable or a certificate or key
+file that does not load stops the relay at startup with an error. The handler refuses `sync_level`, which on
 folly handlers writes messages at or above a level synchronously: here that would make the
 logging thread wait for the collector. It also refuses `formatter`, since it writes its own
 records.
@@ -262,6 +263,10 @@ output counts the messages dropped since the last one. It has `eventName` `LOG_D
 and attribute as the access log's [`LOG_DROPPED`](config.md#otlp-sinks) records, so one
 collector rule can match both. Messages that the handler's own sending logs, such as the HTTP
 client's, are not sent through it.
+
+When every POST has failed for 60 seconds, a `WARN` message with the endpoint and the last error
+goes to the other handlers, such as `default`, at most once a minute, and an `INFO` message when
+a POST succeeds again.
 
 A flush, which folly runs on `FATAL`, and shutdown cut every wait short, but let a POST that is
 already running finish, up to `timeout_ms`. A batch that then fails is dropped. If it failed

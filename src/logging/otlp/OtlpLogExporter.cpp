@@ -6,6 +6,8 @@
 
 #include "logging/otlp/OtlpLogExporter.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 
 #include <fmt/format.h>
@@ -21,7 +23,6 @@
 #include <proxygen/lib/http/coro/client/HTTPClient.h>
 #include <proxygen/lib/http/coro/client/HTTPCoroSessionPool.h>
 
-#include "config/CaCertFile.h"
 #include "config/PeerEndpoint.h"
 
 namespace openmoq::moqx::logging {
@@ -29,6 +30,9 @@ namespace openmoq::moqx::logging {
 namespace {
 
 constexpr size_t kMaxResponseBody = 64 << 10;
+constexpr std::chrono::minutes kWarningInterval{1};
+
+thread_local bool tExportThread = false;
 
 std::string toString(folly::IOBufQueue& queue) {
   auto buf = queue.move();
@@ -63,7 +67,44 @@ bool retryable(uint16_t status) {
   return status == 429 || status == 502 || status == 503 || status == 504;
 }
 
+OtlpFileVersion fileVersion(const std::string& path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return {};
+  }
+#ifdef __APPLE__
+  const auto& changed = st.st_ctimespec;
+#else
+  const auto& changed = st.st_ctim;
+#endif
+  return {
+      .inode = uint64_t(st.st_ino),
+      .changedSec = int64_t(changed.tv_sec),
+      .changedNsec = int64_t(changed.tv_nsec),
+  };
+}
+
+int64_t wholeSeconds(std::chrono::steady_clock::duration time) {
+  return std::chrono::duration_cast<std::chrono::seconds>(time).count();
+}
+
 } // namespace
+
+OtlpExportThreadScope::OtlpExportThreadScope() : previous_(tExportThread) {
+  tExportThread = true;
+}
+
+OtlpExportThreadScope::~OtlpExportThreadScope() {
+  tExportThread = previous_;
+}
+
+void OtlpExportThreadScope::markThread() {
+  tExportThread = true;
+}
+
+bool OtlpExportThreadScope::active() {
+  return tExportThread;
+}
 
 std::string otlpUnixNanos(std::chrono::system_clock::time_point time) {
   return std::to_string(
@@ -140,9 +181,19 @@ OtlpLogExporter::make(OtlpExporterOptions options) {
     }
     caCerts = std::move(*certs);
   }
-  return std::unique_ptr<OtlpLogExporter>(
+  if (options.clientCert.empty() != options.clientKey.empty()) {
+    return folly::makeUnexpected(std::string("client_cert and client_key must be set together"));
+  }
+  if (!options.clientCert.empty() && !url.isSecure()) {
+    return folly::makeUnexpected(std::string("client_cert needs an https:// endpoint"));
+  }
+  std::unique_ptr<OtlpLogExporter> exporter(
       new OtlpLogExporter(std::move(options), std::move(url), std::move(caCerts))
   );
+  if (auto loaded = exporter->loadClientCert(); loaded.hasError()) {
+    return folly::makeUnexpected("client_cert: " + loaded.error());
+  }
+  return exporter;
 }
 
 OtlpLogExporter::OtlpLogExporter(
@@ -150,8 +201,11 @@ OtlpLogExporter::OtlpLogExporter(
     proxygen::URL url,
     std::vector<folly::ssl::X509UniquePtr> caCerts
 )
-    : url_(std::move(url)), timeout_(options.timeout), headers_(std::move(options.headers)),
-      caCerts_(std::move(caCerts)) {}
+    : url_(std::move(url)),
+      urlWithoutQuery_(
+          fmt::format("{}://{}{}", url_.getScheme(), url_.getHostAndPort(), url_.getPath())
+      ),
+      options_(std::move(options)), caCerts_(std::move(caCerts)) {}
 
 OtlpLogExporter::~OtlpLogExporter() = default;
 
@@ -213,6 +267,7 @@ folly::coro::Task<OtlpExportResult> OtlpLogExporter::sendBody(std::string body, 
       co_yield folly::coro::co_error(std::move(response.exception()));
     }
     XLOG(DBG2) << "OTLP export to " << url_.getUrl() << " failed: " << response.exception().what();
+    exportFailed(response.exception().what().toStdString());
     // A pool that cannot open a connection may hold the collector's old address, so the next
     // send resolves the name again. A waiter gets Timeout when the address does not answer.
     auto* poolError =
@@ -228,13 +283,73 @@ folly::coro::Task<OtlpExportResult> OtlpLogExporter::sendBody(std::string body, 
   }
   if (response->status >= 200 && response->status < 300) {
     result.rejected = std::min(rejectedRecords(response->body), count);
-  } else if (retryable(response->status)) {
+    exportSucceeded();
+    co_return result;
+  }
+  exportFailed(fmt::format("HTTP status {}", response->status));
+  if (retryable(response->status)) {
     result.status = OtlpExportStatus::Retry;
     result.retryAfter = response->retryAfter;
   } else {
     result.status = OtlpExportStatus::Failed;
   }
   co_return result;
+}
+
+void OtlpLogExporter::exportFailed(std::string_view error) {
+  const auto now = std::chrono::steady_clock::now();
+  if (!failingSince_) {
+    failingSince_ = now;
+  }
+  const auto failing = now - *failingSince_;
+  if (failing < options_.warnAfter || (warnedAt_ && now - *warnedAt_ < kWarningInterval)) {
+    return;
+  }
+  warnedAt_ = now;
+  OtlpExportThreadScope notToOtlp;
+  XLOG(WARN) << "OTLP exports to " << urlWithoutQuery_ << " have failed for "
+             << wholeSeconds(failing) << " s: " << error;
+}
+
+void OtlpLogExporter::exportSucceeded() {
+  if (failingSince_ && warnedAt_ && *warnedAt_ >= *failingSince_) {
+    OtlpExportThreadScope notToOtlp;
+    XLOG(INFO) << "OTLP exports to " << urlWithoutQuery_ << " work again after "
+               << wholeSeconds(std::chrono::steady_clock::now() - *failingSince_) << " s";
+  }
+  failingSince_.reset();
+}
+
+std::pair<OtlpFileVersion, OtlpFileVersion> OtlpLogExporter::clientCertVersions() const {
+  return {fileVersion(options_.clientCert), fileVersion(options_.clientKey)};
+}
+
+folly::Expected<folly::Unit, std::string> OtlpLogExporter::loadClientCert() {
+  if (options_.clientCert.empty()) {
+    return folly::unit;
+  }
+  // Read before the files, so that a change during the load is seen by the next check.
+  auto versions = clientCertVersions();
+  auto loaded = config::loadCertKeyFiles(options_.clientCert, options_.clientKey);
+  if (loaded.hasError()) {
+    return folly::makeUnexpected(std::move(loaded.error()));
+  }
+  clientCert_ = std::move(*loaded);
+  clientCertVersions_ = versions;
+  return folly::unit;
+}
+
+void OtlpLogExporter::refreshClientCert() {
+  if (options_.clientCert.empty() || clientCertVersions() == clientCertVersions_) {
+    return;
+  }
+  if (auto loaded = loadClientCert(); loaded.hasError()) {
+    OtlpExportThreadScope notToOtlp;
+    XLOG_EVERY_MS(WARN, 60000) << "OTLP exports to " << urlWithoutQuery_
+                               << " keep the previous client certificate: " << loaded.error();
+    return;
+  }
+  close();
 }
 
 folly::coro::Task<void> OtlpLogExporter::makePool() {
@@ -245,14 +360,17 @@ folly::coro::Task<void> OtlpLogExporter::makePool() {
   if (ip) {
     address = folly::SocketAddress(*ip, url_.getPort());
   } else {
-    auto resolved =
-        co_await proxygen::coro::CoroDNSResolver::resolveHost(evb, url_.getHost(), timeout_);
+    auto resolved = co_await proxygen::coro::CoroDNSResolver::resolveHost(
+        evb,
+        url_.getHost(),
+        options_.timeout
+    );
     address = std::move(resolved.primary);
     address.setPort(url_.getPort());
   }
   proxygen::coro::HTTPCoroSessionPool::PoolParams params;
   params.maxConnections = 1;
-  params.connectTimeout = timeout_;
+  params.connectTimeout = options_.timeout;
   auto connParams = proxygen::coro::HTTPCoroConnector::defaultConnectionParams();
   if (url_.isSecure()) {
     // HTTPClient::getConnParams() would load a CA file from a fixed path that Debian and Ubuntu
@@ -271,6 +389,12 @@ folly::coro::Task<void> OtlpLogExporter::makePool() {
         X509_STORE_add_cert(store, cert.get());
       }
     }
+    if (clientCert_.key) {
+      auto used = config::useCertKeyPair(sslContext->getSSLCtx(), clientCert_);
+      if (used.hasError()) {
+        throw std::runtime_error("OpenSSL refused the client certificate: " + used.error());
+      }
+    }
     auto* param = SSL_CTX_get0_param(sslContext->getSSLCtx());
     auto host = hostName(url_);
     if (!(ip ? X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str())
@@ -285,7 +409,7 @@ folly::coro::Task<void> OtlpLogExporter::makePool() {
       address,
       params,
       connParams,
-      proxygen::coro::HTTPClient::getSessionParams(timeout_)
+      proxygen::coro::HTTPClient::getSessionParams(options_.timeout)
   );
 }
 
@@ -328,13 +452,17 @@ proxygen::coro::HTTPSourceReader OtlpLogExporter::makeReader(Response& response)
 // The coroutine keeps its arguments in named locals, because GCC 11 crashes on some
 // temporaries in a co_await expression.
 folly::coro::Task<OtlpLogExporter::Response> OtlpLogExporter::post(std::string body) {
+  refreshClientCert();
   if (!pool_) {
     co_await makePool();
   }
   auto session = co_await pool_->getSessionWithReservation();
   Response response;
   auto reader = makeReader(response);
-  proxygen::coro::HTTPClient::RequestHeaderMap headers(headers_.begin(), headers_.end());
+  proxygen::coro::HTTPClient::RequestHeaderMap headers(
+      options_.headers.begin(),
+      options_.headers.end()
+  );
   headers.emplace("Content-Type", "application/json");
   std::optional<std::string> requestBody(std::move(body));
   co_await proxygen::coro::HTTPClient::request(
@@ -345,7 +473,7 @@ folly::coro::Task<OtlpLogExporter::Response> OtlpLogExporter::post(std::string b
       std::move(headers),
       std::move(reader),
       std::move(requestBody),
-      timeout_
+      options_.timeout
   );
   co_return response;
 }

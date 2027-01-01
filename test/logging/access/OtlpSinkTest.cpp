@@ -409,6 +409,31 @@ TEST_F(OtlpSinkTest, ABadCaCertFails) {
                   .hasValue());
 }
 
+TEST_F(OtlpSinkTest, ACollectorThatAsksForAClientCertificateGetsIt) {
+  TestPki pki;
+  FakeCollector https(pki.serverContext(/*requireClientCert=*/true));
+  auto sink = makeSinkFor(
+      https,
+      OtlpSinkOptions{
+          .caCert = pki.caFile(),
+          .clientCert = pki.clientCertFile(),
+          .clientKey = pki.clientKeyFile(),
+      }
+  );
+  sink->append(*request(1, AccessLogStatus::Ok), 0);
+  EXPECT_EQ(flush(*sink), AccessLogWriteStatus::Ok);
+  EXPECT_EQ(https.requests().size(), 1u);
+  EXPECT_EQ(https.clientNames(), std::vector<std::string>{"client-1"});
+  close(*sink);
+
+  auto noKey = OtlpSink::make(
+      {},
+      testRelayInfo(),
+      OtlpSinkOptions{.endpoint = https.endpoint(), .clientCert = pki.clientCertFile()}
+  );
+  EXPECT_TRUE(noKey.hasError());
+}
+
 TEST_F(OtlpSinkTest, AnHttpsCollectorIsVerifiedAgainstTheCaCert) {
   TestPki pki;
   FakeCollector https(pki.serverContext());

@@ -29,6 +29,10 @@ struct OtlpSinkOptions {
   OtlpHeaders headers;
   // A PEM CA bundle that replaces the system trust store for an https endpoint.
   std::string caCert;
+  // PEM files with the client certificate chain and private key for an https endpoint that asks
+  // for one. Set both or neither.
+  std::string clientCert;
+  std::string clientKey;
 };
 
 // Exports records as OpenTelemetry log records through an OtlpLogExporter, with scope
@@ -36,7 +40,7 @@ struct OtlpSinkOptions {
 // relay's identity and vars become resource attributes.
 class OtlpSink : public AccessLogSink {
 public:
-  // Fails on an invalid endpoint, field or header, or a CA file that does not load.
+  // Fails on an invalid endpoint, field or header, or a certificate file that does not load.
   static folly::Expected<std::unique_ptr<OtlpSink>, std::string> make(
       AccessLogSinkOptions options,
       std::shared_ptr<const AccessLogRelayInfo> relayInfo,

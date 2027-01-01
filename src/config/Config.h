@@ -370,6 +370,8 @@ struct AccessLogOtlpOutput {
   std::vector<std::string> fields;            // empty = every variable that applies
   std::map<std::string, std::string> headers; // name -> value; values are secrets
   std::string caCertFile;                     // empty = system trust store
+  std::string clientCertFile;                 // set with clientKeyFile, or empty
+  std::string clientKeyFile;
   bool operator==(const AccessLogOtlpOutput&) const = default;
 };
 using AccessLogOutput = std::variant<AccessLogFileOutput, AccessLogOtlpOutput>;

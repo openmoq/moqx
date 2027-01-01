@@ -1007,6 +1007,26 @@ void validateOtlpCaCert(
   }
 }
 
+void validateOtlpClientCert(
+    const ParsedAccessLogOtlpConfig& otlp,
+    const proxygen::URL& url,
+    const std::string& label,
+    std::vector<std::string>& errors
+) {
+  const auto& cert = otlp.client_cert.value();
+  const auto& key = otlp.client_key.value();
+  if (!cert && !key) {
+    return;
+  }
+  if (!cert || !key) {
+    errors.push_back(label + ": otlp.client_cert and otlp.client_key must be set together");
+  } else if (url.isValid() && url.getScheme() != "https") {
+    errors.push_back(label + ": otlp.client_cert needs an https:// endpoint");
+  } else if (auto pair = loadCertKeyFiles(*cert, *key); pair.hasError()) {
+    errors.push_back(label + ": otlp.client_cert: " + pair.error());
+  }
+}
+
 const ParsedAccessLogConfig* accessLogSection(const ParsedLoggingConfig* logging) {
   if (!logging || !logging->access_log.value()) {
     return nullptr;
@@ -1086,6 +1106,7 @@ void validateAccessLog(
       if (const auto& caCert = otlp->ca_cert.value()) {
         validateOtlpCaCert(*caCert, url, label, errors);
       }
+      validateOtlpClientCert(*otlp, url, label, errors);
       if (sink.format.value()) {
         errors.push_back(label + ": an otlp sink does not take a format");
       }
@@ -1274,6 +1295,8 @@ std::optional<AccessLogConfig> resolveAccessLog(
       output.fields = otlp->fields.value().value_or(std::vector<std::string>{});
       output.headers = otlp->headers.value().value_or(std::map<std::string, std::string>{});
       output.caCertFile = otlp->ca_cert.value().value_or("");
+      output.clientCertFile = otlp->client_cert.value().value_or("");
+      output.clientKeyFile = otlp->client_key.value().value_or("");
       sink.output = std::move(output);
     } else {
       sink.output = AccessLogFileOutput{parsed.file.value().value_or("")};
