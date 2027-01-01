@@ -37,8 +37,8 @@ source "$REPO/test/test_quic_stack.sh"
 DATESERVER="$MOQBIN/moqdateserver"
 TEXTCLIENT="$MOQBIN/moqtextclient"
 
-RELAY_PORT=$TEST_CACHE_PURGE_RACE_RELAY
-ADMIN_PORT=$TEST_CACHE_PURGE_RACE_ADMIN
+RELAY_PORT=$(( TEST_CACHE_PURGE_RACE_BASE + 10 * ${MOQ_HARNESS_PORT_SLOT:-0} ))
+ADMIN_PORT=$(( RELAY_PORT + 1 ))
 NAMESPACE="moq-date-purge-race"
 PURGE_URL="http://localhost:${ADMIN_PORT}/cache/purge"
 INFO_URL="http://localhost:${ADMIN_PORT}/info"

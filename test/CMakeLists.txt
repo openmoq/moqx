@@ -1,5 +1,4 @@
 find_package(GTest REQUIRED CONFIG)
-include(GoogleTest)
 
 # The relay topology tests are Python (test/lib/moq_harness.py). 3.9 is the
 # language floor, set by the macOS Command Line Tools' 3.9.6; this only asserts
@@ -8,23 +7,33 @@ include(GoogleTest)
 # is old enough to trip over one. That needs a lint pinned to py39.
 find_package(Python3 3.9 COMPONENTS Interpreter REQUIRED)
 
-# Discover tests at ctest startup (serial) instead of POST_BUILD (parallel).
-# Parallel POST_BUILD discovery races on a shared JSON file under cmake 4.4.0,
-# intermittently failing macOS builds with "JSON failed parsing".
-set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
-
 # Hard limit in seconds for every test. The slowest, relay_pyramid, takes about 14s under ASAN in
 # CI. Without a limit a hung test holds its ctest slot and stalls the run.
 set(MOQX_TEST_TIMEOUT 30)
+# Hard limit in seconds for a gtest shard, which runs many test cases.
+set(MOQX_GTEST_SHARD_TIMEOUT 120)
 
-# moqx_add_gtest(<name> SRCS <sources...> LIBS <link targets...>)
+# moqx_add_gtest(<name> [SHARDS <n>] SRCS <sources...> LIBS <link targets...>)
+# ctest runs the binary SHARDS times (default 1) as <name>.shard<i>, and gtest
+# gives each run its own share of the test cases. A process per test case would
+# spend most of the run starting sanitizer binaries.
 # Per-test extras (compile definitions, include dirs) go on <name> after the call.
 # moqx_warnings comes with it: test code is first-party code.
 function(moqx_add_gtest name)
-  cmake_parse_arguments(ARG "" "" "SRCS;LIBS" ${ARGN})
+  cmake_parse_arguments(ARG "" "SHARDS" "SRCS;LIBS" ${ARGN})
+  if(NOT ARG_SHARDS)
+    set(ARG_SHARDS 1)
+  endif()
   add_executable(${name} ${ARG_SRCS})
   target_link_libraries(${name} PRIVATE ${ARG_LIBS} moqx_warnings)
-  gtest_discover_tests(${name} PROPERTIES TIMEOUT ${MOQX_TEST_TIMEOUT})
+  math(EXPR last_shard "${ARG_SHARDS} - 1")
+  foreach(shard RANGE ${last_shard})
+    add_test(NAME ${name}.shard${shard} COMMAND ${name})
+    set_tests_properties(${name}.shard${shard} PROPERTIES
+      ENVIRONMENT "GTEST_TOTAL_SHARDS=${ARG_SHARDS};GTEST_SHARD_INDEX=${shard}"
+      TIMEOUT ${MOQX_GTEST_SHARD_TIMEOUT}
+    )
+  endforeach()
 endfunction()
 
 add_library(moqx_test_utils STATIC
@@ -73,7 +82,7 @@ target_link_libraries(moqx_test_fixture
 # Add a new test file to the group whose libraries it needs, and add any missing
 # library to that group's LIBS. Start a new binary only for a test that needs
 # its own main or conflicting globals. Put a file-specific define on the source
-# with set_source_files_properties. ctest runs each test case in its own process.
+# with set_source_files_properties. The test cases of a shard share a process.
 
 set_source_files_properties(AuthTest.cpp AuthTokenIssuerTest.cpp PROPERTIES
   COMPILE_DEFINITIONS "TEST_C4M_KEY_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
@@ -81,6 +90,7 @@ set_source_files_properties(AuthTest.cpp AuthTokenIssuerTest.cpp PROPERTIES
 
 # In-process relay through MoqxRelayTestFixture.
 moqx_add_gtest(moqx_relay_test
+  SHARDS 8
   SRCS
     MoqxRelayPublishTests.cpp
     MoqxRelaySubscribeTests.cpp
@@ -108,6 +118,7 @@ moqx_add_gtest(moqx_relay_test
 
 # Relays and clients over real sockets.
 moqx_add_gtest(moqx_relay_integration_test
+  SHARDS 8
   SRCS
     MoqxRelayServerTest.cpp
     RelayActiveTrackWireTest.cpp
@@ -134,6 +145,7 @@ set_source_files_properties(UpstreamProviderTest.cpp PROPERTIES COMPILE_DEFINITI
 # Relay components without a relay: trees, registries, filters, executor hops,
 # auth and the cache.
 moqx_add_gtest(moqx_relay_unit_test
+  SHARDS 16
   SRCS
     AuthTest.cpp
     AuthTokenIssuerTest.cpp
@@ -226,6 +238,7 @@ set_source_files_properties(config/ConfigResolverTest.cpp PROPERTIES COMPILE_DEF
 )
 
 moqx_add_gtest(moqx_logging_test
+  SHARDS 4
   SRCS
     LoggingMultiFlagTest.cpp
     logging/access/AccessLogTemplateTest.cpp
@@ -475,6 +488,7 @@ moqx_add_dual_stack_test(admin_connection_logs_endpoint
 )
 moqx_add_dual_stack_test(admin_cache_purge_concurrency_test
   COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_admin_cache_purge_race.sh $<TARGET_FILE:moqx>
+  PORT_SLOTS
   MOQT_VERSIONS 16 18 22
   ENVIRONMENT "MOQBIN=${MOXYGEN_BIN_DIR}"
 )

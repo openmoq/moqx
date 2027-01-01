@@ -55,7 +55,7 @@ def run(h):
     )
     pub.start()
     h.wait_namespace("A", NAMESPACE)
-    sub.run()
+    sub.run(until_received=True)
     h.expect_received(sub)
     h.expect_no_errors(sub)
 
@@ -88,7 +88,7 @@ def run(h):
     )
     ops_pub.start()
     h.wait_namespace("A", OPS_NAMESPACE, service="ops")
-    ops_sub.run()
+    ops_sub.run(until_received=True)
     h.expect_received(ops_sub)
     public_sub.run()
     h.expect_nothing_received(public_sub)

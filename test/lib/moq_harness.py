@@ -484,8 +484,12 @@ class Actor:
         # an actor that ended on its own before a late wait() as exited.
         self.deadline = time.monotonic() + self.timeout if self.timeout > 0 else None
 
-    def wait(self):
+    def wait(self, until_received=False):
         """Wait for a started actor.
+
+        until_received also ends the wait, and the actor, at its first data line.
+        It needs an actor with a timeout.
+        A joining fetch needs the whole window: ending it early fails the fetch.
 
         The status is not an assertion — an actor with a timeout is expected to
         be killed at its deadline, the way `timeout` reaps one at 124. Use
@@ -494,10 +498,16 @@ class Actor:
         if self.proc is None:
             raise HarnessError(f"actor_wait: '{self.name}' was never started")
         if self.deadline is None:
+            if until_received:
+                raise HarnessError(
+                    f"actor_wait: until_received needs a timeout on '{self.name}'"
+                )
             self.proc.wait()
             self.exited = True
         else:
             self._extend_past_startup()
+            if until_received:
+                self._poll_received()
             try:
                 self.proc.wait(timeout=max(0.0, self.deadline - time.monotonic()))
                 self.exited = True
@@ -507,6 +517,14 @@ class Actor:
                 self.exited = False
         self.proc = None
         self.deadline = None
+
+    def _poll_received(self):
+        """Return at the first data line, with the deadline moved to now."""
+        while self.proc.poll() is None and time.monotonic() < self.deadline:
+            if _data_lines(_lines(self.out_path)):
+                self.deadline = time.monotonic()
+                return
+            time.sleep(POLL_INTERVAL)
 
     def _extend_past_startup(self):
         """Restart a subscriber's window once it logs that it is running.
@@ -529,9 +547,9 @@ class Actor:
                 self.deadline = max(self.deadline, time.monotonic() + self.timeout)
                 return
 
-    def run(self):
+    def run(self, until_received=False):
         self.start()
-        self.wait()
+        self.wait(until_received)
 
     def stop(self):
         if self.proc is None:

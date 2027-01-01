@@ -44,7 +44,7 @@ def run(h):
             track=TRACK,
             timeout=TIMEOUT,
         )
-        sub.run()
+        sub.run(until_received=True)
         h.expect_received(sub)
         h.expect_no_errors(sub)
 

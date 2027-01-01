@@ -106,6 +106,7 @@ def run(h):
     other_pub.start()
     h.wait_namespace("A", OTHER_NAMESPACE, service="other")
     other_sub = client("other-sub", "subscriber", "other", OTHER_NAMESPACE, timeout=2)
+    # The full window gives a stray GOAWAY time to reach other-pub.
     other_sub.run()
     h.expect_received(other_sub)
     h.expect_no_errors(other_sub)
