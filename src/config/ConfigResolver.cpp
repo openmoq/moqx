@@ -30,6 +30,7 @@
 #include <proxygen/lib/utils/URL.h>
 
 #include "auth/Action.h"
+#include "config/Authority.h"
 #include "config/CaCertFile.h"
 #include "config/PeerEndpoint.h"
 #include "config/Pkcs12.h"
@@ -446,9 +447,34 @@ void validateAdmin(const ParsedConfig& config, std::vector<std::string>& errors)
 // --- Match-entry validation helpers ---
 
 struct AuthorityInfo {
-  std::string type;  // "exact", "wildcard", or "any"
-  std::string value; // authority value (empty for "any")
+  std::string type;    // "exact", "wildcard", or "any"
+  std::string value;   // authority value without its port (empty for "any")
+  std::string written; // authority value as the config wrote it
 };
+
+struct RuleOwner {
+  std::string service;
+  std::string authority; // as the config wrote it
+};
+
+// Returns the host of a rule's authority, or nullopt after recording why it is not host[:port].
+std::optional<std::string_view>
+ruleHost(const std::string& written, const std::string& prefix, std::vector<std::string>& errors) {
+  auto split = splitHostPort(written);
+  if (!split) {
+    errors.push_back(prefix + ".authority: '" + written + "': " + split.error());
+    return std::nullopt;
+  }
+  if (split->port && !isPortDigits(*split->port)) {
+    errors.push_back(prefix + ".authority: the port in '" + written + "' is not a number");
+    return std::nullopt;
+  }
+  if (split->host.empty()) {
+    errors.push_back(prefix + ".authority: '" + written + "' must name a host");
+    return std::nullopt;
+  }
+  return split->host;
+}
 
 // Returns nullopt if the authority is invalid.
 std::optional<AuthorityInfo> validateAuthority(
@@ -461,31 +487,37 @@ std::optional<AuthorityInfo> validateAuthority(
   authority.visit([&](const auto& alt) {
     using A = std::decay_t<decltype(alt)>;
     if constexpr (std::is_same_v<A, ParsedServiceConfig::MatchRule::ExactAuthority>) {
-      if (alt.exact.value().empty()) {
+      const auto& written = alt.exact.value();
+      if (written.empty()) {
         errors.push_back(prefix + ".authority: exact value must be non-empty");
-      } else {
-        result = AuthorityInfo{"exact", alt.exact.value()};
+      } else if (auto host = ruleHost(written, prefix, errors)) {
+        result = AuthorityInfo{"exact", std::string(*host), written};
       }
     } else if constexpr (std::is_same_v<A, ParsedServiceConfig::MatchRule::WildcardAuthority>) {
-      const auto& pat = alt.wildcard.value();
+      const auto& written = alt.wildcard.value();
+      auto host = ruleHost(written, prefix, errors);
+      if (!host) {
+        return;
+      }
+      auto pat = *host;
       if (pat.size() < 3 || pat[0] != '*' || pat[1] != '.') {
         errors.push_back(
             prefix + ".authority: wildcard must start with '*.' (e.g. '*.example.com'), got '" +
-            pat + "'"
+            written + "'"
         );
-      } else if (pat.substr(2).find('*') != std::string::npos) {
+      } else if (pat.substr(2).find('*') != std::string_view::npos) {
         errors.push_back(
-            prefix + ".authority: wildcard must contain exactly one '*' at the start, got '" + pat +
-            "'"
+            prefix + ".authority: wildcard must contain exactly one '*' at the start, got '" +
+            written + "'"
         );
       } else {
-        result = AuthorityInfo{"wildcard", pat};
+        result = AuthorityInfo{"wildcard", std::string(pat), written};
       }
     } else { // AnyAuthority
       if (!alt.any.value()) {
         errors.push_back(prefix + ".authority: any must be true");
       } else {
-        result = AuthorityInfo{"any", ""};
+        result = AuthorityInfo{"any", "", ""};
       }
     }
   });
@@ -856,7 +888,7 @@ void validateService(
     const ParsedServiceConfig& svc,
     const ParsedConfig& config,
     const std::vector<std::string>& serviceListeners,
-    std::map<std::pair<std::string, std::string>, std::string>& ruleOwners,
+    std::map<std::pair<std::string, std::string>, RuleOwner>& ruleOwners,
     std::unordered_map<std::string, ParsedCacheConfig>& mergedCaches,
     std::unordered_map<std::string, ParsedAuthConfig>& mergedAuths,
     std::vector<std::string>& errors,
@@ -865,6 +897,7 @@ void validateService(
 
   // Validate each match entry
   std::unordered_set<std::string> ownKeys;
+  std::set<std::pair<std::string, std::string>> ownRules; // (rule key, authority as written)
   const auto& matchEntries = svc.match.value();
   for (size_t j = 0; j < matchEntries.size(); ++j) {
     const auto& entry = matchEntries[j];
@@ -874,30 +907,52 @@ void validateService(
     if (!authInfo) {
       continue;
     }
+    if (authInfo->written != authInfo->value) {
+      warnings.push_back(
+          prefix + ": the port in '" + authInfo->written + "' is ignored; the rule matches '" +
+          authInfo->value + "' on every port"
+      );
+    }
 
     if (!validatePath(entry.path.value(), prefix, errors)) {
       continue;
     }
 
     auto key = makeCompositeKey(authInfo->type, authInfo->value, entry.path.value());
-    if (!ownKeys.insert(key).second) {
+    if (!ownRules.emplace(key, authInfo->written).second) {
       errors.push_back("Duplicate (authority, path) combination in service '" + name + "': " + key);
       continue;
     }
+    if (!ownKeys.insert(key).second) {
+      // Differs from an earlier rule only by port, so resolution keeps one entry for both.
+      continue;
+    }
     // Rules of different services only collide when both are reachable on the same listener.
-    std::map<std::string, std::vector<std::string>> clashes; // other service → shared listeners
+    struct Clash {
+      std::string authority;
+      std::vector<std::string> listeners;
+    };
+    std::map<std::string, Clash> clashes; // other service → its rule and the shared listeners
     for (const auto& listener : serviceListeners) {
-      auto [it, inserted] = ruleOwners.try_emplace({listener, key}, name);
+      auto [it, inserted] =
+          ruleOwners.try_emplace({listener, key}, RuleOwner{name, authInfo->written});
       if (!inserted) {
-        clashes[it->second].push_back(listener);
+        auto& clash = clashes[it->second.service];
+        clash.authority = it->second.authority;
+        clash.listeners.push_back(listener);
       }
     }
-    for (const auto& [other, shared] : clashes) {
-      errors.push_back(
-          "Duplicate (authority, path) combination on listener" +
-          std::string(shared.size() > 1 ? "s" : "") + " '" + folly::join("', '", shared) +
-          "' in services '" + other + "' and '" + name + "': " + key
-      );
+    for (const auto& [other, clash] : clashes) {
+      const auto& shared = clash.listeners;
+      auto error = "Duplicate (authority, path) combination on listener" +
+                   std::string(shared.size() > 1 ? "s" : "") + " '" + folly::join("', '", shared) +
+                   "' in services '" + other + "' and '" + name + "': " + key;
+      if (clash.authority != authInfo->written) {
+        error += "; '" + clash.authority + "' and '" + authInfo->written +
+                 "' differ only by port, which rules ignore. Bind each service to the listener "
+                 "for its port";
+      }
+      errors.push_back(std::move(error));
     }
   }
 
@@ -1648,9 +1703,9 @@ ServiceConfig::MatchEntry resolveMatchEntry(const ParsedServiceConfig::MatchRule
   entry.authority.value().visit([&](const auto& alt) {
     using A = std::decay_t<decltype(alt)>;
     if constexpr (std::is_same_v<A, ParsedServiceConfig::MatchRule::ExactAuthority>) {
-      resolvedAuth = ME::ExactAuthority{alt.exact.value()};
+      resolvedAuth = ME::ExactAuthority{std::string(withoutPort(alt.exact.value()))};
     } else if constexpr (std::is_same_v<A, ParsedServiceConfig::MatchRule::WildcardAuthority>) {
-      resolvedAuth = ME::WildcardAuthority{alt.wildcard.value()};
+      resolvedAuth = ME::WildcardAuthority{std::string(withoutPort(alt.wildcard.value()))};
     } else {
       resolvedAuth = ME::AnyAuthority{};
     }
@@ -1682,7 +1737,11 @@ ServiceConfig resolveService(
 ) {
   std::vector<ServiceConfig::MatchEntry> entries;
   for (const auto& entry : svc.match.value()) {
-    entries.push_back(resolveMatchEntry(entry));
+    // Rules that differ only by port resolve to the same entry.
+    auto resolved = resolveMatchEntry(entry);
+    if (std::ranges::find(entries, resolved) == entries.end()) {
+      entries.push_back(std::move(resolved));
+    }
   }
   std::optional<UpstreamConfig> upstream;
   if (svc.upstream.value().has_value()) {
@@ -2043,7 +2102,7 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
   }
 
   // (listener, rule key) → the service that holds the rule there
-  std::map<std::pair<std::string, std::string>, std::string> ruleOwners;
+  std::map<std::pair<std::string, std::string>, RuleOwner> ruleOwners;
   std::unordered_map<std::string, std::vector<std::string>> serviceListeners;
   std::unordered_set<std::string> boundListeners;
   std::unordered_map<std::string, ParsedCacheConfig> mergedCaches;

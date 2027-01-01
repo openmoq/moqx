@@ -362,6 +362,66 @@ TEST(PlanReload, TwoNewServicesWithTheSameRuleKeepTheFirstByName) {
   EXPECT_THAT(paths(plan), ElementsAre("services.b-new"));
 }
 
+namespace {
+
+// Resolves a file with one listener and the given services section, so rule authorities go
+// through the resolver.
+folly::Expected<ResolvedConfig, std::string> resolveWithServices(const std::string& services) {
+  test::TempYamlFile yaml(R"(
+listeners:
+  - name: main
+    udp:
+      socket:
+        address: "::"
+        port: 9668
+    tls:
+      insecure: true
+admin:
+  port: 9669
+  address: "::1"
+  plaintext: true
+)" + services);
+  return resolveConfig(loadConfig(yaml.path()));
+}
+
+std::string serviceWithAuthorities(const std::string& name, std::vector<std::string> authorities) {
+  std::string yaml = "  " + name + ":\n    max_subscription_buffer_kb: 1024\n    match:\n";
+  for (const auto& authority : authorities) {
+    yaml += "      - authority: {exact: \"" + authority + "\"}\n        path: {prefix: \"/\"}\n";
+  }
+  yaml += "    cache:\n      enabled: true\n      max_tracks: 100\n      max_groups_per_track: 3\n";
+  return yaml;
+}
+
+} // namespace
+
+TEST(PlanReload, RuleSpelledWithAPortIsNotAChange) {
+  auto current = resolveWithServices("services:\n" + serviceWithAuthorities("svc", {"a.test"}));
+  auto candidate =
+      resolveWithServices("services:\n" + serviceWithAuthorities("svc", {"a.test", "a.test:443"}));
+  ASSERT_TRUE(current.hasValue()) << current.error();
+  ASSERT_TRUE(candidate.hasValue()) << candidate.error();
+
+  auto plan = planReload(*current, *candidate);
+
+  EXPECT_THAT(plan.ignored, IsEmpty());
+  EXPECT_THAT(plan.addedServices, IsEmpty());
+}
+
+TEST(PlanReload, NewServiceDifferingOnlyByPortConflicts) {
+  auto current = resolveWithServices("services:\n" + serviceWithAuthorities("running", {"a.test"}));
+  auto candidate =
+      resolveWithServices("services:\n" + serviceWithAuthorities("new", {"a.test:4433"}));
+  ASSERT_TRUE(current.hasValue()) << current.error();
+  ASSERT_TRUE(candidate.hasValue()) << candidate.error();
+
+  auto plan = planReload(*current, *candidate);
+
+  EXPECT_THAT(paths(plan), ElementsAre("services.running", "services.new"));
+  EXPECT_THAT(plan.addedServices, IsEmpty());
+  EXPECT_THAT(plan.ignored[1].reason, testing::HasSubstr("'running'"));
+}
+
 ServiceConfig scopedService(std::string authority, uint64_t scopeId) {
   auto svc = makeService({"public"}, std::move(authority));
   svc.scopeId = scopeId;

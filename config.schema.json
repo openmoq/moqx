@@ -2569,7 +2569,7 @@
             "properties": {
                 "exact": {
                     "type": "string",
-                    "description": "Exact authority to match"
+                    "description": "Exact host to match; a port in the value is ignored"
                 }
             },
             "required": [
@@ -2605,7 +2605,7 @@
             "properties": {
                 "wildcard": {
                     "type": "string",
-                    "description": "Wildcard pattern, e.g. '*.example.com'. Matches single-label subdomains only (foo.example.com), not the bare domain (example.com) or multi-label (a.b.example.com)."
+                    "description": "Wildcard pattern, e.g. '*.example.com'. Matches single-label subdomains only (foo.example.com), not the bare domain (example.com) or multi-label (a.b.example.com). A port in the value is ignored."
                 }
             },
             "required": [

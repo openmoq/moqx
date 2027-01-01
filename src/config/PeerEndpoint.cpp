@@ -6,6 +6,8 @@
 
 #include "config/PeerEndpoint.h"
 
+#include "config/Authority.h"
+
 #include <folly/Conv.h>
 #include <folly/IPAddress.h>
 #include <folly/String.h>
@@ -81,32 +83,19 @@ bool isLoopbackHost(std::string_view normalizedHost) {
 }
 
 folly::Expected<PeerEndpoint, std::string> parsePeerEndpoint(std::string_view hostPort) {
-  std::string_view host;
-  std::string_view portText;
-  if (!hostPort.empty() && hostPort.front() == '[') {
-    const auto close = hostPort.find(']');
-    if (close == std::string_view::npos || close + 1 >= hostPort.size() ||
-        hostPort[close + 1] != ':') {
-      return folly::makeUnexpected(std::string("expected [address]:port"));
-    }
-    host = hostPort.substr(0, close + 1);
-    portText = hostPort.substr(close + 2);
-  } else {
-    const auto colon = hostPort.rfind(':');
-    if (colon == std::string_view::npos) {
-      return folly::makeUnexpected(std::string("expected host:port"));
-    }
-    host = hostPort.substr(0, colon);
-    if (host.find(':') != std::string_view::npos) {
-      return folly::makeUnexpected(std::string("an IPv6 address with a port needs brackets"));
-    }
-    portText = hostPort.substr(colon + 1);
+  auto split = splitHostPort(hostPort);
+  if (!split) {
+    return folly::makeUnexpected(std::move(split.error()));
   }
-  auto port = folly::tryTo<uint16_t>(portText);
+  if (!split->port) {
+    auto expected = hostPort.starts_with('[') ? "expected [address]:port" : "expected host:port";
+    return folly::makeUnexpected(std::string(expected));
+  }
+  auto port = folly::tryTo<uint16_t>(*split->port);
   if (!port || *port == 0) {
     return folly::makeUnexpected(std::string("peer port must be from 1 to 65535"));
   }
-  auto normalized = normalizePeerHost(host);
+  auto normalized = normalizePeerHost(split->host);
   if (!normalized) {
     return folly::makeUnexpected(std::move(normalized.error()));
   }

@@ -282,13 +282,22 @@ authority and path rules both match.
 2. `{prefix: "/live/"}` — longest prefix wins; `{prefix: "/"}` matches
 any path
 
-Duplicate (authority, path) combinations within a service are rejected.
-Across services, they are rejected when the services share a listener.
+Authority rules match the host of the authority the client sent: the
+`:authority` of a WebTransport CONNECT, or the AUTHORITY setup parameter of a
+raw QUIC session. They ignore its port, as the listener selects the port.
+`{exact: "live.example.com"}` matches `live.example.com`,
+`live.example.com:443` and `live.example.com:4433`, and
+`{wildcard: "*.example.com"}` matches `foo.example.com:443`. To serve a service
+on some ports only, bind it to those listeners (see
+[Listener Binding](#listener-binding)). A rule that names a port matches as if
+it did not name one, and loads with a warning, which `--strict_config` rejects.
+A rule's port must be a number, and an IPv6 address needs brackets, as in
+`[2001:db8::1]`.
 
-Authority rules compare the authority as the client sent it: the `:authority`
-of a WebTransport CONNECT, or the AUTHORITY setup parameter of a raw QUIC
-session. Clients include a port other than the default, so an exact rule for
-clients of `https://live.example.com:4433/` is `{exact: "live.example.com:4433"}`.
+Duplicate (authority, path) combinations within a service are rejected.
+Across services, they are rejected when the services share a listener. Rules
+that differ only by port count as duplicates, except that within one service
+the later one is dropped.
 
 ### Listener Binding
 

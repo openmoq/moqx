@@ -25,7 +25,8 @@ public:
       std::string_view listener
   );
 
-  // Returns service name for (authority, path) pair, or nullopt.
+  // Returns service name for (authority, path) pair, or nullopt. The port of the authority is
+  // ignored, since the listener selects the port.
   // Priority: exact authority > wildcard authority > any authority.
   // Within each authority tier: exact path > longest prefix > any path.
   std::optional<std::string_view> match(std::string_view authority, std::string_view path) const;

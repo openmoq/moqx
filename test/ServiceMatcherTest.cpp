@@ -198,6 +198,35 @@ TEST(ServiceMatcher, WildcardSuffixOnly) {
   EXPECT_EQ(matcher.match("example.com", ""), std::nullopt);
 }
 
+TEST(ServiceMatcher, AuthorityPortIsIgnored) {
+  folly::F14FastMap<std::string, ServiceConfig> services = {
+      makeExactService("exact", {"live.example.com", "[::1]"}),
+      makeWildcardService("wild", {"*.example.com"}),
+  };
+  auto matcher = matchOnListener(std::move(services));
+
+  EXPECT_EQ(matcher.match("live.example.com:443", ""), "exact");
+  EXPECT_EQ(matcher.match("live.example.com:4433", ""), "exact");
+  EXPECT_EQ(matcher.match("live.example.com:", ""), "exact");
+  EXPECT_EQ(matcher.match("[::1]", ""), "exact");
+  EXPECT_EQ(matcher.match("[::1]:443", ""), "exact");
+  EXPECT_EQ(matcher.match("foo.example.com:443", ""), "wild");
+  EXPECT_EQ(matcher.match("foo.example.com:8443", ""), "wild");
+  EXPECT_EQ(matcher.match("foo.bar.example.com:443", ""), std::nullopt);
+  EXPECT_EQ(matcher.match("[::2]:443", ""), std::nullopt);
+}
+
+TEST(ServiceMatcher, AuthorityThatIsNotHostAndPortIsMatchedAsSent) {
+  folly::F14FastMap<std::string, ServiceConfig> services = {
+      makeExactService("exact", {"live.example.com", "[::1]", "2001:db8:"}),
+  };
+  auto matcher = matchOnListener(std::move(services));
+
+  EXPECT_EQ(matcher.match("live.example.com:foo", ""), std::nullopt);
+  EXPECT_EQ(matcher.match("2001:db8::1", ""), std::nullopt);
+  EXPECT_EQ(matcher.match("[::1]x", ""), std::nullopt);
+}
+
 // --- Path matching tests ---
 
 TEST(ServiceMatcher, ExactPathMatch) {

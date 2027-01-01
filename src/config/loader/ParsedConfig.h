@@ -667,13 +667,14 @@ struct ParsedAccessLogServiceConfig {
 struct ParsedServiceConfig {
   struct MatchRule {
     struct ExactAuthority {
-      rfl::Description<"Exact authority to match", std::string> exact;
+      rfl::Description<"Exact host to match; a port in the value is ignored", std::string> exact;
     };
     struct WildcardAuthority {
       rfl::Description<
           "Wildcard pattern, e.g. '*.example.com'. "
           "Matches single-label subdomains only (foo.example.com), "
-          "not the bare domain (example.com) or multi-label (a.b.example.com).",
+          "not the bare domain (example.com) or multi-label (a.b.example.com). "
+          "A port in the value is ignored.",
           std::string>
           wildcard;
     };
